@@ -66,21 +66,45 @@ const playbackCaptureKeys = [
 
 describe("native audio level metering", () => {
   it("measures Android encoder-bound microphone, app, and mixed PCM", () => {
-    expect(androidEffect).toContain("val levelStats = applyVolume(processed, currentMixer.mic.effectiveVolume(), measureLevel = true)");
+    expect(androidEffect).toContain("broadcastMixer.mic.effectiveVolume()");
     expect(androidEffect).toContain("accumulateMicLevelWindow(levelStats)");
-    expect(androidEffect).toContain("currentMixer.appAudio.effectiveVolume()");
+    expect(androidEffect).toContain("broadcastMixer.appAudio.effectiveVolume()");
     expect(androidEffect).toContain("accumulateAppAudioLevelWindow(levelStats)");
+    expect(androidEffect.indexOf("appAudioAlignmentDelay.processInPlace")).toBeLessThan(
+      androidEffect.indexOf("broadcastMixer.appAudio.effectiveVolume()")
+    );
     expect(androidEffect).toContain("Pcm16AudioMixer.mix(micBuffer, appAudioBuffer)");
     expect(androidEffect).toContain("accumulateMixedAudioLevelWindow(result.levels)");
     expect(androidEffect).toContain("micLevelWindowTargetSampleCount");
     expect(androidEffect).toContain("micLevelWindowSquaredLevelSum / micLevelWindowSampleCount.toDouble()");
     expect(androidEffect).toContain("@Volatile");
     expect(androidService).toContain("microphoneSource.setAudioEffect(effect)");
-    expect(androidDirectStream).toContain("Pcm16AudioMixer.upmixMonoToStereo(micReadBuffer, micReadBuffer.size)");
+    expect(androidDirectStream).toContain("Pcm16AudioMixer.upmixCapturedMonoToStereo(micReadBuffer, retainedBytes)");
+    expect(androidDirectStream).toContain("capturedMicByteCount = stereoMic.validByteCount");
     expect(androidDirectStream).toContain("microphoneAudioCapture?.recordFallbackFrames(");
     expect(androidDirectStream).toContain("LockSupport.parkNanos(delayNanos)");
-    expect(androidDirectStream).toContain("effect?.processAppAudio(");
-    expect(androidDirectStream).toContain("effect?.mixForBroadcast(processedMic, processedAppAudio)");
+    expect(androidDirectStream).toContain("effect?.processForBroadcast(");
+    expect(androidEffect).toContain("val mixed = mixForBroadcast(processedMic, processedAppAudio)");
+    expect(androidEffect).toContain("broadcastMicResidualLatencyDelay.processInPlace(processedMic, residualLatencyFrames)");
+    expect(androidEffect).toContain("broadcastAppResidualLatencyDelay.processInPlace(processedAppAudio, residualLatencyFrames)");
+    expect(androidEffect).toContain("broadcastAppResidualValidityDelay.processInPlace(");
+    expect(androidEffect).toContain("private val appAudioValidityScratch = PcmFrameValidityScratch()");
+    expect(androidEffect).toContain("measuredFrameValidity = appAudioValidityScratch.frames");
+    expect(androidEffect).toContain("frameCount = appAudioFrameCount");
+    expect(androidEffect).toContain("applyAppAudioCaptureGeneration(appAudioCaptureGeneration)");
+    expect(androidEffect).toContain("appliedAppAudioCaptureGeneration = captureGeneration");
+    expect(androidDirectStream).toContain("appAudioCaptureGeneration = appAudioCaptureGeneration");
+    expect(androidEffect).not.toContain("val validFrames = BooleanArray(frameCount)");
+    expect(androidEffect).toContain("@Synchronized\n    internal fun processForBroadcast(");
+    expect(androidEffect.indexOf("val processedMic = processCapturedMic")).toBeLessThan(
+      androidEffect.indexOf("val processedAppAudio = processAppAudioInternal")
+    );
+    expect(androidEffect.indexOf("val mixed = mixForBroadcast(processedMic, processedAppAudio)")).toBeLessThan(
+      androidEffect.indexOf("timelineOffsetUs = broadcastTimelineOffsetUs()")
+    );
+    expect(androidDirectStream).toContain("timelineOffsetUs = broadcastTimelineOffsetUs");
+    expect(androidDirectStream).not.toContain("audioPresentationTimeAligner");
+    expect(androidService).toContain("broadcastTimelineAlignmentEnabled = false");
     expect(androidDirectStream).toContain("AUDIO_OUTPUT_CHANNEL_COUNT = 2");
     expect(androidDirectStream).toContain("audioProcessing = audioProcessingSnapshot()");
     expect(androidDirectStream).toContain("playbackUnderrunFrames = playback?.underrunFrames ?: 0L");
@@ -95,8 +119,13 @@ describe("native audio level metering", () => {
     expect(androidPlaybackCapture).not.toContain("excludeUid(");
     expect(androidPlaybackCapture).toContain("setAudioPlaybackCaptureConfig(captureConfiguration)");
     expect(androidPlaybackCapture).toContain("PcmByteRingBuffer(");
+    expect(androidPlaybackCapture).toContain("ringBuffer.readZeroPadded(destination, alignedRequestedBytes)");
+    expect(androidPlaybackCapture).toContain("fun readZeroPadded(destination: ByteArray, length: Int): Int");
+    expect(androidPlaybackCapture).toContain("alignedRequestedBytes.toLong() * MAX_READ_AHEAD_CHUNKS.toLong()");
     expect(androidPlaybackCapture).toContain("MAX_BUFFERED_AUDIO_MILLIS = 500");
     expect(androidPlaybackCapture).toContain("MAX_READ_AHEAD_CHUNKS = 3");
+    expect(androidPcmMixer).toContain("fun upmixCapturedMonoToStereo(");
+    expect(androidPcmMixer).toContain("validByteCount = (alignedCapturedBytes * 2).coerceAtMost(pcm.size)");
     expect(androidPcmMixer).toContain("fun upmixMonoToStereo(");
     expect(androidPcmMixer).toContain("fun mix(mic: ByteArray, appAudio: ByteArray)");
     expect(androidSpeech).toContain("setUsage(AudioAttributes.USAGE_MEDIA)");

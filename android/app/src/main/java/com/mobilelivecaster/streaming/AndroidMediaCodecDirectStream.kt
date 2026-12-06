@@ -3,7 +3,6 @@ package com.mobilelivecaster.streaming
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -15,12 +14,18 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Bundle
+import android.graphics.Point
 import android.view.Surface
+import android.view.WindowManager
 import com.pedro.common.ConnectChecker
+import java.util.ArrayDeque
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.roundToInt
 
 internal enum class AndroidDirectStreamCleanupDisposition {
@@ -54,11 +59,183 @@ internal data class AndroidDirectStreamCleanupResult(
     }
 }
 
+internal class AndroidPublisherLifecycleGenerationGate {
+    private val lock = Any()
+    private var lifecycleGeneration = 0L
+    private var activeGeneration = NO_GENERATION
+    private var configuringGeneration = NO_GENERATION
+    private var configuredGeneration = NO_GENERATION
+    private var invalidated = false
+
+    fun activate(): Long = synchronized(lock) {
+        check(!invalidated) { "Publisher lifecycle generation is permanently invalidated" }
+        check(activeGeneration == NO_GENERATION) { "Publisher lifecycle generation is already active" }
+        lifecycleGeneration = nextGeneration(lifecycleGeneration)
+        activeGeneration = lifecycleGeneration
+        lifecycleGeneration
+    }
+
+    fun invalidate() = synchronized(lock) {
+        if (!invalidated) {
+            lifecycleGeneration = nextGeneration(lifecycleGeneration)
+            invalidated = true
+        }
+        activeGeneration = NO_GENERATION
+        configuringGeneration = NO_GENERATION
+        configuredGeneration = NO_GENERATION
+    }
+
+    fun tryBeginConfigure(generation: Long): Boolean = synchronized(lock) {
+        if (
+            invalidated ||
+            activeGeneration != generation ||
+            configuringGeneration != NO_GENERATION ||
+            configuredGeneration != NO_GENERATION
+        ) {
+            false
+        } else {
+            configuringGeneration = generation
+            true
+        }
+    }
+
+    fun isConfigureActive(generation: Long): Boolean = synchronized(lock) {
+        !invalidated && activeGeneration == generation && configuringGeneration == generation
+    }
+
+    fun tryCompleteConfigure(generation: Long, onConfigured: () -> Unit = {}): Boolean = synchronized(lock) {
+        if (invalidated || activeGeneration != generation || configuringGeneration != generation) {
+            false
+        } else {
+            configuredGeneration = generation
+            configuringGeneration = NO_GENERATION
+            onConfigured()
+            true
+        }
+    }
+
+    fun cancelConfigure(generation: Long) = synchronized(lock) {
+        if (configuringGeneration == generation) {
+            configuringGeneration = NO_GENERATION
+        }
+    }
+
+    fun isActive(generation: Long): Boolean = synchronized(lock) {
+        !invalidated && activeGeneration == generation
+    }
+
+    fun isConfigured(): Boolean = synchronized(lock) {
+        !invalidated && activeGeneration != NO_GENERATION && configuredGeneration == activeGeneration
+    }
+
+    fun allowsSend(generation: Long): Boolean = synchronized(lock) {
+        !invalidated && activeGeneration == generation && configuredGeneration == generation
+    }
+
+    private fun nextGeneration(current: Long): Long {
+        check(current < Long.MAX_VALUE) { "Publisher lifecycle generation exhausted" }
+        return current + 1L
+    }
+
+    private companion object {
+        const val NO_GENERATION = 0L
+    }
+}
+
+internal class AndroidPublisherDisconnectCoordinator(
+    private val waitTimeoutMillis: Long = 5_000L
+) {
+    private val lock = ReentrantLock()
+    private val attemptCompleted = lock.newCondition()
+    private var attemptGeneration = 0L
+    private var completedAttemptGeneration = 0L
+    private var disconnectInFlight = false
+    private var disconnectConfirmed = false
+    private var lastFailure: Throwable? = null
+    private var completionUncertainFailure: Throwable? = null
+
+    init {
+        require(waitTimeoutMillis > 0L) { "Publisher disconnect wait timeout must be positive" }
+    }
+
+    fun disconnectAndAwait(disconnect: () -> Unit) {
+        while (true) {
+            var ownedAttempt = 0L
+            lock.lockInterruptibly()
+            try {
+                if (disconnectConfirmed) return
+                completionUncertainFailure?.let { throw it }
+                if (!disconnectInFlight) {
+                    check(attemptGeneration < Long.MAX_VALUE) { "Publisher disconnect generation exhausted" }
+                    attemptGeneration += 1L
+                    ownedAttempt = attemptGeneration
+                    disconnectInFlight = true
+                    lastFailure = null
+                } else {
+                    val awaitedAttempt = attemptGeneration
+                    var remainingNanos = TimeUnit.MILLISECONDS.toNanos(waitTimeoutMillis)
+                    while (disconnectInFlight && attemptGeneration == awaitedAttempt) {
+                        if (remainingNanos <= 0L) {
+                            throw AndroidNativeOwnerTimeoutException(
+                                "RTMP publisher disconnect coalescing exceeded ${waitTimeoutMillis}ms"
+                            )
+                        }
+                        remainingNanos = attemptCompleted.awaitNanos(remainingNanos)
+                    }
+                    if (disconnectConfirmed) return
+                    if (completedAttemptGeneration == awaitedAttempt) {
+                        throw lastFailure ?: IllegalStateException(
+                            "RTMP publisher disconnect ended without confirmation"
+                        )
+                    }
+                    continue
+                }
+            } finally {
+                lock.unlock()
+            }
+
+            try {
+                disconnect()
+                completeAttempt(ownedAttempt, failure = null)
+                return
+            } catch (error: Throwable) {
+                completeAttempt(ownedAttempt, failure = error)
+                throw error
+            }
+        }
+    }
+
+    private fun completeAttempt(attempt: Long, failure: Throwable?) {
+        lock.lock()
+        try {
+            check(disconnectInFlight && attemptGeneration == attempt) {
+                "Publisher disconnect completion does not own the active attempt"
+            }
+            disconnectInFlight = false
+            completedAttemptGeneration = attempt
+            lastFailure = failure
+            disconnectConfirmed = failure == null
+            if (
+                failure is AndroidNativeOwnerTimeoutException ||
+                failure is InterruptedException
+            ) {
+                completionUncertainFailure = failure
+            }
+            attemptCompleted.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+}
+
 internal class AndroidMediaCodecDirectStream(
     context: Context,
     connectChecker: ConnectChecker,
     private val liveVideoBitrateTracker: LiveVideoBitrateTracker,
-    private val onFatalError: (AndroidMediaCodecDirectStream, String) -> Unit
+    private val sceneTransitionState: AndroidSceneTransitionState,
+    private val onFatalError: (AndroidMediaCodecDirectStream, String) -> Unit,
+    private val publisherLifecycleGenerationGate: AndroidPublisherLifecycleGenerationGate =
+        AndroidPublisherLifecycleGenerationGate()
 ) {
     companion object {
         private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
@@ -71,6 +248,7 @@ internal class AndroidMediaCodecDirectStream(
         private const val AUDIO_OUTPUT_STEREO = true
         private const val AUDIO_CHUNK_MILLIS = 20
         private const val PCM_BYTES_PER_SAMPLE = 2
+        private const val AAC_SAMPLES_PER_FRAME = 1_024
         private const val AUDIO_READ_TIMEOUT_US = 10_000L
         private const val VIDEO_DRAIN_TIMEOUT_US = 10_000L
         private const val I_FRAME_INTERVAL_SECONDS = 2
@@ -78,10 +256,15 @@ internal class AndroidMediaCodecDirectStream(
         private const val INITIAL_WORKER_STOP_TIMEOUT_NANOS = 2_000_000_000L
         private const val ESCALATED_WORKER_STOP_TIMEOUT_NANOS = 1_000_000_000L
         private const val NATIVE_OWNER_RELEASE_TIMEOUT_MILLIS = 5_000L
+        private const val PLAYBACK_CAPTURE_ADMISSION_TIMEOUT_MILLIS = 10_000L
+        private const val PLAYBACK_CAPTURE_ADMISSION_POLL_NANOS = 20_000_000L
+        private val AAC_FRAME_DURATION_US =
+            (AAC_SAMPLES_PER_FRAME * 1_000_000L + AUDIO_SAMPLE_RATE - 1L) / AUDIO_SAMPLE_RATE
     }
 
     private val appContext = context.applicationContext
     private val publisher = AndroidMediaCodecRtmpPublisher(connectChecker)
+    private val publisherDisconnectCoordinator = AndroidPublisherDisconnectCoordinator()
     private val running = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
     private val fatalErrorReported = AtomicBoolean(false)
@@ -97,18 +280,29 @@ internal class AndroidMediaCodecDirectStream(
     private var audioEncoder: MediaCodec? = null
     private var microphoneAudioCapture: AndroidMicrophoneAudioCapture? = null
     private var playbackAudioCapture: AndroidPlaybackAudioCapture? = null
+    private val playbackAudioDeliveryResult = AndroidPlaybackAudioDeliveryResult()
+    private val audioPublishAdmissionTracker = AndroidAudioPublishAdmissionTracker()
     private var videoInputSurface: Surface? = null
     private var screenImageReader: ImageReader? = null
     private var screenBitmap: Bitmap? = null
     private val screenSourceRect = Rect()
-    @Volatile
+    private val captureResizeMailbox = AndroidCaptureResizeMailbox()
+    private val retainedScreenImageReaders = AndroidRetainedCloseQueue<ImageReader>()
+    private var captureWidth = 0
+    private var captureHeight = 0
+    private val compositionLock = Any()
     private var canvasComposition: AndroidSceneCompositor.CanvasComposition? = null
+    private var outgoingCanvasComposition: AndroidSceneCompositor.CanvasComposition? = null
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
     private var cleanupThread: Thread? = null
     private var micProcessingEffect: MicProcessingEffect? = null
     @Volatile
+    private var broadcastTimelineOffsetUs = 0L
+    @Volatile
     private var publisherConfigured = false
+    @Volatile
+    private var pendingPublisherConnectionAdmission: AndroidPlaybackPublisherAdmission? = null
     private val encoderProbeState = AndroidActiveEncoderProbeState()
     private val counterLock = Any()
     private var videoFrames = 0L
@@ -125,6 +319,7 @@ internal class AndroidMediaCodecDirectStream(
     private var lastNonFatalError = ""
     @Volatile
     private var lastAudioCaptureError = ""
+    private val playbackAudioRequirementLock = Any()
     private val videoEncoderCommandLock = Any()
     private var videoEncoderGeneration = 0L
     private var pendingVideoEncoderCommand: VideoEncoderCommand? = null
@@ -139,15 +334,27 @@ internal class AndroidMediaCodecDirectStream(
         if (!running.compareAndSet(false, true)) {
             return
         }
+        val publisherGeneration = try {
+            publisherLifecycleGenerationGate.activate()
+        } catch (error: Throwable) {
+            running.set(false)
+            throw error
+        }
         fatalErrorReported.set(false)
         workerFatalError.set(null)
         profile = nextProfile
-        synchronized(videoEncoderCommandLock) {
+        val staleCommand = synchronized(videoEncoderCommandLock) {
             videoEncoderGeneration += 1
-            pendingVideoEncoderCommand = null
+            pendingVideoEncoderCommand.also { pendingVideoEncoderCommand = null }
         }
-        canvasComposition = composition
+        staleCommand?.let { completeVideoEncoderCommand(it, staleVideoEncoderCommandResult()) }
+        synchronized(compositionLock) {
+            canvasComposition = composition
+            outgoingCanvasComposition = null
+        }
         publisherConfigured = false
+        pendingPublisherConnectionAdmission = null
+        audioPublishAdmissionTracker.clear()
         encoderProbeState.reset()
         synchronized(counterLock) {
             videoFrames = 0L
@@ -167,8 +374,11 @@ internal class AndroidMediaCodecDirectStream(
             nextProfile.micEffects,
             nextProfile.broadcastMixer,
             AUDIO_SAMPLE_RATE,
-            isStereo = true
-        )
+            isStereo = true,
+            broadcastTimelineAlignmentEnabled = true
+        ).also { effect ->
+            broadcastTimelineOffsetUs = effect.broadcastTimelineOffsetUs()
+        }
 
         runCatching {
             val encoder = createVideoEncoder(nextProfile)
@@ -179,18 +389,21 @@ internal class AndroidMediaCodecDirectStream(
             encoder.start()
             encoderProbeState.recordVideoStarted(encoder)
             liveVideoBitrateTracker.recordApplied(nextProfile.videoBitrate / 1_000)
+            val captureSize = captureSizeForCurrentDisplay(nextProfile)
             val imageReader = ImageReader.newInstance(
-                nextProfile.width,
-                nextProfile.height,
+                captureSize.width,
+                captureSize.height,
                 PixelFormat.RGBA_8888,
                 2
             )
             screenImageReader = imageReader
+            captureWidth = captureSize.width
+            captureHeight = captureSize.height
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "MobileLiveCasterMediaCodec",
-                nextProfile.width,
-                nextProfile.height,
-                appContext.resources.displayMetrics.densityDpi,
+                captureSize.width,
+                captureSize.height,
+                appContext.resources.configuration.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.surface,
                 null,
@@ -218,16 +431,28 @@ internal class AndroidMediaCodecDirectStream(
                 channelMask = AUDIO_PLAYBACK_CHANNEL_MASK,
                 channelCount = AUDIO_OUTPUT_CHANNEL_COUNT,
                 readBufferSizeBytes = outputAudioChunkSizeBytes(),
-                onFatalError = ::reportFatalError
+                onFatalError = ::reportFatalError,
+                onTerminalFailure = ::handlePlaybackCaptureTerminalFailure
             )
             playbackAudioCapture = playbackCapture
             playbackCapture.start()
             val captureSnapshot = playbackCapture.snapshot()
+            AndroidPublisherAudioReliabilityPolicy.playbackCaptureAvailabilityFailure(
+                nextProfile,
+                captureSnapshot.status,
+                captureSnapshot.lastError
+            )?.let { throw IllegalStateException(it) }
             if (captureSnapshot.status == "failed" || captureSnapshot.status == "unsupported") {
                 lastAudioCaptureError = captureSnapshot.lastError
             }
-            videoThread = Thread({ runEncoderThread { runVideoCompositorAndEncoder() } }, "MLC-MediaCodec-Video").also { it.start() }
-            audioThread = Thread({ runEncoderThread { runAudioEncoder() } }, "MLC-MediaCodec-Audio").also { it.start() }
+            videoThread = Thread(
+                { runEncoderThread { runVideoCompositorAndEncoder(publisherGeneration) } },
+                "MLC-MediaCodec-Video"
+            ).also { it.start() }
+            audioThread = Thread(
+                { runEncoderThread { runAudioEncoder(publisherGeneration) } },
+                "MLC-MediaCodec-Audio"
+            ).also { it.start() }
         }.onFailure { error ->
             if (error is Error) workerFatalError.compareAndSet(null, error)
             lastError = safeMessage(error)
@@ -235,6 +460,22 @@ internal class AndroidMediaCodecDirectStream(
             stop()
             throw error
         }
+    }
+
+    fun requestCaptureResize(contentWidth: Int, contentHeight: Int) {
+        val currentProfile = profile ?: return
+        val captureSize = AndroidVideoAspectFit.captureSize(
+            contentWidth = contentWidth,
+            contentHeight = contentHeight,
+            targetWidth = currentProfile.width,
+            targetHeight = currentProfile.height
+        ) ?: return
+        captureResizeMailbox.request(captureSize)
+    }
+
+    fun requestCaptureResizeToCurrentDisplay() {
+        val currentProfile = profile ?: return
+        captureResizeMailbox.request(captureSizeForCurrentDisplay(currentProfile))
     }
 
     fun stop(onStopped: ((AndroidDirectStreamCleanupResult) -> Unit)? = null) {
@@ -257,12 +498,16 @@ internal class AndroidMediaCodecDirectStream(
             return
         }
         if (!stopping.compareAndSet(false, true)) return
+        publisherLifecycleGenerationGate.invalidate()
         running.set(false)
+        publisherConfigured = false
+        pendingPublisherConnectionAdmission = null
         encoderProbeState.recordStopped()
-        synchronized(videoEncoderCommandLock) {
+        val pendingCommand = synchronized(videoEncoderCommandLock) {
             videoEncoderGeneration += 1
-            pendingVideoEncoderCommand = null
+            pendingVideoEncoderCommand.also { pendingVideoEncoderCommand = null }
         }
+        pendingCommand?.let { completeVideoEncoderCommand(it, staleVideoEncoderCommandResult()) }
         val thread = Thread(::releaseResourcesAfterStop, "MLC-MediaCodec-Stop").apply {
             isDaemon = true
         }
@@ -365,27 +610,31 @@ internal class AndroidMediaCodecDirectStream(
                 audioEncoder = null
             }
             try {
-                if (
-                    !releaseNativeOwnerWithRetry(
-                        ownerName = "RTMP publisher",
-                        release = publisher::disconnectAndAwait,
-                        onFailure = ::recordCleanupFailure
-                    )
-                ) {
-                    releaseExhausted = true
-                }
-            } catch (error: Throwable) {
-                retainCleanupFailure("RTMP publisher", error)
-            }
-            try {
                 micProcessingEffect?.release()
             } catch (error: Throwable) {
                 retainCleanupFailure("Microphone processing", error)
             } finally {
                 micProcessingEffect = null
+                broadcastTimelineOffsetUs = 0L
             }
-            canvasComposition = null
-            publisherConfigured = false
+            synchronized(compositionLock) {
+                canvasComposition = null
+                outgoingCanvasComposition = null
+            }
+        }
+
+        try {
+            if (
+                !releaseNativeOwnerWithRetry(
+                    ownerName = "RTMP publisher",
+                    release = ::disconnectPublisherAndAwait,
+                    onFailure = ::recordCleanupFailure
+                )
+            ) {
+                releaseExhausted = true
+            }
+        } catch (error: Throwable) {
+            retainCleanupFailure("RTMP publisher", error)
         }
 
         workerFatalError.get()?.let { error ->
@@ -426,12 +675,47 @@ internal class AndroidMediaCodecDirectStream(
     }
 
     fun updateComposition(composition: AndroidSceneCompositor.CanvasComposition) {
-        canvasComposition = composition
+        synchronized(compositionLock) {
+            canvasComposition = composition
+        }
     }
 
-    fun updateProfile(nextProfile: LiveCasterProfile, requestGeneration: Long) {
+    fun updateComposition(
+        composition: AndroidSceneCompositor.CanvasComposition,
+        outgoingComposition: AndroidSceneCompositor.CanvasComposition?,
+        transition: AndroidSceneTransitionRequest,
+        completedAtMillis: Long
+    ): AndroidSceneTransitionUpdateResult = synchronized(compositionLock) {
+        canvasComposition = composition
+        sceneTransitionState.apply(
+            request = transition,
+            fadeSupported = true,
+            completedAtMillis = completedAtMillis
+        ).also { result ->
+            when (result.disposition) {
+                AndroidSceneTransitionDisposition.FADE -> outgoingCanvasComposition = outgoingComposition
+                AndroidSceneTransitionDisposition.CUT,
+                AndroidSceneTransitionDisposition.DOWNGRADED -> outgoingCanvasComposition = null
+                AndroidSceneTransitionDisposition.IGNORED -> Unit
+            }
+        }
+    }
+
+    fun updateProfile(
+        nextProfile: LiveCasterProfile,
+        requestGeneration: Long,
+        isCurrent: () -> Boolean = { liveVideoBitrateTracker.isCurrentRequest(requestGeneration) },
+        onComplete: (NativeVideoBitrateUpdateResult) -> Unit = {}
+    ) {
         val currentProfile = profile ?: throw IllegalStateException("Direct MediaCodec profile is unavailable")
+        check(running.get()) { "Direct MediaCodec stream is not running" }
         require(requestGeneration > 0) { "Direct MediaCodec bitrate updates require a request generation" }
+        val captureSnapshot = playbackAudioCapture?.snapshot()
+        AndroidPublisherAudioReliabilityPolicy.playbackCaptureAvailabilityFailure(
+            nextProfile,
+            captureSnapshot?.status,
+            captureSnapshot?.lastError.orEmpty()
+        )?.let { throw IllegalStateException(it) }
         require(
             currentProfile.width == nextProfile.width &&
                 currentProfile.height == nextProfile.height &&
@@ -440,38 +724,71 @@ internal class AndroidMediaCodecDirectStream(
         ) {
             "Direct MediaCodec live quality updates only support video bitrate changes"
         }
-        profile = nextProfile
-        micProcessingEffect?.updateProfile(nextProfile.micEffects, nextProfile.broadcastMixer)
-        synchronized(videoEncoderCommandLock) {
+        val supersededCommand = synchronized(videoEncoderCommandLock) {
+            val pending = pendingVideoEncoderCommand
             pendingVideoEncoderCommand = VideoEncoderCommand(
                 generation = videoEncoderGeneration,
                 requestGeneration = requestGeneration,
                 videoBitrate = nextProfile.videoBitrate,
-                requestKeyFrame = true
+                requestKeyFrame = true,
+                targetProfile = nextProfile,
+                isCurrent = isCurrent,
+                onComplete = onComplete
             )
+            pending
         }
+        supersededCommand?.let { completeVideoEncoderCommand(it, staleVideoEncoderCommandResult()) }
     }
 
     fun requestKeyFrame() {
         synchronized(videoEncoderCommandLock) {
             val pending = pendingVideoEncoderCommand
-            pendingVideoEncoderCommand = VideoEncoderCommand(
-                generation = videoEncoderGeneration,
-                requestGeneration = pending
-                    ?.takeIf { it.generation == videoEncoderGeneration }
-                    ?.requestGeneration,
-                videoBitrate = pending?.takeIf { it.generation == videoEncoderGeneration }?.videoBitrate,
-                requestKeyFrame = true
-            )
+            pendingVideoEncoderCommand = pending
+                ?.takeIf { it.generation == videoEncoderGeneration }
+                ?.copy(requestKeyFrame = true)
+                ?: VideoEncoderCommand(
+                    generation = videoEncoderGeneration,
+                    requestGeneration = null,
+                    videoBitrate = null,
+                    requestKeyFrame = true
+                )
         }
     }
 
     fun reconnectPublisher() {
         val currentProfile = profile ?: throw IllegalStateException("Direct MediaCodec profile is unavailable")
         check(running.get()) { "Direct MediaCodec stream is not running" }
-        check(publisherConfigured) { "Direct MediaCodec publisher is not configured" }
+        check(publisherConfigured && publisherLifecycleGenerationGate.isConfigured()) {
+            "Direct MediaCodec publisher is not configured"
+        }
+        val admission = currentPlaybackAudioPublisherAdmission(currentProfile)
+            ?: throw AndroidPlaybackPublisherAdmissionDeferredException(
+                "Captured app/game audio is recovering. RTMP reconnect was deferred until capture is active."
+            )
+        audioPublishAdmissionTracker.clear()
+        pendingPublisherConnectionAdmission = admission
         publisher.reconnect(currentProfile.endpoint)
+        if (!isPlaybackAudioPublisherAdmissionCurrent(admission)) {
+            reportFatalError(
+                "Captured app/game audio changed while RTMP reconnect was starting. " +
+                    "The stream was stopped before media resumed."
+            )
+            return
+        }
         requestKeyFrame()
+    }
+
+    fun confirmPublisherConnectionAdmission(): Boolean {
+        val admission = pendingPublisherConnectionAdmission
+        if (admission != null && isPlaybackAudioPublisherAdmissionCurrent(admission)) {
+            pendingPublisherConnectionAdmission = null
+            return true
+        }
+        reportFatalError(
+            "Captured app/game audio changed before RTMP publish confirmation. " +
+                "The stream was stopped before media publishing."
+        )
+        return false
     }
 
     fun snapshot(): AndroidMediaCodecDirectStreamSnapshot {
@@ -488,7 +805,7 @@ internal class AndroidMediaCodecDirectStream(
                 droppedAudioFrames = droppedAudioFrames
             )
         }
-        val configured = publisherConfigured
+        val configured = publisherConfigured && publisherLifecycleGenerationGate.isConfigured()
         val effectiveError = lastError.ifBlank { publisherSnapshot.lastError }
         val currentProfile = profile
         val encoderProbe = encoderProbeState.snapshot(
@@ -577,26 +894,27 @@ internal class AndroidMediaCodecDirectStream(
     }
 
     private fun createVideoEncoder(currentProfile: LiveCasterProfile): MediaCodec {
-        val format = MediaFormat.createVideoFormat(VIDEO_MIME, currentProfile.width, currentProfile.height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, currentProfile.videoBitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, currentProfile.fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SECONDS)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-        }
-        return MediaCodec.createEncoderByType(VIDEO_MIME).apply {
-            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        }
+        val format = AndroidMediaCodecFormats.createVideo(currentProfile)
+        return createConfiguredEncoder(VIDEO_MIME, format)
     }
 
     private fun createAudioEncoder(currentProfile: LiveCasterProfile): MediaCodec {
-        val format = MediaFormat.createAudioFormat(AUDIO_MIME, AUDIO_SAMPLE_RATE, AUDIO_OUTPUT_CHANNEL_COUNT).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, currentProfile.audioBitrate)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, outputAudioChunkSizeBytes())
-        }
-        return MediaCodec.createEncoderByType(AUDIO_MIME).apply {
-            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val format = AndroidMediaCodecFormats.createAudio(currentProfile, outputAudioChunkSizeBytes())
+        return createConfiguredEncoder(AUDIO_MIME, format)
+    }
+
+    private fun createConfiguredEncoder(mime: String, format: MediaFormat): MediaCodec {
+        val encoder = MediaCodec.createEncoderByType(mime)
+        try {
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return encoder
+        } catch (error: Throwable) {
+            try {
+                encoder.release()
+            } catch (cleanupError: Throwable) {
+                error.addSuppressed(cleanupError)
+            }
+            throw error
         }
     }
 
@@ -606,29 +924,97 @@ internal class AndroidMediaCodecDirectStream(
     private fun outputAudioChunkSizeBytes(): Int =
         AUDIO_SAMPLE_RATE * AUDIO_CHUNK_MILLIS / 1_000 * AUDIO_OUTPUT_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE
 
-    private fun runVideoCompositorAndEncoder() {
+    private fun pcmDurationUs(bytes: Int): Long {
+        val frameSizeBytes = AUDIO_OUTPUT_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE
+        val frames = bytes.coerceAtLeast(0) / frameSizeBytes
+        return frames.toLong() * 1_000_000L / AUDIO_SAMPLE_RATE
+    }
+
+    private fun runVideoCompositorAndEncoder(publisherGeneration: Long) {
         val info = MediaCodec.BufferInfo()
         val currentProfile = checkNotNull(profile) { "Direct MediaCodec profile is unavailable" }
         val cadence = AndroidVideoFrameCadence(currentProfile.fps, System.nanoTime())
         while (running.get()) {
             applyPendingVideoEncoderCommand()
-            updateLatestScreenFrame()
+            applyPendingCaptureResize()
 
             val nowNanos = System.nanoTime()
             if (cadence.shouldRender(nowNanos)) {
-                if (!renderCompositeFrame(screenBitmap)) {
+                updateLatestScreenFrame()
+                if (!renderCompositeFrame(screenBitmap, nowNanos)) {
                     synchronized(counterLock) { compositionDroppedFrames += 1 }
                 }
-                cadence.advanceAfterRender(nowNanos)
-                drainVideoEncoderOutput(info, 0L)
+                val frameCompletedAtNanos = System.nanoTime()
+                cadence.advanceAfterRender(frameCompletedAtNanos)
+                drainVideoEncoderOutput(info, 0L, publisherGeneration)
             } else {
                 drainVideoEncoderOutput(
                     info,
-                    cadence.encoderDrainTimeoutUs(nowNanos, VIDEO_DRAIN_TIMEOUT_US)
+                    cadence.encoderDrainTimeoutUs(nowNanos, VIDEO_DRAIN_TIMEOUT_US),
+                    publisherGeneration
                 )
             }
         }
-        drainVideoEncoderOutput(info, 0L)
+        drainVideoEncoderOutput(info, 0L, publisherGeneration)
+    }
+
+    private fun applyPendingCaptureResize() {
+        val nextSize = captureResizeMailbox.takePending() ?: return
+        if (nextSize.width == captureWidth && nextSize.height == captureHeight) {
+            return
+        }
+        val activeDisplay = virtualDisplay ?: return
+        val previousReader = screenImageReader
+        val densityDpi = appContext.resources.configuration.densityDpi
+        val result = AndroidCaptureResizeTransaction.execute(
+            currentSize = AndroidVideoCaptureSize(captureWidth, captureHeight),
+            nextSize = nextSize,
+            previousReader = previousReader,
+            createReader = { size ->
+                ImageReader.newInstance(
+                    size.width,
+                    size.height,
+                    PixelFormat.RGBA_8888,
+                    2
+                )
+            },
+            surfaceOf = { reader -> reader.surface },
+            setSurface = { surface -> activeDisplay.setSurface(surface) },
+            resizeDisplay = { size -> activeDisplay.resize(size.width, size.height, densityDpi) },
+            closeReader = { reader -> reader.close() },
+            retainReaderForCloseRetry = retainedScreenImageReaders::retain
+        )
+        screenImageReader = result.reader
+        captureWidth = nextSize.width
+        captureHeight = nextSize.height
+        screenBitmap?.recycle()
+        screenBitmap = null
+        screenSourceRect.setEmpty()
+        result.previousReaderCloseFailure?.let { error ->
+            lastNonFatalError = "Previous capture surface release failed: ${safeMessage(error)}"
+        }
+        retryRetainedScreenImageReaderCloses()?.let { error ->
+            lastNonFatalError = "Deferred capture surface release failed: ${safeMessage(error)}"
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun captureSizeForCurrentDisplay(currentProfile: LiveCasterProfile): AndroidVideoCaptureSize {
+        val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val contentSize = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            AndroidVideoCaptureSize(bounds.width(), bounds.height())
+        } else {
+            val size = Point()
+            windowManager.defaultDisplay.getRealSize(size)
+            AndroidVideoCaptureSize(size.x, size.y)
+        }
+        return AndroidVideoAspectFit.captureSize(
+            contentWidth = contentSize.width,
+            contentHeight = contentSize.height,
+            targetWidth = currentProfile.width,
+            targetHeight = currentProfile.height
+        ) ?: AndroidVideoCaptureSize(currentProfile.width, currentProfile.height)
     }
 
     private fun applyPendingVideoEncoderCommand() {
@@ -637,33 +1023,67 @@ internal class AndroidMediaCodecDirectStream(
                 ?.takeIf { it.generation == videoEncoderGeneration }
                 ?.also { pendingVideoEncoderCommand = null }
         } ?: return
+        if (!command.isCurrent()) {
+            completeVideoEncoderCommand(command, staleVideoEncoderCommandResult())
+            return
+        }
         val encoder = videoEncoder
         if (encoder == null) {
+            val error = IllegalStateException("Direct MediaCodec video encoder is unavailable")
             command.videoBitrate?.let { bitrate ->
                 liveVideoBitrateTracker.recordFailure(bitrate / 1_000, command.requestGeneration)
             }
-            lastError = "Direct MediaCodec video encoder is unavailable"
+            lastError = error.message.orEmpty()
+            completeVideoEncoderCommand(
+                command,
+                NativeVideoBitrateUpdateResult(bitrateApplied = false, bitrateFailure = error)
+            )
             return
         }
         val bitrate = command.videoBitrate
-        val result = if (bitrate != null) {
-            executeTrackedNativeVideoBitrateUpdate(
-                targetKbps = bitrate / 1_000,
-                tracker = liveVideoBitrateTracker,
-                requestGeneration = command.requestGeneration,
-                applyBitrate = {
-                    encoder.setParameters(Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate)
-                    })
-                },
-                afterBitrateApplied = { requestVideoKeyFrame(encoder, command.requestKeyFrame) }
-            )
-        } else {
-            executeNativeVideoBitrateUpdate(
-                applyBitrate = {},
-                afterBitrateApplied = { requestVideoKeyFrame(encoder, command.requestKeyFrame) }
-            )
-        }
+        val result = executeCorrelatedDirectProfileUpdate(
+            isCurrent = command.isCurrent,
+            executePrimary = {
+                if (bitrate != null) {
+                    executeTrackedNativeVideoBitrateUpdate(
+                        targetKbps = bitrate / 1_000,
+                        tracker = liveVideoBitrateTracker,
+                        requestGeneration = command.requestGeneration,
+                        applyBitrate = {
+                            encoder.setParameters(Bundle().apply {
+                                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate)
+                            })
+                        }
+                    )
+                } else {
+                    executeNativeVideoBitrateUpdate(applyBitrate = {})
+                }
+            },
+            commitProfile = {
+                command.targetProfile?.let { nextProfile ->
+                    synchronized(playbackAudioRequirementLock) {
+                        val capture = playbackAudioCapture?.snapshot()
+                        val captureFailure = AndroidPublisherAudioReliabilityPolicy.playbackCaptureAvailabilityFailure(
+                            nextProfile,
+                            capture?.status,
+                            capture?.lastError.orEmpty()
+                        )
+                        if (captureFailure != null) {
+                            IllegalStateException(captureFailure)
+                        } else {
+                            profile = nextProfile
+                            null
+                        }
+                    }
+                }
+            },
+            afterProfileCommitted = {
+                command.targetProfile?.let { nextProfile ->
+                    micProcessingEffect?.updateProfile(nextProfile.micEffects, nextProfile.broadcastMixer)
+                }
+                requestVideoKeyFrame(encoder, command.requestKeyFrame)
+            }
+        )
         if (result.trackerAccepted) {
             result.bitrateFailure?.let { error ->
                 lastNonFatalError = safeMessage(error)
@@ -672,7 +1092,22 @@ internal class AndroidMediaCodecDirectStream(
                 lastNonFatalError = result.ancillaryFailure?.let(::safeMessage) ?: ""
             }
         }
+        completeVideoEncoderCommand(command, result)
     }
+
+    private fun completeVideoEncoderCommand(
+        command: VideoEncoderCommand,
+        result: NativeVideoBitrateUpdateResult
+    ) {
+        try {
+            command.onComplete(result)
+        } catch (error: Exception) {
+            lastNonFatalError = "Direct MediaCodec quality callback failed: ${safeMessage(error)}"
+        }
+    }
+
+    private fun staleVideoEncoderCommandResult(): NativeVideoBitrateUpdateResult =
+        NativeVideoBitrateUpdateResult(bitrateApplied = false, trackerAccepted = false)
 
     private fun requestVideoKeyFrame(encoder: MediaCodec, requested: Boolean) {
         if (requested) {
@@ -716,24 +1151,44 @@ internal class AndroidMediaCodecDirectStream(
         return reusableBitmap
     }
 
-    private fun renderCompositeFrame(screenBitmap: Bitmap?): Boolean {
+    private fun renderCompositeFrame(screenBitmap: Bitmap?, nowNanos: Long): Boolean {
         val surface = videoInputSurface ?: return false
         val currentProfile = profile ?: return false
-        val composition = canvasComposition ?: return false
+        val compositionFrame = synchronized(compositionLock) {
+            val incomingComposition = canvasComposition ?: return@synchronized null
+            val transitionFrame = sceneTransitionState.frame(
+                nowNanos = nowNanos,
+                completedAtMillis = System.currentTimeMillis()
+            )
+            val outgoingComposition = outgoingCanvasComposition.takeIf { transitionFrame.usesFade }
+            if (transitionFrame.completed) {
+                outgoingCanvasComposition = null
+            }
+            DirectCompositionFrame(
+                incoming = incomingComposition,
+                outgoing = outgoingComposition,
+                incomingAlpha = if (outgoingComposition == null) 1f else transitionFrame.progress.toFloat()
+            )
+        } ?: return false
         return try {
-            val canvas: Canvas = surface.lockCanvas(null)
-            try {
-                composition.draw(
-                    canvas,
-                    screenBitmap,
-                    screenSourceRect.takeIf { screenBitmap != null },
-                    currentProfile.width,
-                    currentProfile.height
+            surface.withMediaCodecHardwareCanvas { canvas ->
+                compositionFrame.outgoing?.draw(
+                    canvas = canvas,
+                    screenBitmap = screenBitmap,
+                    screenSource = screenSourceRect.takeIf { screenBitmap != null },
+                    targetWidth = currentProfile.width,
+                    targetHeight = currentProfile.height
+                )
+                compositionFrame.incoming.draw(
+                    canvas = canvas,
+                    screenBitmap = screenBitmap,
+                    screenSource = screenSourceRect.takeIf { screenBitmap != null },
+                    targetWidth = currentProfile.width,
+                    targetHeight = currentProfile.height,
+                    globalAlpha = compositionFrame.incomingAlpha
                 )
                 synchronized(counterLock) { compositedVideoFrames += 1 }
                 true
-            } finally {
-                surface.unlockCanvasAndPost(canvas)
             }
         } catch (error: Throwable) {
             synchronized(counterLock) { compositionFailures += 1 }
@@ -743,14 +1198,18 @@ internal class AndroidMediaCodecDirectStream(
         }
     }
 
-    private fun drainVideoEncoderOutput(info: MediaCodec.BufferInfo, timeoutUs: Long) {
+    private fun drainVideoEncoderOutput(
+        info: MediaCodec.BufferInfo,
+        timeoutUs: Long,
+        publisherGeneration: Long
+    ) {
         val encoder = videoEncoder ?: return
         var outputIndex = encoder.dequeueOutputBuffer(info, timeoutUs)
         while (outputIndex != MediaCodec.INFO_TRY_AGAIN_LATER) {
             if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val outputFormat = encoder.outputFormat
                 recordVideoOutputFormat(encoder, outputFormat)
-                configurePublisherFromVideoFormat(outputFormat)
+                configurePublisherFromVideoFormat(outputFormat, publisherGeneration)
                 outputIndex = encoder.dequeueOutputBuffer(info, 0)
                 continue
             }
@@ -759,10 +1218,17 @@ internal class AndroidMediaCodecDirectStream(
                 val outputBuffer = encoder.getOutputBuffer(outputIndex)
                 val encodedMediaFrame = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
                 if (outputBuffer != null && info.size > 0 && encodedMediaFrame) {
-                    encoderProbeState.recordVideoEncodedOutput(encoder)
+                    encoderProbeState.recordVideoEncodedOutput(encoder, info.presentationTimeUs)
                     val frameBytes = info.size.toLong()
-                    if (publisherConfigured) {
-                        val publishResult = publisher.sendVideo(outputBuffer, info)
+                    if (
+                        publisherConfigured &&
+                        allowsPublisherMediaSend(publisherGeneration)
+                    ) {
+                        val publishResult = publisher.sendVideo(
+                            outputBuffer,
+                            info,
+                            timelineOffsetUs = broadcastTimelineOffsetUs
+                        )
                         if (publishResult.sent) {
                             synchronized(counterLock) {
                                 videoFrames += 1
@@ -786,7 +1252,7 @@ internal class AndroidMediaCodecDirectStream(
         }
     }
 
-    private fun runAudioEncoder() {
+    private fun runAudioEncoder(publisherGeneration: Long) {
         val outputInfo = MediaCodec.BufferInfo()
         val micReadBuffer = ByteArray(micAudioChunkSizeBytes())
         val appAudioBuffer = ByteArray(outputAudioChunkSizeBytes())
@@ -798,11 +1264,11 @@ internal class AndroidMediaCodecDirectStream(
         )
         while (running.get()) {
             queueAudioInput(micReadBuffer, appAudioBuffer, cadence)
-            drainAudioOutput(outputInfo)
+            drainAudioOutput(outputInfo, publisherGeneration)
             val delayNanos = cadence.delayUntilNextChunkNanos(System.nanoTime())
             if (delayNanos > 0L) LockSupport.parkNanos(delayNanos)
         }
-        drainAudioOutput(outputInfo)
+        drainAudioOutput(outputInfo, publisherGeneration)
     }
 
     private fun queueAudioInput(
@@ -820,24 +1286,38 @@ internal class AndroidMediaCodecDirectStream(
                 (micReadBuffer.size - retainedBytes) / (AUDIO_MIC_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE)
             )
         }
-        val stereoMic = Pcm16AudioMixer.upmixMonoToStereo(micReadBuffer, micReadBuffer.size)
-        val requestedAppAudioBytes = stereoMic.size.coerceAtMost(appAudioBuffer.size)
-        val capturedAppAudioBytes = playbackAudioCapture?.readInto(
-            appAudioBuffer,
-            requestedAppAudioBytes
-        ) ?: run {
+        val stereoMic = Pcm16AudioMixer.upmixCapturedMonoToStereo(micReadBuffer, retainedBytes)
+        val requestedAppAudioBytes = stereoMic.pcm.size.coerceAtMost(appAudioBuffer.size)
+        val currentPlaybackCapture = playbackAudioCapture
+        if (currentPlaybackCapture != null) {
+            currentPlaybackCapture.readInto(
+                appAudioBuffer,
+                requestedAppAudioBytes,
+                playbackAudioDeliveryResult
+            )
+        } else {
             appAudioBuffer.fill(0, 0, requestedAppAudioBytes)
-            0
+            playbackAudioDeliveryResult.update(bytesRead = 0, captureGeneration = 0L)
         }
+        val capturedAppAudioBytes = playbackAudioDeliveryResult.bytesRead
+        val appAudioCaptureGeneration = playbackAudioDeliveryResult.captureGeneration
         updateAudioCaptureError()
         val effect = micProcessingEffect
-        val processedMic = effect?.process(stereoMic) ?: stereoMic
-        val processedAppAudio = effect?.processAppAudio(
-            appAudioBuffer.copyOf(requestedAppAudioBytes),
-            capturedAppAudioBytes
-        ) ?: appAudioBuffer.copyOf(requestedAppAudioBytes)
-        val processed = effect?.mixForBroadcast(processedMic, processedAppAudio)
-            ?: Pcm16AudioMixer.mix(processedMic, processedAppAudio).pcm
+        val processingResult = effect?.processForBroadcast(
+            micBuffer = stereoMic.pcm,
+            capturedMicByteCount = stereoMic.validByteCount,
+            appAudioBuffer = appAudioBuffer.copyOf(requestedAppAudioBytes),
+            capturedAppAudioByteCount = capturedAppAudioBytes,
+            appAudioCaptureGeneration = appAudioCaptureGeneration
+        ) ?: BroadcastAudioProcessingResult(
+            pcm = Pcm16AudioMixer.mix(
+                stereoMic.pcm,
+                appAudioBuffer.copyOf(requestedAppAudioBytes)
+            ).pcm,
+            timelineOffsetUs = 0L
+        )
+        val processed = processingResult.pcm
+        broadcastTimelineOffsetUs = processingResult.timelineOffsetUs
         val presentationTimeUs = cadence.nextPresentationTimeUs(processed.size, System.nanoTime())
         val inputIndex = encoder.dequeueInputBuffer(AUDIO_READ_TIMEOUT_US)
         if (inputIndex < 0) {
@@ -858,16 +1338,23 @@ internal class AndroidMediaCodecDirectStream(
         }
         inputBuffer.put(processed, 0, processed.size)
         encoder.queueInputBuffer(inputIndex, 0, processed.size, presentationTimeUs, 0)
+        val playbackCaptureRequired = synchronized(playbackAudioRequirementLock) {
+            profile?.let(AndroidPublisherAudioReliabilityPolicy::requiresPlaybackCapture) ?: true
+        }
+        audioPublishAdmissionTracker.recordQueuedInput(
+            presentationTimeUs = presentationTimeUs,
+            durationUs = pcmDurationUs(processed.size),
+            playbackCaptureRequired = playbackCaptureRequired,
+            playbackCaptureGeneration = appAudioCaptureGeneration
+        )
     }
 
     private fun updateAudioCaptureError() {
-        val microphone = microphoneAudioCapture?.snapshot()
-        val playback = playbackAudioCapture?.snapshot()
-        lastAudioCaptureError = when {
-            microphone?.lastError?.isNotBlank() == true && microphone.suspended -> microphone.lastError
-            playback?.lastError?.isNotBlank() == true && playback.suspended -> playback.lastError
-            playback?.status == "unsupported" -> playback.lastError
-            else -> ""
+        val microphoneError = microphoneAudioCapture?.currentActionableError().orEmpty()
+        lastAudioCaptureError = if (microphoneError.isNotBlank()) {
+            microphoneError
+        } else {
+            playbackAudioCapture?.currentActionableError().orEmpty()
         }
     }
 
@@ -884,15 +1371,30 @@ internal class AndroidMediaCodecDirectStream(
     private fun reportFatalError(message: String) {
         if (stopping.get()) return
         val resolvedMessage = message.ifBlank { "Direct MediaCodec stream failed" }.take(160)
+        publisherLifecycleGenerationGate.invalidate()
+        publisherConfigured = false
+        pendingPublisherConnectionAdmission = null
+        running.set(false)
         lastError = resolvedMessage
         encoderProbeState.recordFailure(resolvedMessage)
-        running.set(false)
         if (fatalErrorReported.compareAndSet(false, true)) {
             onFatalError(this, resolvedMessage)
         }
     }
 
-    private fun drainAudioOutput(info: MediaCodec.BufferInfo) {
+    private fun handlePlaybackCaptureTerminalFailure(message: String) {
+        val terminalMessage = synchronized(playbackAudioRequirementLock) {
+            val currentProfile = profile ?: return@synchronized null
+            AndroidPublisherAudioReliabilityPolicy.terminalPlaybackCaptureFailure(currentProfile, message)
+        }
+        if (terminalMessage == null) {
+            lastAudioCaptureError = message.take(160)
+            return
+        }
+        reportFatalError(terminalMessage)
+    }
+
+    private fun drainAudioOutput(info: MediaCodec.BufferInfo, publisherGeneration: Long) {
         val encoder = audioEncoder ?: return
         var outputIndex = encoder.dequeueOutputBuffer(info, 0)
         while (outputIndex != MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -905,10 +1407,21 @@ internal class AndroidMediaCodecDirectStream(
                 var fatalPublishError = ""
                 val outputBuffer = encoder.getOutputBuffer(outputIndex)
                 val encodedMediaFrame = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                val audioAdmission = if (encodedMediaFrame) {
+                    audioPublishAdmissionTracker.admissionForOutput(
+                        presentationTimeUs = info.presentationTimeUs,
+                        durationUs = AAC_FRAME_DURATION_US
+                    )
+                } else {
+                    null
+                }
                 if (outputBuffer != null && info.size > 0 && encodedMediaFrame) {
                     encoderProbeState.recordAudioEncodedOutput(encoder)
                     val frameBytes = info.size.toLong()
-                    if (publisherConfigured) {
+                    if (
+                        publisherConfigured &&
+                        allowsPublisherAudioSend(publisherGeneration, audioAdmission)
+                    ) {
                         val publishResult = publisher.sendAudio(outputBuffer, info)
                         if (publishResult.sent) {
                             synchronized(counterLock) {
@@ -933,21 +1446,172 @@ internal class AndroidMediaCodecDirectStream(
         }
     }
 
-    private fun configurePublisherFromVideoFormat(format: MediaFormat) {
-        if (publisherConfigured) {
-            return
-        }
-        val currentProfile = profile ?: return
+    private fun configurePublisherFromVideoFormat(format: MediaFormat, publisherGeneration: Long) {
         val sps = format.getByteBuffer("csd-0") ?: return
         val pps = format.getByteBuffer("csd-1") ?: return
+        val admissionDeadlineNanos = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(PLAYBACK_CAPTURE_ADMISSION_TIMEOUT_MILLIS)
+        if (awaitPlaybackAudioPublisherAdmission(publisherGeneration, admissionDeadlineNanos) == null) return
+        val currentProfile = profile ?: return
+        if (!publisherLifecycleGenerationGate.tryBeginConfigure(publisherGeneration)) return
         try {
             publisher.configure(currentProfile, sps, pps, AUDIO_SAMPLE_RATE, AUDIO_OUTPUT_STEREO)
+            if (!publisherLifecycleGenerationGate.isConfigureActive(publisherGeneration)) {
+                disconnectStalePublisherGeneration()
+                return
+            }
+            val connectionAdmission = awaitPlaybackAudioPublisherAdmission(
+                publisherGeneration,
+                admissionDeadlineNanos
+            )
+            if (connectionAdmission == null) {
+                publisherLifecycleGenerationGate.cancelConfigure(publisherGeneration)
+                disconnectStalePublisherGeneration()
+                return
+            }
+            pendingPublisherConnectionAdmission = connectionAdmission
             publisher.connect(currentProfile.endpoint)
-            publisherConfigured = true
+            if (!isPlaybackAudioPublisherAdmissionCurrent(connectionAdmission)) {
+                reportFatalError(
+                    "Captured app/game audio changed while RTMP connection was starting. " +
+                        "The stream was stopped before media publishing."
+                )
+                disconnectStalePublisherGeneration()
+                return
+            }
+            if (
+                !publisherLifecycleGenerationGate.tryCompleteConfigure(publisherGeneration) {
+                    publisherConfigured = true
+                }
+            ) {
+                disconnectStalePublisherGeneration()
+            }
         } catch (error: Throwable) {
+            publisherLifecycleGenerationGate.cancelConfigure(publisherGeneration)
+            if (!publisherLifecycleGenerationGate.isActive(publisherGeneration)) {
+                disconnectStalePublisherGeneration()
+                if (error is Error) throw error
+                return
+            }
             reportFatalError(safeMessage(error))
             if (error is Error) throw error
         }
+    }
+
+    private fun awaitPlaybackAudioPublisherAdmission(
+        publisherGeneration: Long,
+        deadlineNanos: Long
+    ): AndroidPlaybackPublisherAdmission? {
+        while (running.get() && publisherLifecycleGenerationGate.isActive(publisherGeneration)) {
+            val currentProfile = profile ?: return null
+            val capture = playbackAudioCapture
+            val captureSnapshot = capture?.snapshot()
+            AndroidPublisherAudioReliabilityPolicy.playbackCaptureAvailabilityFailure(
+                currentProfile,
+                captureSnapshot?.status,
+                captureSnapshot?.lastError.orEmpty()
+            )?.let { failure ->
+                reportFatalError(failure)
+                return null
+            }
+            val admission = AndroidPublisherAudioReliabilityPolicy.publisherAdmission(
+                currentProfile,
+                captureSnapshot?.status,
+                capture?.currentDeliveryGeneration() ?: 0L
+            )
+            if (admission != null) {
+                return admission
+            }
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) {
+                reportFatalError(
+                    "Captured app/game audio did not become active within " +
+                        "${PLAYBACK_CAPTURE_ADMISSION_TIMEOUT_MILLIS / 1_000}s. " +
+                        "The stream was stopped before RTMP connection."
+                )
+                return null
+            }
+            LockSupport.parkNanos(remainingNanos.coerceAtMost(PLAYBACK_CAPTURE_ADMISSION_POLL_NANOS))
+            if (Thread.currentThread().isInterrupted) {
+                if (running.get() && publisherLifecycleGenerationGate.isActive(publisherGeneration)) {
+                    reportFatalError("Playback-capture admission wait was interrupted before RTMP connection.")
+                }
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun allowsPublisherMediaSend(publisherGeneration: Long): Boolean {
+        if (!publisherLifecycleGenerationGate.allowsSend(publisherGeneration)) return false
+        if (pendingPublisherConnectionAdmission != null) return false
+        val currentProfile = profile ?: return false
+        if (!AndroidPublisherAudioReliabilityPolicy.requiresPlaybackCapture(currentProfile)) return true
+        return (playbackAudioCapture?.currentDeliveryGeneration() ?: 0L) > 0L
+    }
+
+    private fun allowsPublisherAudioSend(
+        publisherGeneration: Long,
+        admission: AndroidAudioPublishAdmission?
+    ): Boolean {
+        if (!publisherLifecycleGenerationGate.allowsSend(publisherGeneration)) return false
+        if (pendingPublisherConnectionAdmission != null) return false
+        val currentProfile = profile ?: return false
+        val captureRequired = AndroidPublisherAudioReliabilityPolicy.requiresPlaybackCapture(currentProfile)
+        return AndroidAudioPublishAdmissionPolicy.allowsSend(
+            admission = admission,
+            playbackCaptureCurrentlyRequired = captureRequired,
+            currentPlaybackCaptureGeneration = playbackAudioCapture?.currentDeliveryGeneration() ?: 0L
+        )
+    }
+
+    private fun currentPlaybackAudioPublisherAdmission(
+        currentProfile: LiveCasterProfile
+    ): AndroidPlaybackPublisherAdmission? {
+        val capture = playbackAudioCapture
+        val captureSnapshot = capture?.snapshot()
+        AndroidPublisherAudioReliabilityPolicy.playbackCaptureAvailabilityFailure(
+            currentProfile,
+            captureSnapshot?.status,
+            captureSnapshot?.lastError.orEmpty()
+        )?.let { failure -> throw AndroidPlaybackPublisherAdmissionDeferredException(failure) }
+        return AndroidPublisherAudioReliabilityPolicy.publisherAdmission(
+            currentProfile,
+            captureSnapshot?.status,
+            capture?.currentDeliveryGeneration() ?: 0L
+        )
+    }
+
+    private fun isPlaybackAudioPublisherAdmissionCurrent(
+        admission: AndroidPlaybackPublisherAdmission
+    ): Boolean {
+        val currentProfile = profile ?: return false
+        return AndroidPublisherAudioReliabilityPolicy.isPublisherAdmissionCurrent(
+            currentProfile,
+            admission,
+            playbackAudioCapture?.currentDeliveryGeneration() ?: 0L
+        )
+    }
+
+    private fun disconnectStalePublisherGeneration() {
+        val interruptedBeforeDisconnect = Thread.interrupted()
+        try {
+            disconnectPublisherAndAwait()
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            lastNonFatalError = "Stale RTMP publisher disconnect interrupted: ${safeMessage(error)}"
+        } catch (error: Exception) {
+            lastNonFatalError = "Stale RTMP publisher disconnect failed: ${safeMessage(error)}"
+        } catch (error: Error) {
+            workerFatalError.compareAndSet(null, error)
+            lastNonFatalError = "Stale RTMP publisher disconnect failed: ${safeMessage(error)}"
+        } finally {
+            if (interruptedBeforeDisconnect) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun disconnectPublisherAndAwait() {
+        publisherDisconnectCoordinator.disconnectAndAwait(publisher::disconnectAndAwait)
     }
 
     private fun recordVideoOutputFormat(encoder: MediaCodec, outputFormat: MediaFormat) {
@@ -1048,15 +1712,74 @@ internal class AndroidMediaCodecDirectStream(
         try {
             releaseState.execute(
                 { virtualDisplay?.release() },
-                { screenImageReader?.close() },
+                {
+                    closeOwnedScreenImageReadersWithRetry()?.let { error ->
+                        throw error
+                    }
+                },
                 { videoInputSurface?.release() }
             )
         } finally {
             virtualDisplay = null
             screenImageReader = null
             videoInputSurface = null
+            captureResizeMailbox.clear()
+            captureWidth = 0
+            captureHeight = 0
         }
         return releaseState.failure()
+    }
+
+    private fun retryRetainedScreenImageReaderCloses(): Throwable? {
+        var firstFailure: Throwable? = null
+        retainedScreenImageReaders.drain().forEach { reader ->
+            try {
+                reader.close()
+            } catch (error: Throwable) {
+                retainedScreenImageReaders.retain(reader)
+                firstFailure = mergeDistinctFailure(firstFailure, error)
+            }
+        }
+        return firstFailure
+    }
+
+    private fun closeOwnedScreenImageReadersWithRetry(): Throwable? {
+        val readers = mutableListOf<ImageReader>()
+        screenImageReader?.let(readers::add)
+        retainedScreenImageReaders.drain().forEach { reader ->
+            if (readers.none { it === reader }) {
+                readers += reader
+            }
+        }
+
+        var firstFailure: Throwable? = null
+        readers.forEachIndexed { index, reader ->
+            val released = try {
+                releaseNativeOwnerWithRetry(
+                    ownerName = "Screen ImageReader ${index + 1}",
+                    release = reader::close,
+                    onFailure = ::recordCleanupFailure
+                )
+            } catch (error: Throwable) {
+                firstFailure = mergeDistinctFailure(firstFailure, error)
+                false
+            }
+            if (!released) {
+                retainedScreenImageReaders.retain(reader)
+                if (firstFailure == null) {
+                    firstFailure = IllegalStateException("Screen ImageReader release retry budget exhausted")
+                }
+            }
+        }
+        return firstFailure
+    }
+
+    private fun mergeDistinctFailure(current: Throwable?, next: Throwable): Throwable {
+        if (current == null) return next
+        if (current !== next) {
+            current.addSuppressed(next)
+        }
+        return current
     }
 
     private fun MediaCodec.stopAndReleaseWithRetry(ownerName: String): Boolean {
@@ -1163,6 +1886,11 @@ internal class AndroidActiveEncoderProbeState {
     companion object {
         private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
+        private const val VIDEO_MEASURED_FPS_WINDOW_US = 5_000_000L
+        private const val VIDEO_MEASURED_FPS_MAX = 240
+        private const val MICROS_PER_SECOND = 1_000_000.0
+        private const val MIN_VIDEO_FRAME_INTERVAL_US =
+            (1_000_000L + VIDEO_MEASURED_FPS_MAX - 1L) / VIDEO_MEASURED_FPS_MAX
     }
 
     private var videoCodecIdentity: Any? = null
@@ -1182,6 +1910,9 @@ internal class AndroidActiveEncoderProbeState {
     private var videoWidth = 0
     private var videoHeight = 0
     private var videoFps = 0.0
+    private val videoPresentationTimesUs = ArrayDeque<Long>()
+    private var videoMeasuredFps = 0.0
+    private var videoMeasuredFrameIntervalSampleCount = 0
     private var audioSampleRate = 0
     private var audioChannelCount = 0
     private var videoColorFormat = ""
@@ -1210,6 +1941,7 @@ internal class AndroidActiveEncoderProbeState {
         videoWidth = 0
         videoHeight = 0
         videoFps = 0.0
+        clearVideoMeasuredOutput()
         audioSampleRate = 0
         audioChannelCount = 0
         videoColorFormat = ""
@@ -1297,9 +2029,10 @@ internal class AndroidActiveEncoderProbeState {
     }
 
     @Synchronized
-    fun recordVideoEncodedOutput(codecIdentity: Any) {
-        if (!matchesVideoCodec(codecIdentity, "encoded output") || !videoStarted) return
+    fun recordVideoEncodedOutput(codecIdentity: Any, presentationTimeUs: Long) {
+        if (stopped || !matchesVideoCodec(codecIdentity, "encoded output") || !videoStarted) return
         videoEncodedOutputCount += 1
+        recordVideoPresentationTime(presentationTimeUs)
         touch()
     }
 
@@ -1319,6 +2052,7 @@ internal class AndroidActiveEncoderProbeState {
     @Synchronized
     fun recordStopped() {
         stopped = true
+        clearVideoMeasuredOutput()
         touch()
     }
 
@@ -1337,10 +2071,12 @@ internal class AndroidActiveEncoderProbeState {
     ): NativeRuntimeEncoderProbe {
         val activeVideoConfigured = running && videoConfigured && videoStarted
         val activeAudioConfigured = running && audioConfigured && audioStarted
+        val videoFrameRateMatchesRequest =
+            AndroidEncoderFrameRatePolicy.matches(requestedVideoFps, videoFps)
         val videoOutputMatchesRequest =
             videoWidth == requestedVideoWidth &&
                 videoHeight == requestedVideoHeight &&
-                videoFps == requestedVideoFps.toDouble()
+                videoFrameRateMatchesRequest
         val audioOutputMatchesRequest =
             audioSampleRate == expectedAudioSampleRate &&
                 audioChannelCount == expectedAudioChannelCount
@@ -1448,8 +2184,75 @@ internal class AndroidActiveEncoderProbeState {
             videoFps = videoFps.roundToInt(),
             audioSampleRate = audioSampleRate,
             audioChannelCount = audioChannelCount,
-            message = message.take(240)
+            message = message.take(240),
+            videoMeasuredFps = videoMeasuredFps,
+            videoMeasuredFrameIntervalSampleCount = videoMeasuredFrameIntervalSampleCount
         )
+    }
+
+    private fun recordVideoPresentationTime(presentationTimeUs: Long) {
+        if (presentationTimeUs < 0L) {
+            clearVideoMeasuredOutput()
+            return
+        }
+
+        val previousPresentationTimeUs = videoPresentationTimesUs.peekLast()
+        if (previousPresentationTimeUs != null) {
+            if (presentationTimeUs <= previousPresentationTimeUs) {
+                restartVideoMeasuredOutputAt(presentationTimeUs)
+                return
+            }
+            val frameIntervalUs = presentationTimeUs - previousPresentationTimeUs
+            if (
+                frameIntervalUs < MIN_VIDEO_FRAME_INTERVAL_US ||
+                frameIntervalUs > VIDEO_MEASURED_FPS_WINDOW_US
+            ) {
+                restartVideoMeasuredOutputAt(presentationTimeUs)
+                return
+            }
+        }
+
+        videoPresentationTimesUs.addLast(presentationTimeUs)
+        while (videoPresentationTimesUs.size > 1) {
+            val firstPresentationTimeUs = videoPresentationTimesUs.peekFirst() ?: break
+            if (presentationTimeUs - firstPresentationTimeUs <= VIDEO_MEASURED_FPS_WINDOW_US) break
+            videoPresentationTimesUs.removeFirst()
+        }
+        updateVideoMeasuredOutput()
+    }
+
+    private fun restartVideoMeasuredOutputAt(presentationTimeUs: Long) {
+        clearVideoMeasuredOutput()
+        videoPresentationTimesUs.addLast(presentationTimeUs)
+    }
+
+    private fun updateVideoMeasuredOutput() {
+        val sampleCount = videoPresentationTimesUs.size - 1
+        if (sampleCount <= 0) {
+            videoMeasuredFps = 0.0
+            videoMeasuredFrameIntervalSampleCount = 0
+            return
+        }
+        val firstPresentationTimeUs = videoPresentationTimesUs.peekFirst()
+        val lastPresentationTimeUs = videoPresentationTimesUs.peekLast()
+        if (firstPresentationTimeUs == null || lastPresentationTimeUs == null) {
+            clearVideoMeasuredOutput()
+            return
+        }
+        val elapsedUs = lastPresentationTimeUs - firstPresentationTimeUs
+        val measuredFps = sampleCount * MICROS_PER_SECOND / elapsedUs.toDouble()
+        if (!measuredFps.isFinite() || measuredFps <= 0.0 || measuredFps > VIDEO_MEASURED_FPS_MAX) {
+            restartVideoMeasuredOutputAt(lastPresentationTimeUs)
+            return
+        }
+        videoMeasuredFps = measuredFps
+        videoMeasuredFrameIntervalSampleCount = sampleCount
+    }
+
+    private fun clearVideoMeasuredOutput() {
+        videoPresentationTimesUs.clear()
+        videoMeasuredFps = 0.0
+        videoMeasuredFrameIntervalSampleCount = 0
     }
 
     private fun matchesVideoCodec(codecIdentity: Any, stage: String): Boolean {
@@ -1480,7 +2283,9 @@ internal class AndroidVideoFrameCadence(
     startNanos: Long
 ) {
     init {
-        require(fps in 1..120) { "Video frame rate must be between 1 and 120 fps" }
+        require(fps in SUPPORTED_STREAM_FRAME_RATES) {
+            "Video frame rate must be one of ${SUPPORTED_STREAM_FRAME_RATES.sorted().joinToString()}"
+        }
     }
 
     internal val frameIntervalNanos = NANOS_PER_SECOND / fps
@@ -1510,11 +2315,45 @@ internal class AndroidVideoFrameCadence(
     }
 }
 
+internal fun executeCorrelatedDirectProfileUpdate(
+    isCurrent: () -> Boolean,
+    executePrimary: () -> NativeVideoBitrateUpdateResult,
+    commitProfile: () -> Throwable?,
+    afterProfileCommitted: () -> Unit = {}
+): NativeVideoBitrateUpdateResult {
+    if (!isCurrent()) {
+        return NativeVideoBitrateUpdateResult(bitrateApplied = false, trackerAccepted = false)
+    }
+    val primaryResult = executePrimary()
+    if (!primaryResult.bitrateApplied || !primaryResult.trackerAccepted) return primaryResult
+    if (!isCurrent()) return primaryResult.copy(trackerAccepted = false)
+
+    val profileCommitFailure = commitProfile()
+    if (profileCommitFailure != null) {
+        return primaryResult.copy(
+            bitrateApplied = false,
+            bitrateFailure = profileCommitFailure
+        )
+    }
+    val ancillaryFailure = primaryResult.ancillaryFailure
+        ?: runCatching(afterProfileCommitted).exceptionOrNull()
+    return primaryResult.copy(ancillaryFailure = ancillaryFailure)
+}
+
 private data class VideoEncoderCommand(
     val generation: Long,
     val requestGeneration: Long?,
     val videoBitrate: Int?,
-    val requestKeyFrame: Boolean
+    val requestKeyFrame: Boolean,
+    val targetProfile: LiveCasterProfile? = null,
+    val isCurrent: () -> Boolean = { true },
+    val onComplete: (NativeVideoBitrateUpdateResult) -> Unit = {}
+)
+
+private data class DirectCompositionFrame(
+    val incoming: AndroidSceneCompositor.CanvasComposition,
+    val outgoing: AndroidSceneCompositor.CanvasComposition?,
+    val incomingAlpha: Float
 )
 
 private data class DirectStreamCounters(

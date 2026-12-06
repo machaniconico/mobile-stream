@@ -229,6 +229,21 @@ internal class AndroidAudioCaptureRecoveryState(
     }
 
     @Synchronized
+    fun currentDeliveryGeneration(): Long =
+        if (canDeliverAudioLocked()) recoveryGeneration.coerceAtLeast(1L) else 0L
+
+    @Synchronized
+    fun isCurrentDeliveryGeneration(generation: Long): Boolean =
+        generation > 0L && generation == recoveryGeneration && canDeliverAudioLocked()
+
+    @Synchronized
+    fun hasTerminalFailure(): Boolean = status == "failed"
+
+    @Synchronized
+    fun shouldSurfaceError(includeTerminalFailure: Boolean = false): Boolean =
+        (includeTerminalFailure && status == "failed") || isSuspendedLocked()
+
+    @Synchronized
     fun recordRecoverySuccess(
         request: AndroidAudioCaptureRecoveryRequest,
         routeId: Int? = null
@@ -293,7 +308,7 @@ internal class AndroidAudioCaptureRecoveryState(
         unrecoveredEventCount = unrecoveredEventCount,
         lastRecoveryReason = lastRecoveryReason,
         lastRecoveryAt = lastRecoveryAt,
-        suspended = active && status != "failed" && (isSilencedLocked() || pendingRecovery != null)
+        suspended = isSuspendedLocked()
     )
 
     private fun recordInterruptionLocked(reason: String): AndroidAudioCaptureRecoveryRequest? {
@@ -342,6 +357,12 @@ internal class AndroidAudioCaptureRecoveryState(
     }
 
     private fun isSilencedLocked(): Boolean = clientSilenced || policySilenced
+
+    private fun isSuspendedLocked(): Boolean =
+        active && status != "failed" && (isSilencedLocked() || pendingRecovery != null)
+
+    private fun canDeliverAudioLocked(): Boolean =
+        active && status == "capturing" && !isSilencedLocked() && pendingRecovery == null
 
     private fun readFailureReason(bytesRead: Int): String = when (bytesRead) {
         -6 -> "capture-dead-object"

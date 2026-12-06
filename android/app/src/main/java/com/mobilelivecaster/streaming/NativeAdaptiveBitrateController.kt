@@ -123,6 +123,21 @@ internal class NativeAdaptiveBitrateController {
         memoryPressureState: String = "unknown"
     ): Int {
         val target = normalizeTarget(baselineKbps)
+        pendingTargetKbps = previewBaselineChange(target, thermalState, memoryPressureState)
+        pendingBaselineTargetKbps = target
+        pendingDecisionType = null
+        reconnectPressurePending = false
+        clearWindows()
+        controllerState = "cooldown"
+        return pendingTargetKbps
+    }
+
+    fun previewBaselineChange(
+        baselineKbps: Int,
+        thermalState: String = "unknown",
+        memoryPressureState: String = "unknown"
+    ): Int {
+        val target = normalizeTarget(baselineKbps)
         val normalizedThermalState = thermalState.trim().lowercase()
         val normalizedMemoryPressureState = memoryPressureState.trim().lowercase()
         val resourceCritical = normalizedThermalState == "critical" || normalizedMemoryPressureState == "critical"
@@ -134,17 +149,20 @@ internal class NativeAdaptiveBitrateController {
             effectiveTargetKbps.takeIf { it > 0 },
             pendingTargetKbps.takeIf { it > 0 }
         ).minOrNull() ?: target
-        pendingTargetKbps = when {
+        return when {
             resourceCritical -> minOf(floorForBaseline(target), currentTarget)
             resourceElevated -> minOf(target, currentTarget)
             else -> target
         }
-        pendingBaselineTargetKbps = target
+    }
+
+    fun recordBaselineApplied(baselineKbps: Int, appliedTargetKbps: Int) {
+        pendingTargetKbps = normalizeTarget(appliedTargetKbps)
+        pendingBaselineTargetKbps = normalizeTarget(baselineKbps)
         pendingDecisionType = null
         reconnectPressurePending = false
         clearWindows()
-        controllerState = "cooldown"
-        return pendingTargetKbps
+        recordApplied(appliedTargetKbps)
     }
 
     fun recordApplied(targetKbps: Int) {
@@ -182,6 +200,15 @@ internal class NativeAdaptiveBitrateController {
         pendingTargetKbps = normalizeTarget(targetKbps).coerceIn(floorTargetKbps, baselineTargetKbps)
         pendingBaselineTargetKbps = null
         pendingDecisionType = null
+        clearWindows()
+        controllerState = "cooldown"
+    }
+
+    fun recordRollbackRequested(targetKbps: Int) {
+        pendingTargetKbps = normalizeTarget(targetKbps)
+        pendingBaselineTargetKbps = null
+        pendingDecisionType = null
+        reconnectPressurePending = false
         clearWindows()
         controllerState = "cooldown"
     }

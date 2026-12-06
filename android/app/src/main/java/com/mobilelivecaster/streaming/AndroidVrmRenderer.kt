@@ -28,14 +28,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -55,7 +53,14 @@ internal data class AndroidVrmRendererEvidence(
     val renderMissingCount: Int = 0,
     val renderFailureCount: Int = 0,
     val appliedBoneCount: Int = 0,
-    val appliedExpressionCount: Int = 0
+    val appliedExpressionCount: Int = 0,
+    val renderAttemptCount: Long = 0L,
+    val renderSuccessCount: Long = 0L,
+    val renderFailureAttemptCount: Long = 0L,
+    val coalescedRequestCount: Long = 0L,
+    val lastRenderDurationMs: Long = 0L,
+    val maxRenderDurationMs: Long = 0L,
+    val lastFailureCode: String = "none"
 )
 
 /**
@@ -67,21 +72,21 @@ internal object AndroidVrmRenderer {
     private val executor = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "mobile-live-vrm-render").apply { isDaemon = true }
     }
-    private val pendingRequest = AtomicReference<RenderRequest?>(null)
+    private val pendingRequests = AndroidVrmPendingRequestQueue<RenderRequest>(MAX_PENDING_REQUEST_COUNT)
     private val workerScheduled = AtomicBoolean(false)
     private val lastRenderCompletedAtMs = AtomicLong(0L)
     private val generation = AtomicLong(1L)
-    private val sourceStates = ConcurrentHashMap<String, SourceState>()
+    private val sourceStates = LinkedHashMap<String, SourceState>()
+    private val sourceRecency = AndroidVrmSourceRecency(MAX_SOURCE_STATE_COUNT)
+    private val frameReadyNotifier = AndroidVrmFrameReadyNotifier()
+    private val renderTelemetry = AndroidVrmRenderTelemetry()
     private val requestLock = Any()
 
     @Volatile
     private var session: FilamentSession? = null
 
-    @Volatile
-    private var frameReadyListener: (() -> Unit)? = null
-
     fun setFrameReadyListener(listener: (() -> Unit)?) {
-        frameReadyListener = listener
+        frameReadyNotifier.setListener(listener)
     }
 
     fun frameFor(
@@ -90,64 +95,104 @@ internal object AndroidVrmRenderer {
         modelUri: String,
         poseJson: String
     ): Bitmap? {
+        val requestGeneration = generation.get()
         val normalizedUri = modelUri.trim()
         if (normalizedUri.isEmpty()) {
-            sourceStates.remove(sourceId)
+            synchronized(requestLock) {
+                if (requestGeneration == generation.get()) {
+                    evictSourceLocked(sourceId)
+                }
+            }
             return null
         }
 
         val normalizedPose = poseJson.trim()
         val now = SystemClock.elapsedRealtime()
-        var needsRender = false
-        val resolved = sourceStates.compute(sourceId) { _, current ->
-            needsRender = VrmRenderRetryPolicy.shouldSchedule(
-                currentModelUri = current?.modelUri,
-                currentPoseJson = current?.requestedPoseJson,
-                currentStatus = current?.status,
-                lastAttemptAtMs = current?.lastAttemptAtMs ?: 0L,
-                nextModelUri = normalizedUri,
-                nextPoseJson = normalizedPose,
-                nowMs = now,
-                retryDelayMs = FAILURE_RETRY_DELAY_MS
-            )
-            if (!needsRender) {
-                current
-            } else if (current?.modelUri == normalizedUri && current.bitmap != null) {
-                current.copy(requestedPoseJson = normalizedPose, lastAttemptAtMs = now)
+        var workerNeeded = false
+        val resolved = synchronized(requestLock) {
+            if (requestGeneration != generation.get()) {
+                null
             } else {
-                SourceState(normalizedUri, normalizedPose, status = "loading", lastAttemptAtMs = now)
+                var needsRender = false
+                sourceStates.compute(sourceId) { _, current ->
+                    needsRender = VrmRenderRetryPolicy.shouldSchedule(
+                        currentModelUri = current?.modelUri,
+                        currentPoseJson = current?.requestedPoseJson,
+                        currentStatus = current?.status,
+                        lastAttemptAtMs = current?.lastAttemptAtMs ?: 0L,
+                        nextModelUri = normalizedUri,
+                        nextPoseJson = normalizedPose,
+                        nowMs = now,
+                        retryDelayMs = FAILURE_RETRY_DELAY_MS
+                    )
+                    if (!needsRender) {
+                        current?.takeIf { it.modelUri == normalizedUri && it.status == "failed" }
+                            ?.copy(requestedPoseJson = normalizedPose)
+                            ?: current
+                    } else if (current?.modelUri == normalizedUri) {
+                        current.copy(
+                            requestedPoseJson = normalizedPose,
+                            status = VrmRenderRetryPolicy.statusForScheduledAttempt(current.status),
+                            lastAttemptAtMs = now
+                        )
+                    } else {
+                        SourceState(normalizedUri, normalizedPose, status = "loading", lastAttemptAtMs = now)
+                    }
+                }.also {
+                    sourceRecency.touch(sourceId)?.let(::evictSourceLocked)
+                    if (needsRender) {
+                        workerNeeded = enqueueLocked(
+                            RenderRequest(
+                                context = context.applicationContext,
+                                sourceId = sourceId,
+                                modelUri = normalizedUri,
+                                poseJson = normalizedPose,
+                                generation = requestGeneration
+                            )
+                        )
+                    }
+                }
             }
         }
-        if (needsRender) {
-            enqueue(
-                RenderRequest(
-                    context = context.applicationContext,
-                    sourceId = sourceId,
-                    modelUri = normalizedUri,
-                    poseJson = normalizedPose,
-                    generation = generation.get()
-                )
-            )
-        }
+        if (workerNeeded) scheduleWorker()
         return resolved?.bitmap?.takeIf { resolved.modelUri == normalizedUri }
     }
 
     fun evidenceFor(sources: List<AndroidVrmSourceReference>): AndroidVrmRendererEvidence {
-        val activeSourceIds = sources.mapTo(hashSetOf()) { it.id }
-        sourceStates.keys
-            .filterNot(activeSourceIds::contains)
-            .forEach(sourceStates::remove)
         if (sources.isEmpty()) {
-            return AndroidVrmRendererEvidence(status = "not-required")
+            val telemetry = synchronized(requestLock) { renderTelemetry.snapshot() }
+            return AndroidVrmRendererEvidence(
+                status = "not-required",
+                renderAttemptCount = telemetry.renderAttemptCount,
+                renderSuccessCount = telemetry.renderSuccessCount,
+                renderFailureAttemptCount = telemetry.renderFailureAttemptCount,
+                coalescedRequestCount = telemetry.coalescedRequestCount,
+                lastRenderDurationMs = telemetry.lastRenderDurationMs,
+                maxRenderDurationMs = telemetry.maxRenderDurationMs,
+                lastFailureCode = telemetry.lastFailureCode
+            )
         }
 
         val modelSources = sources.filter { it.modelUri.isNotBlank() }
         if (modelSources.isEmpty()) {
-            return AndroidVrmRendererEvidence(renderMissingCount = sources.size)
+            val telemetry = synchronized(requestLock) { renderTelemetry.snapshot() }
+            return AndroidVrmRendererEvidence(
+                renderMissingCount = sources.size,
+                renderAttemptCount = telemetry.renderAttemptCount,
+                renderSuccessCount = telemetry.renderSuccessCount,
+                renderFailureAttemptCount = telemetry.renderFailureAttemptCount,
+                coalescedRequestCount = telemetry.coalescedRequestCount,
+                lastRenderDurationMs = telemetry.lastRenderDurationMs,
+                maxRenderDurationMs = telemetry.maxRenderDurationMs,
+                lastFailureCode = telemetry.lastFailureCode
+            )
         }
 
-        val matchingStates = modelSources.mapNotNull { source ->
-            sourceStates[source.id]?.takeIf { state -> state.modelUri == source.modelUri.trim() }
+        val (matchingStates, telemetry) = synchronized(requestLock) {
+            val states = modelSources.mapNotNull { source ->
+                sourceStates[source.id]?.takeIf { state -> state.modelUri == source.modelUri.trim() }
+            }
+            states to renderTelemetry.snapshot()
         }
         val renderedStates = matchingStates.filter {
             it.bitmap != null &&
@@ -172,35 +217,54 @@ internal object AndroidVrmRenderer {
             renderMissingCount = (sources.size - renderedCount).coerceAtLeast(0),
             renderFailureCount = failureCount,
             appliedBoneCount = renderedStates.sumOf { it.appliedBoneCount },
-            appliedExpressionCount = renderedStates.sumOf { it.appliedExpressionCount }
+            appliedExpressionCount = renderedStates.sumOf { it.appliedExpressionCount },
+            renderAttemptCount = telemetry.renderAttemptCount,
+            renderSuccessCount = telemetry.renderSuccessCount,
+            renderFailureAttemptCount = telemetry.renderFailureAttemptCount,
+            coalescedRequestCount = telemetry.coalescedRequestCount,
+            lastRenderDurationMs = telemetry.lastRenderDurationMs,
+            maxRenderDurationMs = telemetry.maxRenderDurationMs,
+            lastFailureCode = telemetry.lastFailureCode
         )
     }
 
     fun release() {
         synchronized(requestLock) {
             generation.incrementAndGet()
-            pendingRequest.set(null)
+            pendingRequests.clear()
             sourceStates.clear()
-        }
-        executor.execute {
-            session?.destroy()
-            session = null
-            sourceStates.clear()
+            sourceRecency.clear()
+            renderTelemetry.reset()
+            executor.execute {
+                session?.destroy()
+                session = null
+            }
         }
     }
 
-    private fun enqueue(request: RenderRequest) {
-        synchronized(requestLock) {
-            val current = sourceStates[request.sourceId] ?: return
-            if (request.generation != generation.get() ||
-                current.modelUri != request.modelUri ||
-                current.status == "failed"
-            ) {
-                return
-            }
-            pendingRequest.set(request)
-            scheduleWorker()
+    private fun enqueueLocked(request: RenderRequest): Boolean {
+        val current = sourceStates[request.sourceId] ?: return false
+        if (
+            request.generation != generation.get() ||
+            current.modelUri != request.modelUri ||
+            current.status == "failed"
+        ) {
+            return false
         }
+        val offer = pendingRequests.offer(request.sourceId, request)
+        if (offer.replaced != null) {
+            renderTelemetry.recordCoalescedRequest()
+        }
+        offer.evicted?.let { evicted ->
+            evictSourceLocked(evicted.sourceId)
+        }
+        return true
+    }
+
+    private fun evictSourceLocked(sourceId: String) {
+        sourceStates.remove(sourceId)
+        pendingRequests.remove(sourceId)
+        sourceRecency.remove(sourceId)
     }
 
     private fun scheduleWorker() {
@@ -211,59 +275,94 @@ internal object AndroidVrmRenderer {
         val delayMs = (MIN_RENDER_INTERVAL_MS - elapsedMs).coerceAtLeast(0L)
         executor.schedule({
             try {
-                pendingRequest.getAndSet(null)?.let(::render)
+                takePendingRequest()?.let(::render)
             } finally {
                 lastRenderCompletedAtMs.set(SystemClock.elapsedRealtime())
                 workerScheduled.set(false)
-                if (pendingRequest.get() != null) {
+                if (hasPendingRequests()) {
                     scheduleWorker()
                 }
             }
         }, delayMs, TimeUnit.MILLISECONDS)
     }
 
+    private fun takePendingRequest(): RenderRequest? = synchronized(requestLock) {
+        pendingRequests.poll()
+    }
+
+    private fun hasPendingRequests(): Boolean = synchronized(requestLock) {
+        pendingRequests.isNotEmpty()
+    }
+
     private fun render(request: RenderRequest) {
+        val startedAtNanos = SystemClock.elapsedRealtimeNanos()
+        val accepted = synchronized(requestLock) {
+            if (request.generation != generation.get()) {
+                false
+            } else {
+                renderTelemetry.recordAttempt()
+                true
+            }
+        }
+        if (!accepted) {
+            return
+        }
         try {
             val activeSession = session ?: FilamentSession().also { session = it }
             val outcome = activeSession.render(request.context, request.modelUri, request.poseJson)
-            if (request.generation != generation.get()) {
-                return
-            }
-            var published = false
-            sourceStates.compute(request.sourceId) { _, current ->
-                if (current == null || current.modelUri != request.modelUri) {
-                    current
-                } else {
-                    published = true
-                    SourceState(
-                        modelUri = request.modelUri,
-                        requestedPoseJson = current.requestedPoseJson,
-                        renderedPoseJson = request.poseJson,
-                        bitmap = outcome.bitmap,
-                        status = if (outcome.productionCompatible) "ready" else "degraded",
-                        modelLoaded = true,
-                        appliedBoneCount = outcome.appliedBoneCount,
-                        appliedExpressionCount = outcome.appliedExpressionCount,
-                        lastAttemptAtMs = SystemClock.elapsedRealtime()
-                    )
-                }
-            }
-            if (published) {
-                frameReadyListener?.invoke()
-            }
-        } catch (_: Throwable) {
-            if (request.generation != generation.get()) {
-                return
-            }
-            runCatching { session?.destroy() }
-            session = null
             var published = false
             synchronized(requestLock) {
+                if (request.generation != generation.get()) {
+                    return
+                }
+                renderTelemetry.recordSuccess(
+                    AndroidVrmRenderTelemetry.elapsedDurationMs(startedAtNanos, SystemClock.elapsedRealtimeNanos())
+                )
                 sourceStates.compute(request.sourceId) { _, current ->
                     if (current == null || current.modelUri != request.modelUri) {
                         current
                     } else {
                         published = true
+                        SourceState(
+                            modelUri = request.modelUri,
+                            requestedPoseJson = current.requestedPoseJson,
+                            renderedPoseJson = request.poseJson,
+                            bitmap = outcome.bitmap,
+                            status = if (outcome.productionCompatible) "ready" else "degraded",
+                            modelLoaded = true,
+                            appliedBoneCount = outcome.appliedBoneCount,
+                            appliedExpressionCount = outcome.appliedExpressionCount,
+                            lastAttemptAtMs = SystemClock.elapsedRealtime()
+                        )
+                    }
+                }
+            }
+            if (published) {
+                frameReadyNotifier.notifySafely()
+            }
+        } catch (error: Throwable) {
+            val renderDurationMs = AndroidVrmRenderTelemetry.elapsedDurationMs(
+                startedAtNanos,
+                SystemClock.elapsedRealtimeNanos()
+            )
+            runCatching { session?.destroy() }
+            session = null
+            var published = false
+            var retryAttemptCount = 0
+            synchronized(requestLock) {
+                if (request.generation != generation.get()) {
+                    return
+                }
+                renderTelemetry.recordFailure(
+                    renderDurationMs,
+                    AndroidVrmRenderFailureClassifier.codeFor(error)
+                )
+                sourceStates.compute(request.sourceId) { _, current ->
+                    if (current == null || current.modelUri != request.modelUri) {
+                        current
+                    } else {
+                        published = true
+                        retryAttemptCount = current.retryAttemptCount + 1
                         SourceState(
                             modelUri = request.modelUri,
                             requestedPoseJson = current.requestedPoseJson,
@@ -273,7 +372,8 @@ internal object AndroidVrmRenderer {
                             modelLoaded = current.modelLoaded,
                             appliedBoneCount = current.appliedBoneCount,
                             appliedExpressionCount = current.appliedExpressionCount,
-                            lastAttemptAtMs = SystemClock.elapsedRealtime()
+                            lastAttemptAtMs = SystemClock.elapsedRealtime(),
+                            retryAttemptCount = retryAttemptCount
                         )
                     }
                 }
@@ -282,23 +382,46 @@ internal object AndroidVrmRenderer {
                 }
             }
             if (published) {
-                frameReadyListener?.invoke()
+                if (VrmRenderRetryPolicy.shouldAutomaticallyRetry(retryAttemptCount)) {
+                    scheduleFailedRequestRetry(request, retryAttemptCount)
+                }
+                frameReadyNotifier.notifySafely()
             }
         }
     }
 
+    private fun scheduleFailedRequestRetry(failedRequest: RenderRequest, failedAttemptCount: Int) {
+        executor.schedule({
+            val accepted = synchronized(requestLock) {
+                if (failedRequest.generation != generation.get()) {
+                    return@synchronized false
+                }
+                val current = sourceStates[failedRequest.sourceId] ?: return@synchronized false
+                if (
+                    current.modelUri != failedRequest.modelUri ||
+                    current.status != "failed" ||
+                    current.retryAttemptCount != failedAttemptCount
+                ) {
+                    return@synchronized false
+                }
+                val now = SystemClock.elapsedRealtime()
+                sourceStates[failedRequest.sourceId] = current.copy(
+                    status = "loading",
+                    lastAttemptAtMs = now
+                )
+                enqueueLocked(failedRequest.copy(poseJson = current.requestedPoseJson))
+            }
+            if (accepted) scheduleWorker()
+        }, FAILURE_RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
+    }
+
     private fun discardPendingPoseRetries(failedRequest: RenderRequest) {
-        while (true) {
-            val pending = pendingRequest.get() ?: return
-            if (pending.generation != failedRequest.generation ||
-                pending.sourceId != failedRequest.sourceId ||
-                pending.modelUri != failedRequest.modelUri
-            ) {
-                return
-            }
-            if (pendingRequest.compareAndSet(pending, null)) {
-                return
-            }
+        val pending = pendingRequests.get(failedRequest.sourceId) ?: return
+        if (
+            pending.generation == failedRequest.generation &&
+            pending.modelUri == failedRequest.modelUri
+        ) {
+            pendingRequests.remove(failedRequest.sourceId)
         }
     }
 }
@@ -320,7 +443,8 @@ private data class SourceState(
     val modelLoaded: Boolean = false,
     val appliedBoneCount: Int = 0,
     val appliedExpressionCount: Int = 0,
-    val lastAttemptAtMs: Long
+    val lastAttemptAtMs: Long,
+    val retryAttemptCount: Int = 0
 )
 
 private data class RenderOutcome(
@@ -331,6 +455,12 @@ private data class RenderOutcome(
 )
 
 internal object VrmRenderRetryPolicy {
+    fun shouldAutomaticallyRetry(attemptCount: Int): Boolean =
+        attemptCount in 1..MAX_AUTOMATIC_RETRY_ATTEMPTS
+
+    fun statusForScheduledAttempt(currentStatus: String): String =
+        if (currentStatus == "failed") "loading" else currentStatus
+
     fun shouldSchedule(
         currentModelUri: String?,
         currentPoseJson: String?,
@@ -562,6 +692,13 @@ private class FilamentSession {
             transformManager.setTransform(rootInstance, rootTransform)
         }
 
+        restTransforms.forEach { (nodeIndex, restTransform) ->
+            val entity = entitiesByNodeIndex[nodeIndex] ?: return@forEach
+            val instance = transformManager.getInstance(entity)
+            if (instance != 0) {
+                transformManager.setTransform(instance, restTransform)
+            }
+        }
         descriptor.boneNodeIndices.forEach { (bone, nodeIndex) ->
             val rotation = pose.rotations[bone] ?: return@forEach
             val entity = entitiesByNodeIndex[nodeIndex] ?: return@forEach
@@ -683,7 +820,7 @@ private class FilamentSession {
         check(visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES) { "Filament produced an empty VRM frame" }
 
         val cornerIndices = intArrayOf(0, RENDER_WIDTH - 1, pixelProbe.size - RENDER_WIDTH, pixelProbe.size - 1)
-        check(cornerIndices.any { corner -> (pixelProbe[corner] ushr 24) < 32 }) {
+        check(cornerIndices.all { corner -> (pixelProbe[corner] ushr 24) < 32 }) {
             "Filament VRM frame did not preserve a transparent background"
         }
     }
@@ -1132,6 +1269,9 @@ private const val RENDER_HEIGHT = 768
 private const val CAMERA_VERTICAL_FOV_DEGREES = 32.0
 private const val FAILURE_RETRY_DELAY_MS = 3_000L
 private const val MIN_RENDER_INTERVAL_MS = 180L
+private const val MAX_AUTOMATIC_RETRY_ATTEMPTS = 3
+private const val MAX_PENDING_REQUEST_COUNT = 2
+private const val MAX_SOURCE_STATE_COUNT = 2
 private const val READBACK_TIMEOUT_MS = 3_000L
 private const val MAX_VRM_SOURCE_COUNT = 1
 private const val MAX_VRM_MODEL_BYTES = 80 * 1024 * 1024

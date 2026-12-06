@@ -6,9 +6,12 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.media.ExifInterface
+import android.graphics.PointF
 import android.net.Uri
+import android.system.Os
+import android.util.Log
 import android.webkit.MimeTypeMap
+import androidx.exifinterface.media.ExifInterface
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.BaseActivityEventListener
 import com.facebook.react.bridge.Promise
@@ -16,12 +19,27 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.module.annotations.ReactModule
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceContour
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.face.FaceLandmark
+import com.google.android.gms.tasks.Task
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import org.json.JSONArray
 import org.json.JSONObject
 
 @ReactModule(name = SceneStoreModule.NAME)
@@ -41,58 +59,89 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         private const val SCENE_ASSETS_DIR = "scene-assets"
         private const val STILL_IMAGE_PICK_REQUEST_CODE = 42071
         private const val VRM_MODEL_PICK_REQUEST_CODE = 42072
+        private const val LIVE2D_MODEL_PICK_REQUEST_CODE = 42073
+        private const val SCENE_ASSET_STAGING_PREFIX = ".scene-asset-staging-"
+        private const val TAG = "SceneStoreModule"
+        private val sceneAssetCopyLock = Any()
     }
 
-    private var pendingPickPromise: Promise? = null
     private val diagnosticHistoryCipher = DiagnosticHistoryCipher()
-    private var pendingPickFilenameHint = "still-image"
-    private var pendingPickAssetKind = SceneAssetKind.STILL_IMAGE
+    private val directExecutor = Executor { command -> command.run() }
+    private val assetIoExecutor: ExecutorService = Executors.newSingleThreadExecutor { command ->
+        Thread(command, "MobileLiveCaster-scene-asset-io").apply { isDaemon = true }
+    }
+    private val pendingLive2DCleanupStore = Live2DPendingCleanupStore(
+        reactContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    )
+    private val assetPromiseLock = Any()
+    private val pendingAssetPromises = mutableSetOf<Promise>()
+    private var live2DImportInFlight = false
+    private var moduleInvalidated = false
+    private var pendingPicker: PendingSceneAssetPicker? = null
     private val activityEventListener: ActivityEventListener = object : BaseActivityEventListener() {
         override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
-            if (requestCode != STILL_IMAGE_PICK_REQUEST_CODE && requestCode != VRM_MODEL_PICK_REQUEST_CODE) {
+            if (
+                requestCode != STILL_IMAGE_PICK_REQUEST_CODE &&
+                requestCode != VRM_MODEL_PICK_REQUEST_CODE &&
+                requestCode != LIVE2D_MODEL_PICK_REQUEST_CODE
+            ) {
                 return
             }
 
-            val promise = pendingPickPromise ?: return
-            val filenameHint = pendingPickFilenameHint
-            val assetKind = pendingPickAssetKind
-            pendingPickPromise = null
-            resetPendingPickerState()
+            val selection = consumePendingPickerResult(requestCode, resultCode, data) ?: return
+            val promise = selection.promise
+            val filenameHint = selection.filenameHint
+            val assetKind = selection.assetKind
+            val uri = selection.uri
 
-            if (resultCode != Activity.RESULT_OK) {
-                promise.resolve(null)
-                return
-            }
-
-            val uri = data?.data
-            if (uri == null) {
-                promise.resolve(null)
-                return
-            }
-
-            runCatching {
-                reactContext.contentResolver.takePersistableUriPermission(
+            if (assetKind == SceneAssetKind.LIVE2D_MODEL) {
+                enqueueLive2DModelPackageImport(
                     uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    uri.toString(),
+                    filenameHint,
+                    promise,
+                    promiseAlreadyRegistered = true
                 )
+                return
             }
-
-            try {
-                promise.resolve(copySceneAsset(uri, uri.toString(), filenameHint, assetKind))
-            } catch (error: Throwable) {
-                promise.reject("scene_asset_copy_failed", error)
-            }
+            enqueueSceneAssetCopy(
+                uri,
+                uri.toString(),
+                filenameHint,
+                assetKind,
+                promise,
+                promiseAlreadyRegistered = true
+            )
         }
     }
 
     init {
         reactContext.addActivityEventListener(activityEventListener)
+        try {
+            assetIoExecutor.execute { retryPendingLive2DPackageCleanup() }
+        } catch (error: RejectedExecutionException) {
+            Log.w(TAG, "Pending Live2D package cleanup could not be scheduled", error)
+        }
     }
 
     override fun getName(): String = NAME
 
     override fun invalidate() {
         reactContext.removeActivityEventListener(activityEventListener)
+        val (pickerPromise, assetPromises) = synchronized(assetPromiseLock) {
+            moduleInvalidated = true
+            live2DImportInFlight = false
+            val picker = pendingPicker?.promise
+            pendingPicker = null
+            val assets = pendingAssetPromises.toList()
+            pendingAssetPromises.clear()
+            picker to assets
+        }
+        pickerPromise?.reject("scene_store_invalidated", "The scene store was invalidated")
+        assetPromises.forEach { promise ->
+            promise.reject("scene_store_invalidated", "The scene store was invalidated")
+        }
+        assetIoExecutor.shutdownNow()
         super.invalidate()
     }
 
@@ -129,12 +178,13 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        try {
-            val uri = Uri.parse(trimmedUri)
-            promise.resolve(copySceneAsset(uri, trimmedUri, filenameHint, SceneAssetKind.STILL_IMAGE))
-        } catch (error: Throwable) {
-            promise.reject("scene_asset_copy_failed", error)
-        }
+        enqueueSceneAssetCopy(
+            Uri.parse(trimmedUri),
+            trimmedUri,
+            filenameHint,
+            SceneAssetKind.STILL_IMAGE,
+            promise
+        )
     }
 
     @ReactMethod
@@ -144,26 +194,25 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             promise.reject("scene_asset_picker_unavailable", "No Activity is available to present the image picker")
             return
         }
-        if (pendingPickPromise != null) {
-            promise.reject("scene_asset_picker_busy", "A still-image picker is already open")
-            return
-        }
-
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        if (!registerPendingPicker(
+                promise,
+                filenameHint,
+                SceneAssetKind.STILL_IMAGE,
+                STILL_IMAGE_PICK_REQUEST_CODE
+            )) {
+            promise.reject("scene_asset_picker_busy", "A still-image picker is already open or unavailable")
+            return
         }
 
-        pendingPickPromise = promise
-        pendingPickFilenameHint = filenameHint.trim().ifBlank { "still-image" }
-        pendingPickAssetKind = SceneAssetKind.STILL_IMAGE
         try {
             activity.startActivityForResult(intent, STILL_IMAGE_PICK_REQUEST_CODE)
         } catch (error: Throwable) {
-            resetPendingPickerState()
-            promise.reject("scene_asset_picker_failed", error)
+            rejectPendingPickerStartFailure(promise, error)
         }
     }
 
@@ -175,36 +224,94 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        var bitmap: Bitmap? = null
-        var scaledBitmap: Bitmap? = null
+        if (!registerAssetPromise(promise, requireExclusiveImport = false)) {
+            promise.reject("scene_asset_analysis_unavailable", "Still-image analysis is unavailable")
+            return
+        }
         try {
-            bitmap = decodeStillImageBitmap(trimmedUri)
-            if (bitmap == null) {
-                promise.resolve(null)
-                return
+            assetIoExecutor.execute {
+                analyzeStillImageAssetOnWorker(trimmedUri, promise)
             }
-            scaledBitmap = scaleStillImageBitmapForAnalysis(bitmap)
-            if (scaledBitmap !== bitmap) {
-                bitmap?.recycle()
-                bitmap = null
-            }
-            val result = analyzeStillImageBitmap(scaledBitmap)
-            promise.resolve(result?.toString())
-        } catch (error: Throwable) {
-            promise.reject("scene_asset_analysis_failed", error)
-        } finally {
-            scaledBitmap?.let {
-                if (!it.isRecycled) {
-                    it.recycle()
-                }
-            }
-            bitmap?.let {
-                if (it !== scaledBitmap && !it.isRecycled) {
-                    it.recycle()
-                }
+        } catch (error: RejectedExecutionException) {
+            settleAssetPromise(promise) {
+                promise.reject("scene_asset_analysis_unavailable", "Still-image analysis is unavailable", error)
             }
         }
     }
+
+    private fun analyzeStillImageAssetOnWorker(trimmedUri: String, promise: Promise) {
+        var ownedBitmap: Bitmap? = null
+        try {
+            val decodedBitmap = decodeStillImageBitmap(trimmedUri)
+            ownedBitmap = decodedBitmap
+            if (decodedBitmap == null) {
+                settleAssetPromise(promise) { promise.resolve(null) }
+                return
+            }
+            val analysisBitmap = scaleStillImageBitmapForAnalysis(decodedBitmap)
+            if (analysisBitmap !== decodedBitmap) {
+                decodedBitmap.recycle()
+                ownedBitmap = analysisBitmap
+            }
+            val result = analyzeStillImageBitmap(analysisBitmap)
+            if (result == null) {
+                recycleBitmap(analysisBitmap)
+                ownedBitmap = null
+                settleAssetPromise(promise) { promise.resolve(null) }
+                return
+            }
+
+            val detector = createStillImageFaceDetectorOrNull()
+            if (detector == null) {
+                recycleBitmap(analysisBitmap)
+                ownedBitmap = null
+                settleAssetPromise(promise) { promise.resolve(result.toString()) }
+                return
+            }
+            try {
+                val inputImage = InputImage.fromBitmap(analysisBitmap, 0)
+                observeStillImageFaceDetectionTask(
+                    task = detector.process(inputImage),
+                    executor = directExecutor,
+                    onComplete = { faces ->
+                        if (faces != null) {
+                            runCatching {
+                                createFaceDetectorInput(faces, analysisBitmap.width, analysisBitmap.height)?.let { detectorInput ->
+                                    result.put("detectorInput", detectorInput)
+                                }
+                            }
+                        }
+                        settleAssetPromise(promise) { promise.resolve(result.toString()) }
+                    },
+                    onCleanup = {
+                        detector.close()
+                        recycleBitmap(analysisBitmap)
+                    }
+                )
+                ownedBitmap = null
+            } catch (_: Throwable) {
+                detector.close()
+                recycleBitmap(analysisBitmap)
+                ownedBitmap = null
+                settleAssetPromise(promise) { promise.resolve(result.toString()) }
+            }
+        } catch (error: Throwable) {
+            ownedBitmap?.let(::recycleBitmap)
+            settleAssetPromise(promise) { promise.reject("scene_asset_analysis_failed", error) }
+        }
+    }
+
+    private fun createStillImageFaceDetectorOrNull(): FaceDetector? = runCatching {
+        FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+                .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
+                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+                .setMinFaceSize(0.1f)
+                .build()
+        )
+    }.getOrNull()
 
     @ReactMethod
     fun prepareVrmModelAsset(sourceUri: String, filenameHint: String, promise: Promise) {
@@ -214,12 +321,13 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        try {
-            val uri = Uri.parse(trimmedUri)
-            promise.resolve(copySceneAsset(uri, trimmedUri, filenameHint, SceneAssetKind.VRM_MODEL))
-        } catch (error: Throwable) {
-            promise.reject("scene_asset_copy_failed", error)
-        }
+        enqueueSceneAssetCopy(
+            Uri.parse(trimmedUri),
+            trimmedUri,
+            filenameHint,
+            SceneAssetKind.VRM_MODEL,
+            promise
+        )
     }
 
     @ReactMethod
@@ -229,11 +337,6 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             promise.reject("scene_asset_picker_unavailable", "No Activity is available to present the VRM model picker")
             return
         }
-        if (pendingPickPromise != null) {
-            promise.reject("scene_asset_picker_busy", "A scene asset picker is already open")
-            return
-        }
-
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
@@ -242,17 +345,83 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
                 arrayOf("model/gltf-binary", "application/octet-stream", "application/x-vrm", "application/vnd.vrm")
             )
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        if (!registerPendingPicker(
+                promise,
+                filenameHint,
+                SceneAssetKind.VRM_MODEL,
+                VRM_MODEL_PICK_REQUEST_CODE
+            )) {
+            promise.reject("scene_asset_picker_busy", "A scene asset picker is already open or unavailable")
+            return
         }
 
-        pendingPickPromise = promise
-        pendingPickFilenameHint = filenameHint.trim().ifBlank { "avatar.vrm" }
-        pendingPickAssetKind = SceneAssetKind.VRM_MODEL
         try {
             activity.startActivityForResult(intent, VRM_MODEL_PICK_REQUEST_CODE)
         } catch (error: Throwable) {
-            resetPendingPickerState()
-            promise.reject("scene_asset_picker_failed", error)
+            rejectPendingPickerStartFailure(promise, error)
+        }
+    }
+
+    @ReactMethod
+    fun prepareLive2DModelAsset(sourceUri: String, filenameHint: String, promise: Promise) {
+        val trimmedUri = sourceUri.trim()
+        if (trimmedUri.isEmpty()) {
+            promise.reject("scene_asset_empty_uri", "Live2D model package URI is empty")
+            return
+        }
+
+        val uri = Uri.parse(trimmedUri)
+        enqueueLive2DModelPackageImport(uri, trimmedUri, filenameHint, promise)
+    }
+
+    @ReactMethod
+    fun pickLive2DModelAsset(filenameHint: String, promise: Promise) {
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.reject("scene_asset_picker_unavailable", "No Activity is available to present the Live2D model picker")
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+        }
+        if (!registerPendingPicker(
+                promise,
+                filenameHint,
+                SceneAssetKind.LIVE2D_MODEL,
+                LIVE2D_MODEL_PICK_REQUEST_CODE
+            )) {
+            promise.reject("scene_asset_picker_busy", "A scene asset picker is already open or unavailable")
+            return
+        }
+
+        try {
+            activity.startActivityForResult(intent, LIVE2D_MODEL_PICK_REQUEST_CODE)
+        } catch (error: Throwable) {
+            rejectPendingPickerStartFailure(promise, error)
+        }
+    }
+
+    @ReactMethod
+    fun discardLive2DModelAsset(modelJsonUri: String, promise: Promise) {
+        if (!registerAssetPromise(promise, requireExclusiveImport = false)) {
+            promise.reject("scene_asset_cleanup_unavailable", "Live2D model package cleanup is unavailable")
+            return
+        }
+        try {
+            assetIoExecutor.execute {
+                try {
+                    val removed = Live2DModelPackageImporter(reactContext, SCENE_ASSETS_DIR).discard(modelJsonUri)
+                    settleAssetPromise(promise) { promise.resolve(removed) }
+                } catch (error: Throwable) {
+                    settleAssetPromise(promise) { promise.reject("scene_asset_cleanup_failed", error) }
+                }
+            }
+        } catch (error: RejectedExecutionException) {
+            settleAssetPromise(promise) {
+                promise.reject("scene_asset_cleanup_unavailable", "Live2D model package cleanup is unavailable", error)
+            }
         }
     }
 
@@ -365,19 +534,226 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
-    private fun copySceneAsset(uri: Uri, rawUri: String, filenameHint: String, assetKind: SceneAssetKind): String {
-        val extension = assetExtension(uri, filenameHint, assetKind)
-        val baseName = safeAssetBaseName(assetBaseName(uri, filenameHint))
-        val destinationDir = File(reactContext.filesDir, SCENE_ASSETS_DIR)
-        destinationDir.mkdirs()
-        val destination = File(destinationDir, "$baseName-${UUID.randomUUID()}.$extension")
+    private fun copySceneAsset(uri: Uri, rawUri: String, filenameHint: String, assetKind: SceneAssetKind): String =
+        synchronized(sceneAssetCopyLock) {
+            val extension = assetExtension(uri, filenameHint, assetKind)
+            val baseName = safeAssetBaseName(assetBaseName(uri, filenameHint))
+            val destinationDir = File(reactContext.filesDir, SCENE_ASSETS_DIR)
+            check(destinationDir.mkdirs() || destinationDir.isDirectory) {
+                "Scene assets directory could not be created"
+            }
+            destinationDir.listFiles()
+                .orEmpty()
+                .filter { it.name.startsWith(SCENE_ASSET_STAGING_PREFIX) }
+                .forEach { stale ->
+                    check(stale.delete() || !stale.exists()) {
+                        "Stale scene asset staging data could not be removed"
+                    }
+                }
 
-        openSceneAssetInputStream(uri, rawUri, assetKind).use { input ->
-            destination.outputStream().use { output ->
-                input.copyTo(output)
+            val staging = File(destinationDir, "$SCENE_ASSET_STAGING_PREFIX${UUID.randomUUID()}")
+            val destination = File(destinationDir, "$baseName-${UUID.randomUUID()}.$extension")
+            var committed = false
+            try {
+                openSceneAssetInputStream(uri, rawUri, assetKind).use { input ->
+                    FileOutputStream(staging).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var copiedBytes = 0L
+                        while (true) {
+                            if (Thread.currentThread().isInterrupted) {
+                                throw InterruptedException("${assetKind.label} asset copy was interrupted")
+                            }
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            if (count == 0) continue
+                            require(copiedBytes <= assetKind.maximumBytes - count) {
+                                "${assetKind.label} asset exceeds ${assetKind.maximumBytes / (1024 * 1024)} MiB"
+                            }
+                            output.write(buffer, 0, count)
+                            copiedBytes += count
+                        }
+                        output.fd.sync()
+                    }
+                }
+                check(!destination.exists()) { "Scene asset destination already exists" }
+                Os.rename(staging.absolutePath, destination.absolutePath)
+                committed = true
+                Uri.fromFile(destination).toString()
+            } finally {
+                if (!committed && staging.exists()) {
+                    check(staging.delete() || !staging.exists()) {
+                        "Scene asset staging file could not be removed"
+                    }
+                }
             }
         }
-        return Uri.fromFile(destination).toString()
+
+    private fun importLive2DModelPackage(uri: Uri, rawUri: String, filenameHint: String): String =
+        Live2DModelPackageImporter(reactContext, SCENE_ASSETS_DIR).import(uri, rawUri, filenameHint)
+
+    private fun enqueueSceneAssetCopy(
+        uri: Uri,
+        rawUri: String,
+        filenameHint: String,
+        assetKind: SceneAssetKind,
+        promise: Promise,
+        promiseAlreadyRegistered: Boolean = false
+    ) {
+        if (!promiseAlreadyRegistered && !registerAssetPromise(promise, requireExclusiveImport = false)) {
+            promise.reject("scene_asset_copy_unavailable", "${assetKind.label} asset copy is unavailable")
+            return
+        }
+        try {
+            assetIoExecutor.execute {
+                try {
+                    val preparedUri = copySceneAsset(uri, rawUri, filenameHint, assetKind)
+                    settleAssetPromise(promise) { promise.resolve(preparedUri) }
+                } catch (error: Throwable) {
+                    settleAssetPromise(promise) { promise.reject("scene_asset_copy_failed", error) }
+                }
+            }
+        } catch (error: RejectedExecutionException) {
+            settleAssetPromise(promise) {
+                promise.reject("scene_asset_copy_unavailable", "${assetKind.label} asset copy is unavailable", error)
+            }
+        }
+    }
+
+    private fun enqueueLive2DModelPackageImport(
+        uri: Uri,
+        rawUri: String,
+        filenameHint: String,
+        promise: Promise,
+        promiseAlreadyRegistered: Boolean = false
+    ) {
+        if (!promiseAlreadyRegistered && !registerAssetPromise(promise, requireExclusiveImport = true)) {
+            promise.reject("scene_asset_import_busy", "A Live2D model package import is already running")
+            return
+        }
+        try {
+            assetIoExecutor.execute {
+                var preparedUri: String? = null
+                try {
+                    val importedUri = importLive2DModelPackage(uri, rawUri, filenameHint)
+                    preparedUri = importedUri
+                    val settled = settleAssetPromise(promise, releaseExclusiveImport = true) {
+                        promise.resolve(importedUri)
+                    }
+                    if (!settled) {
+                        preparedUri = null
+                        cleanupUnclaimedLive2DPackage(importedUri)
+                    } else {
+                        preparedUri = null
+                    }
+                } catch (error: Throwable) {
+                    preparedUri?.let { unclaimedUri ->
+                        preparedUri = null
+                        try {
+                            cleanupUnclaimedLive2DPackage(unclaimedUri)
+                        } catch (cleanupError: Throwable) {
+                            error.addSuppressed(cleanupError)
+                        }
+                    }
+                    val settled = try {
+                        settleAssetPromise(promise, releaseExclusiveImport = true) {
+                            promise.reject("scene_asset_copy_failed", error)
+                        }
+                    } catch (settlementError: Throwable) {
+                        error.addSuppressed(settlementError)
+                        false
+                    }
+                    if (!settled) {
+                        Log.e(TAG, "Live2D import failed after its result recipient became unavailable", error)
+                    }
+                }
+            }
+        } catch (error: RejectedExecutionException) {
+            settleAssetPromise(promise, releaseExclusiveImport = true) {
+                promise.reject("scene_asset_import_unavailable", "Live2D model package import is unavailable", error)
+            }
+        }
+    }
+
+    private fun registerAssetPromise(promise: Promise, requireExclusiveImport: Boolean): Boolean =
+        synchronized(assetPromiseLock) {
+            if (moduleInvalidated || (requireExclusiveImport && live2DImportInFlight)) {
+                false
+            } else {
+                if (requireExclusiveImport) {
+                    live2DImportInFlight = true
+                }
+                pendingAssetPromises += promise
+                true
+            }
+        }
+
+    private fun settleAssetPromise(
+        promise: Promise,
+        releaseExclusiveImport: Boolean = false,
+        action: () -> Unit
+    ): Boolean = synchronized(assetPromiseLock) {
+        if (releaseExclusiveImport) {
+            live2DImportInFlight = false
+        }
+        if (moduleInvalidated || !pendingAssetPromises.contains(promise)) {
+            false
+        } else {
+            action()
+            pendingAssetPromises.remove(promise)
+            true
+        }
+    }
+
+    private fun cleanupUnclaimedLive2DPackage(modelJsonUri: String) {
+        var persistenceError: Throwable? = null
+        var cleanupQueued = false
+        try {
+            pendingLive2DCleanupStore.add(modelJsonUri)
+            cleanupQueued = true
+        } catch (error: Throwable) {
+            persistenceError = error
+            cleanupQueued = runCatching {
+                modelJsonUri in pendingLive2DCleanupStore.pendingUris()
+            }.getOrDefault(false)
+        }
+
+        try {
+            Live2DModelPackageImporter(reactContext, SCENE_ASSETS_DIR).discard(modelJsonUri)
+            try {
+                pendingLive2DCleanupStore.remove(modelJsonUri)
+            } catch (error: Throwable) {
+                Log.w(TAG, "A completed Live2D cleanup could not clear its retry record", error)
+            }
+        } catch (cleanupError: Throwable) {
+            persistenceError?.let(cleanupError::addSuppressed)
+            if (cleanupQueued) {
+                Log.e(TAG, "Unclaimed Live2D package cleanup remains queued", cleanupError)
+            } else {
+                throw IllegalStateException(
+                    "Unclaimed Live2D package could not be journaled or removed",
+                    cleanupError
+                )
+            }
+        }
+    }
+
+    private fun retryPendingLive2DPackageCleanup() {
+        val importer = Live2DModelPackageImporter(reactContext, SCENE_ASSETS_DIR)
+        val pendingUris = try {
+            pendingLive2DCleanupStore.pendingUris()
+        } catch (error: Throwable) {
+            Log.e(TAG, "Pending Live2D package cleanup records could not be read", error)
+            return
+        }
+        pendingUris.forEach { modelJsonUri ->
+            if (Thread.currentThread().isInterrupted) return
+            try {
+                importer.discard(modelJsonUri)
+                pendingLive2DCleanupStore.remove(modelJsonUri)
+            } catch (error: Throwable) {
+                Log.w(TAG, "Pending Live2D package cleanup remains queued", error)
+            }
+        }
     }
 
     private fun openSceneAssetInputStream(uri: Uri, rawUri: String, assetKind: SceneAssetKind) = when (uri.scheme?.lowercase()) {
@@ -560,7 +936,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         val maxX = min(width - 1, ceil(activeBounds.right * width).toInt())
         val minY = max(0, ((activeBounds.top + activeBounds.height * 0.12) * height).toInt())
         val maxY = min(height - 1, ceil((activeBounds.top + activeBounds.height * 0.78) * height).toInt())
-        val candidates = mutableListOf<NativeRigFeatureCandidate>()
+        var candidates = mutableListOf<NativeRigFeatureCandidate>()
         var foregroundSamples = 0
         var darkSamples = 0
         for (y in minY..maxY step sampleStep) {
@@ -590,8 +966,44 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
                 )
             }
         }
-        if (foregroundSamples == 0 || candidates.size < 8 || darkSamples.toDouble() / foregroundSamples.toDouble() > 0.42) {
+        if (foregroundSamples == 0 || candidates.size < 8) {
             return null
+        }
+        val centerX = activeBounds.left + activeBounds.width / 2.0
+        val useLocalContrast = darkSamples.toDouble() / foregroundSamples > 0.42
+        fun filterCentralStrokes(points: List<NativeRigFeatureCandidate>, heightFraction: Double): MutableList<NativeRigFeatureCandidate> {
+            val radius = activeBounds.width * 0.16
+            val distance = max(1, (activeBounds.height * height * heightFraction).roundToInt())
+            fun opaqueLuma(x: Int, y: Int): Double {
+                val pixel = pixels[y * width + x]
+                return if (alphaOf(pixel) <= 16) -255.0 else
+                    0.2126 * redOf(pixel) + 0.7152 * greenOf(pixel) + 0.0722 * blueOf(pixel)
+            }
+            return points.filterTo(mutableListOf()) { point ->
+                if (kotlin.math.abs(point.x - centerX) > radius) return@filterTo false
+                val x = (point.x * width - sampleStep / 2.0).roundToInt()
+                val y = (point.y * height - sampleStep / 2.0).roundToInt()
+                x >= 0 && x < width && y >= distance && y + distance < height &&
+                    min(opaqueLuma(x, y - distance), opaqueLuma(x, y + distance)) - opaqueLuma(x, y) >= 35.0
+            }
+        }
+        fun hasGapBetweenEyes(points: List<NativeRigFeatureCandidate>, leftX: Double, rightX: Double): Boolean {
+            val sampleWidth = sampleStep.toDouble() / width
+            val midpoint = (leftX + rightX) / 2.0
+            val radius = max((rightX - leftX) * 0.15, sampleWidth)
+            val start = midpoint - radius
+            val end = midpoint + radius
+            val columns = points.map { it.x }.filter { it > start && it < end }.sorted()
+            var previous = start
+            for (x in columns) {
+                if (x - previous >= sampleWidth * 1.5) return true
+                previous = x
+            }
+            return end - previous >= sampleWidth * 1.5
+        }
+        if (useLocalContrast) {
+            candidates = filterCentralStrokes(candidates, 0.012)
+            if (candidates.size < 8) return null
         }
         val eyeLine = findFeatureLine(
             candidates,
@@ -600,23 +1012,45 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             height,
             sampleStep
         ) ?: return null
-        val mouthLine = findFeatureLine(
-            candidates,
-            max(activeBounds.top + activeBounds.height * 0.36, eyeLine.y + max(0.08, activeBounds.height * 0.12)),
-            activeBounds.top + activeBounds.height * 0.76,
-            height,
-            sampleStep
-        ) ?: return null
-        val eyeMouthGap = mouthLine.y - eyeLine.y
-        if (eyeMouthGap < 0.1 || eyeMouthGap > 0.34) {
-            return null
-        }
-        val centerX = activeBounds.left + activeBounds.width / 2.0
+        val mouthSearchTop = max(activeBounds.top + activeBounds.height * 0.36, eyeLine.y + max(0.08, activeBounds.height * 0.12))
+        val mouthSearchBottom = activeBounds.top + activeBounds.height * 0.76
+        val minMouthY = eyeLine.y + 0.1
+        val maxMouthY = eyeLine.y + 0.34
         val leftEye = createFeaturePoint(eyeLine.candidates.filter { it.x <= centerX })
         val rightEye = createFeaturePoint(eyeLine.candidates.filter { it.x > centerX })
+        var mouthLine = findFeatureLine(
+            candidates,
+            mouthSearchTop,
+            mouthSearchBottom,
+            height,
+            sampleStep
+        )
+        var eyeMouthGap = mouthLine?.let { it.y - eyeLine.y } ?: 0.0
+        if ((eyeMouthGap < 0.1 || eyeMouthGap > 0.34) && leftEye != null && rightEye != null) {
+            // Retry under the eye midpoint if a distant stroke wins the broad search.
+            val midpoint = (leftEye.x + rightEye.x) / 2.0
+            val radius = (rightEye.x - leftEye.x) / 5.0
+            val minY = max(mouthSearchTop, minMouthY)
+            val maxY = min(mouthSearchBottom, maxMouthY)
+            mouthLine = findFeatureLine(
+                candidates.filter { kotlin.math.abs(it.x - midpoint) <= radius && it.y >= minY && it.y <= maxY },
+                minY, maxY, height, sampleStep
+            )
+            eyeMouthGap = mouthLine?.let { it.y - eyeLine.y } ?: 0.0
+        }
+        if (mouthLine == null || eyeMouthGap < 0.1 || eyeMouthGap > 0.34) {
+            return null
+        }
         val mouthCenter = createFeaturePoint(mouthLine.candidates) ?: return null
         if (leftEye == null && rightEye == null) {
             return null
+        }
+        if (useLocalContrast) {
+            if (leftEye == null || rightEye == null) return null
+            val spread = rightEye.x - leftEye.x
+            val midpoint = (leftEye.x + rightEye.x) / 2.0
+            if (spread < activeBounds.width * 0.08 || kotlin.math.abs(mouthCenter.x - midpoint) > spread / 3.0) return null
+            if (!hasGapBetweenEyes(eyeLine.candidates, leftEye.x, rightEye.x)) return null
         }
         val eyePairSpread = if (leftEye != null && rightEye != null) {
             clamp01((rightEye.x - leftEye.x) / max(activeBounds.width * 0.28, Double.MIN_VALUE))
@@ -624,15 +1058,128 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             0.45
         }
         val lineStrength = clamp01((eyeLine.weight + mouthLine.weight) / max(candidates.size * 0.34, 1.0))
-        val confidence = clamp01(0.56 + lineStrength * 0.24 + eyePairSpread * 0.12 + clamp01(eyeMouthGap / 0.2) * 0.08)
+        val score = 0.56 + lineStrength * 0.24 + eyePairSpread * 0.12 + clamp01(eyeMouthGap / 0.2) * 0.08
+        val confidence = min(if (useLocalContrast) 0.8 else 1.0, clamp01(score))
+        var outputLeftEye = leftEye
+        var outputRightEye = rightEye
+        if (!useLocalContrast && leftEye != null && rightEye != null && kotlin.math.abs(mouthCenter.x - centerX) <= activeBounds.width * 0.08) {
+            val central = filterCentralStrokes(eyeLine.candidates, 0.008)
+            val leftStrokes = central.filter { it.x <= centerX }
+            val rightStrokes = central.filter { it.x > centerX }
+            val refinedLeft = if (leftStrokes.size >= 2) createFeaturePoint(leftStrokes) else null
+            val refinedRight = if (rightStrokes.size >= 2) createFeaturePoint(rightStrokes) else null
+            val stepWidth = sampleStep.toDouble() / width
+            if (refinedLeft != null && refinedRight != null && refinedRight.x - refinedLeft.x >= activeBounds.width * 0.12 &&
+                refinedLeft.x - leftEye.x >= stepWidth && rightEye.x - refinedRight.x >= stepWidth &&
+                kotlin.math.abs(mouthCenter.x - (refinedLeft.x + refinedRight.x) / 2) <= (refinedRight.x - refinedLeft.x) / 4.0 &&
+                hasGapBetweenEyes(central, refinedLeft.x, refinedRight.x)) {
+                outputLeftEye = leftEye.copy(x = refinedLeft.x)
+                outputRightEye = rightEye.copy(x = refinedRight.x)
+            }
+        }
         return JSONObject()
             .put("confidence", confidence)
+            .put("source", "pixel-features")
             .put("faceCenter", NativeRigPoint(mouthCenter.x, clamp(eyeLine.y + eyeMouthGap * 0.44, activeBounds.top + 0.08, activeBounds.bottom - 0.08), confidence).toJson())
-            .put("leftEye", leftEye?.copy(confidence = confidence)?.toJson())
-            .put("rightEye", rightEye?.copy(confidence = confidence)?.toJson())
+            .put("leftEye", outputLeftEye?.copy(confidence = confidence)?.toJson())
+            .put("rightEye", outputRightEye?.copy(confidence = confidence)?.toJson())
             .put("mouthCenter", mouthCenter.copy(confidence = confidence).toJson())
             .put("hairLineY", clamp01(max(activeBounds.top, eyeLine.y - eyeMouthGap * 0.85)))
             .put("shoulderLineY", clamp01(min(activeBounds.bottom, mouthLine.y + eyeMouthGap * 1.45)))
+    }
+
+    private fun createFaceDetectorInput(faces: List<Face>, width: Int, height: Int): JSONObject? {
+        if (width <= 0 || height <= 0) {
+            return null
+        }
+        val faceArray = JSONArray()
+        faces
+            .sortedByDescending { face -> face.boundingBox.width().toLong() * face.boundingBox.height().toLong() }
+            .take(4)
+            .forEach { face ->
+                val box = face.boundingBox
+                if (box.width() <= 0 || box.height() <= 0) {
+                    return@forEach
+                }
+                val landmarks = JSONArray()
+                appendDetectorLandmark(
+                    landmarks,
+                    "eye",
+                    faceFeaturePoints(face, FaceContour.LEFT_EYE, FaceLandmark.LEFT_EYE)
+                )
+                appendDetectorLandmark(
+                    landmarks,
+                    "eye",
+                    faceFeaturePoints(face, FaceContour.RIGHT_EYE, FaceLandmark.RIGHT_EYE)
+                )
+                val mouthPoints = listOfNotNull(
+                    face.getContour(FaceContour.UPPER_LIP_BOTTOM)?.points,
+                    face.getContour(FaceContour.LOWER_LIP_TOP)?.points
+                ).flatten().ifEmpty {
+                    listOfNotNull(
+                        face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position,
+                        face.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position,
+                        face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position
+                    )
+                }
+                appendDetectorLandmark(landmarks, "mouth", mouthPoints)
+
+                val hasBothEyes = landmarks.countLandmarkType("eye") >= 2
+                val hasMouth = landmarks.countLandmarkType("mouth") >= 1
+                val relativeFaceSize = max(
+                    box.width().toDouble() / width.toDouble(),
+                    box.height().toDouble() / height.toDouble()
+                )
+                val featureConfidence = when {
+                    hasBothEyes && hasMouth -> 0.88
+                    hasBothEyes || hasMouth -> 0.76
+                    else -> 0.62
+                }
+                val confidence = max(featureConfidence, clamp01(relativeFaceSize * 1.9)).coerceAtMost(0.98)
+                faceArray.put(
+                    JSONObject()
+                        .put(
+                            "boundingBox",
+                            JSONObject()
+                                .put("x", box.left)
+                                .put("y", box.top)
+                                .put("width", box.width())
+                                .put("height", box.height())
+                        )
+                        .put("confidence", confidence)
+                        .put("landmarks", landmarks)
+                )
+            }
+        return if (faceArray.length() == 0) null else JSONObject()
+            .put("width", width)
+            .put("height", height)
+            .put("faces", faceArray)
+    }
+
+    private fun faceFeaturePoints(face: Face, contourType: Int, landmarkType: Int): List<PointF> =
+        face.getContour(contourType)?.points?.takeIf { it.isNotEmpty() }
+            ?: listOfNotNull(face.getLandmark(landmarkType)?.position)
+
+    private fun appendDetectorLandmark(landmarks: JSONArray, type: String, points: List<PointF>) {
+        val locations = JSONArray()
+        points.asSequence()
+            .filter { point -> point.x.isFinite() && point.y.isFinite() }
+            .take(64)
+            .forEach { point ->
+                locations.put(JSONObject().put("x", point.x.toDouble()).put("y", point.y.toDouble()))
+            }
+        if (locations.length() > 0) {
+            landmarks.put(JSONObject().put("type", type).put("locations", locations))
+        }
+    }
+
+    private fun JSONArray.countLandmarkType(type: String): Int =
+        (0 until length()).count { index -> optJSONObject(index)?.optString("type") == type }
+
+    private fun recycleBitmap(bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            bitmap.recycle()
+        }
     }
 
     private fun findFeatureLine(
@@ -697,7 +1244,10 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             uri.lastPathSegment?.substringAfterLast('.', missingDelimiterValue = ""),
             filenameHint.substringAfterLast('.', missingDelimiterValue = "")
         ).firstOrNull { !it.isNullOrBlank() } ?: assetKind.fallbackExtension
-        val extension = candidate.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { assetKind.fallbackExtension }
+        val extension = candidate.lowercase()
+            .replace(Regex("[^a-z0-9]"), "")
+            .take(16)
+            .ifBlank { assetKind.fallbackExtension }
         if (assetKind == SceneAssetKind.VRM_MODEL && extension != "vrm" && extension != "glb") {
             throw IllegalArgumentException("VRM model asset must be a .vrm or .glb file")
         }
@@ -713,20 +1263,129 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
 
     private fun safeAssetBaseName(value: String): String {
         val sanitized = value.replace(Regex("[^A-Za-z0-9_-]"), "-").trim('-', '_').take(48)
-        return sanitized.ifBlank { "still-image" }
+        val baseName = sanitized.ifBlank { "still-image" }
+        return if (
+            baseName.startsWith("live2d-package-", ignoreCase = true) ||
+            baseName.startsWith("live2d-staging-", ignoreCase = true) ||
+            baseName.startsWith("scene-asset-staging-", ignoreCase = true)
+        ) {
+            "asset-$baseName"
+        } else {
+            baseName
+        }
     }
 
-    private fun resetPendingPickerState() {
-        pendingPickPromise = null
-        pendingPickFilenameHint = "still-image"
-        pendingPickAssetKind = SceneAssetKind.STILL_IMAGE
+    private fun registerPendingPicker(
+        promise: Promise,
+        filenameHint: String,
+        assetKind: SceneAssetKind,
+        requestCode: Int
+    ): Boolean =
+        synchronized(assetPromiseLock) {
+            if (moduleInvalidated || pendingPicker != null) {
+                false
+            } else {
+                pendingPicker = PendingSceneAssetPicker(
+                    promise = promise,
+                    filenameHint = filenameHint.trim().ifBlank {
+                        when (assetKind) {
+                            SceneAssetKind.STILL_IMAGE -> "still-image"
+                            SceneAssetKind.VRM_MODEL -> "avatar.vrm"
+                            SceneAssetKind.LIVE2D_MODEL -> "live2d-model"
+                        }
+                    },
+                    assetKind = assetKind,
+                    requestCode = requestCode
+                )
+                true
+            }
+        }
+
+    private fun consumePendingPickerResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ): PendingSceneAssetSelection? = synchronized(assetPromiseLock) {
+        val pending = pendingPicker ?: return@synchronized null
+        if (pending.requestCode != requestCode) {
+            return@synchronized null
+        }
+        pendingPicker = null
+
+        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (uri == null) {
+            pending.promise.resolve(null)
+            return@synchronized null
+        }
+        if (pending.assetKind == SceneAssetKind.LIVE2D_MODEL && live2DImportInFlight) {
+            pending.promise.reject("scene_asset_import_busy", "A Live2D model package import is already running")
+            return@synchronized null
+        }
+        if (pending.assetKind == SceneAssetKind.LIVE2D_MODEL) {
+            live2DImportInFlight = true
+        }
+        pendingAssetPromises += pending.promise
+        PendingSceneAssetSelection(
+            promise = pending.promise,
+            filenameHint = pending.filenameHint,
+            assetKind = pending.assetKind,
+            uri = uri
+        )
+    }
+
+    private fun rejectPendingPickerStartFailure(promise: Promise, error: Throwable) {
+        synchronized(assetPromiseLock) {
+            if (pendingPicker?.promise === promise) {
+                pendingPicker = null
+                promise.reject("scene_asset_picker_failed", error)
+            }
+        }
     }
 }
 
-private enum class SceneAssetKind(val label: String, val fallbackExtension: String) {
-    STILL_IMAGE("Still-image", "png"),
-    VRM_MODEL("VRM model", "vrm")
+internal fun <ResultT> observeStillImageFaceDetectionTask(
+    task: Task<ResultT>,
+    executor: Executor,
+    onComplete: (ResultT?) -> Unit,
+    onCleanup: () -> Unit
+) {
+    task.addOnCompleteListener(executor) { completedTask ->
+        try {
+            val result = if (completedTask.isSuccessful) {
+                runCatching { completedTask.result }.getOrNull()
+            } else {
+                null
+            }
+            onComplete(result)
+        } finally {
+            onCleanup()
+        }
+    }
 }
+
+private enum class SceneAssetKind(
+    val label: String,
+    val fallbackExtension: String,
+    val maximumBytes: Long
+) {
+    STILL_IMAGE("Still-image", "png", 64L * 1024L * 1024L),
+    VRM_MODEL("VRM model", "vrm", 80L * 1024L * 1024L),
+    LIVE2D_MODEL("Live2D model package", "", 256L * 1024L * 1024L)
+}
+
+private data class PendingSceneAssetPicker(
+    val promise: Promise,
+    val filenameHint: String,
+    val assetKind: SceneAssetKind,
+    val requestCode: Int
+)
+
+private data class PendingSceneAssetSelection(
+    val promise: Promise,
+    val filenameHint: String,
+    val assetKind: SceneAssetKind,
+    val uri: Uri
+)
 
 private data class NativeRigBounds(
     val left: Double,

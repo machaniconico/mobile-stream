@@ -174,8 +174,13 @@ internal class AndroidMicrophoneAudioCapture(
 
     /** Returns immediately with only PCM that the dedicated reader has already captured. */
     fun readInto(destination: ByteArray): Int {
-        if (!running.get() || recoveryState.snapshot().status == "failed") return 0
+        if (!running.get() || recoveryState.hasTerminalFailure()) return 0
         return pcmBuffer.readInto(destination)
+    }
+
+    fun currentActionableError(): String {
+        val error = lastError
+        return if (error.isNotBlank() && recoveryState.shouldSurfaceError()) error else ""
     }
 
     fun snapshot(): AndroidMicrophoneAudioCaptureSnapshot {
@@ -286,7 +291,7 @@ internal class AndroidMicrophoneAudioCapture(
             requestRecordReplacement(handle)
             return
         }
-        if (recoveryState.snapshot().status != "capturing" || !isCurrentRecord(handle)) return
+        if (recoveryState.currentDeliveryGeneration() == 0L || !isCurrentRecord(handle)) return
         pcmBuffer.write(source, bytesRead)
     }
 
@@ -298,7 +303,7 @@ internal class AndroidMicrophoneAudioCapture(
             reportFatalError("capture-bad-value", lastError)
         } else if (request != null) {
             requestRecordReplacement(handle)
-        } else if (recoveryState.snapshot().status != "capturing") {
+        } else if (recoveryState.currentDeliveryGeneration() == 0L) {
             requestRecordReplacement(handle)
         }
     }
@@ -518,7 +523,7 @@ internal class AndroidMicrophoneAudioCapture(
             return
         }
         recoveryState.recordRecoveryFailure(request)
-        if (recoveryState.snapshot().status == "failed") {
+        if (recoveryState.hasTerminalFailure()) {
             reportFatalError(
                 "capture-recovery-circuit-open",
                 "$lastError (microphone recovery retry limit reached)"

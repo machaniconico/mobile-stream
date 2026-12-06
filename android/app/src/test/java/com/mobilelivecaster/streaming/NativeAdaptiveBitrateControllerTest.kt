@@ -460,6 +460,43 @@ class NativeAdaptiveBitrateControllerTest {
     }
 
     @Test
+    fun previewsAndCommitsCorrelatedBaselineWithoutPublishingPendingState() {
+        val controller = controller()
+        val before = controller.snapshot(1_000)
+
+        val target = controller.previewBaselineChange(6_000, thermalState = "critical")
+
+        assertEquals(2_100, target)
+        assertEquals(before, controller.snapshot(1_000))
+
+        controller.recordBaselineApplied(baselineKbps = 6_000, appliedTargetKbps = target)
+        val applied = controller.snapshot(2_000)
+        assertEquals(6_000, applied.baselineTargetKbps)
+        assertEquals(2_100, applied.effectiveTargetKbps)
+        assertEquals(0, applied.pendingTargetKbps)
+        assertEquals("reduced", applied.controllerState)
+    }
+
+    @Test
+    fun rollbackRetainsAConfirmedTargetBelowTheNewBaselineFloor() {
+        val controller = controller()
+        controller.recordBaselineApplied(baselineKbps = 6_000, appliedTargetKbps = 1_200)
+
+        controller.recordRequested(1_200)
+        assertEquals(2_100, controller.snapshot(1_000).pendingTargetKbps)
+
+        controller.recordRollbackRequested(1_200)
+        assertEquals(1_200, controller.snapshot(1_000).pendingTargetKbps)
+
+        controller.recordApplied(1_200)
+        val restored = controller.snapshot(2_000)
+        assertEquals(6_000, restored.baselineTargetKbps)
+        assertEquals(1_200, restored.effectiveTargetKbps)
+        assertEquals(0, restored.pendingTargetKbps)
+        assertEquals("reduced", restored.controllerState)
+    }
+
+    @Test
     fun doesNotGoBelowTheBaselineFloor() {
         val controller = controller(1_000)
         controller.evaluate(sample(0, generation = 1, bitrateKbps = 1_000))

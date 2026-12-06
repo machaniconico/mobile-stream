@@ -26,6 +26,46 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+internal class AndroidPreparationWork(
+    private val resolver: (Any?) -> Unit,
+    private val messageRejecter: (String, String) -> Unit,
+    private val errorRejecter: (String, Throwable) -> Unit
+) {
+    val cancelled = AtomicBoolean(false)
+    private val settled = AtomicBoolean(false)
+    @Volatile
+    var future: Future<*>? = null
+
+    fun resolve(value: Any?) {
+        if (settled.compareAndSet(false, true)) {
+            resolver(value)
+        }
+    }
+
+    fun reject(code: String, message: String) {
+        if (settled.compareAndSet(false, true)) {
+            messageRejecter(code, message)
+        }
+    }
+
+    fun reject(code: String, error: Throwable) {
+        if (settled.compareAndSet(false, true)) {
+            errorRejecter(code, error)
+        }
+    }
+
+    fun cancel(code: String, message: String) {
+        cancelled.set(true)
+        future?.cancel(true)
+        reject(code, message)
+    }
+}
 
 @ReactModule(name = LiveCasterNativeModule.NAME)
 class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) :
@@ -42,6 +82,11 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     }
 
     private val captureConsentRequestGuard = CaptureConsentRequestGuard<PendingCaptureStart>()
+    private val preparationExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "MobileLiveCaster-native-prepare").apply { isDaemon = true }
+    }
+    private val preparationWorks = ConcurrentHashMap<String, AndroidPreparationWork>()
+    private val latestPreparationId = AtomicReference<String?>(null)
     private var permissionPromise: Promise? = null
     private val sessionListener: (WritableMap) -> Unit = { snapshot ->
         if (reactContext.hasActiveReactInstance()) {
@@ -110,6 +155,15 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     override fun getName(): String = NAME
 
     override fun invalidate() {
+        preparationWorks.values.forEach { work ->
+            work.cancel(
+                "module_invalidated",
+                "Native stream preparation was cancelled because the module was invalidated"
+            )
+        }
+        preparationWorks.clear()
+        latestPreparationId.set(null)
+        preparationExecutor.shutdownNow()
         captureConsentRequestGuard.cancel()?.promise?.reject(
             "module_invalidated",
             "Screen capture request was cancelled because the native module was invalidated"
@@ -134,22 +188,99 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     }
 
     @ReactMethod
-    fun prepare(renderGraphJson: String, profileJson: String, promise: Promise) {
+    fun inspectEncoder(profileJson: String, promise: Promise) {
+        try {
+            val profile = LiveCasterSession.parseProfileForInspection(profileJson)
+            promise.resolve(AndroidMediaCodecProbe.inspect(profile).asWritableMap())
+        } catch (_: Exception) {
+            AndroidMediaCodecProbe.clearCachedPassingResult()
+            promise.reject(
+                "encoder_inspection_failed",
+                "Encoder inspection requires a valid stream quality profile."
+            )
+        }
+    }
+
+    @ReactMethod
+    fun prepare(renderGraphJson: String, profileJson: String, preparationId: String, promise: Promise) {
+        val normalizedPreparationId = preparationId.trim()
+        if (!normalizedPreparationId.matches(Regex("[A-Za-z0-9_-]{8,128}"))) {
+            promise.reject("invalid_preparation_id", "Native preparation ID is invalid")
+            return
+        }
         cancelPendingCaptureRequest(
             code = "capture_replaced",
             message = "Screen capture request was replaced by a new stream preparation"
         )
-        try {
-            LiveCasterSession.prepare(renderGraphJson, profileJson)
-            promise.resolve(LiveCasterSession.snapshot())
-        } catch (error: Throwable) {
-            if (LiveCasterSession.isStreamStartCommitted()) {
-                promise.reject("prepare_while_stream_active", error)
-            } else {
-                LiveCasterSession.fail(error.message ?: "Invalid stream profile")
-                promise.reject("prepare_failed", error)
+        latestPreparationId.getAndSet(normalizedPreparationId)?.takeIf { it != normalizedPreparationId }?.let { previousId ->
+            preparationWorks.remove(previousId)?.let { previousWork ->
+                previousWork.cancel("prepare_replaced", "Stream preparation was replaced by a newer request")
             }
         }
+        val work = AndroidPreparationWork(
+            resolver = promise::resolve,
+            messageRejecter = { code, message -> promise.reject(code, message) },
+            errorRejecter = { code, error -> promise.reject(code, error) }
+        )
+        preparationWorks[normalizedPreparationId] = work
+        try {
+            work.future = preparationExecutor.submit {
+                try {
+                    LiveCasterSession.prepare(
+                        renderGraphJson = renderGraphJson,
+                        profileJson = profileJson,
+                        preparationId = normalizedPreparationId,
+                        isCancelled = {
+                            work.cancelled.get() ||
+                                latestPreparationId.get() != normalizedPreparationId ||
+                                Thread.currentThread().isInterrupted
+                        }
+                    )
+                    if (work.cancelled.get() || latestPreparationId.get() != normalizedPreparationId) {
+                        throw AndroidPreparationCancelledException()
+                    }
+                    work.resolve(LiveCasterSession.snapshot())
+                } catch (error: AndroidPreparationCancelledException) {
+                    LiveCasterSession.cancelPreparation(normalizedPreparationId)
+                    work.reject("prepare_cancelled", error)
+                } catch (error: Throwable) {
+                    if (latestPreparationId.compareAndSet(normalizedPreparationId, null)) {
+                        if (LiveCasterSession.isStreamStartCommitted()) {
+                            work.reject("prepare_while_stream_active", error)
+                        } else {
+                            LiveCasterSession.fail(error.message ?: "Invalid stream profile")
+                            work.reject("prepare_failed", error)
+                        }
+                    } else {
+                        work.reject("prepare_replaced", "Stream preparation was replaced by a newer request")
+                    }
+                } finally {
+                    preparationWorks.remove(normalizedPreparationId, work)
+                }
+            }
+        } catch (error: Throwable) {
+            preparationWorks.remove(normalizedPreparationId, work)
+            latestPreparationId.compareAndSet(normalizedPreparationId, null)
+            work.reject("prepare_failed", error)
+        }
+        if (work.cancelled.get()) {
+            work.future?.cancel(true)
+        }
+    }
+
+    @ReactMethod
+    fun cancelPrepare(preparationId: String, promise: Promise) {
+        val normalizedPreparationId = preparationId.trim()
+        if (!normalizedPreparationId.matches(Regex("[A-Za-z0-9_-]{8,128}"))) {
+            promise.reject("invalid_preparation_id", "Native preparation ID is invalid")
+            return
+        }
+        latestPreparationId.compareAndSet(normalizedPreparationId, null)
+        preparationWorks.remove(normalizedPreparationId)?.let { work ->
+            work.cancel("prepare_cancelled", "Native stream preparation was cancelled after timing out")
+        }
+        LiveCasterSession.cancelPreparation(normalizedPreparationId)
+        promise.resolve(LiveCasterSession.snapshot())
     }
 
     @ReactMethod
@@ -200,9 +331,15 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
             promise.reject("activity_unavailable", "Android activity is not available")
             return
         }
-        if (LiveCasterSession.profile == null) {
+        val profile = LiveCasterSession.profile
+        if (profile == null) {
             LiveCasterSession.fail("Stream profile is missing")
             promise.reject("profile_missing", "Stream profile is missing")
+            return
+        }
+        AndroidPublisherAudioReliabilityPolicy.publisherCompatibilityFailure(profile)?.let { message ->
+            LiveCasterSession.fail(message)
+            promise.reject("publisher_audio_unsupported", message)
             return
         }
         val missingPermissions = missingStartPermissions()
@@ -239,58 +376,133 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     @ReactMethod
     fun stop(promise: Promise) {
-        cancelPendingCaptureRequest(
+        val cancelledCaptureRequest = cancelPendingCaptureRequest(
             code = "screen_capture_cancelled",
             message = "Screen capture request was stopped before approval"
         )
-        LiveCasterSession.markStopping()
-        val serviceIntent = Intent(reactContext, MediaProjectionService::class.java).apply {
-            action = MediaProjectionService.ACTION_STOP_STREAM
+        val expectedGeneration = LiveCasterSession.currentPreparationGeneration()
+        val request = AndroidMediaProjectionControlRequest(
+            command = AndroidMediaProjectionControlCommand.STOP_STREAM,
+            preparationGeneration = expectedGeneration,
+            completion = { promise.resolve(LiveCasterSession.snapshot()) },
+            rejection = { code, message ->
+                promise.reject(code, message)
+            }
+        )
+        if (!AndroidMediaProjectionServiceCommandBus.dispatch(request)) {
+            val canConfirmWithoutService =
+                LiveCasterSession.status == LiveCasterStatus.Idle ||
+                    (cancelledCaptureRequest && !LiveCasterSession.isStreamStartCommitted())
+            if (canConfirmWithoutService) {
+                LiveCasterSession.markStoppedIfPreparationGeneration(expectedGeneration)
+                promise.resolve(LiveCasterSession.snapshot())
+            } else {
+                promise.reject(
+                    "service_unavailable",
+                    "Android streaming service could not confirm that the broadcast stopped"
+                )
+            }
         }
-        reactContext.startService(serviceIntent)
-        promise.resolve(LiveCasterSession.snapshot())
     }
 
-    private fun cancelPendingCaptureRequest(code: String, message: String) {
-        captureConsentRequestGuard.cancel()?.promise?.reject(code, message)
+    private fun cancelPendingCaptureRequest(code: String, message: String): Boolean {
+        val pendingRequest = captureConsentRequestGuard.cancel() ?: return false
+        pendingRequest.promise.reject(code, message)
+        return true
     }
 
     @ReactMethod
     fun reconnect(promise: Promise) {
-        LiveCasterSession.markReconnecting()
-        val serviceIntent = Intent(reactContext, MediaProjectionService::class.java).apply {
-            action = MediaProjectionService.ACTION_RECONNECT_STREAM
-        }
-        ContextCompat.startForegroundService(reactContext, serviceIntent)
-        promise.resolve(LiveCasterSession.snapshot())
+        dispatchRequiredControlCommand(
+            command = AndroidMediaProjectionControlCommand.RECONNECT_STREAM,
+            promise = promise,
+            unavailableCode = "publisher_unavailable",
+            unavailableMessage = "Publisher session is unavailable. Start again and approve screen sharing"
+        )
     }
 
     @ReactMethod
-    fun updateScene(renderGraphJson: String, promise: Promise) {
-        LiveCasterSession.updateScene(renderGraphJson)
-        if (LiveCasterSession.status == LiveCasterStatus.Live || LiveCasterSession.status == LiveCasterStatus.Reconnecting) {
-            val serviceIntent = Intent(reactContext, MediaProjectionService::class.java).apply {
-                action = MediaProjectionService.ACTION_UPDATE_SCENE
+    fun updateScene(renderGraphJson: String, transitionJson: String, promise: Promise) {
+        try {
+            val sceneUpdate = LiveCasterSession.updateScene(renderGraphJson, transitionJson)
+            if (sceneUpdate.requiresNativeDispatch) {
+                val target = sceneUpdate.target
+                val request = AndroidMediaProjectionControlRequest(
+                    command = AndroidMediaProjectionControlCommand.UPDATE_SCENE,
+                    preparationGeneration = target.preparationGeneration,
+                    sceneUpdate = target,
+                    completion = { promise.resolve(LiveCasterSession.snapshot()) },
+                    rejection = { code, message ->
+                        LiveCasterSession.recordLiveSceneUpdateFailure(target, message)
+                        promise.reject(code, message)
+                    }
+                )
+                if (!AndroidMediaProjectionServiceCommandBus.dispatch(request)) {
+                    request.reject(
+                        "publisher_unavailable",
+                        "Active Android publisher is unavailable for the scene update"
+                    )
+                }
+                return
             }
-            ContextCompat.startForegroundService(reactContext, serviceIntent)
+            promise.resolve(LiveCasterSession.snapshot())
+        } catch (error: Throwable) {
+            promise.reject("scene_update_parse_failed", error)
         }
-        promise.resolve(LiveCasterSession.snapshot())
     }
 
     @ReactMethod
     fun updateQuality(profileJson: String, promise: Promise) {
         try {
-            LiveCasterSession.updateQuality(profileJson)
-            if (LiveCasterSession.status == LiveCasterStatus.Live || LiveCasterSession.status == LiveCasterStatus.Reconnecting) {
-                val serviceIntent = Intent(reactContext, MediaProjectionService::class.java).apply {
-                    action = MediaProjectionService.ACTION_UPDATE_QUALITY
+            val qualityUpdate = LiveCasterSession.updateQuality(profileJson)
+            if (qualityUpdate.requiresNativeDispatch) {
+                val target = qualityUpdate.target
+                val request = AndroidMediaProjectionControlRequest(
+                    command = AndroidMediaProjectionControlCommand.UPDATE_QUALITY,
+                    preparationGeneration = target.preparationGeneration,
+                    qualityUpdate = target,
+                    completion = { promise.resolve(LiveCasterSession.snapshot()) },
+                    rejection = { code, message ->
+                        LiveCasterSession.recordLiveQualityUpdateFailure(target, message)
+                        promise.reject(code, message)
+                    }
+                )
+                if (!AndroidMediaProjectionServiceCommandBus.dispatch(request)) {
+                    request.reject(
+                        "quality_update_failed",
+                        "Active Android publisher is unavailable for the quality update"
+                    )
                 }
-                ContextCompat.startForegroundService(reactContext, serviceIntent)
+                return
             }
             promise.resolve(LiveCasterSession.snapshot())
         } catch (error: Throwable) {
             promise.reject("quality_update_failed", error)
         }
+    }
+
+    private fun dispatchRequiredControlCommand(
+        command: AndroidMediaProjectionControlCommand,
+        promise: Promise,
+        unavailableCode: String,
+        unavailableMessage: String
+    ): Boolean {
+        val expectedGeneration = LiveCasterSession.currentPreparationGeneration()
+        val request = AndroidMediaProjectionControlRequest(
+            command = command,
+            preparationGeneration = expectedGeneration,
+            completion = { promise.resolve(LiveCasterSession.snapshot()) },
+            rejection = { code, message ->
+                LiveCasterSession.failIfPreparationGeneration(expectedGeneration, message)
+                promise.reject(code, message)
+            }
+        )
+        if (AndroidMediaProjectionServiceCommandBus.dispatch(request)) {
+            return true
+        }
+        LiveCasterSession.failIfPreparationGeneration(expectedGeneration, unavailableMessage)
+        promise.reject(unavailableCode, unavailableMessage)
+        return false
     }
 
     @ReactMethod

@@ -97,4 +97,20 @@ class LiveVideoBitrateTrackerTest {
         assertEquals("steady", tracker.snapshot().status)
         assertEquals(0, tracker.snapshot().updateCount)
     }
+
+    @Test
+    fun rollbackGenerationAtomicallyInvalidatesLateEncoderResults() {
+        val tracker = LiveVideoBitrateTracker({ 1_000L }, { 100L })
+        tracker.reset(3_500)
+        val rejectedGeneration = tracker.recordRequested(5_000)
+
+        val rollbackGeneration = tracker.supersedeWithRollback(3_500, rejectedGeneration)
+
+        assertEquals(2L, rollbackGeneration)
+        assertFalse(tracker.recordApplied(5_000, rejectedGeneration))
+        assertEquals(null, tracker.supersedeWithRollback(3_500, rejectedGeneration))
+        assertTrue(tracker.recordApplied(3_500, rollbackGeneration))
+        assertEquals(3_500, tracker.snapshot().appliedTargetKbps)
+        assertEquals(rollbackGeneration, tracker.snapshot().appliedRequestGeneration)
+    }
 }

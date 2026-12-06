@@ -41,5 +41,42 @@ class PcmByteRingBufferTest {
         assertArrayEquals(bytes(8, 9, 10, 11, 12, 13, 14, 15), output)
     }
 
+    @Test
+    fun `partial reads replace stale destination audio with frame-aligned silence`() {
+        val ring = PcmByteRingBuffer(capacityBytes = 16, frameSizeBytes = 4)
+        val output = ByteArray(12) { 99 }
+        ring.write(bytes(0, 1, 2, 3, 4, 5, 6, 7), 8)
+
+        assertEquals(8, ring.readZeroPadded(output, output.size))
+
+        assertArrayEquals(bytes(0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0), output)
+    }
+
+    @Test
+    fun `capture resumes with only new frames after consecutive empty reads`() {
+        val ring = PcmByteRingBuffer(capacityBytes = 16, frameSizeBytes = 4)
+        val output = ByteArray(8) { 99 }
+
+        repeat(3) {
+            assertEquals(0, ring.readZeroPadded(output, output.size))
+            assertArrayEquals(ByteArray(output.size), output)
+            output.fill(99)
+        }
+
+        ring.write(bytes(20, 21, 22, 23), 4)
+        assertEquals(4, ring.readZeroPadded(output, output.size))
+        assertArrayEquals(bytes(20, 21, 22, 23, 0, 0, 0, 0), output)
+    }
+
+    @Test
+    fun `clear reports every buffered frame discarded at a discontinuity`() {
+        val ring = PcmByteRingBuffer(capacityBytes = 16, frameSizeBytes = 4)
+        ring.write(bytes(0, 1, 2, 3, 4, 5, 6, 7), 8)
+
+        assertEquals(8, ring.clearAndGetDiscardedBytes())
+        assertEquals(0, ring.clearAndGetDiscardedBytes())
+        assertEquals(0, ring.sizeBytes())
+    }
+
     private fun bytes(vararg values: Int): ByteArray = ByteArray(values.size) { index -> values[index].toByte() }
 }

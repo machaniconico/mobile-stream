@@ -1,5 +1,7 @@
 package com.mobilelivecaster.streaming
 
+import android.os.SystemClock
+
 internal data class AudioMonitorRecoveryRequest(
     val generation: Long,
     val reason: String
@@ -15,6 +17,154 @@ internal data class AudioMonitorRecoverySnapshot(
     val lastRecoveryAt: Long = 0L,
     val suspended: Boolean = false
 )
+
+internal object AudioMonitorRouteLossPolicy {
+    fun shouldStopAfterHeadphonesOnlyEnabled(
+        monitorActive: Boolean,
+        wasHeadphonesOnly: Boolean,
+        headphonesOnly: Boolean,
+        hasOutputTrack: Boolean,
+        headphonesConnected: Boolean,
+        routedToHeadphones: Boolean
+    ): Boolean =
+        monitorActive &&
+            !wasHeadphonesOnly &&
+            headphonesOnly &&
+            hasOutputTrack &&
+            (!headphonesConnected || !routedToHeadphones)
+
+    fun shouldStopImmediately(
+        monitorActive: Boolean,
+        headphonesOnly: Boolean,
+        removedDeviceIds: Set<Int>,
+        preferredDeviceId: Int?,
+        routedDeviceId: Int?,
+        headphonesConnected: Boolean
+    ): Boolean {
+        if (!monitorActive || !headphonesOnly || removedDeviceIds.isEmpty()) {
+            return false
+        }
+        return !headphonesConnected ||
+            preferredDeviceId != null && preferredDeviceId in removedDeviceIds ||
+            routedDeviceId != null && routedDeviceId in removedDeviceIds
+    }
+}
+
+internal class MonitorWriteProgressWatchdog(
+    private val monotonicNowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val stallTimeoutMs: Long = STALL_TIMEOUT_MS
+) {
+    companion object {
+        const val STALL_TIMEOUT_MS = 1_000L
+    }
+
+    init {
+        require(stallTimeoutMs > 0L) { "Monitor write stall timeout must be positive" }
+    }
+
+    private var armed = false
+    private var zeroWriteStartedAtMs = 0L
+    private var lastObservedPlayedFrames = 0L
+
+    fun observeZeroWrite(playedFrames: Long): Boolean {
+        val boundedPlayedFrames = playedFrames.coerceAtLeast(0L)
+        val nowMs = monotonicNowMs()
+        if (!armed) {
+            armed = true
+            zeroWriteStartedAtMs = nowMs
+            lastObservedPlayedFrames = boundedPlayedFrames
+            return false
+        }
+        if (boundedPlayedFrames != lastObservedPlayedFrames) {
+            zeroWriteStartedAtMs = nowMs
+            lastObservedPlayedFrames = boundedPlayedFrames
+            return false
+        }
+        return nowMs - zeroWriteStartedAtMs >= stallTimeoutMs
+    }
+
+    fun reset() {
+        armed = false
+        zeroWriteStartedAtMs = 0L
+        lastObservedPlayedFrames = 0L
+    }
+}
+
+internal class MonitorPlaybackProgressWatchdog(
+    private val monotonicNowMs: () -> Long = SystemClock::elapsedRealtime,
+    private val stallTimeoutMs: Long = STALL_TIMEOUT_MS,
+    private val minimumAcceptedFramesWithoutProgress: Long = 1L
+) {
+    companion object {
+        const val STALL_TIMEOUT_MS = 3_000L
+        private const val UNSET_TIME = Long.MIN_VALUE
+    }
+
+    init {
+        require(stallTimeoutMs > 0L) { "Monitor playback stall timeout must be positive" }
+        require(minimumAcceptedFramesWithoutProgress > 0L) {
+            "Monitor playback evidence floor must be positive"
+        }
+    }
+
+    private var playbackBaselineInitialized = false
+    private var lastObservedPlayedFrames = 0L
+    private var acceptedFramesWithoutProgress = 0L
+    private var firstAcceptanceWithoutProgressAtMs = UNSET_TIME
+
+    fun observe(
+        playedFrames: Long,
+        pendingFrames: Long,
+        newlyAcceptedFrames: Long = 0L
+    ): Boolean {
+        if (pendingFrames <= 0L) {
+            reset()
+            return false
+        }
+        val boundedPlayedFrames = playedFrames.coerceAtLeast(0L)
+        val nowMs = monotonicNowMs()
+        if (!playbackBaselineInitialized) {
+            playbackBaselineInitialized = true
+            lastObservedPlayedFrames = boundedPlayedFrames
+        } else if (boundedPlayedFrames > lastObservedPlayedFrames) {
+            lastObservedPlayedFrames = boundedPlayedFrames
+            acceptedFramesWithoutProgress = 0L
+            firstAcceptanceWithoutProgressAtMs = UNSET_TIME
+        } else if (boundedPlayedFrames < lastObservedPlayedFrames) {
+            // Same-track queue flushes rebase the tracker without proving playback progress.
+            lastObservedPlayedFrames = boundedPlayedFrames
+        }
+
+        val boundedAcceptedFrames = newlyAcceptedFrames.coerceAtLeast(0L)
+        if (boundedAcceptedFrames > 0L) {
+            if (firstAcceptanceWithoutProgressAtMs == UNSET_TIME) {
+                firstAcceptanceWithoutProgressAtMs = nowMs
+            }
+            acceptedFramesWithoutProgress = saturatingAdd(
+                acceptedFramesWithoutProgress,
+                boundedAcceptedFrames
+            )
+        }
+        return firstAcceptanceWithoutProgressAtMs != UNSET_TIME &&
+            acceptedFramesWithoutProgress >= minimumAcceptedFramesWithoutProgress &&
+            nowMs - firstAcceptanceWithoutProgressAtMs >= stallTimeoutMs
+    }
+
+    fun rebasePlayback(playedFrames: Long) {
+        playbackBaselineInitialized = true
+        lastObservedPlayedFrames = playedFrames.coerceAtLeast(0L)
+    }
+
+    fun reset() {
+        playbackBaselineInitialized = false
+        lastObservedPlayedFrames = 0L
+        acceptedFramesWithoutProgress = 0L
+        firstAcceptanceWithoutProgressAtMs = UNSET_TIME
+    }
+
+    private fun saturatingAdd(left: Long, right: Long): Long =
+        if (Long.MAX_VALUE - left < right) Long.MAX_VALUE else left + right
+}
 
 internal class AudioMonitorRecoveryState(
     private val wallClockMs: () -> Long = System::currentTimeMillis
@@ -119,7 +269,7 @@ internal class AudioMonitorRecoveryState(
         if (!active) {
             return null
         }
-        if (pendingRecovery != null && pendingTrigger == Trigger.INTERRUPTION) {
+        if (pendingRecovery != null) {
             return pendingRecovery
         }
         lifecycleEventCount += 1L

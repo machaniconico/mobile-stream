@@ -25,9 +25,40 @@ internal data class Pcm16MixResult(
     val levels: PcmLevelStats
 )
 
+internal data class Pcm16UpmixResult(
+    val pcm: ByteArray,
+    val validByteCount: Int
+)
+
+internal object NativeAudioSoftLimiter {
+    const val KNEE_START = 0.82f
+    const val TRUE_PEAK_CEILING = 0.89125094f // -1 dBFS
+    const val PCM16_CEILING_SAMPLE = 29_204
+
+    fun limit(value: Float): Float {
+        if (!value.isFinite()) return 0f
+        val magnitude = abs(value)
+        if (magnitude <= KNEE_START) return value
+        val headroom = TRUE_PEAK_CEILING - KNEE_START
+        val limitedMagnitude = KNEE_START + headroom * tanh(
+            ((magnitude - KNEE_START) / headroom).toDouble()
+        ).toFloat()
+        return value.sign * limitedMagnitude.coerceAtMost(TRUE_PEAK_CEILING)
+    }
+}
+
 internal object Pcm16AudioMixer {
     private const val PCM_SCALE = 32_768f
-    private const val SOFT_LIMIT_START = 0.9f
+
+    fun upmixCapturedMonoToStereo(mono: ByteArray, capturedByteCount: Int): Pcm16UpmixResult {
+        val pcm = upmixMonoToStereo(mono, mono.size)
+        var alignedCapturedBytes = capturedByteCount.coerceIn(0, mono.size)
+        alignedCapturedBytes -= alignedCapturedBytes % 2
+        return Pcm16UpmixResult(
+            pcm = pcm,
+            validByteCount = (alignedCapturedBytes * 2).coerceAtMost(pcm.size)
+        )
+    }
 
     fun upmixMonoToStereo(mono: ByteArray, validBytes: Int): ByteArray {
         var alignedBytes = validBytes.coerceIn(0, mono.size)
@@ -61,13 +92,13 @@ internal object Pcm16AudioMixer {
             val micSample = readSample(mic, index)
             val appSample = readSample(appAudio, index)
             val rawMix = (micSample + appSample) / PCM_SCALE
-            if (abs(rawMix) > 1f) {
+            if (abs(rawMix) >= 1f) {
                 clippedSampleCount += 1
             }
-            val limited = softLimit(rawMix)
+            val limited = NativeAudioSoftLimiter.limit(rawMix)
             val outputValue = (limited * PCM_SCALE).toInt().coerceIn(
-                Short.MIN_VALUE.toInt(),
-                Short.MAX_VALUE.toInt()
+                -NativeAudioSoftLimiter.PCM16_CEILING_SAMPLE,
+                NativeAudioSoftLimiter.PCM16_CEILING_SAMPLE
             )
             writeSample(output, index, outputValue.toShort())
             val level = abs(outputValue / PCM_SCALE).coerceIn(0f, 1f)
@@ -95,14 +126,4 @@ internal object Pcm16AudioMixer {
         buffer[index + 1] = ((sample.toInt() shr 8) and 0xff).toByte()
     }
 
-    private fun softLimit(value: Float): Float {
-        val magnitude = abs(value)
-        if (magnitude <= SOFT_LIMIT_START) {
-            return value
-        }
-        val excess = magnitude - SOFT_LIMIT_START
-        val compressedExcess = (1f - SOFT_LIMIT_START) *
-            (tanh((excess * 5f).toDouble()) / tanh(0.5)).toFloat()
-        return value.sign * (SOFT_LIMIT_START + compressedExcess).coerceAtMost(1f)
-    }
 }

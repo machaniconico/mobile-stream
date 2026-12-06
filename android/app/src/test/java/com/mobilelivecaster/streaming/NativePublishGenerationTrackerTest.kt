@@ -1,6 +1,8 @@
 package com.mobilelivecaster.streaming
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativePublishGenerationTrackerTest {
@@ -57,7 +59,9 @@ class NativePublishGenerationTrackerTest {
     @Test
     fun `duplicate success callback does not create another publish generation`() {
         val tracker = NativePublishGenerationTracker()
+        assertFalse(tracker.hasActiveGeneration())
         tracker.startGeneration(sentVideoFrames = 30L, sentAudioFrames = 40L)
+        assertTrue(tracker.hasActiveGeneration())
 
         assertEquals(
             NativePublishGenerationSnapshot(
@@ -68,6 +72,11 @@ class NativePublishGenerationTrackerTest {
             tracker.startGeneration(sentVideoFrames = 35L, sentAudioFrames = 47L)
         )
         assertEquals(1, tracker.currentGeneration())
+        tracker.invalidate()
+        assertFalse(tracker.hasActiveGeneration())
+        tracker.startGeneration(sentVideoFrames = 35L, sentAudioFrames = 47L)
+        assertTrue(tracker.hasActiveGeneration())
+        assertEquals(2, tracker.currentGeneration())
     }
 
     @Test
@@ -78,6 +87,7 @@ class NativePublishGenerationTrackerTest {
         assertEquals(
             NativePublishGenerationSnapshot(
                 publishGeneration = 1,
+                videoCounterEpoch = 1,
                 currentPublishAudioFrames = 15L
             ),
             tracker.snapshot(sentVideoFrames = 2L, sentAudioFrames = 815L)
@@ -85,6 +95,8 @@ class NativePublishGenerationTrackerTest {
         assertEquals(
             NativePublishGenerationSnapshot(
                 publishGeneration = 1,
+                videoCounterEpoch = 1,
+                audioCounterEpoch = 1,
                 currentPublishVideoFrames = 4L,
                 currentPublishAudioFrames = 0L
             ),
@@ -93,10 +105,54 @@ class NativePublishGenerationTrackerTest {
         assertEquals(
             NativePublishGenerationSnapshot(
                 publishGeneration = 1,
+                videoCounterEpoch = 1,
+                audioCounterEpoch = 1,
                 currentPublishVideoFrames = 8L,
                 currentPublishAudioFrames = 6L
             ),
             tracker.snapshot(sentVideoFrames = 10L, sentAudioFrames = 9L)
+        )
+    }
+
+    @Test
+    fun `counter epochs advance independently when active totals roll back above their original baselines`() {
+        val tracker = NativePublishGenerationTracker()
+        tracker.startGeneration(sentVideoFrames = 0L, sentAudioFrames = 0L)
+
+        assertEquals(
+            NativePublishGenerationSnapshot(
+                publishGeneration = 1,
+                currentPublishVideoFrames = 100L,
+                currentPublishAudioFrames = 200L
+            ),
+            tracker.snapshot(sentVideoFrames = 100L, sentAudioFrames = 200L)
+        )
+        assertEquals(
+            NativePublishGenerationSnapshot(
+                publishGeneration = 1,
+                videoCounterEpoch = 1,
+                currentPublishAudioFrames = 210L
+            ),
+            tracker.snapshot(sentVideoFrames = 90L, sentAudioFrames = 210L)
+        )
+        assertEquals(
+            NativePublishGenerationSnapshot(
+                publishGeneration = 1,
+                videoCounterEpoch = 1,
+                audioCounterEpoch = 1,
+                currentPublishVideoFrames = 5L
+            ),
+            tracker.snapshot(sentVideoFrames = 95L, sentAudioFrames = 205L)
+        )
+        assertEquals(
+            NativePublishGenerationSnapshot(
+                publishGeneration = 1,
+                videoCounterEpoch = 1,
+                audioCounterEpoch = 1,
+                currentPublishVideoFrames = 6L,
+                currentPublishAudioFrames = 1L
+            ),
+            tracker.snapshot(sentVideoFrames = 96L, sentAudioFrames = 206L)
         )
     }
 

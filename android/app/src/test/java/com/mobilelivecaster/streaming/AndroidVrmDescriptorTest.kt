@@ -149,6 +149,11 @@ class AndroidVrmDescriptorTest {
                 retryDelayMs = 3_000L
             )
         )
+        assertEquals("loading", VrmRenderRetryPolicy.statusForScheduledAttempt("failed"))
+        assertEquals("ready", VrmRenderRetryPolicy.statusForScheduledAttempt("ready"))
+        assertTrue(VrmRenderRetryPolicy.shouldAutomaticallyRetry(1))
+        assertTrue(VrmRenderRetryPolicy.shouldAutomaticallyRetry(3))
+        assertFalse(VrmRenderRetryPolicy.shouldAutomaticallyRetry(4))
     }
 
     private fun glb(json: String, binary: ByteArray = byteArrayOf()): VrmModelData {

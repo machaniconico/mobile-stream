@@ -56,6 +56,16 @@ internal class LiveVideoBitrateTracker(
     }
 
     @Synchronized
+    fun supersedeWithRollback(targetKbps: Int, supersededGeneration: Long): Long? {
+        if (supersededGeneration != requestGeneration) {
+            return null
+        }
+        requestGeneration += 1
+        requestedTargetKbps = normalize(targetKbps)
+        return requestGeneration
+    }
+
+    @Synchronized
     fun isCurrentRequest(resultGeneration: Long?): Boolean =
         resultGeneration == null || resultGeneration == requestGeneration
 

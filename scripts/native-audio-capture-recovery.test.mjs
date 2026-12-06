@@ -61,6 +61,20 @@ const sessionSummary = readFileSync("src/domain/streamSessionSummary.ts", "utf8"
 const diagnostics = readFileSync("src/domain/streamDiagnostics.ts", "utf8");
 const supportBundle = readFileSync("src/domain/supportBundle.ts", "utf8");
 
+const extractBracedBlock = (source, signature) => {
+  const signatureIndex = source.indexOf(signature);
+  if (signatureIndex < 0) throw new Error(`Missing block signature: ${signature}`);
+  const openingBraceIndex = source.indexOf("{", signatureIndex);
+  if (openingBraceIndex < 0) throw new Error(`Missing opening brace after: ${signature}`);
+  let depth = 0;
+  for (let index = openingBraceIndex; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    if (source[index] === "}") depth -= 1;
+    if (depth === 0) return source.slice(signatureIndex, index + 1);
+  }
+  throw new Error(`Unterminated block after: ${signature}`);
+};
+
 const captureRecoveryKeys = [
   "micCaptureStatus",
   "micCaptureBackend",
@@ -99,6 +113,10 @@ describe("native Android audio capture recovery", () => {
     expect(recoveryState).toContain('recordFatalLocked("capture-recovery-circuit-open")');
     expect(recoveryState).toContain("recordPolicySilenced(isSilenced: Boolean)");
     expect(recoveryState).toContain("pendingRecovery?.generation != request.generation");
+    expect(recoveryState).toContain("fun currentDeliveryGeneration(): Long");
+    expect(recoveryState).toContain("fun isCurrentDeliveryGeneration(generation: Long): Boolean");
+    expect(recoveryState).toContain("fun hasTerminalFailure(): Boolean");
+    expect(recoveryState).toContain("fun shouldSurfaceError(includeTerminalFailure: Boolean = false): Boolean");
     expect(recoveryState).toContain("unrecoveredEventCount += 1L");
     expect(recoveryState).toContain("unrecoveredEventCount = 0L");
   });
@@ -137,6 +155,32 @@ describe("native Android audio capture recovery", () => {
     expect(playbackCapture).toContain("detachRecordForSession(sessionGeneration)");
     expect(playbackCapture).toContain("recordReadException()");
     expect(playbackCapture).toContain("recordRecoveryFailure(request)");
+    expect(playbackCapture).toContain("recoveryState.currentDeliveryGeneration()");
+    expect(playbackCapture).toContain("recoveryState.isCurrentDeliveryGeneration(deliveryGeneration)");
+    expect(playbackCapture).toContain("class AndroidPlaybackAudioDeliveryResult");
+    expect(playbackCapture).toContain("class PcmFrameByteAccumulator");
+    expect(playbackCapture).toContain("frameAccumulator.append(");
+    expect(playbackCapture).toContain("isCurrentDeliveryGeneration(deliveryGeneration)");
+    const playbackReadLoop = extractBracedBlock(
+      playbackCapture,
+      "private fun readLoop(sessionGeneration: Long)"
+    );
+    expect(playbackReadLoop).toContain("record.read(readBuffer, 0, readBuffer.size");
+    expect(playbackReadLoop).toContain("catch (error: Exception)");
+    expect(playbackReadLoop).toContain("catch (error: Error)");
+    expect(playbackCapture).not.toContain("AndroidPlaybackAudioReadResult");
+    expect(directStream).toContain("private val playbackAudioDeliveryResult = AndroidPlaybackAudioDeliveryResult()");
+    expect(directStream).toContain("playbackAudioDeliveryResult.captureGeneration");
+    expect(playbackCapture).toContain("clearAndGetDiscardedBytes()");
+    expect(playbackCapture).toContain("stopReaderAfterTerminalFailure()");
+    expect(playbackCapture).toContain("discardBufferedAudio()");
+    const audioCaptureErrorUpdate = extractBracedBlock(
+      directStream,
+      "private fun updateAudioCaptureError()"
+    );
+    expect(audioCaptureErrorUpdate).toContain("microphoneAudioCapture?.currentActionableError().orEmpty()");
+    expect(audioCaptureErrorUpdate).toContain("playbackAudioCapture?.currentActionableError().orEmpty()");
+    expect(audioCaptureErrorUpdate).not.toContain("snapshot()");
     expect(playbackCapture).not.toContain("running.set(false)\n                break");
     const playbackFactory = playbackCapture.slice(
       playbackCapture.indexOf("private fun createApi29AudioRecord("),
@@ -185,7 +229,22 @@ describe("native Android audio capture recovery", () => {
     expect(directCleanup).toContain('stopAndReleaseWithRetry("Video")');
     expect(directCleanup).toContain('stopAndReleaseWithRetry("Audio")');
     expect(directCleanup).toContain('ownerName = "RTMP publisher"');
-    expect(directCleanup).toContain("release = publisher::disconnectAndAwait");
+    expect(directCleanup).toContain("release = ::disconnectPublisherAndAwait");
+    expect(directStream).toContain(
+      "publisherDisconnectCoordinator.disconnectAndAwait(publisher::disconnectAndAwait)"
+    );
+    expect(directStream).toContain("private fun disconnectStalePublisherGeneration()");
+    expect(directStream).toContain("disconnectPublisherAndAwait()");
+    const workerOwnedReleaseBlock = extractBracedBlock(directCleanup, "if (workersStopped) {");
+    const workerOwnedReleaseStart = directCleanup.indexOf("if (workersStopped) {");
+    const publisherDisconnectStart = directCleanup.indexOf('ownerName = "RTMP publisher"');
+    expect(workerOwnedReleaseBlock).not.toContain('ownerName = "RTMP publisher"');
+    expect(publisherDisconnectStart).toBeGreaterThan(workerOwnedReleaseStart + workerOwnedReleaseBlock.length);
+    const stopRequest = directStream.slice(
+      directStream.indexOf("fun stop(onStopped:"),
+      directStream.indexOf("private fun releaseResourcesAfterStop()")
+    );
+    expect(stopRequest).toContain("running.set(false)\n        publisherConfigured = false");
     expect(directCleanup).not.toContain("runCatchingStopAndRelease");
     expect(directCleanup).toContain("releaseNativeOwnerWithRetry(");
     expect(directStream).toContain("NATIVE_OWNER_RELEASE_TIMEOUT_MILLIS = 5_000L");
@@ -383,7 +442,8 @@ describe("native Android audio capture recovery", () => {
     expect(directStream).toContain("cadence.nextPresentationTimeUs(processed.size, System.nanoTime())");
     expect(directStream).toContain("cadence.delayUntilNextChunkNanos(System.nanoTime())");
     expect(directStream).toContain("microphoneAudioCapture?.recordFallbackFrames(");
-    expect(directStream).toContain("Pcm16AudioMixer.upmixMonoToStereo(micReadBuffer, micReadBuffer.size)");
+    expect(directStream).toContain("Pcm16AudioMixer.upmixCapturedMonoToStereo(micReadBuffer, retainedBytes)");
+    expect(directStream).toContain("capturedMicByteCount = stereoMic.validByteCount");
     expect(directStream).toContain("LockSupport.parkNanos(delayNanos)");
     expect(audioCadence).toContain("delayNanos <= -chunkDurationNanos");
     expect(audioCadence).toContain("elapsedChunkCount * nominalFramesPerChunk");

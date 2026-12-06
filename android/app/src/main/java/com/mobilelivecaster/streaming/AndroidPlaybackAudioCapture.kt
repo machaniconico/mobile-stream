@@ -39,19 +39,19 @@ internal data class AndroidPlaybackAudioCaptureSnapshot(
     val lastError: String
 )
 
-internal data class AndroidPlaybackAudioReadResult(
-    val bytesRead: Int?,
-    val failureMessage: String
-)
+internal class AndroidPlaybackAudioDeliveryResult {
+    var bytesRead: Int = 0
+        private set
+    var captureGeneration: Long = 0L
+        private set
 
-internal fun readAndroidPlaybackAudioSafely(read: () -> Int): AndroidPlaybackAudioReadResult =
-    try {
-        AndroidPlaybackAudioReadResult(bytesRead = read(), failureMessage = "")
-    } catch (error: Exception) {
-        AndroidPlaybackAudioReadResult(bytesRead = null, failureMessage = safePlaybackAudioCaptureMessage(error))
+    fun update(bytesRead: Int, captureGeneration: Long) {
+        this.bytesRead = bytesRead.coerceAtLeast(0)
+        this.captureGeneration = captureGeneration.coerceAtLeast(0L)
     }
+}
 
-private fun safePlaybackAudioCaptureMessage(error: Throwable): String =
+internal fun safePlaybackAudioCaptureMessage(error: Throwable): String =
     (error.message ?: error.javaClass.simpleName).take(160)
 
 internal class AndroidPlaybackAudioCapture private constructor(
@@ -63,7 +63,8 @@ internal class AndroidPlaybackAudioCapture private constructor(
     private val readBufferSizeBytes: Int,
     initialStatus: String,
     initialError: String,
-    private val onFatalError: (String) -> Unit
+    private val onFatalError: (String) -> Unit,
+    private val onTerminalFailure: (String) -> Unit
 ) {
     companion object {
         private const val BACKEND = "android-audio-playback-capture"
@@ -78,7 +79,8 @@ internal class AndroidPlaybackAudioCapture private constructor(
             channelMask: Int,
             channelCount: Int,
             readBufferSizeBytes: Int,
-            onFatalError: (String) -> Unit = {}
+            onFatalError: (String) -> Unit = {},
+            onTerminalFailure: (String) -> Unit = {}
         ): AndroidPlaybackAudioCapture {
             val frameSizeBytes = channelCount * 2
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -91,7 +93,8 @@ internal class AndroidPlaybackAudioCapture private constructor(
                     readBufferSizeBytes = readBufferSizeBytes,
                     initialStatus = "unsupported",
                     initialError = "Playback audio capture requires Android 10 or newer.",
-                    onFatalError = onFatalError
+                    onFatalError = onFatalError,
+                    onTerminalFailure = onTerminalFailure
                 )
             }
             val recordFactory = {
@@ -106,7 +109,8 @@ internal class AndroidPlaybackAudioCapture private constructor(
                 readBufferSizeBytes = readBufferSizeBytes,
                 initialStatus = "ready",
                 initialError = "",
-                onFatalError = onFatalError
+                onFatalError = onFatalError,
+                onTerminalFailure = onTerminalFailure
             )
         }
 
@@ -171,6 +175,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
     private var readerThread: Thread? = null
     private var modeChangedListener: PlaybackModeChangedRegistration? = null
     private val fatalErrorReported = AtomicBoolean(false)
+    private val terminalFailureNotifier = AndroidPlaybackTerminalFailureNotifier()
 
     fun start() {
         if (audioRecordFactory == null) return
@@ -186,6 +191,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
         }
         val sessionGeneration = lifecycleGeneration.incrementAndGet()
         fatalErrorReported.set(false)
+        terminalFailureNotifier.reset()
         started = true
         capturedFrames.set(0L)
         droppedFrames.set(0L)
@@ -203,23 +209,49 @@ internal class AndroidPlaybackAudioCapture private constructor(
         thread.start()
     }
 
-    fun readInto(destination: ByteArray, requestedBytes: Int): Int {
+    fun readInto(
+        destination: ByteArray,
+        requestedBytes: Int,
+        deliveryResult: AndroidPlaybackAudioDeliveryResult
+    ) {
+        deliveryResult.update(bytesRead = 0, captureGeneration = 0L)
         val alignedRequestedBytes = requestedBytes
             .coerceIn(0, destination.size)
             .let { it - it % frameSizeBytes }
         if (alignedRequestedBytes == 0) {
-            return 0
+            return
         }
-        destination.fill(0, 0, alignedRequestedBytes)
-        val trimmedBytes = ringBuffer.trimTo(alignedRequestedBytes * MAX_READ_AHEAD_CHUNKS)
+        val deliveryGeneration = recoveryState.currentDeliveryGeneration()
+        if (deliveryGeneration == 0L) {
+            discardBufferedAudio()
+            destination.fill(0, 0, alignedRequestedBytes)
+            recordUnderrun(alignedRequestedBytes)
+            return
+        }
+        val trimLimit = (alignedRequestedBytes.toLong() * MAX_READ_AHEAD_CHUNKS.toLong())
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+        val trimmedBytes = ringBuffer.trimTo(trimLimit)
         if (trimmedBytes > 0) {
             droppedFrames.addAndGet((trimmedBytes / frameSizeBytes).toLong())
         }
-        val bytesRead = ringBuffer.read(destination, alignedRequestedBytes)
-        if (bytesRead < alignedRequestedBytes) {
-            underrunFrames.addAndGet(((alignedRequestedBytes - bytesRead) / frameSizeBytes).toLong())
+        val bytesRead = ringBuffer.readZeroPadded(destination, alignedRequestedBytes)
+        if (!recoveryState.isCurrentDeliveryGeneration(deliveryGeneration)) {
+            if (bytesRead > 0) {
+                droppedFrames.addAndGet((bytesRead / frameSizeBytes).toLong())
+            }
+            discardBufferedAudio()
+            destination.fill(0, 0, alignedRequestedBytes)
+            recordUnderrun(alignedRequestedBytes)
+            return
         }
-        return bytesRead
+        if (bytesRead < alignedRequestedBytes) {
+            recordUnderrun(alignedRequestedBytes - bytesRead)
+        }
+        deliveryResult.update(
+            bytesRead = bytesRead,
+            captureGeneration = deliveryGeneration
+        )
     }
 
     fun snapshot(): AndroidPlaybackAudioCaptureSnapshot {
@@ -249,6 +281,19 @@ internal class AndroidPlaybackAudioCapture private constructor(
         )
     }
 
+    fun currentActionableError(): String {
+        val error = lastError
+        if (error.isBlank()) return ""
+        if (audioRecordFactory == null && statusBeforeStart == "unsupported") return error
+        return if (started && recoveryState.shouldSurfaceError(includeTerminalFailure = true)) {
+            error
+        } else {
+            ""
+        }
+    }
+
+    fun currentDeliveryGeneration(): Long = recoveryState.currentDeliveryGeneration()
+
     fun ownerReleaseFailure(): Throwable? = workerFatalError.get() ?: ownerReleaseState.failure()
 
     fun stop() {
@@ -257,7 +302,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
         recoveryState.deactivate()
         unregisterAudioModeListener()
         synchronized(readerLock) { readerThread }?.interrupt()
-        ringBuffer.clear()
+        discardBufferedAudio()
         if (statusBeforeStart != "unsupported") statusBeforeStart = "stopped"
     }
 
@@ -274,6 +319,8 @@ internal class AndroidPlaybackAudioCapture private constructor(
 
     private fun readLoop(sessionGeneration: Long) {
         val readBuffer = ByteArray(readBufferSizeBytes)
+        val assembledBuffer = ByteArray(readBufferSizeBytes + frameSizeBytes - 1)
+        val frameAccumulator = PcmFrameByteAccumulator(frameSizeBytes)
         try {
             while (isSessionActive(sessionGeneration)) {
                 val record = ensureAudioRecord(sessionGeneration)
@@ -281,46 +328,64 @@ internal class AndroidPlaybackAudioCapture private constructor(
                     waitForReader(sessionGeneration, 20L)
                     continue
                 }
-                val readResult = try {
-                    readAndroidPlaybackAudioSafely {
-                        record.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_NON_BLOCKING)
-                    }
+                val bytesRead = try {
+                    record.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_NON_BLOCKING)
+                } catch (error: Exception) {
+                    frameAccumulator.reset()
+                    handleReadFailure(
+                        record,
+                        recoveryState.recordReadException(),
+                        safePlaybackAudioCaptureMessage(error)
+                    )
+                    continue
                 } catch (error: Error) {
                     reportFatalError(error)
                     throw error
                 }
                 if (!isSessionActive(sessionGeneration) || !isCurrentRecord(record, sessionGeneration)) break
-                val bytesRead = readResult.bytesRead
-                if (bytesRead == null) {
-                    handleReadFailure(record, recoveryState.recordReadException(), readResult.failureMessage)
-                    continue
-                }
                 if (bytesRead > 0) {
                     val pending = recoveryState.recordReadResult(bytesRead)
                     if (pending != null) {
-                        ringBuffer.clear()
+                        frameAccumulator.reset()
+                        discardBufferedAudio()
                         detachRecord(record)?.let(::releaseRecord)
                         continue
                     }
-                    if (recoveryState.snapshot().status != "capturing") {
+                    val deliveryGeneration = recoveryState.currentDeliveryGeneration()
+                    if (deliveryGeneration == 0L) {
+                        frameAccumulator.reset()
                         continue
                     }
-                    val alignedBytesRead = bytesRead - bytesRead % frameSizeBytes
+                    val alignedBytesRead = frameAccumulator.append(
+                        source = readBuffer,
+                        length = bytesRead,
+                        captureGeneration = deliveryGeneration,
+                        destination = assembledBuffer
+                    )
                     if (alignedBytesRead > 0) {
                         capturedFrames.addAndGet((alignedBytesRead / frameSizeBytes).toLong())
-                        val discardedBytes = ringBuffer.write(readBuffer, alignedBytesRead)
+                        val discardedBytes = ringBuffer.write(assembledBuffer, alignedBytesRead)
                         if (discardedBytes > 0) {
                             droppedFrames.addAndGet((discardedBytes / frameSizeBytes).toLong())
                         }
+                    }
+                    if (!recoveryState.isCurrentDeliveryGeneration(deliveryGeneration)) {
+                        frameAccumulator.reset()
+                        discardBufferedAudio()
                     }
                     continue
                 }
                 if (bytesRead == 0) {
                     val pending = recoveryState.recordReadResult(0)
-                    if (pending != null) detachRecord(record)?.let(::releaseRecord)
+                    if (pending != null) {
+                        frameAccumulator.reset()
+                        discardBufferedAudio()
+                        detachRecord(record)?.let(::releaseRecord)
+                    }
                     waitForReader(sessionGeneration, 5L)
                     continue
                 }
+                frameAccumulator.reset()
                 handleReadFailure(
                     record,
                     recoveryState.recordReadResult(bytesRead),
@@ -333,6 +398,9 @@ internal class AndroidPlaybackAudioCapture private constructor(
         } finally {
             detachRecordForSession(sessionGeneration)?.let(::releaseRecord)
             releaseInitialRecord()
+            if (!running.get()) {
+                unregisterAudioModeListener()
+            }
             synchronized(readerLock) {
                 if (readerThread === Thread.currentThread()) readerThread = null
             }
@@ -341,7 +409,8 @@ internal class AndroidPlaybackAudioCapture private constructor(
 
     private fun ensureAudioRecord(sessionGeneration: Long): AudioRecord? {
         if (!isSessionActive(sessionGeneration)) return null
-        if (recoveryState.snapshot().status == "failed") {
+        if (recoveryState.hasTerminalFailure()) {
+            stopReaderAfterTerminalFailure()
             detachRecordForSession(sessionGeneration)?.let(::releaseRecord)
             return null
         }
@@ -355,6 +424,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
             }
             if (!recording) {
                 recoveryState.recordStopped()
+                discardBufferedAudio()
                 detachRecord(current.record)?.let(::releaseRecord)
             }
         }
@@ -376,7 +446,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
                 releaseRecord(handle)
                 null
             } else if (recoveryState.recordRecoverySuccess(request, handle.routedDeviceId)) {
-                ringBuffer.clear()
+                discardBufferedAudio()
                 lastError = ""
                 recordCurrentSilenced(handle.record)
                 handle.record
@@ -391,6 +461,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
                 throw error
             }
             recoveryState.recordRecoveryFailure(request)
+            stopReaderAfterTerminalFailure()
             null
         }
     }
@@ -401,10 +472,11 @@ internal class AndroidPlaybackAudioCapture private constructor(
         message: String
     ) {
         lastError = message.take(160)
-        if (request != null || recoveryState.snapshot().status == "failed") {
-            ringBuffer.clear()
+        if (request != null || recoveryState.hasTerminalFailure()) {
+            discardBufferedAudio()
             detachRecord(record)?.let(::releaseRecord)
         }
+        stopReaderAfterTerminalFailure()
     }
 
     private fun startAudioRecord(record: AudioRecord, sessionGeneration: Long): PlaybackAudioRecordHandle {
@@ -415,7 +487,9 @@ internal class AndroidPlaybackAudioCapture private constructor(
                 } catch (_: Exception) {
                     null
                 }
-                recoveryState.recordRoute(routeId)
+                if (recoveryState.recordRoute(routeId) != null) {
+                    discardBufferedAudio()
+                }
             }
         }
         val recordingCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -429,6 +503,9 @@ internal class AndroidPlaybackAudioCapture private constructor(
                     } ?: return
                     frameworkSilenced = configuration.isClientSilenced
                     recoveryState.recordSilenced(frameworkSilenced)
+                    if (frameworkSilenced) {
+                        discardBufferedAudio()
+                    }
                 }
             }
         } else {
@@ -503,6 +580,9 @@ internal class AndroidPlaybackAudioCapture private constructor(
         } ?: return
         frameworkSilenced = configuration.isClientSilenced
         recoveryState.recordSilenced(frameworkSilenced)
+        if (frameworkSilenced) {
+            discardBufferedAudio()
+        }
     }
 
     private fun registerAudioModeListener(sessionGeneration: Long) {
@@ -512,11 +592,17 @@ internal class AndroidPlaybackAudioCapture private constructor(
             false
         }
         recoveryState.recordPolicySilenced(audioModeSilenced)
+        if (audioModeSilenced) {
+            discardBufferedAudio()
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val listener = AudioManager.OnModeChangedListener { mode ->
             if (!isSessionActive(sessionGeneration)) return@OnModeChangedListener
             audioModeSilenced = mode != AudioManager.MODE_NORMAL
             recoveryState.recordPolicySilenced(audioModeSilenced)
+            if (audioModeSilenced) {
+                discardBufferedAudio()
+            }
         }
         try {
             synchronized(modeListenerLock) {
@@ -546,6 +632,34 @@ internal class AndroidPlaybackAudioCapture private constructor(
     private fun recordCaptureSilenceState() {
         recoveryState.recordSilenced(frameworkSilenced)
         recoveryState.recordPolicySilenced(audioModeSilenced)
+        if (frameworkSilenced || audioModeSilenced) {
+            discardBufferedAudio()
+        }
+    }
+
+    private fun recordUnderrun(missingBytes: Int) {
+        val missingFrames = missingBytes.coerceAtLeast(0) / frameSizeBytes
+        if (missingFrames > 0) {
+            underrunFrames.addAndGet(missingFrames.toLong())
+        }
+    }
+
+    private fun discardBufferedAudio() {
+        val discardedBytes = ringBuffer.clearAndGetDiscardedBytes()
+        if (discardedBytes > 0) {
+            droppedFrames.addAndGet((discardedBytes / frameSizeBytes).toLong())
+        }
+    }
+
+    private fun stopReaderAfterTerminalFailure() {
+        if (
+            recoveryState.hasTerminalFailure() &&
+            running.compareAndSet(true, false)
+        ) {
+            lifecycleGeneration.incrementAndGet()
+            discardBufferedAudio()
+            terminalFailureNotifier.notify(lastError, onTerminalFailure)
+        }
     }
 
     private fun releaseRecord(handle: PlaybackAudioRecordHandle) {
@@ -597,7 +711,7 @@ internal class AndroidPlaybackAudioCapture private constructor(
         recoveryState.recordFatal("capture-fatal-error")
         running.set(false)
         lifecycleGeneration.incrementAndGet()
-        ringBuffer.clear()
+        discardBufferedAudio()
         try {
             unregisterAudioModeListener()
         } catch (cleanupError: Error) {
@@ -643,6 +757,61 @@ private data class PlaybackModeChangedRegistration(
     val sessionGeneration: Long
 )
 
+internal class PcmFrameByteAccumulator(private val frameSizeBytes: Int) {
+    init {
+        require(frameSizeBytes > 0) { "PCM frame size must be positive" }
+    }
+
+    private val pendingBytes = ByteArray((frameSizeBytes - 1).coerceAtLeast(0))
+    private var pendingByteCount = 0
+    private var captureGeneration = 0L
+
+    fun append(
+        source: ByteArray,
+        length: Int,
+        captureGeneration: Long,
+        destination: ByteArray
+    ): Int {
+        if (captureGeneration <= 0L) {
+            reset()
+            return 0
+        }
+        if (this.captureGeneration != captureGeneration) {
+            reset()
+            this.captureGeneration = captureGeneration
+        }
+
+        val sourceLength = length.coerceIn(0, source.size)
+        val totalLength = pendingByteCount + sourceLength
+        require(destination.size >= totalLength) {
+            "PCM frame accumulator destination is too small"
+        }
+        pendingBytes.copyInto(destination, 0, 0, pendingByteCount)
+        source.copyInto(destination, pendingByteCount, 0, sourceLength)
+
+        val alignedLength = totalLength - totalLength % frameSizeBytes
+        pendingByteCount = totalLength - alignedLength
+        if (pendingByteCount > 0) {
+            destination.copyInto(
+                pendingBytes,
+                destinationOffset = 0,
+                startIndex = alignedLength,
+                endIndex = totalLength
+            )
+        }
+        return alignedLength
+    }
+
+    fun reset(): Int {
+        val discardedBytes = pendingByteCount
+        pendingByteCount = 0
+        captureGeneration = 0L
+        return discardedBytes
+    }
+
+    fun pendingByteCount(): Int = pendingByteCount
+}
+
 internal class PcmByteRingBuffer(capacityBytes: Int, private val frameSizeBytes: Int) {
     init {
         require(frameSizeBytes > 0) { "PCM frame size must be positive" }
@@ -686,6 +855,21 @@ internal class PcmByteRingBuffer(capacityBytes: Int, private val frameSizeBytes:
 
     @Synchronized
     fun read(destination: ByteArray, length: Int): Int {
+        return readLocked(destination, length)
+    }
+
+    @Synchronized
+    fun readZeroPadded(destination: ByteArray, length: Int): Int {
+        val alignedRequestedBytes = minOf(length.coerceAtLeast(0), destination.size)
+            .let { it - it % frameSizeBytes }
+        if (alignedRequestedBytes == 0) {
+            return 0
+        }
+        destination.fill(0, 0, alignedRequestedBytes)
+        return readLocked(destination, alignedRequestedBytes)
+    }
+
+    private fun readLocked(destination: ByteArray, length: Int): Int {
         var bytesToRead = minOf(length.coerceAtLeast(0), destination.size, bufferedBytes)
         bytesToRead -= bytesToRead % frameSizeBytes
         if (bytesToRead == 0) {
@@ -715,6 +899,17 @@ internal class PcmByteRingBuffer(capacityBytes: Int, private val frameSizeBytes:
 
     @Synchronized
     fun clear() {
+        clearLocked()
+    }
+
+    @Synchronized
+    fun clearAndGetDiscardedBytes(): Int {
+        val discardedBytes = bufferedBytes
+        clearLocked()
+        return discardedBytes
+    }
+
+    private fun clearLocked() {
         readIndex = 0
         writeIndex = 0
         bufferedBytes = 0

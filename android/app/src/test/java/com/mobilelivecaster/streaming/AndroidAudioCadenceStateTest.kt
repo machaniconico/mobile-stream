@@ -69,4 +69,5 @@ class AndroidAudioCadenceStateTest {
         assertEquals(20_000L, cadence.nextPresentationTimeUs(stereoChunkBytes, 5_000_000L))
         assertEquals(40_000L, cadence.nextPresentationTimeUs(stereoChunkBytes, 19_000_000L))
     }
+
 }

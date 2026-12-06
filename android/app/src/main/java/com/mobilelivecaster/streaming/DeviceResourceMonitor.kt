@@ -4,6 +4,9 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -21,7 +24,8 @@ data class NativeRuntimeDevice(
     val memoryPressureState: String = "unknown",
     val availableMemoryBytes: Long = -1,
     val memoryThresholdBytes: Long = -1,
-    val sampledAt: Long = 0
+    val sampledAt: Long = 0,
+    val network: NativeRuntimeNetwork? = null
 ) {
     fun asWritableMap(): WritableMap = Arguments.createMap().apply {
         putString("thermalState", thermalState)
@@ -33,7 +37,135 @@ data class NativeRuntimeDevice(
         putString("memoryPressureState", memoryPressureState)
         putDouble("availableMemoryBytes", availableMemoryBytes.toDouble())
         putDouble("memoryThresholdBytes", memoryThresholdBytes.toDouble())
+        network?.let { putMap("network", it.asWritableMap()) }
         putDouble("sampledAt", sampledAt.toDouble())
+    }
+}
+
+data class NativeRuntimeNetwork(
+    val status: String = "unknown",
+    val transport: String = "unknown",
+    val expensive: Boolean = false,
+    val constrained: Boolean = false,
+    val metered: Boolean = false,
+    val downstreamKbps: Int = -1,
+    val upstreamKbps: Int = -1,
+    val changeCount: Long = 0,
+    val changedAt: Long = 0,
+    val sampledAt: Long = 0
+) {
+    fun asWritableMap(): WritableMap = Arguments.createMap().apply {
+        putString("status", status)
+        putString("transport", transport)
+        putBoolean("expensive", expensive)
+        putBoolean("constrained", constrained)
+        putBoolean("metered", metered)
+        putInt("downstreamKbps", downstreamKbps)
+        putInt("upstreamKbps", upstreamKbps)
+        putDouble("changeCount", changeCount.toDouble())
+        putDouble("changedAt", changedAt.toDouble())
+        putDouble("sampledAt", sampledAt.toDouble())
+    }
+}
+
+internal data class NetworkClassificationInput(
+    val managerAvailable: Boolean = true,
+    val networkAvailable: Boolean = true,
+    val capabilitiesAvailable: Boolean = true,
+    val hasInternet: Boolean = false,
+    val validated: Boolean = false,
+    val vpn: Boolean = false,
+    val wifi: Boolean = false,
+    val cellular: Boolean = false,
+    val ethernet: Boolean = false,
+    val bluetooth: Boolean = false,
+    val notMetered: Boolean = false,
+    val notRestricted: Boolean = false,
+    val downstreamKbps: Int = -1,
+    val upstreamKbps: Int = -1
+)
+
+internal data class NetworkTelemetry(
+    val status: String,
+    val transport: String,
+    val expensive: Boolean,
+    val constrained: Boolean,
+    val metered: Boolean,
+    val downstreamKbps: Int,
+    val upstreamKbps: Int
+)
+
+internal fun classifyNetworkTelemetry(input: NetworkClassificationInput): NetworkTelemetry {
+    if (!input.managerAvailable) {
+        return NetworkTelemetry("unknown", "unknown", false, false, false, -1, -1)
+    }
+    if (!input.networkAvailable || !input.capabilitiesAvailable) {
+        return NetworkTelemetry("unavailable", "unknown", false, false, false, -1, -1)
+    }
+
+    val status = when {
+        !input.hasInternet -> "unavailable"
+        input.validated -> "available"
+        else -> "limited"
+    }
+    val transport = when {
+        input.vpn -> "vpn"
+        input.wifi -> "wifi"
+        input.cellular -> "cellular"
+        input.ethernet -> "ethernet"
+        input.bluetooth -> "bluetooth"
+        else -> "other"
+    }
+    val metered = !input.notMetered
+    return NetworkTelemetry(
+        status = status,
+        transport = transport,
+        expensive = metered,
+        constrained = !input.notRestricted,
+        metered = metered,
+        downstreamKbps = input.downstreamKbps.takeIf { it > 0 } ?: -1,
+        upstreamKbps = input.upstreamKbps.takeIf { it > 0 } ?: -1
+    )
+}
+
+private data class NetworkRouteSignature(
+    val status: String,
+    val transport: String,
+    val expensive: Boolean,
+    val constrained: Boolean,
+    val metered: Boolean
+)
+
+internal class NetworkRouteTracker {
+    private var lastSignature: NetworkRouteSignature? = null
+    private var lastSnapshot: NativeRuntimeNetwork? = null
+
+    @Synchronized
+    fun record(telemetry: NetworkTelemetry, sampledAt: Long): NativeRuntimeNetwork {
+        val signature = NetworkRouteSignature(
+            status = telemetry.status,
+            transport = telemetry.transport,
+            expensive = telemetry.expensive,
+            constrained = telemetry.constrained,
+            metered = telemetry.metered
+        )
+        val previous = lastSnapshot
+        val routeChanged = lastSignature != null && lastSignature != signature
+        val next = NativeRuntimeNetwork(
+            status = telemetry.status,
+            transport = telemetry.transport,
+            expensive = telemetry.expensive,
+            constrained = telemetry.constrained,
+            metered = telemetry.metered,
+            downstreamKbps = telemetry.downstreamKbps,
+            upstreamKbps = telemetry.upstreamKbps,
+            changeCount = (previous?.changeCount ?: 0) + if (routeChanged) 1 else 0,
+            changedAt = if (previous == null || routeChanged) sampledAt else previous.changedAt,
+            sampledAt = sampledAt
+        )
+        lastSignature = signature
+        lastSnapshot = next
+        return next
     }
 }
 
@@ -76,7 +208,10 @@ internal fun sampleMemoryTelemetry(memoryInfo: ActivityManager.MemoryInfo?): Mem
     )
 }
 
-class DeviceResourceMonitor(context: Context) {
+class DeviceResourceMonitor(
+    context: Context,
+    private val networkStatusListener: ((NativeRuntimeNetwork) -> Unit)? = null
+) {
     private data class BatterySnapshot(
         val levelPercent: Int,
         val charging: Boolean,
@@ -86,7 +221,64 @@ class DeviceResourceMonitor(context: Context) {
     private val applicationContext = context.applicationContext
     private val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val activityManager = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    private val connectivityManager = runCatching {
+        applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }.getOrNull()
+    private val networkRouteTracker = NetworkRouteTracker()
+    @Volatile
+    private var networkCallbackRegistered = false
+    @Volatile
+    private var currentDefaultNetwork: Network? = null
     private var lastSnapshot: NativeRuntimeDevice? = null
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            currentDefaultNetwork = network
+        }
+
+        override fun onLost(network: Network) {
+            if (currentDefaultNetwork != network) {
+                return
+            }
+            currentDefaultNetwork = null
+            recordNetworkTelemetry(
+                classifyNetworkTelemetry(NetworkClassificationInput(networkAvailable = false)),
+                notifyListener = true
+            )
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            currentDefaultNetwork = network
+            recordNetworkTelemetry(
+                classifyNetworkTelemetry(networkCapabilities.toClassificationInput()),
+                notifyListener = true
+            )
+        }
+    }
+
+    @Synchronized
+    fun start() {
+        if (networkCallbackRegistered) {
+            return
+        }
+        val manager = connectivityManager
+        if (manager != null) {
+            networkCallbackRegistered = runCatching {
+                manager.registerDefaultNetworkCallback(networkCallback)
+                true
+            }.getOrDefault(false)
+        }
+        refreshNetworkTelemetry(notifyListener = true)
+    }
+
+    @Synchronized
+    fun stop() {
+        if (!networkCallbackRegistered) {
+            return
+        }
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+        networkCallbackRegistered = false
+        currentDefaultNetwork = null
+    }
 
     @Synchronized
     fun snapshot(): NativeRuntimeDevice {
@@ -94,6 +286,8 @@ class DeviceResourceMonitor(context: Context) {
         val thermalStatusCode = readThermalStatusCode() ?: previous?.thermalStatusCode ?: -1
         val battery = readBatterySnapshot()
         val memory = readMemoryTelemetry()
+        val sampledAt = System.currentTimeMillis()
+        val network = refreshNetworkTelemetry(sampledAt, notifyListener = false)
         val next = NativeRuntimeDevice(
             thermalState = normalizeThermalState(thermalStatusCode),
             thermalStatusCode = thermalStatusCode,
@@ -107,11 +301,63 @@ class DeviceResourceMonitor(context: Context) {
             memoryPressureState = memory.memoryPressureState,
             availableMemoryBytes = memory.availableMemoryBytes,
             memoryThresholdBytes = memory.memoryThresholdBytes,
-            sampledAt = System.currentTimeMillis()
+            network = network,
+            sampledAt = sampledAt
         )
         lastSnapshot = next
         return next
     }
+
+    private fun refreshNetworkTelemetry(
+        sampledAt: Long = System.currentTimeMillis(),
+        notifyListener: Boolean = false
+    ): NativeRuntimeNetwork = recordNetworkTelemetry(
+        telemetry = readNetworkTelemetry(),
+        sampledAt = sampledAt,
+        notifyListener = notifyListener
+    )
+
+    private fun recordNetworkTelemetry(
+        telemetry: NetworkTelemetry,
+        sampledAt: Long = System.currentTimeMillis(),
+        notifyListener: Boolean
+    ): NativeRuntimeNetwork {
+        val snapshot = networkRouteTracker.record(telemetry, sampledAt)
+        if (notifyListener && networkCallbackRegistered) {
+            runCatching { networkStatusListener?.invoke(snapshot) }
+        }
+        return snapshot
+    }
+
+    private fun readNetworkTelemetry(): NetworkTelemetry {
+        val manager = connectivityManager
+            ?: return classifyNetworkTelemetry(NetworkClassificationInput(managerAvailable = false))
+        val input = runCatching {
+            val network = manager.activeNetwork
+                ?: return@runCatching NetworkClassificationInput(networkAvailable = false)
+            val capabilities = manager.getNetworkCapabilities(network)
+                ?: return@runCatching NetworkClassificationInput(capabilitiesAvailable = false)
+            capabilities.toClassificationInput()
+        }.getOrElse {
+            NetworkClassificationInput(managerAvailable = false)
+        }
+        return classifyNetworkTelemetry(input)
+    }
+
+    private fun NetworkCapabilities.toClassificationInput(): NetworkClassificationInput =
+        NetworkClassificationInput(
+            hasInternet = hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            validated = hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            vpn = hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            wifi = hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+            cellular = hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+            ethernet = hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+            bluetooth = hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH),
+            notMetered = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+            notRestricted = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
+            downstreamKbps = linkDownstreamBandwidthKbps,
+            upstreamKbps = linkUpstreamBandwidthKbps
+        )
 
     private fun readThermalStatusCode(): Int? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {

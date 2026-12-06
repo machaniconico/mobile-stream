@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -13,6 +14,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.mobilelivecaster.R
 import com.pedro.common.ConnectChecker
@@ -21,6 +23,7 @@ import com.pedro.encoder.input.sources.video.NoVideoSource
 import com.pedro.encoder.input.sources.video.ScreenSource
 import com.pedro.library.generic.GenericStream
 import kotlin.math.min
+import org.json.JSONArray
 
 internal data class AndroidMediaProjectionReleaseResult(
     val released: Boolean,
@@ -29,26 +32,45 @@ internal data class AndroidMediaProjectionReleaseResult(
 
 class MediaProjectionService : Service() {
     companion object {
-        const val ACTION_START_STREAM = "com.mobilelivecaster.streaming.START_STREAM"
-        const val ACTION_STOP_STREAM = "com.mobilelivecaster.streaming.STOP_STREAM"
-        const val ACTION_RECONNECT_STREAM = "com.mobilelivecaster.streaming.RECONNECT_STREAM"
-        const val ACTION_UPDATE_QUALITY = "com.mobilelivecaster.streaming.UPDATE_QUALITY"
-        const val ACTION_UPDATE_SCENE = "com.mobilelivecaster.streaming.UPDATE_SCENE"
+        const val ACTION_START_STREAM = AndroidMediaProjectionServiceActions.START_STREAM
+        const val ACTION_STOP_STREAM = AndroidMediaProjectionServiceActions.STOP_STREAM
+        const val ACTION_RECONNECT_STREAM = AndroidMediaProjectionServiceActions.RECONNECT_STREAM
+        const val ACTION_UPDATE_QUALITY = AndroidMediaProjectionServiceActions.UPDATE_QUALITY
+        const val ACTION_UPDATE_SCENE = AndroidMediaProjectionServiceActions.UPDATE_SCENE
         private const val CHANNEL_ID = "mobile_live_caster_stream"
         private const val NOTIFICATION_ID = 4309
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val INITIAL_RECONNECT_DELAY_MS = 1_500L
         private const val MAX_RECONNECT_DELAY_MS = 15_000L
+        private const val RECONNECT_ATTEMPT_TIMEOUT_MS = 20_000L
+        private const val INITIAL_PUBLISH_TIMEOUT_MS = 45_000L
+        private const val PLAYBACK_RECONNECT_WAIT_TIMEOUT_MS = 20_000L
+        private const val NETWORK_RECOVERY_STABLE_MS = 1_000L
         private const val CONTINUITY_HEARTBEAT_INTERVAL_MS = 1_000L
+        private const val GENERIC_AUDIO_SAMPLE_RATE = 44_100
+        private const val LOG_TAG = "MobileLiveCaster"
     }
+
+    private data class AppliedSceneUpdate(
+        val compositionResult: AndroidCompositionResult,
+        val message: String,
+        val directStream: AndroidMediaCodecDirectStream?
+    )
+
+    private class SceneUpdateParseException(message: String, cause: Throwable? = null) :
+        IllegalArgumentException(message, cause)
+
+    private class ScenePublisherUnavailableException : IllegalStateException()
 
     private var mediaProjection: MediaProjection? = null
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var mediaProjectionSessionToken: MediaProjectionSessionToken? = null
+    private var initialPublishTimeout: Runnable? = null
     private val mediaProjectionSessionGuard = MediaProjectionSessionGuard()
     private val publisherCallbackSessionGuard = PublisherCallbackSessionGuard()
     private var publisherCallbackSessionToken: PublisherCallbackSessionToken? = null
     private var genericStream: GenericStream? = null
+    private var genericPublisherQueueCapacity = 0
     private var directMediaCodecStream: AndroidMediaCodecDirectStream? = null
     private var directCleanupPending = false
     private var nativeCleanupToken: AndroidNativeCleanupToken? = null
@@ -56,9 +78,29 @@ class MediaProjectionService : Service() {
     private val streamResourceReleaseCallbacks = mutableListOf<() -> Unit>()
     private var micProcessingEffect: MicProcessingEffect? = null
     private var nativeCompositionResult: AndroidCompositionResult? = null
+    private val sceneTransitionState = AndroidSceneTransitionState()
     private val reconnectHandler = Handler(Looper.getMainLooper())
     private val continuityHandler = Handler(Looper.getMainLooper())
+    private val vrmFrameReadyGate = AndroidVrmFrameReadyGate()
+    private val vrmSceneUpdateRunnable = object : Runnable {
+        override fun run() {
+            if (!vrmFrameReadyGate.beginRun()) {
+                return
+            }
+            try {
+                if (!userRequestedStop && !terminalFailure && (genericStream != null || directMediaCodecStream != null)) {
+                    updateStreamScene()
+                }
+            } finally {
+                if (vrmFrameReadyGate.finishRun() && !continuityHandler.post(this)) {
+                    vrmFrameReadyGate.cancel()
+                }
+            }
+        }
+    }
+    private val reconnectGate = AndroidPublisherReconnectGate()
     private var reconnectAttempts = 0
+    private var playbackReconnectWaitStartedAtMs: Long? = null
     private var userRequestedStop = false
     private var terminalFailure = false
     private var estimatedBytesWritten = 0L
@@ -68,14 +110,23 @@ class MediaProjectionService : Service() {
     private var lastNativeFps = 0
     private val videoFrameIntervalTracker = VideoFrameIntervalTracker()
     private val mediaContinuityTracker = MediaContinuityTracker()
+    private val mediaStallRecoveryPolicy = MediaStallRecoveryPolicy()
     private val avSyncAccumulator = NativeRuntimeAvSyncAccumulator()
     private val liveVideoBitrateTracker = LiveVideoBitrateTracker()
     private val adaptiveBitrateController = NativeAdaptiveBitrateController()
     private val publishGenerationTracker = NativePublishGenerationTracker()
     @Volatile
     private var cumulativeReconnectCount = 0
+    @Volatile
+    private var lastKnownNetworkStatus = "unknown"
     private var observedBitrateUpdateFailureCount = 0L
-    private val deviceResourceMonitor by lazy { DeviceResourceMonitor(applicationContext) }
+    private var commandBusToken: AndroidMediaProjectionCommandBusToken? = null
+    private val deviceResourceMonitor by lazy {
+        DeviceResourceMonitor(applicationContext) { network ->
+            lastKnownNetworkStatus = network.status
+            reconnectHandler.post { handleNetworkStatusChanged(network.status) }
+        }
+    }
     private val mediaProjectionManager: MediaProjectionManager by lazy {
         applicationContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     }
@@ -95,8 +146,13 @@ class MediaProjectionService : Service() {
             }
             try {
                 runAdaptiveBitrateHeartbeat()
-                updateNativeRuntimeFromActiveStream(message = LiveCasterSession.health.message)
-                continuityHandler.postDelayed(this, CONTINUITY_HEARTBEAT_INTERVAL_MS)
+                val continuity = updateNativeRuntimeFromActiveStream(message = LiveCasterSession.health.message)
+                handleMediaStallRecovery(continuity)
+                if (!userRequestedStop && !terminalFailure) {
+                    continuityHandler.postDelayed(this, CONTINUITY_HEARTBEAT_INTERVAL_MS)
+                }
+            } catch (error: Exception) {
+                stopStreamAfterFailure(error.message ?: "Native continuity heartbeat failed")
             } catch (error: Error) {
                 stopAfterFatalError(error, error.message ?: "Native continuity heartbeat failed")
             }
@@ -107,29 +163,148 @@ class MediaProjectionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        AndroidSceneCompositor.setVrmFrameReadyListener {
-            continuityHandler.post {
-                if (!userRequestedStop && !terminalFailure && (genericStream != null || directMediaCodecStream != null)) {
-                    updateStreamScene()
+        deviceResourceMonitor.start()
+        commandBusToken = AndroidMediaProjectionServiceCommandBus.register { token, request ->
+            val posted = continuityHandler.post {
+                if (!AndroidMediaProjectionServiceCommandBus.isCurrent(token)) {
+                    request.reject("service_unavailable", "Android streaming service is no longer available")
+                    return@post
                 }
+                if (request.claimServiceDelivery()) handleControlRequest(request)
+            }
+            if (!posted) {
+                request.reject("service_unavailable", "Android streaming service command queue is unavailable")
+            }
+        }
+        AndroidSceneCompositor.setVrmFrameReadyListener {
+            if (vrmFrameReadyGate.signal() && !continuityHandler.post(vrmSceneUpdateRunnable)) {
+                vrmFrameReadyGate.cancel()
             }
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START_STREAM -> startStreamFromSession()
-            ACTION_STOP_STREAM -> stopStream()
-            ACTION_RECONNECT_STREAM -> reconnectStream("Manual reconnect requested")
-            ACTION_UPDATE_QUALITY -> updateStreamQuality()
-            ACTION_UPDATE_SCENE -> updateStreamScene()
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            directMediaCodecStream?.requestCaptureResizeToCurrentDisplay()
         }
-        return START_STICKY
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_START_STREAM) {
+            startForegroundCompat()
+        }
+        val command = resolveAndroidMediaProjectionServiceCommand(
+            action = intent?.action,
+            isRetry = flags and START_FLAG_RETRY != 0,
+            hasActivePublisher = hasActivePublisher()
+        )
+        when (command) {
+            AndroidMediaProjectionServiceCommand.START_STREAM -> startStreamFromSession()
+            AndroidMediaProjectionServiceCommand.STOP_STREAM -> stopStream()
+            AndroidMediaProjectionServiceCommand.RECONNECT_STREAM -> reconnectStream("Manual reconnect requested")
+            AndroidMediaProjectionServiceCommand.UPDATE_QUALITY -> updateStreamQuality()
+            AndroidMediaProjectionServiceCommand.UPDATE_SCENE -> updateStreamScene()
+            AndroidMediaProjectionServiceCommand.REJECT_PROCESS_RESTART,
+            AndroidMediaProjectionServiceCommand.REJECT_MISSING_PUBLISHER,
+            AndroidMediaProjectionServiceCommand.REJECT_UNKNOWN_ACTION -> rejectStartCommand(command, startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun hasActivePublisher(): Boolean = genericStream != null || directMediaCodecStream != null
+
+    private fun hasOwnedStreamResources(): Boolean =
+        hasActivePublisher() ||
+            mediaProjection != null ||
+            directCleanupPending ||
+            !sharedStreamResourcesReleased
+
+    private fun rejectStartCommand(command: AndroidMediaProjectionServiceCommand, startId: Int) {
+        val message = when (command) {
+            AndroidMediaProjectionServiceCommand.REJECT_PROCESS_RESTART ->
+                "Screen sharing stopped because Android restarted the streaming service. Start again and approve screen sharing"
+            AndroidMediaProjectionServiceCommand.REJECT_MISSING_PUBLISHER ->
+                "Publisher session is unavailable. Start again and approve screen sharing"
+            AndroidMediaProjectionServiceCommand.REJECT_UNKNOWN_ACTION ->
+                "Android streaming stopped after receiving an unsupported service command"
+            else -> error("Only rejected service commands can reach rejectStartCommand")
+        }
+        if (command == AndroidMediaProjectionServiceCommand.REJECT_UNKNOWN_ACTION && hasOwnedStreamResources()) {
+            LiveCasterSession.updateHealth(message = liveMessage("Ignored unsupported Android service command"))
+            return
+        }
+        if (hasOwnedStreamResources()) {
+            stopStreamAfterFailure(message)
+            return
+        }
+        if (!stopSelfResult(startId)) {
+            return
+        }
+        userRequestedStop = true
+        terminalFailure = true
+        reconnectHandler.removeCallbacksAndMessages(null)
+        reconnectGate.cancel()
+        stopContinuityHeartbeat()
+        LiveCasterSession.fail(message)
+    }
+
+    private fun handleControlRequest(request: AndroidMediaProjectionControlRequest) {
+        if (request.command == AndroidMediaProjectionControlCommand.UPDATE_SCENE) {
+            if (LiveCasterSession.currentPreparationGeneration() != request.preparationGeneration) {
+                request.reject("stale_scene_update", "Android live scene update belongs to an older session")
+                return
+            }
+            handleCurrentGenerationControlRequest(request)
+            return
+        }
+        val handled = LiveCasterSession.runIfPreparationGeneration(request.preparationGeneration) {
+            handleCurrentGenerationControlRequest(request)
+        }
+        if (!handled) {
+            request.reject("stale_service_command", "Android streaming command belongs to an older session")
+        }
+    }
+
+    private fun handleCurrentGenerationControlRequest(request: AndroidMediaProjectionControlRequest) {
+        if (request.command != AndroidMediaProjectionControlCommand.STOP_STREAM && !hasActivePublisher()) {
+            request.reject(
+                "publisher_unavailable",
+                "Publisher session is unavailable. Start again and approve screen sharing"
+            )
+            return
+        }
+        when (request.command) {
+            AndroidMediaProjectionControlCommand.STOP_STREAM -> {
+                LiveCasterSession.markStopping()
+                try {
+                    request.complete()
+                } finally {
+                    stopStream()
+                }
+            }
+            AndroidMediaProjectionControlCommand.RECONNECT_STREAM -> {
+                request.complete()
+                reconnectStream("Manual reconnect requested")
+            }
+            AndroidMediaProjectionControlCommand.UPDATE_QUALITY -> {
+                updateStreamQuality(request)
+            }
+            AndroidMediaProjectionControlCommand.UPDATE_SCENE -> {
+                updateStreamScene(request)
+            }
+        }
     }
 
     override fun onDestroy() {
+        commandBusToken?.let(AndroidMediaProjectionServiceCommandBus::unregister)
+        commandBusToken = null
         AndroidSceneCompositor.setVrmFrameReadyListener(null)
+        continuityHandler.removeCallbacks(vrmSceneUpdateRunnable)
+        vrmFrameReadyGate.cancel()
+        deviceResourceMonitor.stop()
         reconnectHandler.removeCallbacksAndMessages(null)
+        reconnectGate.cancel()
         stopContinuityHeartbeat()
         releaseStreamResources()
         super.onDestroy()
@@ -171,6 +346,12 @@ class MediaProjectionService : Service() {
             stopSelf()
             return
         }
+        AndroidPublisherAudioReliabilityPolicy.publisherCompatibilityFailure(profile)?.let { message ->
+            LiveCasterSession.fail(message)
+            stopSelf()
+            return
+        }
+        val initialSceneUpdate = LiveCasterSession.consumeSceneUpdate()
 
         try {
             userRequestedStop = false
@@ -178,6 +359,8 @@ class MediaProjectionService : Service() {
             sharedStreamResourcesReleased = false
             if (resetReconnectAttempts) {
                 reconnectAttempts = 0
+                reconnectGate.cancel()
+                sceneTransitionState.reset()
                 resetNativeRuntimeCounters()
                 liveVideoBitrateTracker.reset(profile.videoBitrate / 1_000)
                 adaptiveBitrateController.reset(profile.videoBitrate / 1_000, SystemClock.elapsedRealtime())
@@ -190,7 +373,6 @@ class MediaProjectionService : Service() {
                 .takeIf { it > 0 }
                 ?: profile.videoBitrate / 1_000
             val streamProfile = profile.copy(videoBitrate = effectiveTargetKbps * 1_000)
-            startForegroundCompat()
             val encoderPreflight = AndroidMediaCodecProbe.inspect(streamProfile)
             LiveCasterSession.updateNativeRuntime(
                 publisherState = "preparing",
@@ -198,18 +380,25 @@ class MediaProjectionService : Service() {
                 device = deviceResourceMonitor.snapshot(),
                 message = encoderPreflight.message
             )
+            AndroidMediaCodecProbe.requirePassing(encoderPreflight)
             val projection = mediaProjectionManager.getMediaProjection(captureConsent.resultCode, captureConsent.data)
                 ?: throw IllegalStateException("Could not create MediaProjection")
             attachMediaProjection(projection)
+            armInitialPublishTimeout()
 
             if (streamProfile.androidPublisherMode == "mediacodec") {
-                startDirectMediaCodecStream(projection, streamProfile)
+                startDirectMediaCodecStream(projection, streamProfile, initialSceneUpdate.renderGraphJson)
                 return
             }
 
             val microphoneSource = MicrophoneSource()
             micProcessingEffect?.release()
-            micProcessingEffect = MicProcessingEffect(applicationContext, streamProfile.micEffects, streamProfile.broadcastMixer).also { effect ->
+            micProcessingEffect = MicProcessingEffect(
+                applicationContext,
+                streamProfile.micEffects,
+                streamProfile.broadcastMixer,
+                broadcastTimelineAlignmentEnabled = false
+            ).also { effect ->
                 microphoneSource.setAudioEffect(effect)
             }
 
@@ -223,7 +412,14 @@ class MediaProjectionService : Service() {
                 NoVideoSource(),
                 microphoneSource
             ).apply {
-                getStreamClient().setReTries(MAX_RECONNECT_ATTEMPTS)
+                val streamClient = getStreamClient()
+                val queueCapacity = AndroidRtmpMediaQueuePolicy.capacityFor(
+                    videoFps = streamProfile.fps,
+                    audioSampleRate = GENERIC_AUDIO_SAMPLE_RATE
+                )
+                streamClient.resizeCache(queueCapacity)
+                genericPublisherQueueCapacity = queueCapacity
+                streamClient.setReTries(MAX_RECONNECT_ATTEMPTS)
                 getGlInterface().setForceRender(true, streamProfile.fps)
                 setFpsListener { fps ->
                     dispatchPublisherCallback(callbackToken) {
@@ -236,28 +432,41 @@ class MediaProjectionService : Service() {
             genericStream?.release()
             genericStream = stream
 
-            val preparedVideo = stream.prepareVideo(
-                streamProfile.width,
-                streamProfile.height,
-                streamProfile.videoBitrate,
-                fps = streamProfile.fps,
-                rotation = 0
+            AndroidRootEncoderPreparationBindingGate.prepareAndRequireMatch(
+                preflight = encoderPreflight.probe,
+                prepareVideo = {
+                    stream.prepareVideo(
+                        streamProfile.width,
+                        streamProfile.height,
+                        streamProfile.videoBitrate,
+                        fps = streamProfile.fps,
+                        rotation = 0
+                    )
+                },
+                prepareAudio = {
+                    stream.prepareAudio(
+                        sampleRate = GENERIC_AUDIO_SAMPLE_RATE,
+                        isStereo = true,
+                        bitrate = streamProfile.audioBitrate,
+                        echoCanceler = true,
+                        noiseSuppressor = true
+                    )
+                },
+                inspectPrepared = {
+                    AndroidRootEncoderPreparedCodecInspector.inspectPrepared(stream)
+                }
             )
-            val preparedAudio = stream.prepareAudio(
-                sampleRate = 44100,
-                isStereo = true,
-                bitrate = streamProfile.audioBitrate,
-                echoCanceler = true,
-                noiseSuppressor = true
+            LiveCasterSession.updateNativeRuntime(
+                publisherState = "preparing",
+                message = liveMessage("Verified RootEncoder codec identity")
             )
-            if (!preparedVideo || !preparedAudio) {
-                throw IllegalStateException("Encoder prepare failed")
-            }
 
             nativeCompositionResult = AndroidSceneCompositor.apply(
                 applicationContext,
                 stream,
-                LiveCasterSession.renderGraphJson
+                initialSceneUpdate.renderGraphJson,
+                outputWidth = streamProfile.width,
+                outputHeight = streamProfile.height
             )
             updateNativeRuntimeFromStream(
                 publisherState = "preparing",
@@ -289,18 +498,24 @@ class MediaProjectionService : Service() {
         }
     }
 
-    private fun startDirectMediaCodecStream(projection: MediaProjection, profile: LiveCasterProfile) {
+    private fun startDirectMediaCodecStream(
+        projection: MediaProjection,
+        profile: LiveCasterProfile,
+        renderGraphJson: String
+    ) {
         check(directMediaCodecStream == null) { "A direct MediaCodec stream is already active" }
         genericStream?.release()
         genericStream = null
+        genericPublisherQueueCapacity = 0
         micProcessingEffect?.release()
         micProcessingEffect = null
-        val directComposition = AndroidSceneCompositor.prepareCanvas(applicationContext, LiveCasterSession.renderGraphJson)
+        val directComposition = AndroidSceneCompositor.prepareCanvas(applicationContext, renderGraphJson)
         nativeCompositionResult = directComposition.result
         val directStream = AndroidMediaCodecDirectStream(
             applicationContext,
             beginPublisherCallbackSession(),
             liveVideoBitrateTracker,
+            sceneTransitionState,
             ::handleDirectStreamFatalError
         )
         directMediaCodecStream = directStream
@@ -329,91 +544,329 @@ class MediaProjectionService : Service() {
     }
 
     private fun updateStreamScene() {
-        val directStream = directMediaCodecStream
-        if (directStream != null) {
-            val composition = AndroidSceneCompositor.prepareCanvas(applicationContext, LiveCasterSession.renderGraphJson)
-            nativeCompositionResult = composition.result
-            directStream.updateComposition(composition)
-            val message = liveMessage("Live scene updated")
-            LiveCasterSession.updateHealth(message = message)
-            updateNativeRuntimeFromDirectStream(
-                publisherState = directStream.snapshot().publisherState,
-                compositionResult = nativeCompositionResult,
-                message = message
-            )
+        val sceneUpdate = LiveCasterSession.consumeSceneUpdate()
+        val applied = applyStreamScene(sceneUpdate) ?: return
+        LiveCasterSession.updateHealth(message = applied.message)
+        reportAppliedSceneUpdate(applied)
+    }
+
+    private fun updateStreamScene(request: AndroidMediaProjectionControlRequest) {
+        val target = request.sceneUpdate
+        if (target == null) {
+            request.reject("scene_update_failed", "Android scene update target is missing")
+            return
+        }
+        if (!request.runIfPending { LiveCasterSession.isCurrentLiveSceneUpdate(target) }) {
+            rejectStaleSceneUpdateIfPending(request)
             return
         }
 
-        val stream = genericStream ?: return
-        nativeCompositionResult = AndroidSceneCompositor.apply(
+        try {
+            var applied: AppliedSceneUpdate? = null
+            val completed = request.completeIf(
+                commit = {
+                    LiveCasterSession.applyAndCommitLiveSceneUpdate(target) {
+                        applied = applyStreamScene(
+                            sceneUpdate = AndroidSceneUpdate(
+                                renderGraphJson = target.renderGraphJson,
+                                transitionJson = target.transitionJson
+                            ),
+                            rejectParseFailure = true
+                        ) ?: throw ScenePublisherUnavailableException()
+                    }
+                },
+                afterCommit = {
+                    val committedScene = checkNotNull(applied) {
+                        "Android compositor acknowledged a scene update without an applied scene"
+                    }
+                    LiveCasterSession.updateHealth(message = committedScene.message)
+                    reportAppliedSceneUpdate(committedScene)
+                }
+            )
+            if (!completed) {
+                rejectStaleSceneUpdateIfPending(request)
+                return
+            }
+        } catch (_: ScenePublisherUnavailableException) {
+            request.reject(
+                "publisher_unavailable",
+                "Active Android publisher is unavailable for the scene update"
+            )
+        } catch (error: SceneUpdateParseException) {
+            request.reject(
+                "scene_update_parse_failed",
+                error.message ?: "Android compositor could not parse the scene update"
+            )
+        } catch (error: Exception) {
+            if (request.isSettled()) throw error
+            request.reject(
+                "scene_update_apply_failed",
+                error.message ?: "Android compositor could not apply the scene update"
+            )
+        } catch (error: Error) {
+            request.reject(
+                "scene_update_apply_failed",
+                error.message ?: "Android compositor could not apply the scene update"
+            )
+            stopAfterFatalError(error, error.message ?: "Android compositor scene update failed")
+        }
+    }
+
+    private fun applyStreamScene(
+        sceneUpdate: AndroidSceneUpdate,
+        rejectParseFailure: Boolean = false
+    ): AppliedSceneUpdate? {
+        val directStream = directMediaCodecStream
+        val rootEncoderStream = genericStream
+        if (directStream == null && rootEncoderStream == null) return null
+        val transition = try {
+            parseAndroidSceneTransitionOrNull(sceneUpdate.transitionJson)
+        } catch (error: Exception) {
+            throw SceneUpdateParseException("Native scene transition is invalid", error)
+        }
+        if (rejectParseFailure) {
+            requireValidSceneRenderGraph(sceneUpdate.renderGraphJson)
+        }
+        if (directStream != null) {
+            val composition = AndroidSceneCompositor.prepareCanvas(applicationContext, sceneUpdate.renderGraphJson)
+            if (rejectParseFailure && composition.result.parseFailed) {
+                throw SceneUpdateParseException("Native scene render graph is invalid")
+            }
+            val outgoingComposition = transition
+                ?.takeIf { it.kind == AndroidSceneTransitionKind.FADE }
+                ?.let { AndroidSceneCompositor.prepareCanvas(applicationContext, it.outgoingRenderGraphJson) }
+            if (rejectParseFailure && outgoingComposition?.result?.parseFailed == true) {
+                throw SceneUpdateParseException("Native outgoing scene render graph is invalid")
+            }
+            if (transition == null) {
+                directStream.updateComposition(composition)
+            } else {
+                directStream.updateComposition(
+                    composition = composition,
+                    outgoingComposition = outgoingComposition,
+                    transition = transition,
+                    completedAtMillis = System.currentTimeMillis()
+                )
+            }
+            val message = liveMessage("Live scene updated")
+            return AppliedSceneUpdate(
+                compositionResult = composition.result,
+                message = message,
+                directStream = directStream
+            )
+        }
+
+        val stream = rootEncoderStream ?: return null
+        val compositionResult = AndroidSceneCompositor.apply(
             applicationContext,
             stream,
-            LiveCasterSession.renderGraphJson
+            sceneUpdate.renderGraphJson,
+            outputWidth = LiveCasterSession.profile?.width ?: 1920,
+            outputHeight = LiveCasterSession.profile?.height ?: 1080
         )
-        val message = liveMessage("Live scene updated")
-        LiveCasterSession.updateHealth(message = message)
-        updateNativeRuntimeFromStream(
-            compositionResult = nativeCompositionResult,
-            message = message
+        if (rejectParseFailure && compositionResult.parseFailed) {
+            throw SceneUpdateParseException("Native scene render graph is invalid")
+        }
+        val transitionResult = transition?.let {
+            sceneTransitionState.apply(
+                request = it,
+                fadeSupported = false,
+                completedAtMillis = System.currentTimeMillis()
+            )
+        }
+        val message = liveMessage(
+            if (transitionResult?.disposition == AndroidSceneTransitionDisposition.DOWNGRADED) {
+                "Live scene updated; fade downgraded to cut in RootEncoder compatibility mode"
+            } else {
+                "Live scene updated"
+            }
+        )
+        return AppliedSceneUpdate(
+            compositionResult = compositionResult,
+            message = message,
+            directStream = null
         )
     }
 
-    private fun reconnectStream(reason: String) {
-        userRequestedStop = false
-        terminalFailure = false
+    private fun reportAppliedSceneUpdate(applied: AppliedSceneUpdate) {
+        nativeCompositionResult = applied.compositionResult
+        val directStream = applied.directStream
+        if (directStream != null) {
+            updateNativeRuntimeFromDirectStream(
+                publisherState = directStream.snapshot().publisherState,
+                compositionResult = applied.compositionResult,
+                message = applied.message
+            )
+        } else {
+            updateNativeRuntimeFromStream(
+                compositionResult = applied.compositionResult,
+                message = applied.message
+            )
+        }
+    }
+
+    private fun rejectStaleSceneUpdateIfPending(request: AndroidMediaProjectionControlRequest) {
+        if (!request.isSettled()) {
+            request.reject(
+                "stale_scene_update",
+                "Android live scene update was superseded before compositor commit"
+            )
+        }
+    }
+
+    private fun requireValidSceneRenderGraph(renderGraphJson: String) {
+        try {
+            val renderGraph = JSONArray(renderGraphJson)
+            repeat(renderGraph.length()) { index -> renderGraph.getJSONObject(index) }
+        } catch (error: Exception) {
+            throw SceneUpdateParseException("Native scene render graph is invalid", error)
+        }
+    }
+
+    private fun reconnectStream(reason: String, scheduled: Boolean = false) {
+        if (userRequestedStop || terminalFailure) {
+            return
+        }
+        if (lastKnownNetworkStatus == "unavailable") {
+            waitForNetwork(reason)
+            return
+        }
+        val attemptToken = if (scheduled) {
+            reconnectGate.tryBeginScheduled()
+        } else {
+            reconnectGate.tryBeginImmediate()
+        }
+        if (attemptToken == null) {
+            return
+        }
+        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            reconnectGate.finishInFlight(attemptToken)
+            stopStreamAfterFailure("Connection lost after ${MAX_RECONNECT_ATTEMPTS} reconnect attempts: $reason")
+            return
+        }
         reconnectHandler.removeCallbacksAndMessages(null)
         publishGenerationTracker.invalidate()
-        if (LiveCasterSession.status != LiveCasterStatus.Reconnecting) {
-            reconnectAttempts = (reconnectAttempts + 1).coerceAtLeast(1)
-            cumulativeReconnectCount += 1
-            LiveCasterSession.markReconnecting(reconnectAttempts, "Reconnecting")
-        } else {
-            reconnectAttempts = reconnectAttempts.coerceAtLeast(LiveCasterSession.health.reconnectAttempts)
-        }
+        reconnectAttempts += 1
+        cumulativeReconnectCount += 1
+        LiveCasterSession.markReconnecting(reconnectAttempts, "Reconnecting")
 
         val stream = genericStream
         val directStream = directMediaCodecStream
         if (directStream != null) {
             try {
                 directStream.reconnectPublisher()
-                if (LiveCasterSession.status != LiveCasterStatus.Live) {
-                    LiveCasterSession.updateHealth(
-                        reconnectAttempts = reconnectAttempts,
-                        message = "Reconnecting publisher (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})"
+            } catch (error: AndroidPlaybackPublisherAdmissionDeferredException) {
+                reconnectAttempts = (reconnectAttempts - 1).coerceAtLeast(0)
+                cumulativeReconnectCount = (cumulativeReconnectCount - 1).coerceAtLeast(0)
+                reconnectGate.finishInFlight(attemptToken)
+                val nowMs = SystemClock.elapsedRealtime()
+                val waitingSinceMs = playbackReconnectWaitStartedAtMs ?: nowMs
+                playbackReconnectWaitStartedAtMs = waitingSinceMs
+                if (nowMs - waitingSinceMs >= PLAYBACK_RECONNECT_WAIT_TIMEOUT_MS) {
+                    stopStreamAfterFailure(
+                        "App/game audio did not recover within " +
+                            "${PLAYBACK_RECONNECT_WAIT_TIMEOUT_MS / 1_000}s while waiting to reconnect."
                     )
-                    updateNativeRuntimeFromDirectStream(
-                        publisherState = "reconnecting",
-                        message = LiveCasterSession.health.message
-                    )
+                    return
                 }
+                scheduleReconnect(error.message ?: "Waiting for captured app/game audio before reconnect")
+                return
             } catch (error: Exception) {
+                playbackReconnectWaitStartedAtMs = null
+                reconnectGate.finishInFlight(attemptToken)
                 scheduleReconnect(error.message ?: "Direct publisher reconnect failed")
+                return
             } catch (error: Error) {
+                reconnectGate.finishInFlight(attemptToken)
                 stopAfterFatalError(error, error.message ?: "Direct publisher reconnect failed")
             }
+            playbackReconnectWaitStartedAtMs = null
+            if (!armReconnectAttemptTimeout(attemptToken)) {
+                return
+            }
+            recordReconnectAttemptStarted(direct = true)
             return
         }
         if (stream == null) {
+            reconnectGate.finishInFlight(attemptToken)
             stopStreamAfterFailure("Publisher session is unavailable. Start again and approve screen sharing")
             return
         }
+        val retryAccepted = try {
+            stream.getStreamClient().reTry(0L, reason)
+        } catch (error: Exception) {
+            reconnectGate.finishInFlight(attemptToken)
+            scheduleReconnect(error.message ?: "Reconnect failed")
+            return
+        } catch (error: Error) {
+            reconnectGate.finishInFlight(attemptToken)
+            stopAfterFatalError(error, error.message ?: "Reconnect failed")
+        }
+        if (!retryAccepted) {
+            reconnectGate.finishInFlight(attemptToken)
+            stopStreamAfterFailure("Publisher reconnect was rejected. Start again and approve screen sharing")
+            return
+        }
+        if (!armReconnectAttemptTimeout(attemptToken)) {
+            return
+        }
+        recordReconnectAttemptStarted(direct = false)
+    }
+
+    private fun armReconnectAttemptTimeout(
+        attemptToken: AndroidPublisherReconnectAttemptToken
+    ): Boolean {
+        val posted = reconnectHandler.postDelayed(
+            {
+                if (lastKnownNetworkStatus == "unavailable") {
+                    waitForNetwork("Reconnect paused while the network is unavailable")
+                    return@postDelayed
+                }
+                if (reconnectGate.finishInFlight(attemptToken)) {
+                    stopStreamAfterFailure(
+                        "Publisher reconnect timed out after ${RECONNECT_ATTEMPT_TIMEOUT_MS / 1_000}s. " +
+                            "Streaming was stopped to prevent overlapping publisher attempts"
+                    )
+                }
+            },
+            RECONNECT_ATTEMPT_TIMEOUT_MS
+        )
+        if (!posted) {
+            reconnectGate.finishInFlight(attemptToken)
+            stopStreamAfterFailure("Publisher reconnect timeout scheduler is unavailable")
+        }
+        return posted
+    }
+
+    private fun recordReconnectAttemptStarted(direct: Boolean) {
+        if (LiveCasterSession.status == LiveCasterStatus.Live) {
+            return
+        }
+        val message = if (direct) {
+            "Reconnecting publisher (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})"
+        } else {
+            "Reconnecting (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})"
+        }
         try {
-            val retryAccepted = stream.getStreamClient().reTry(0L, reason)
-            if (!retryAccepted) {
-                stopStreamAfterFailure("Publisher reconnect was rejected. Start again and approve screen sharing")
-                return
-            }
-            if (LiveCasterSession.status != LiveCasterStatus.Live) {
-                LiveCasterSession.updateHealth(
-                    reconnectAttempts = reconnectAttempts,
-                    message = "Reconnecting (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})"
+            LiveCasterSession.updateHealth(
+                reconnectAttempts = reconnectAttempts,
+                message = message
+            )
+            if (direct) {
+                updateNativeRuntimeFromDirectStream(
+                    publisherState = "reconnecting",
+                    message = LiveCasterSession.health.message
                 )
-                updateNativeRuntimeFromStream(publisherState = "reconnecting", message = LiveCasterSession.health.message)
+            } else {
+                updateNativeRuntimeFromStream(
+                    publisherState = "reconnecting",
+                    message = LiveCasterSession.health.message
+                )
             }
         } catch (error: Exception) {
-            scheduleReconnect(error.message ?: "Reconnect failed")
+            Log.w(LOG_TAG, "Reconnect telemetry update failed", error)
         } catch (error: Error) {
-            stopAfterFatalError(error, error.message ?: "Reconnect failed")
+            stopAfterFatalError(error, error.message ?: "Reconnect telemetry update failed")
         }
     }
 
@@ -429,6 +882,7 @@ class MediaProjectionService : Service() {
                         terminalFailure = false
                         reconnectHandler.removeCallbacksAndMessages(null)
                         reconnectAttempts = 0
+                        reconnectGate.cancel()
                         publishGenerationTracker.invalidate()
                         stopContinuityHeartbeat()
                     },
@@ -455,39 +909,133 @@ class MediaProjectionService : Service() {
         fatalStopError?.let { throw it }
     }
 
-    private fun updateStreamQuality() {
-        val profile = LiveCasterSession.profile ?: return
+    private fun updateStreamQuality(request: AndroidMediaProjectionControlRequest? = null) {
+        val qualityTarget = request?.qualityUpdate
+        if (request != null && qualityTarget == null) {
+            request.reject("quality_update_failed", "Android quality update target is missing")
+            return
+        }
+        val profile = qualityTarget?.profile ?: LiveCasterSession.profile
+        if (profile == null) {
+            request?.reject("quality_update_failed", "Stream profile is missing")
+            return
+        }
+        if (request != null && qualityTarget != null && !isCurrentQualityRequest(request, qualityTarget)) {
+            request.reject("stale_quality_update", "Android live quality update belongs to an older session or request")
+            return
+        }
+        val previousProfile = if (request != null) LiveCasterSession.profile else null
+        if (request != null && previousProfile == null) {
+            request.reject("quality_update_failed", "Previous Android stream profile is unavailable for a transactional update")
+            return
+        }
         val directStream = directMediaCodecStream
         val stream = genericStream
+        if (stream != null) {
+            AndroidPublisherAudioReliabilityPolicy.publisherCompatibilityFailure(profile)?.let { message ->
+                if (request != null) {
+                    request.reject("publisher_audio_unsupported", message)
+                } else {
+                    stopStreamAfterFailure(message)
+                }
+                return
+            }
+        }
         val requestedTargetKbps = profile.videoBitrate / 1_000
         if (directStream == null && stream == null) {
+            if (request != null) {
+                request.reject("quality_update_failed", "Active Android publisher is unavailable for the quality update")
+                return
+            }
             adaptiveBitrateController.requestBaselineChange(requestedTargetKbps)
             adaptiveBitrateController.recordApplied(requestedTargetKbps)
             return
         }
         var controllerSnapshot = adaptiveBitrateController.snapshot(SystemClock.elapsedRealtime())
         val baselineChanged = controllerSnapshot.baselineTargetKbps != requestedTargetKbps
-        if (baselineChanged) {
+        val previewedTargetKbps = if (baselineChanged) {
             val deviceSnapshot = deviceResourceMonitor.snapshot()
-            adaptiveBitrateController.requestBaselineChange(
-                baselineKbps = requestedTargetKbps,
-                thermalState = deviceSnapshot.thermalState,
-                memoryPressureState = deviceSnapshot.memoryPressureState
-            )
-            controllerSnapshot = adaptiveBitrateController.snapshot(SystemClock.elapsedRealtime())
+            if (request != null) {
+                adaptiveBitrateController.previewBaselineChange(
+                    baselineKbps = requestedTargetKbps,
+                    thermalState = deviceSnapshot.thermalState,
+                    memoryPressureState = deviceSnapshot.memoryPressureState
+                )
+            } else {
+                adaptiveBitrateController.requestBaselineChange(
+                    baselineKbps = requestedTargetKbps,
+                    thermalState = deviceSnapshot.thermalState,
+                    memoryPressureState = deviceSnapshot.memoryPressureState
+                ).also {
+                    controllerSnapshot = adaptiveBitrateController.snapshot(SystemClock.elapsedRealtime())
+                }
+            }
+        } else {
+            null
         }
-        val effectiveTargetKbps = resolveNativeVideoBitrateTargetKbps(
+        val effectiveTargetKbps = previewedTargetKbps ?: resolveNativeVideoBitrateTargetKbps(
             requestedTargetKbps = requestedTargetKbps,
             baselineChanged = baselineChanged,
             controller = controllerSnapshot
         )
         val effectiveProfile = profile.copy(videoBitrate = effectiveTargetKbps * 1_000)
+        val previousAppliedTargetKbps = liveVideoBitrateTracker.snapshot().appliedTargetKbps
+            .takeIf { it > 0 }
+            ?: previousProfile?.videoBitrate?.div(1_000)
+            ?: effectiveTargetKbps
         val requestGeneration = liveVideoBitrateTracker.recordRequested(effectiveTargetKbps)
+        if (request != null && previousProfile != null) {
+            val listenerAttached = request.attachOutcomeListener { outcome ->
+                if (!outcome.completed) {
+                    continuityHandler.post {
+                        rollbackRejectedLiveQualityUpdate(
+                            previousProfile = previousProfile,
+                            previousAppliedTargetKbps = previousAppliedTargetKbps,
+                            supersededRequestGeneration = requestGeneration
+                        )
+                    }
+                }
+            }
+            if (!listenerAttached) {
+                rollbackRejectedLiveQualityUpdate(
+                    previousProfile = previousProfile,
+                    previousAppliedTargetKbps = previousAppliedTargetKbps,
+                    supersededRequestGeneration = requestGeneration
+                )
+                return
+            }
+        }
         if (directStream != null) {
             try {
+                if (request != null && qualityTarget != null) {
+                    directStream.updateProfile(
+                        nextProfile = effectiveProfile,
+                        requestGeneration = requestGeneration,
+                        isCurrent = { isCurrentQualityRequest(request, qualityTarget) },
+                        onComplete = { result ->
+                            val posted = continuityHandler.post {
+                                settleDirectQualityUpdate(
+                                    request = request,
+                                    target = qualityTarget,
+                                    requestedTargetKbps = requestedTargetKbps,
+                                    effectiveTargetKbps = effectiveTargetKbps,
+                                    baselineChanged = baselineChanged,
+                                    result = result
+                                )
+                            }
+                            if (!posted) {
+                                request.reject(
+                                    "service_unavailable",
+                                    "Android streaming service stopped before the quality update completed"
+                                )
+                            }
+                        }
+                    )
+                    return
+                }
                 directStream.updateProfile(effectiveProfile, requestGeneration)
                 lastNativeFps = profile.fps
-                val message = liveMessage("Live quality update requested at $effectiveTargetKbps kbps / ${profile.fps}fps")
+                val message = liveMessage("Live video bitrate update requested at $effectiveTargetKbps kbps")
                 LiveCasterSession.updateHealth(
                     fps = profile.fps,
                     message = message
@@ -508,6 +1056,10 @@ class MediaProjectionService : Service() {
                     updateNativeRuntimeFromDirectStream(
                         lastError = error.message ?: "Live quality update failed",
                         message = LiveCasterSession.health.message
+                    )
+                    request?.reject(
+                        "quality_update_failed",
+                        error.message ?: "Native video bitrate update failed"
                     )
                 } catch (telemetryError: Error) {
                     stopAfterFatalError(telemetryError, telemetryError.message ?: "Live quality telemetry failed")
@@ -530,7 +1082,7 @@ class MediaProjectionService : Service() {
                 micProcessingEffect?.updateProfile(profile.micEffects, profile.broadcastMixer)
                 activeStream.requestKeyframe()
             },
-            onBitrateApplied = adaptiveBitrateController::recordApplied,
+            onBitrateApplied = if (request == null) adaptiveBitrateController::recordApplied else { _ -> },
             onBitrateFailure = { _, error ->
                 adaptiveBitrateController.recordFailure(
                     error.message ?: "Live quality update failed",
@@ -539,18 +1091,53 @@ class MediaProjectionService : Service() {
             }
         )
         if (!updateResult.trackerAccepted) {
+            request?.reject(
+                "stale_quality_update",
+                "Android live quality update was superseded before the encoder result was accepted"
+            )
             return
         }
         if (updateResult.bitrateApplied) {
-            val message = liveMessage("Live quality updated to $effectiveTargetKbps kbps / ${profile.fps}fps")
-            LiveCasterSession.updateHealth(
-                fps = profile.fps,
-                message = message
-            )
-            updateNativeRuntimeFromStream(
-                lastError = updateResult.ancillaryFailure?.message ?: "",
-                message = message
-            )
+            if (request != null && qualityTarget != null) {
+                val completed = request.completeIf(
+                    commit = {
+                        val committed = LiveCasterSession.commitLiveQualityUpdate(qualityTarget, effectiveTargetKbps)
+                        if (committed) {
+                            if (baselineChanged) {
+                                adaptiveBitrateController.recordBaselineApplied(
+                                    baselineKbps = requestedTargetKbps,
+                                    appliedTargetKbps = effectiveTargetKbps
+                                )
+                            } else {
+                                adaptiveBitrateController.recordApplied(effectiveTargetKbps)
+                            }
+                        }
+                        committed
+                    },
+                    afterCommit = {
+                        updateNativeRuntimeFromStream(
+                            lastError = updateResult.ancillaryFailure?.message ?: "",
+                            message = LiveCasterSession.health.message
+                        )
+                    }
+                )
+                if (!completed && !request.isSettled()) {
+                    request.reject(
+                        "stale_quality_update",
+                        "Android live quality update became stale before session commit"
+                    )
+                }
+            } else {
+                val message = liveMessage("Live video bitrate updated to $effectiveTargetKbps kbps")
+                LiveCasterSession.updateHealth(
+                    fps = profile.fps,
+                    message = message
+                )
+                updateNativeRuntimeFromStream(
+                    lastError = updateResult.ancillaryFailure?.message ?: "",
+                    message = message
+                )
+            }
         } else {
             val error = updateResult.bitrateFailure ?: IllegalStateException("Live bitrate update failed")
             observedBitrateUpdateFailureCount = liveVideoBitrateTracker.snapshot().failureCount
@@ -558,16 +1145,190 @@ class MediaProjectionService : Service() {
                 lastError = error.message ?: "Live quality update failed",
                 message = LiveCasterSession.health.message
             )
+            request?.reject(
+                "quality_update_failed",
+                error.message ?: "Native video bitrate update failed"
+            )
         }
     }
 
+    private fun isCurrentQualityRequest(
+        request: AndroidMediaProjectionControlRequest,
+        target: AndroidLiveQualityUpdateTarget
+    ): Boolean = request.runIfPending {
+        LiveCasterSession.isCurrentLiveQualityUpdate(target)
+    }
+
+    private fun settleDirectQualityUpdate(
+        request: AndroidMediaProjectionControlRequest,
+        target: AndroidLiveQualityUpdateTarget,
+        requestedTargetKbps: Int,
+        effectiveTargetKbps: Int,
+        baselineChanged: Boolean,
+        result: NativeVideoBitrateUpdateResult
+    ) {
+        if (request.isSettled()) return
+        if (!result.trackerAccepted || !isCurrentQualityRequest(request, target)) {
+            request.reject(
+                "stale_quality_update",
+                "Android live quality update was superseded before the encoder result was accepted"
+            )
+            return
+        }
+        if (!result.bitrateApplied) {
+            val error = result.bitrateFailure ?: IllegalStateException("Native video bitrate update failed")
+            adaptiveBitrateController.recordFailure(
+                error.message ?: "Native video bitrate update failed",
+                System.currentTimeMillis()
+            )
+            observedBitrateUpdateFailureCount = liveVideoBitrateTracker.snapshot().failureCount
+            updateNativeRuntimeFromDirectStream(
+                lastError = error.message ?: "Native video bitrate update failed",
+                message = LiveCasterSession.health.message
+            )
+            request.reject(
+                "quality_update_failed",
+                error.message ?: "Native video bitrate update failed"
+            )
+            return
+        }
+
+        lastNativeFps = target.profile.fps
+        val completed = request.completeIf(
+            commit = {
+                val committed = LiveCasterSession.commitLiveQualityUpdate(target, effectiveTargetKbps)
+                if (committed) {
+                    if (baselineChanged) {
+                        adaptiveBitrateController.recordBaselineApplied(
+                            baselineKbps = requestedTargetKbps,
+                            appliedTargetKbps = effectiveTargetKbps
+                        )
+                    } else {
+                        adaptiveBitrateController.recordApplied(effectiveTargetKbps)
+                    }
+                }
+                committed
+            },
+            afterCommit = {
+                updateNativeRuntimeFromDirectStream(
+                    lastError = result.ancillaryFailure?.message ?: "",
+                    message = LiveCasterSession.health.message
+                )
+            }
+        )
+        if (!completed && !request.isSettled()) {
+            request.reject(
+                "stale_quality_update",
+                "Android live quality update became stale before session commit"
+            )
+        }
+    }
+
+    private fun rollbackRejectedLiveQualityUpdate(
+        previousProfile: LiveCasterProfile,
+        previousAppliedTargetKbps: Int,
+        supersededRequestGeneration: Long
+    ) {
+        val rollbackTargetKbps = previousAppliedTargetKbps.coerceAtLeast(1)
+        val rollbackGeneration = liveVideoBitrateTracker.supersedeWithRollback(
+            targetKbps = rollbackTargetKbps,
+            supersededGeneration = supersededRequestGeneration
+        ) ?: return
+        adaptiveBitrateController.recordRollbackRequested(rollbackTargetKbps)
+        val rollbackProfile = previousProfile.copy(videoBitrate = rollbackTargetKbps * 1_000)
+
+        directMediaCodecStream?.let { directStream ->
+            try {
+                directStream.updateProfile(
+                    nextProfile = rollbackProfile,
+                    requestGeneration = rollbackGeneration,
+                    onComplete = { result ->
+                        continuityHandler.post {
+                            settleDirectQualityRollback(
+                                rollbackProfile = rollbackProfile,
+                                rollbackGeneration = rollbackGeneration,
+                                result = result
+                            )
+                        }
+                    }
+                )
+            } catch (error: Exception) {
+                if (liveVideoBitrateTracker.recordFailure(rollbackTargetKbps, rollbackGeneration)) {
+                    failLiveQualityRollback(error)
+                }
+            }
+            return
+        }
+
+        val activeStream = genericStream ?: return
+        val result = executeTrackedNativeVideoBitrateUpdate(
+            targetKbps = rollbackTargetKbps,
+            tracker = liveVideoBitrateTracker,
+            requestGeneration = rollbackGeneration,
+            applyBitrate = { activeStream.setVideoBitrateOnFly(rollbackProfile.videoBitrate) },
+            afterBitrateApplied = {
+                activeStream.getGlInterface().setForceRender(true, rollbackProfile.fps)
+                lastNativeFps = rollbackProfile.fps
+                micProcessingEffect?.updateProfile(rollbackProfile.micEffects, rollbackProfile.broadcastMixer)
+                activeStream.requestKeyframe()
+            },
+            onBitrateApplied = adaptiveBitrateController::recordApplied,
+            onBitrateFailure = { _, error ->
+                adaptiveBitrateController.recordFailure(
+                    error.message ?: "Live quality rollback failed",
+                    System.currentTimeMillis()
+                )
+            }
+        )
+        if (!result.trackerAccepted) return
+        if (!result.bitrateApplied) {
+            failLiveQualityRollback(
+                result.bitrateFailure ?: IllegalStateException("Native video bitrate rollback failed")
+            )
+            return
+        }
+        updateNativeRuntimeFromStream(
+            lastError = result.ancillaryFailure?.message ?: "",
+            message = liveMessage("Rejected quality update rolled back to $rollbackTargetKbps kbps")
+        )
+    }
+
+    private fun settleDirectQualityRollback(
+        rollbackProfile: LiveCasterProfile,
+        rollbackGeneration: Long,
+        result: NativeVideoBitrateUpdateResult
+    ) {
+        if (!result.trackerAccepted || !liveVideoBitrateTracker.isCurrentRequest(rollbackGeneration)) return
+        if (!result.bitrateApplied) {
+            failLiveQualityRollback(
+                result.bitrateFailure ?: IllegalStateException("Native video bitrate rollback failed")
+            )
+            return
+        }
+        val rollbackTargetKbps = rollbackProfile.videoBitrate / 1_000
+        adaptiveBitrateController.recordApplied(rollbackTargetKbps)
+        lastNativeFps = rollbackProfile.fps
+        updateNativeRuntimeFromDirectStream(
+            lastError = result.ancillaryFailure?.message ?: "",
+            message = liveMessage("Rejected quality update rolled back to $rollbackTargetKbps kbps")
+        )
+    }
+
+    private fun failLiveQualityRollback(error: Throwable) {
+        val message = "Native encoder could not roll back a rejected quality update: ${error.message ?: "unknown error"}"
+        adaptiveBitrateController.recordFailure(message, System.currentTimeMillis())
+        stopStreamAfterFailure(message)
+    }
+
     private fun resetNativeRuntimeCounters() {
+        playbackReconnectWaitStartedAtMs = null
         estimatedBytesWritten = 0L
         lastBitrateSampleAtMs = null
         lastKnownBitrate = 0L
         lastNativeFps = 0
         videoFrameIntervalTracker.reset()
         mediaContinuityTracker.reset()
+        mediaStallRecoveryPolicy.reset()
         avSyncAccumulator.reset()
         publishGenerationTracker.reset()
     }
@@ -656,12 +1417,12 @@ class MediaProjectionService : Service() {
                 publishGeneration = publishGeneration,
                 congested = directSnapshot?.congested
                     ?: try {
-                        client?.hasCongestion() == true
+                        client?.hasCongestion(AndroidRtmpMediaQueuePolicy.CONGESTION_PERCENT) == true
                     } catch (_: Exception) {
                         false
                     },
                 queuedItems = directSnapshot?.itemsInCache ?: client?.getItemsInCache() ?: 0,
-                cacheSize = directSnapshot?.cacheSize ?: client?.getCacheSize() ?: 0,
+                cacheSize = directSnapshot?.cacheSize ?: genericPublisherQueueCapacity,
                 measuredBitrateKbps = (lastKnownBitrate / 1_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 // Encoder output rate drops on low-motion scenes even when the network is healthy.
                 useMeasuredBitrate = false,
@@ -748,8 +1509,7 @@ class MediaProjectionService : Service() {
         bytesWritten: Long? = null,
         lastError: String? = null,
         message: String = LiveCasterSession.health.message
-    ) {
-        if (directMediaCodecStream != null) {
+    ): NativeRuntimeContinuity = if (directMediaCodecStream != null) {
             updateNativeRuntimeFromDirectStream(
                 publisherState = publisherState,
                 encodedBytes = encodedBytes,
@@ -766,7 +1526,6 @@ class MediaProjectionService : Service() {
                 message = message
             )
         }
-    }
 
     private fun currentPublishEvidence(
         sentVideoFrames: Long?,
@@ -788,7 +1547,7 @@ class MediaProjectionService : Service() {
         bytesWritten: Long? = null,
         lastError: String? = null,
         message: String = LiveCasterSession.health.message
-    ) {
+    ): NativeRuntimeContinuity {
         val snapshot = directMediaCodecStream?.snapshot()
         val observedPublisherState = publisherState
             ?: snapshot?.publisherState
@@ -801,9 +1560,11 @@ class MediaProjectionService : Service() {
             resolvedPublisherState
         )
         val continuity = mediaContinuityTracker.record(
-            snapshot?.sentVideoFrames,
-            snapshot?.sentAudioFrames,
-            active = LiveCasterSession.status == LiveCasterStatus.Live && resolvedPublisherState == "published"
+            videoFrames = publishEvidence.currentPublishVideoFrames,
+            audioFrames = publishEvidence.currentPublishAudioFrames,
+            active = LiveCasterSession.status == LiveCasterStatus.Live && resolvedPublisherState == "published",
+            videoCounterEpoch = publishEvidence.videoCounterEpoch,
+            audioCounterEpoch = publishEvidence.audioCounterEpoch
         )
         val videoFrameInterval = videoFrameIntervalTracker.record(snapshot?.sentVideoFrames)
         LiveCasterSession.updateNativeRuntime(
@@ -813,6 +1574,7 @@ class MediaProjectionService : Service() {
             runtimeCompositedFrameCount = snapshot?.runtimeCompositedFrameCount,
             runtimeDroppedFrameCount = snapshot?.runtimeDroppedFrameCount,
             runtimeCompositionFailureCount = snapshot?.runtimeCompositionFailureCount,
+            transitionTelemetry = sceneTransitionState.snapshot(),
             videoFrames = snapshot?.videoFrames,
             encodedBytes = encodedBytes ?: snapshot?.encodedBytes,
             sentVideoFrames = snapshot?.sentVideoFrames,
@@ -843,6 +1605,7 @@ class MediaProjectionService : Service() {
             device = deviceResourceMonitor.snapshot(),
             message = message
         )
+        return continuity
     }
 
     private fun updateNativeRuntimeFromStream(
@@ -852,7 +1615,7 @@ class MediaProjectionService : Service() {
         bytesWritten: Long? = null,
         lastError: String? = null,
         message: String = LiveCasterSession.health.message
-    ) {
+    ): NativeRuntimeContinuity {
         val client = genericStream?.getStreamClient()
         val sentVideoFrames = client?.getSentVideoFrames()
         val sentAudioFrames = client?.getSentAudioFrames()
@@ -865,9 +1628,11 @@ class MediaProjectionService : Service() {
         val resolvedPublisherState = resolveNativePublisherState(LiveCasterSession.status, observedPublisherState)
         val publishEvidence = currentPublishEvidence(sentVideoFrames, sentAudioFrames, resolvedPublisherState)
         val continuity = mediaContinuityTracker.record(
-            sentVideoFrames,
-            sentAudioFrames,
-            active = LiveCasterSession.status == LiveCasterStatus.Live && resolvedPublisherState == "published"
+            videoFrames = publishEvidence.currentPublishVideoFrames,
+            audioFrames = publishEvidence.currentPublishAudioFrames,
+            active = LiveCasterSession.status == LiveCasterStatus.Live && resolvedPublisherState == "published",
+            videoCounterEpoch = publishEvidence.videoCounterEpoch,
+            audioCounterEpoch = publishEvidence.audioCounterEpoch
         )
         val videoFrameInterval = videoFrameIntervalTracker.record(sentVideoFrames)
         val estimatedBytes = estimatedBytesWritten.takeIf { it > 0L }
@@ -878,6 +1643,7 @@ class MediaProjectionService : Service() {
             runtimeCompositedFrameCount = sentVideoFrames,
             runtimeDroppedFrameCount = droppedVideoFrames,
             runtimeCompositionFailureCount = 0L,
+            transitionTelemetry = sceneTransitionState.snapshot(),
             videoFrames = sentVideoFrames,
             encodedBytes = encodedBytes ?: estimatedBytes,
             sentVideoFrames = sentVideoFrames,
@@ -894,9 +1660,9 @@ class MediaProjectionService : Service() {
             videoFrameIntervalAverageMs = videoFrameInterval.averageMs,
             videoFrameIntervalMaxMs = videoFrameInterval.maxMs,
             videoFrameIntervalJitterMs = videoFrameInterval.jitterMs,
-            cacheSize = client?.getCacheSize(),
+            cacheSize = genericPublisherQueueCapacity,
             itemsInCache = client?.getItemsInCache(),
-            congested = client?.hasCongestion(),
+            congested = client?.hasCongestion(AndroidRtmpMediaQueuePolicy.CONGESTION_PERCENT),
             bitrateAdaptation = liveVideoBitrateTracker.snapshot().toNativeRuntimeBitrateAdaptation(
                 adaptiveBitrateController.snapshot(SystemClock.elapsedRealtime())
             ),
@@ -906,6 +1672,20 @@ class MediaProjectionService : Service() {
             device = deviceResourceMonitor.snapshot(),
             message = message
         )
+        return continuity
+    }
+
+    private fun handleMediaStallRecovery(continuity: NativeRuntimeContinuity) {
+        val publisherState = LiveCasterSession.nativeRuntime?.publisher?.state.orEmpty()
+        val decision = mediaStallRecoveryPolicy.evaluate(
+            continuity = continuity,
+            active = LiveCasterSession.status == LiveCasterStatus.Live && publisherState == "published"
+        )
+        when (decision.action) {
+            MediaStallRecoveryAction.NONE -> Unit
+            MediaStallRecoveryAction.RECONNECT -> scheduleReconnect(decision.message)
+            MediaStallRecoveryAction.FAIL -> stopStreamAfterFailure(decision.message)
+        }
     }
 
     private fun stopStreamAfterFailure(message: String) {
@@ -919,6 +1699,7 @@ class MediaProjectionService : Service() {
                         userRequestedStop = true
                         terminalFailure = true
                         reconnectHandler.removeCallbacksAndMessages(null)
+                        reconnectGate.cancel()
                         publishGenerationTracker.invalidate()
                         stopContinuityHeartbeat()
                     },
@@ -960,9 +1741,9 @@ class MediaProjectionService : Service() {
         failedStream: AndroidMediaCodecDirectStream,
         message: String
     ) {
-        continuityHandler.post {
+        continuityHandler.postAtFrontOfQueue {
             if (userRequestedStop || terminalFailure || directMediaCodecStream !== failedStream) {
-                return@post
+                return@postAtFrontOfQueue
             }
             var fatalTelemetryError: Error? = null
             try {
@@ -1000,6 +1781,7 @@ class MediaProjectionService : Service() {
         val directStream = directMediaCodecStream
         directMediaCodecStream = null
         directStream?.let {
+            AndroidDirectStreamCleanupQuarantine.retain(directStream)
             val activeEncoderProbe = try {
                 directStream.snapshot().encoderProbe
             } catch (error: Exception) {
@@ -1019,6 +1801,10 @@ class MediaProjectionService : Service() {
             directCleanupPending = true
             try {
                 directStream.stop { cleanupResult ->
+                    AndroidDirectStreamCleanupQuarantine.complete(
+                        directStream,
+                        cleanupResult.released
+                    )
                     val posted = try {
                         continuityHandler.post {
                         var fatalCallbackError: Error? = null
@@ -1113,6 +1899,7 @@ class MediaProjectionService : Service() {
             )
         } finally {
             genericStream = null
+            genericPublisherQueueCapacity = 0
             micProcessingEffect = null
         }
         sharedOwnerReleaseState.failure()?.let { error ->
@@ -1216,6 +2003,10 @@ class MediaProjectionService : Service() {
         }
         val token = mediaProjectionSessionGuard.attach()
         val callback = object : MediaProjection.Callback() {
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                directMediaCodecStream?.requestCaptureResize(width, height)
+            }
+
             override fun onStop() {
                 if (mediaProjectionSessionGuard.recordStopped(token) != MediaProjectionStopDisposition.UNEXPECTED) {
                     return
@@ -1287,6 +2078,29 @@ class MediaProjectionService : Service() {
 
     private fun stopContinuityHeartbeat() {
         continuityHandler.removeCallbacks(continuityHeartbeat)
+        cancelInitialPublishTimeout()
+    }
+
+    private fun armInitialPublishTimeout() {
+        cancelInitialPublishTimeout()
+        val token = checkNotNull(mediaProjectionSessionToken)
+        val timeout = Runnable {
+            if (mediaProjectionSessionToken == token && !userRequestedStop && !terminalFailure) {
+                initialPublishTimeout = null
+                stopStreamAfterFailure(
+                    "RTMP did not confirm the initial connection within ${INITIAL_PUBLISH_TIMEOUT_MS / 1_000}s."
+                )
+            }
+        }
+        check(continuityHandler.postDelayed(timeout, INITIAL_PUBLISH_TIMEOUT_MS)) {
+            "Initial RTMP connection timeout scheduler is unavailable"
+        }
+        initialPublishTimeout = timeout
+    }
+
+    private fun cancelInitialPublishTimeout() {
+        initialPublishTimeout?.let { continuityHandler.removeCallbacks(it) }
+        initialPublishTimeout = null
     }
 
     private fun captureFinalContinuitySample() {
@@ -1296,25 +2110,39 @@ class MediaProjectionService : Service() {
     }
 
     private fun scheduleReconnect(reason: String) {
-        if (userRequestedStop) {
+        if (userRequestedStop || terminalFailure) {
             return
         }
         publishGenerationTracker.invalidate()
 
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            reconnectGate.cancel()
             stopStreamAfterFailure("Connection lost after ${MAX_RECONNECT_ATTEMPTS} reconnect attempts: $reason")
             return
         }
 
-        reconnectAttempts += 1
-        cumulativeReconnectCount += 1
-        val delayMs = min(
+        if (lastKnownNetworkStatus == "unavailable") {
+            waitForNetwork(reason)
+            return
+        }
+
+        if (!reconnectGate.trySchedule()) {
+            return
+        }
+
+        val nextAttempt = reconnectAttempts + 1
+        val retryDelayMs = min(
             MAX_RECONNECT_DELAY_MS,
-            INITIAL_RECONNECT_DELAY_MS * (1L shl (reconnectAttempts - 1))
+            INITIAL_RECONNECT_DELAY_MS * (1L shl (nextAttempt - 1))
         )
+        val delayMs = playbackReconnectWaitStartedAtMs?.let { waitingSinceMs ->
+            val remainingMs = PLAYBACK_RECONNECT_WAIT_TIMEOUT_MS -
+                (SystemClock.elapsedRealtime() - waitingSinceMs)
+            min(retryDelayMs, remainingMs.coerceAtLeast(0L))
+        } ?: retryDelayMs
         LiveCasterSession.markReconnecting(
-            reconnectAttempts,
-            "Reconnecting in ${delayMs / 1000}s (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}): ${reason.take(96)}"
+            nextAttempt,
+            "Reconnecting in ${delayMs / 1000}s (${nextAttempt}/${MAX_RECONNECT_ATTEMPTS}): ${reason.take(96)}"
         )
         updateNativeRuntimeFromActiveStream(
             publisherState = "reconnecting",
@@ -1322,7 +2150,124 @@ class MediaProjectionService : Service() {
             message = LiveCasterSession.health.message
         )
         reconnectHandler.removeCallbacksAndMessages(null)
-        reconnectHandler.postDelayed({ reconnectStream(reason) }, delayMs)
+        val posted = reconnectHandler.postDelayed(
+            { reconnectStream(reason, scheduled = true) },
+            delayMs
+        )
+        if (!posted) {
+            reconnectGate.cancel()
+            stopStreamAfterFailure("Publisher reconnect scheduler is unavailable")
+        }
+    }
+
+    private fun handleNetworkStatusChanged(status: String) {
+        if (
+            status != lastKnownNetworkStatus ||
+            userRequestedStop ||
+            terminalFailure ||
+            !hasActivePublisher()
+        ) {
+            return
+        }
+
+        if (status == "unavailable") {
+            val phase = reconnectGate.snapshot().phase
+            if (
+                phase == AndroidPublisherReconnectPhase.SCHEDULED ||
+                phase == AndroidPublisherReconnectPhase.IN_FLIGHT ||
+                phase == AndroidPublisherReconnectPhase.WAITING_FOR_NETWORK ||
+                LiveCasterSession.status == LiveCasterStatus.Reconnecting
+            ) {
+                waitForNetwork("Network connection is unavailable")
+            }
+            return
+        }
+
+        val phase = reconnectGate.snapshot().phase
+        if (
+            phase != AndroidPublisherReconnectPhase.WAITING_FOR_NETWORK &&
+            phase != AndroidPublisherReconnectPhase.IN_FLIGHT
+        ) {
+            return
+        }
+
+        reconnectHandler.removeCallbacksAndMessages(null)
+        if (status == "available") {
+            val posted = reconnectHandler.postDelayed(
+                {
+                    if (lastKnownNetworkStatus == "available") {
+                        resumeAfterNetworkRecovery()
+                    }
+                },
+                NETWORK_RECOVERY_STABLE_MS
+            )
+            if (!posted) {
+                reconnectGate.cancel()
+                stopStreamAfterFailure("Network recovery scheduler is unavailable")
+            }
+        } else {
+            resumeAfterNetworkRecovery()
+        }
+    }
+
+    private fun waitForNetwork(reason: String) {
+        if (userRequestedStop || terminalFailure) {
+            return
+        }
+        val phase = reconnectGate.snapshot().phase
+        reconnectHandler.removeCallbacksAndMessages(null)
+        if (phase != AndroidPublisherReconnectPhase.IN_FLIGHT) {
+            reconnectGate.waitForNetwork()
+        }
+        val waitingAttempt = (reconnectAttempts + 1).coerceAtMost(MAX_RECONNECT_ATTEMPTS)
+        LiveCasterSession.markReconnecting(
+            waitingAttempt,
+            "Waiting for network (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} attempts used)"
+        )
+        updateNativeRuntimeFromActiveStream(
+            publisherState = "reconnecting",
+            lastError = reason.take(160),
+            message = LiveCasterSession.health.message
+        )
+    }
+
+    private fun resumeAfterNetworkRecovery() {
+        if (
+            userRequestedStop ||
+            terminalFailure ||
+            lastKnownNetworkStatus == "unavailable"
+        ) {
+            return
+        }
+        val snapshot = reconnectGate.snapshot()
+        when (snapshot.phase) {
+            AndroidPublisherReconnectPhase.WAITING_FOR_NETWORK -> {
+                if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+                    reconnectGate.cancel()
+                    stopStreamAfterFailure(
+                        "Connection lost after ${MAX_RECONNECT_ATTEMPTS} reconnect attempts"
+                    )
+                    return
+                }
+                if (reconnectGate.tryScheduleAfterNetworkRecovery()) {
+                    reconnectStream("Network connection restored", scheduled = true)
+                }
+            }
+            AndroidPublisherReconnectPhase.IN_FLIGHT -> {
+                val generation = snapshot.activeAttemptGeneration ?: return
+                if (armReconnectAttemptTimeout(AndroidPublisherReconnectAttemptToken(generation))) {
+                    LiveCasterSession.updateHealth(
+                        message = "Network restored; reconnecting (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})"
+                    )
+                    updateNativeRuntimeFromActiveStream(
+                        publisherState = "reconnecting",
+                        message = LiveCasterSession.health.message
+                    )
+                }
+            }
+            AndroidPublisherReconnectPhase.IDLE,
+            AndroidPublisherReconnectPhase.SCHEDULED -> Unit
+        }
     }
 
     private fun startForegroundCompat() {
@@ -1400,7 +2345,22 @@ class MediaProjectionService : Service() {
     }
 
     private fun handleConnectionSuccess() {
+        if (userRequestedStop || terminalFailure) return
+        if (lastKnownNetworkStatus == "unavailable") {
+            publishGenerationTracker.invalidate()
+            reconnectGate.finishInFlight()
+            waitForNetwork("Connection was acknowledged after the network became unavailable")
+            return
+        }
+        if (publishGenerationTracker.hasActiveGeneration()) return
+        val directStream = directMediaCodecStream
+        if (directStream != null && !directStream.confirmPublisherConnectionAdmission()) {
+            return
+        }
+        cancelInitialPublishTimeout()
+        reconnectHandler.removeCallbacksAndMessages(null)
         reconnectAttempts = 0
+        reconnectGate.cancel()
         genericStream?.getStreamClient()?.setReTries(MAX_RECONNECT_ATTEMPTS)
         val (sentVideoFrames, sentAudioFrames) = currentSentFrameTotals()
         publishGenerationTracker.startGeneration(sentVideoFrames, sentAudioFrames)
@@ -1410,6 +2370,18 @@ class MediaProjectionService : Service() {
     }
 
     private fun handleConnectionFailed(reason: String) {
+        val reconnectPhase = reconnectGate.snapshot().phase
+        if (reconnectPhase == AndroidPublisherReconnectPhase.SCHEDULED) {
+            return
+        }
+        if (reconnectPhase == AndroidPublisherReconnectPhase.WAITING_FOR_NETWORK) {
+            // Keep the recovery callback that owns this network-wait transition.
+            return
+        }
+        reconnectHandler.removeCallbacksAndMessages(null)
+        if (reconnectPhase == AndroidPublisherReconnectPhase.IN_FLIGHT) {
+            reconnectGate.finishInFlight()
+        }
         scheduleReconnect(reason)
     }
 
@@ -1433,11 +2405,8 @@ class MediaProjectionService : Service() {
 
     private fun handleDisconnect() {
         publishGenerationTracker.invalidate()
-        if (terminalFailure) {
-            return
-        }
-        if (userRequestedStop) {
-            LiveCasterSession.markStopped()
+        if (terminalFailure || userRequestedStop) {
+            // Transport disconnect alone does not confirm capture and encoder teardown.
             return
         }
         if (LiveCasterSession.status == LiveCasterStatus.Reconnecting) {
@@ -1449,6 +2418,8 @@ class MediaProjectionService : Service() {
     }
 
     private fun handleAuthError() {
+        reconnectHandler.removeCallbacksAndMessages(null)
+        reconnectGate.cancel()
         updateNativeRuntimeFromActiveStream(publisherState = "failed", lastError = "RTMP authentication failed")
         stopStreamAfterFailure("RTMP authentication failed")
     }
@@ -1491,22 +2462,32 @@ internal fun resolveNativePublisherState(sessionStatus: LiveCasterStatus, observ
 
 internal data class NativePublishGenerationSnapshot(
     val publishGeneration: Int = 0,
+    val videoCounterEpoch: Int = 0,
+    val audioCounterEpoch: Int = 0,
     val currentPublishVideoFrames: Long = 0,
     val currentPublishAudioFrames: Long = 0
 )
 
 internal class NativePublishGenerationTracker {
     private var publishGeneration = 0
+    private var videoCounterEpoch = 0
+    private var audioCounterEpoch = 0
     private var active = false
     private var videoBaseline: Long? = null
     private var audioBaseline: Long? = null
+    private var lastSentVideoFrames: Long? = null
+    private var lastSentAudioFrames: Long? = null
 
     @Synchronized
     fun reset(): NativePublishGenerationSnapshot {
         publishGeneration = 0
+        videoCounterEpoch = 0
+        audioCounterEpoch = 0
         active = false
         videoBaseline = null
         audioBaseline = null
+        lastSentVideoFrames = null
+        lastSentAudioFrames = null
         return NativePublishGenerationSnapshot()
     }
 
@@ -1515,7 +2496,13 @@ internal class NativePublishGenerationTracker {
         active = false
         videoBaseline = null
         audioBaseline = null
-        return NativePublishGenerationSnapshot(publishGeneration = publishGeneration)
+        lastSentVideoFrames = null
+        lastSentAudioFrames = null
+        return NativePublishGenerationSnapshot(
+            publishGeneration = publishGeneration,
+            videoCounterEpoch = videoCounterEpoch,
+            audioCounterEpoch = audioCounterEpoch
+        )
     }
 
     @Synchronized
@@ -1530,6 +2517,8 @@ internal class NativePublishGenerationTracker {
         active = true
         videoBaseline = sentVideoFrames?.coerceAtLeast(0L)
         audioBaseline = sentAudioFrames?.coerceAtLeast(0L)
+        lastSentVideoFrames = videoBaseline
+        lastSentAudioFrames = audioBaseline
         return snapshotLocked(sentVideoFrames, sentAudioFrames)
     }
 
@@ -1540,39 +2529,68 @@ internal class NativePublishGenerationTracker {
     @Synchronized
     fun currentGeneration(): Int = publishGeneration
 
+    @Synchronized
+    fun hasActiveGeneration(): Boolean = active
+
     private fun snapshotLocked(
         sentVideoFrames: Long?,
         sentAudioFrames: Long?
     ): NativePublishGenerationSnapshot {
         if (!active) {
-            return NativePublishGenerationSnapshot(publishGeneration = publishGeneration)
+            return NativePublishGenerationSnapshot(
+                publishGeneration = publishGeneration,
+                videoCounterEpoch = videoCounterEpoch,
+                audioCounterEpoch = audioCounterEpoch
+            )
         }
+        val currentPublishVideoFrames = videoDelta(sentVideoFrames)
+        val currentPublishAudioFrames = audioDelta(sentAudioFrames)
         return NativePublishGenerationSnapshot(
             publishGeneration = publishGeneration,
-            currentPublishVideoFrames = videoDelta(sentVideoFrames),
-            currentPublishAudioFrames = audioDelta(sentAudioFrames)
+            videoCounterEpoch = videoCounterEpoch,
+            audioCounterEpoch = audioCounterEpoch,
+            currentPublishVideoFrames = currentPublishVideoFrames,
+            currentPublishAudioFrames = currentPublishAudioFrames
         )
     }
 
     private fun videoDelta(sentVideoFrames: Long?): Long {
         val total = sentVideoFrames?.coerceAtLeast(0L) ?: return 0L
         val baseline = videoBaseline
-        if (baseline == null || total < baseline) {
+        if (baseline == null) {
             videoBaseline = total
+            lastSentVideoFrames = total
             return 0L
         }
+        if (lastSentVideoFrames?.let { total < it } == true) {
+            videoCounterEpoch = nextCounterEpoch(videoCounterEpoch)
+            videoBaseline = total
+            lastSentVideoFrames = total
+            return 0L
+        }
+        lastSentVideoFrames = total
         return total - baseline
     }
 
     private fun audioDelta(sentAudioFrames: Long?): Long {
         val total = sentAudioFrames?.coerceAtLeast(0L) ?: return 0L
         val baseline = audioBaseline
-        if (baseline == null || total < baseline) {
+        if (baseline == null) {
             audioBaseline = total
+            lastSentAudioFrames = total
             return 0L
         }
+        if (lastSentAudioFrames?.let { total < it } == true) {
+            audioCounterEpoch = nextCounterEpoch(audioCounterEpoch)
+            audioBaseline = total
+            lastSentAudioFrames = total
+            return 0L
+        }
+        lastSentAudioFrames = total
         return total - baseline
     }
+
+    private fun nextCounterEpoch(current: Int): Int = if (current == Int.MAX_VALUE) 1 else current + 1
 }
 
 private fun LiveVideoBitrateSnapshot.toNativeRuntimeBitrateAdaptation(
@@ -1670,9 +2688,12 @@ internal class MediaContinuityTracker(
 ) {
     private var initialized = false
     private var wasActive = false
-    private var activeSinceElapsedMs = 0L
     private var lastVideoFrames: Long? = null
     private var lastAudioFrames: Long? = null
+    private var lastVideoCounterEpoch: Int? = null
+    private var lastAudioCounterEpoch: Int? = null
+    private var videoStarted = false
+    private var audioStarted = false
     private var lastVideoAdvancedElapsedMs = 0L
     private var lastAudioAdvancedElapsedMs = 0L
     private var videoLastAdvancedAt = 0L
@@ -1690,9 +2711,12 @@ internal class MediaContinuityTracker(
         val nowWallMs = wallClockMs()
         initialized = true
         wasActive = false
-        activeSinceElapsedMs = nowElapsedMs
         lastVideoFrames = null
         lastAudioFrames = null
+        lastVideoCounterEpoch = null
+        lastAudioCounterEpoch = null
+        videoStarted = false
+        audioStarted = false
         lastVideoAdvancedElapsedMs = nowElapsedMs
         lastAudioAdvancedElapsedMs = nowElapsedMs
         videoLastAdvancedAt = nowWallMs
@@ -1706,7 +2730,13 @@ internal class MediaContinuityTracker(
     }
 
     @Synchronized
-    fun record(videoFrames: Long?, audioFrames: Long?, active: Boolean): NativeRuntimeContinuity {
+    fun record(
+        videoFrames: Long?,
+        audioFrames: Long?,
+        active: Boolean,
+        videoCounterEpoch: Int = 0,
+        audioCounterEpoch: Int = 0
+    ): NativeRuntimeContinuity {
         if (!initialized) {
             reset()
         }
@@ -1717,7 +2747,10 @@ internal class MediaContinuityTracker(
             wasActive = false
             lastVideoFrames = videoFrames ?: lastVideoFrames
             lastAudioFrames = audioFrames ?: lastAudioFrames
-            activeSinceElapsedMs = nowElapsedMs
+            lastVideoCounterEpoch = videoCounterEpoch
+            lastAudioCounterEpoch = audioCounterEpoch
+            videoStarted = false
+            audioStarted = false
             lastVideoAdvancedElapsedMs = nowElapsedMs
             lastAudioAdvancedElapsedMs = nowElapsedMs
             videoLastAdvancedAt = nowWallMs
@@ -1729,9 +2762,12 @@ internal class MediaContinuityTracker(
 
         if (!wasActive) {
             wasActive = true
-            activeSinceElapsedMs = nowElapsedMs
             lastVideoFrames = videoFrames
             lastAudioFrames = audioFrames
+            lastVideoCounterEpoch = videoCounterEpoch
+            lastAudioCounterEpoch = audioCounterEpoch
+            videoStarted = (videoFrames ?: 0L) > 0L
+            audioStarted = (audioFrames ?: 0L) > 0L
             lastVideoAdvancedElapsedMs = nowElapsedMs
             lastAudioAdvancedElapsedMs = nowElapsedMs
             videoLastAdvancedAt = nowWallMs
@@ -1741,23 +2777,60 @@ internal class MediaContinuityTracker(
             return snapshot("warming-up", 0L, 0L)
         }
 
+        val videoEpochChanged = lastVideoCounterEpoch != videoCounterEpoch
+        val audioEpochChanged = lastAudioCounterEpoch != audioCounterEpoch
+        if (videoEpochChanged) {
+            rebaselineVideo(videoFrames, nowElapsedMs, nowWallMs)
+        }
+        if (audioEpochChanged) {
+            rebaselineAudio(audioFrames, nowElapsedMs, nowWallMs)
+        }
+        lastVideoCounterEpoch = videoCounterEpoch
+        lastAudioCounterEpoch = audioCounterEpoch
+
         val previousVideoFrames = lastVideoFrames
+        val previousAudioFrames = lastAudioFrames
+        val videoDurationBeforeProgressMs = (nowElapsedMs - lastVideoAdvancedElapsedMs).coerceAtLeast(0L)
+        val audioDurationBeforeProgressMs = (nowElapsedMs - lastAudioAdvancedElapsedMs).coerceAtLeast(0L)
+        val videoAdvanced = isForwardProgress(videoFrames, previousVideoFrames)
+        val audioAdvanced = isForwardProgress(audioFrames, previousAudioFrames)
+
+        if (!videoStarted && videoAdvanced && videoDurationBeforeProgressMs >= stallThresholdMs) {
+            if (!videoStalled) videoStallCount += 1L
+            maxVideoStallDurationMs = maxOf(maxVideoStallDurationMs, videoDurationBeforeProgressMs)
+        }
+        if (!audioStarted && audioAdvanced && audioDurationBeforeProgressMs >= stallThresholdMs) {
+            if (!audioStalled) audioStallCount += 1L
+            maxAudioStallDurationMs = maxOf(maxAudioStallDurationMs, audioDurationBeforeProgressMs)
+        }
+
         if (videoFrames != null) {
-            if (previousVideoFrames == null || videoFrames != previousVideoFrames) {
+            if (videoAdvanced) {
+                if (videoStalled) {
+                    maxVideoStallDurationMs = maxOf(maxVideoStallDurationMs, videoDurationBeforeProgressMs)
+                }
+                videoStarted = true
                 lastVideoAdvancedElapsedMs = nowElapsedMs
                 videoLastAdvancedAt = nowWallMs
                 videoStalled = false
             }
-            lastVideoFrames = videoFrames
+            if (previousVideoFrames == null || videoFrames > previousVideoFrames) {
+                lastVideoFrames = videoFrames
+            }
         }
-        val previousAudioFrames = lastAudioFrames
         if (audioFrames != null) {
-            if (previousAudioFrames == null || audioFrames != previousAudioFrames) {
+            if (audioAdvanced) {
+                if (audioStalled) {
+                    maxAudioStallDurationMs = maxOf(maxAudioStallDurationMs, audioDurationBeforeProgressMs)
+                }
+                audioStarted = true
                 lastAudioAdvancedElapsedMs = nowElapsedMs
                 audioLastAdvancedAt = nowWallMs
                 audioStalled = false
             }
-            lastAudioFrames = audioFrames
+            if (previousAudioFrames == null || audioFrames > previousAudioFrames) {
+                lastAudioFrames = audioFrames
+            }
         }
 
         val videoDurationMs = (nowElapsedMs - lastVideoAdvancedElapsedMs).coerceAtLeast(0L)
@@ -1771,9 +2844,7 @@ internal class MediaContinuityTracker(
         if (nextVideoStalled) maxVideoStallDurationMs = maxOf(maxVideoStallDurationMs, videoDurationMs)
         if (nextAudioStalled) maxAudioStallDurationMs = maxOf(maxAudioStallDurationMs, audioDurationMs)
 
-        val warmingUp = nowElapsedMs - activeSinceElapsedMs < stallThresholdMs &&
-            (lastVideoFrames ?: 0L) <= 0L &&
-            (lastAudioFrames ?: 0L) <= 0L
+        val warmingUp = !videoStarted || !audioStarted
         val status = when {
             videoStalled && audioStalled -> "both-stalled"
             videoStalled -> "video-stalled"
@@ -1783,6 +2854,33 @@ internal class MediaContinuityTracker(
         }
         return snapshot(status, videoDurationMs, audioDurationMs)
     }
+
+    private fun rebaselineVideo(videoFrames: Long?, nowElapsedMs: Long, nowWallMs: Long) {
+        if (videoStalled) {
+            val observedStallDurationMs = (nowElapsedMs - lastVideoAdvancedElapsedMs).coerceAtLeast(0L)
+            maxVideoStallDurationMs = maxOf(maxVideoStallDurationMs, observedStallDurationMs)
+        }
+        lastVideoFrames = videoFrames
+        videoStarted = (videoFrames ?: 0L) > 0L
+        lastVideoAdvancedElapsedMs = nowElapsedMs
+        videoLastAdvancedAt = nowWallMs
+        videoStalled = false
+    }
+
+    private fun rebaselineAudio(audioFrames: Long?, nowElapsedMs: Long, nowWallMs: Long) {
+        if (audioStalled) {
+            val observedStallDurationMs = (nowElapsedMs - lastAudioAdvancedElapsedMs).coerceAtLeast(0L)
+            maxAudioStallDurationMs = maxOf(maxAudioStallDurationMs, observedStallDurationMs)
+        }
+        lastAudioFrames = audioFrames
+        audioStarted = (audioFrames ?: 0L) > 0L
+        lastAudioAdvancedElapsedMs = nowElapsedMs
+        audioLastAdvancedAt = nowWallMs
+        audioStalled = false
+    }
+
+    private fun isForwardProgress(current: Long?, previous: Long?): Boolean =
+        current != null && current > 0L && (previous == null || current > previous)
 
     private fun snapshot(status: String, videoDurationMs: Long, audioDurationMs: Long) = NativeRuntimeContinuity(
         status = status,

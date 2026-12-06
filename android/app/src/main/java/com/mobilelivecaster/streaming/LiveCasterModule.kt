@@ -7,6 +7,8 @@ import com.facebook.react.bridge.WritableMap
 import java.net.URI
 import org.json.JSONObject
 
+internal val SUPPORTED_STREAM_FRAME_RATES: Set<Int> = setOf(24, 25, 30, 50, 60)
+
 data class LiveCasterHealth(
     val bitrateKbps: Int = 0,
     val droppedFrames: Int = 0,
@@ -14,6 +16,20 @@ data class LiveCasterHealth(
     val elapsedSeconds: Int = 0,
     val reconnectAttempts: Int = 0,
     val message: String = "Ready"
+)
+
+internal class AndroidPreparationCancelledException : IllegalStateException(
+    "Native stream preparation was cancelled before it could be committed."
+)
+
+internal data class AndroidSceneUpdate(
+    val renderGraphJson: String,
+    val transitionJson: String
+)
+
+internal data class AndroidSceneUpdateResult(
+    val target: AndroidLiveSceneUpdateTarget,
+    val requiresNativeDispatch: Boolean
 )
 
 data class NativeRuntimeComposition(
@@ -34,6 +50,15 @@ data class NativeRuntimeComposition(
     val runtimeCompositedFrameCount: Long = 0,
     val runtimeDroppedFrameCount: Long = 0,
     val runtimeCompositionFailureCount: Long = 0,
+    val transitionStatus: String = "idle",
+    val transitionId: String = "",
+    val transitionKind: String = "cut",
+    val transitionDurationMs: Int = 0,
+    val transitionProgress: Double = 0.0,
+    val transitionCompletedCount: Long = 0,
+    val transitionInterruptedCount: Long = 0,
+    val transitionDowngradedCount: Long = 0,
+    val transitionLastCompletedAt: Long = 0,
     val stillImageAssetAppGroupCount: Int = 0,
     val stillImageAssetAppGroupLoadedCount: Int = 0,
     val stillImageAssetAppGroupDecodedCount: Int = 0,
@@ -45,6 +70,21 @@ data class NativeRuntimeComposition(
     val live2dActivePoseCount: Int = 0,
     val live2dMissingPoseCount: Int = 0,
     val live2dRuntimeStatuses: List<String> = emptyList(),
+    val live2dRendererStatus: String = "not-required",
+    val live2dRendererBackend: String = "none",
+    val live2dSdkAvailable: Boolean = false,
+    val live2dSdkCoreVersion: Long = 0L,
+    val live2dSdkFingerprintVerified: Boolean = false,
+    val live2dSdkMode: String = "none",
+    val live2dSdkReleaseTrustVerified: Boolean = false,
+    val live2dModelLoadedCount: Int = 0,
+    val live2dRenderedSourceCount: Int = 0,
+    val live2dRenderMissingCount: Int = 0,
+    val live2dRenderFailureCount: Int = 0,
+    val live2dRenderAttemptCount: Long = 0L,
+    val live2dRenderSuccessCount: Long = 0L,
+    val live2dRenderedPixelCount: Long = 0L,
+    val live2dPoseAppliedSourceCount: Int = 0,
     val vrmSourceCount: Int = 0,
     val vrmPosePayloadCount: Int = 0,
     val vrmActivePoseCount: Int = 0,
@@ -84,6 +124,13 @@ data class NativeRuntimeComposition(
     val vrmRenderedSourceCount: Int = 0,
     val vrmRenderMissingCount: Int = 0,
     val vrmRenderFailureCount: Int = 0,
+    val vrmRenderAttemptCount: Long = 0L,
+    val vrmRenderSuccessCount: Long = 0L,
+    val vrmRenderFailureAttemptCount: Long = 0L,
+    val vrmRenderCoalescedRequestCount: Long = 0L,
+    val vrmLastRenderDurationMs: Long = 0L,
+    val vrmMaxRenderDurationMs: Long = 0L,
+    val vrmLastRenderFailureCode: String = "none",
     val message: String = ""
 ) {
     fun asWritableMap(): WritableMap = Arguments.createMap().apply {
@@ -104,6 +151,15 @@ data class NativeRuntimeComposition(
         putDouble("runtimeCompositedFrameCount", runtimeCompositedFrameCount.toDouble())
         putDouble("runtimeDroppedFrameCount", runtimeDroppedFrameCount.toDouble())
         putDouble("runtimeCompositionFailureCount", runtimeCompositionFailureCount.toDouble())
+        putString("transitionStatus", transitionStatus)
+        putString("transitionId", transitionId)
+        putString("transitionKind", transitionKind)
+        putInt("transitionDurationMs", transitionDurationMs)
+        putDouble("transitionProgress", transitionProgress)
+        putDouble("transitionCompletedCount", transitionCompletedCount.toDouble())
+        putDouble("transitionInterruptedCount", transitionInterruptedCount.toDouble())
+        putDouble("transitionDowngradedCount", transitionDowngradedCount.toDouble())
+        putDouble("transitionLastCompletedAt", transitionLastCompletedAt.toDouble())
         putInt("stillImageAssetAppGroupCount", stillImageAssetAppGroupCount)
         putInt("stillImageAssetAppGroupLoadedCount", stillImageAssetAppGroupLoadedCount)
         putInt("stillImageAssetAppGroupDecodedCount", stillImageAssetAppGroupDecodedCount)
@@ -115,6 +171,21 @@ data class NativeRuntimeComposition(
         putInt("live2dActivePoseCount", live2dActivePoseCount)
         putInt("live2dMissingPoseCount", live2dMissingPoseCount)
         putArray("live2dRuntimeStatuses", live2dRuntimeStatuses.toWritableArray())
+        putString("live2dRendererStatus", live2dRendererStatus)
+        putString("live2dRendererBackend", live2dRendererBackend)
+        putBoolean("live2dSdkAvailable", live2dSdkAvailable)
+        putDouble("live2dSdkCoreVersion", live2dSdkCoreVersion.toDouble())
+        putBoolean("live2dSdkFingerprintVerified", live2dSdkFingerprintVerified)
+        putString("live2dSdkMode", live2dSdkMode)
+        putBoolean("live2dSdkReleaseTrustVerified", live2dSdkReleaseTrustVerified)
+        putInt("live2dModelLoadedCount", live2dModelLoadedCount)
+        putInt("live2dRenderedSourceCount", live2dRenderedSourceCount)
+        putInt("live2dRenderMissingCount", live2dRenderMissingCount)
+        putInt("live2dRenderFailureCount", live2dRenderFailureCount)
+        putDouble("live2dRenderAttemptCount", live2dRenderAttemptCount.toDouble())
+        putDouble("live2dRenderSuccessCount", live2dRenderSuccessCount.toDouble())
+        putDouble("live2dRenderedPixelCount", live2dRenderedPixelCount.toDouble())
+        putInt("live2dPoseAppliedSourceCount", live2dPoseAppliedSourceCount)
         putInt("vrmSourceCount", vrmSourceCount)
         putInt("vrmPosePayloadCount", vrmPosePayloadCount)
         putInt("vrmActivePoseCount", vrmActivePoseCount)
@@ -154,6 +225,13 @@ data class NativeRuntimeComposition(
         putInt("vrmRenderedSourceCount", vrmRenderedSourceCount)
         putInt("vrmRenderMissingCount", vrmRenderMissingCount)
         putInt("vrmRenderFailureCount", vrmRenderFailureCount)
+        putDouble("vrmRenderAttemptCount", vrmRenderAttemptCount.toDouble())
+        putDouble("vrmRenderSuccessCount", vrmRenderSuccessCount.toDouble())
+        putDouble("vrmRenderFailureAttemptCount", vrmRenderFailureAttemptCount.toDouble())
+        putDouble("vrmRenderCoalescedRequestCount", vrmRenderCoalescedRequestCount.toDouble())
+        putDouble("vrmLastRenderDurationMs", vrmLastRenderDurationMs.toDouble())
+        putDouble("vrmMaxRenderDurationMs", vrmMaxRenderDurationMs.toDouble())
+        putString("vrmLastRenderFailureCode", vrmLastRenderFailureCode)
         putString("message", message)
     }
 }
@@ -189,6 +267,21 @@ private fun AndroidCompositionResult.toNativeRuntimeComposition(): NativeRuntime
         live2dActivePoseCount = live2dPoseSummary.activePoseCount,
         live2dMissingPoseCount = live2dPoseSummary.missingPoseCount,
         live2dRuntimeStatuses = live2dPoseSummary.runtimeStatuses.toList().sorted(),
+        live2dRendererStatus = live2dPoseSummary.rendererStatus,
+        live2dRendererBackend = live2dPoseSummary.rendererBackend,
+        live2dSdkAvailable = live2dPoseSummary.sdkAvailable,
+        live2dSdkCoreVersion = live2dPoseSummary.sdkCoreVersion,
+        live2dSdkFingerprintVerified = live2dPoseSummary.sdkFingerprintVerified,
+        live2dSdkMode = live2dPoseSummary.sdkMode,
+        live2dSdkReleaseTrustVerified = live2dPoseSummary.sdkReleaseTrustVerified,
+        live2dModelLoadedCount = live2dPoseSummary.modelLoadedCount,
+        live2dRenderedSourceCount = live2dPoseSummary.renderedSourceCount,
+        live2dRenderMissingCount = live2dPoseSummary.renderMissingCount,
+        live2dRenderFailureCount = live2dPoseSummary.renderFailureCount,
+        live2dRenderAttemptCount = live2dPoseSummary.renderAttemptCount,
+        live2dRenderSuccessCount = live2dPoseSummary.renderSuccessCount,
+        live2dRenderedPixelCount = live2dPoseSummary.renderedPixelCount,
+        live2dPoseAppliedSourceCount = live2dPoseSummary.poseAppliedSourceCount,
         vrmSourceCount = vrmPoseSummary.sourceCount,
         vrmPosePayloadCount = vrmPoseSummary.posePayloadCount,
         vrmActivePoseCount = vrmPoseSummary.activePoseCount,
@@ -228,6 +321,13 @@ private fun AndroidCompositionResult.toNativeRuntimeComposition(): NativeRuntime
         vrmRenderedSourceCount = vrmPoseSummary.renderedSourceCount,
         vrmRenderMissingCount = vrmPoseSummary.renderMissingCount,
         vrmRenderFailureCount = vrmPoseSummary.renderFailureCount,
+        vrmRenderAttemptCount = vrmPoseSummary.renderAttemptCount,
+        vrmRenderSuccessCount = vrmPoseSummary.renderSuccessCount,
+        vrmRenderFailureAttemptCount = vrmPoseSummary.renderFailureAttemptCount,
+        vrmRenderCoalescedRequestCount = vrmPoseSummary.renderCoalescedRequestCount,
+        vrmLastRenderDurationMs = vrmPoseSummary.lastRenderDurationMs,
+        vrmMaxRenderDurationMs = vrmPoseSummary.maxRenderDurationMs,
+        vrmLastRenderFailureCode = vrmPoseSummary.lastRenderFailureCode,
         message = summary
     )
 }
@@ -355,7 +455,9 @@ data class NativeRuntimeEncoderProbe(
     val videoFps: Int = 0,
     val audioSampleRate: Int = 0,
     val audioChannelCount: Int = 0,
-    val message: String = ""
+    val message: String = "",
+    val videoMeasuredFps: Double = 0.0,
+    val videoMeasuredFrameIntervalSampleCount: Int = 0
 ) {
     fun asWritableMap(): WritableMap = Arguments.createMap().apply {
         putString("status", status)
@@ -376,19 +478,74 @@ data class NativeRuntimeEncoderProbe(
         putInt("videoWidth", videoWidth)
         putInt("videoHeight", videoHeight)
         putInt("videoFps", videoFps)
+        putDouble("videoMeasuredFps", videoMeasuredFps)
+        putInt("videoMeasuredFrameIntervalSampleCount", videoMeasuredFrameIntervalSampleCount)
         putInt("audioSampleRate", audioSampleRate)
         putInt("audioChannelCount", audioChannelCount)
         putString("message", message)
     }
 }
 
+internal fun AndroidEncoderCompatibilityResult.asWritableMap(): WritableMap =
+    probe.asWritableMap().apply {
+        putInt("schemaVersion", 1)
+        putString("evidenceKind", "compatibility-preflight")
+        putString("failureKind", failureKind)
+        putInt("videoBitrateKbps", videoBitrateKbps)
+        putInt("audioBitrateKbps", audioBitrateKbps)
+        putBoolean("hardwareVideoEncoderRequired", false)
+        putBoolean("hardwareVideoEncoderVerified", videoHardwareAccelerated == true)
+        putString("failedStage", failureStage)
+        putInt("nativeStatusCode", if (status == "pass") 0 else -1)
+        videoHardwareAccelerated?.let { putBoolean("videoHardwareAccelerated", it) }
+            ?: putNull("videoHardwareAccelerated")
+        videoSoftwareOnly?.let { putBoolean("videoSoftwareOnly", it) }
+            ?: putNull("videoSoftwareOnly")
+        putArray("videoProfileLevels", videoProfileLevels.toWritableArray())
+    }
+
 data class NativeRuntimeAudioProcessing(
+    val micEffectsSettingsReported: Boolean = false,
     val micEffectsEnabled: Boolean = false,
     val micEffectsPresetId: String = "clean",
+    val micEffectsInputGainDb: Float = 0f,
+    val micEffectsNoiseGateDb: Float = -60f,
+    val micEffectsCompression: Float = 0.15f,
+    val micEffectsCompressorAdvancedEnabled: Boolean = false,
+    val micEffectsCompressorThresholdDb: Float = -12f,
+    val micEffectsCompressorRatio: Float = 4f,
+    val micEffectsCompressorKneeDb: Float = 6f,
+    val micEffectsCompressorAttackMs: Float = 8f,
+    val micEffectsCompressorReleaseMs: Float = 120f,
+    val micEffectsCompressorMakeupGainDb: Float = 0f,
+    val micEffectsEqLowDb: Float = 0f,
+    val micEffectsEqMidDb: Float = 0f,
+    val micEffectsEqHighDb: Float = 0f,
+    val micEffectsVoicePitchSemitones: Float = 0f,
+    val micEffectsReverbMix: Float = 0f,
+    val micEffectsDuckingEnabled: Boolean = false,
+    val micEffectsDuckingThresholdDb: Float = -32f,
+    val micEffectsDuckingAttenuationDb: Float = 12f,
+    val micEffectsDuckingAttackMs: Float = 20f,
+    val micEffectsDuckingHoldMs: Float = 180f,
+    val micEffectsDuckingReleaseMs: Float = 350f,
+    val micEffectsDuckingSupported: Boolean = false,
+    val micEffectsDuckingActive: Boolean = false,
+    val micEffectsDuckedFrames: Long = 0L,
+    val micEffectsDuckingCurrentGain: Float = 1f,
+    val micEffectsMaximumDuckingReductionDb: Float = 0f,
+    val micEffectsDuckingBackend: String = "unavailable-rootencoder",
     val micEffectsProcessedFrames: Long = 0,
     val micEffectsProcessedSamples: Long = 0,
     val micEffectsGatedSamples: Long = 0,
+    val micEffectsCompressedSamples: Long = 0,
+    val micEffectsMaximumCompressorGainReductionDb: Float = 0f,
     val micEffectsLimitedSamples: Long = 0,
+    val micEffectsAlgorithmicLatencyFrames: Int = 0,
+    val micEffectsAlgorithmicLatencyMs: Int = 0,
+    val micEffectsAlignmentWarmupFrames: Int = 0,
+    val micEffectsAppAudioAligned: Boolean = false,
+    val micEffectsTimestampAdjusted: Boolean = false,
     val micRmsLevel: Float = 0f,
     val micPeakLevel: Float = 0f,
     val micSampleCount: Long = 0L,
@@ -463,12 +620,53 @@ data class NativeRuntimeAudioProcessing(
     val broadcastChatReadoutMuted: Boolean = false
 ) {
     fun asWritableMap(): WritableMap = Arguments.createMap().apply {
+        putBoolean("micEffectsSettingsReported", micEffectsSettingsReported)
         putBoolean("micEffectsEnabled", micEffectsEnabled)
         putString("micEffectsPresetId", micEffectsPresetId)
+        putDouble("micEffectsInputGainDb", micEffectsInputGainDb.toDouble())
+        putDouble("micEffectsNoiseGateDb", micEffectsNoiseGateDb.toDouble())
+        putDouble("micEffectsCompression", micEffectsCompression.toDouble())
+        putBoolean("micEffectsCompressorAdvancedEnabled", micEffectsCompressorAdvancedEnabled)
+        putDouble("micEffectsCompressorThresholdDb", micEffectsCompressorThresholdDb.toDouble())
+        putDouble("micEffectsCompressorRatio", micEffectsCompressorRatio.toDouble())
+        putDouble("micEffectsCompressorKneeDb", micEffectsCompressorKneeDb.toDouble())
+        putDouble("micEffectsCompressorAttackMs", micEffectsCompressorAttackMs.toDouble())
+        putDouble("micEffectsCompressorReleaseMs", micEffectsCompressorReleaseMs.toDouble())
+        putDouble("micEffectsCompressorMakeupGainDb", micEffectsCompressorMakeupGainDb.toDouble())
+        putDouble("micEffectsEqLowDb", micEffectsEqLowDb.toDouble())
+        putDouble("micEffectsEqMidDb", micEffectsEqMidDb.toDouble())
+        putDouble("micEffectsEqHighDb", micEffectsEqHighDb.toDouble())
+        putDouble("micEffectsVoicePitchSemitones", micEffectsVoicePitchSemitones.toDouble())
+        putDouble("micEffectsReverbMix", micEffectsReverbMix.toDouble())
+        putBoolean("micEffectsDuckingEnabled", micEffectsDuckingEnabled)
+        putDouble("micEffectsDuckingThresholdDb", micEffectsDuckingThresholdDb.toDouble())
+        putDouble("micEffectsDuckingAttenuationDb", micEffectsDuckingAttenuationDb.toDouble())
+        putDouble("micEffectsDuckingAttackMs", micEffectsDuckingAttackMs.toDouble())
+        putDouble("micEffectsDuckingHoldMs", micEffectsDuckingHoldMs.toDouble())
+        putDouble("micEffectsDuckingReleaseMs", micEffectsDuckingReleaseMs.toDouble())
+        putBoolean("micEffectsDuckingSupported", micEffectsDuckingSupported)
+        putBoolean("micEffectsDuckingActive", micEffectsDuckingActive)
+        putDouble("micEffectsDuckedFrames", micEffectsDuckedFrames.toDouble())
+        putDouble("micEffectsDuckingCurrentGain", micEffectsDuckingCurrentGain.toDouble())
+        putDouble(
+            "micEffectsMaximumDuckingReductionDb",
+            micEffectsMaximumDuckingReductionDb.toDouble()
+        )
+        putString("micEffectsDuckingBackend", micEffectsDuckingBackend)
         putDouble("micEffectsProcessedFrames", micEffectsProcessedFrames.toDouble())
         putDouble("micEffectsProcessedSamples", micEffectsProcessedSamples.toDouble())
         putDouble("micEffectsGatedSamples", micEffectsGatedSamples.toDouble())
+        putDouble("micEffectsCompressedSamples", micEffectsCompressedSamples.toDouble())
+        putDouble(
+            "micEffectsMaximumCompressorGainReductionDb",
+            micEffectsMaximumCompressorGainReductionDb.toDouble()
+        )
         putDouble("micEffectsLimitedSamples", micEffectsLimitedSamples.toDouble())
+        putInt("micEffectsAlgorithmicLatencyFrames", micEffectsAlgorithmicLatencyFrames)
+        putInt("micEffectsAlgorithmicLatencyMs", micEffectsAlgorithmicLatencyMs)
+        putInt("micEffectsAlignmentWarmupFrames", micEffectsAlignmentWarmupFrames)
+        putBoolean("micEffectsAppAudioAligned", micEffectsAppAudioAligned)
+        putBoolean("micEffectsTimestampAdjusted", micEffectsTimestampAdjusted)
         putDouble("micRmsLevel", micRmsLevel.toDouble())
         putDouble("micPeakLevel", micPeakLevel.toDouble())
         putDouble("micSampleCount", micSampleCount.toDouble())
@@ -657,6 +855,18 @@ enum class LiveCasterStatus(val jsValue: String) {
     Failed("failed")
 }
 
+internal fun shouldCancelPreparation(
+    requestedPreparationId: String,
+    currentPreparationId: String?,
+    status: LiveCasterStatus,
+    streamStartCommitted: Boolean
+): Boolean =
+    requestedPreparationId == currentPreparationId &&
+        !streamStartCommitted &&
+        status != LiveCasterStatus.Live &&
+        status != LiveCasterStatus.Reconnecting &&
+        status != LiveCasterStatus.Stopping
+
 data class LiveCasterProfile(
     val endpoint: String,
     val streamKey: String,
@@ -670,6 +880,45 @@ data class LiveCasterProfile(
     val broadcastMixer: BroadcastMixerProfile
 )
 
+internal data class AndroidQualityUpdateResult(
+    val target: AndroidLiveQualityUpdateTarget,
+    val requiresNativeDispatch: Boolean
+) {
+    val profile: LiveCasterProfile
+        get() = target.profile
+}
+
+internal object AndroidLiveQualityUpdatePolicy {
+    fun apply(
+        currentProfile: LiveCasterProfile,
+        nextProfile: LiveCasterProfile,
+        liveUpdate: Boolean
+    ): LiveCasterProfile {
+        if (liveUpdate) {
+            val restartRequiredFields = buildList {
+                if (nextProfile.width != currentProfile.width) add("width")
+                if (nextProfile.height != currentProfile.height) add("height")
+                if (nextProfile.fps != currentProfile.fps) add("FPS")
+                if (nextProfile.audioBitrate != currentProfile.audioBitrate) add("audio bitrate")
+            }
+            require(restartRequiredFields.isEmpty()) {
+                "Live quality update cannot change ${restartRequiredFields.joinToString()}. " +
+                    "Stop and restart the stream to apply those changes."
+            }
+        }
+
+        return currentProfile.copy(
+            width = nextProfile.width,
+            height = nextProfile.height,
+            fps = nextProfile.fps,
+            videoBitrate = nextProfile.videoBitrate,
+            audioBitrate = nextProfile.audioBitrate,
+            micEffects = nextProfile.micEffects,
+            broadcastMixer = nextProfile.broadcastMixer
+        )
+    }
+}
+
 data class LiveCasterCaptureConsent(
     val resultCode: Int,
     val data: Intent
@@ -681,6 +930,24 @@ data class MicEffectsProfile(
     val inputGainDb: Float = 0f,
     val noiseGateDb: Float = -60f,
     val compression: Float = 0.15f,
+    val compressorAdvancedEnabled: Boolean = false,
+    val compressorThresholdDb: Float = -12f,
+    val compressorRatio: Float = 4f,
+    val compressorKneeDb: Float = 6f,
+    val compressorAttackMs: Float = 8f,
+    val compressorReleaseMs: Float = 120f,
+    val compressorMakeupGainDb: Float = 0f,
+    val eqLowDb: Float = 0f,
+    val eqMidDb: Float = 0f,
+    val eqHighDb: Float = 0f,
+    val voicePitchSemitones: Float = 0f,
+    val reverbMix: Float = 0f,
+    val duckingEnabled: Boolean = false,
+    val duckingThresholdDb: Float = -32f,
+    val duckingAttenuationDb: Float = 12f,
+    val duckingAttackMs: Float = 20f,
+    val duckingHoldMs: Float = 180f,
+    val duckingReleaseMs: Float = 350f,
     val monitorEnabled: Boolean = false,
     val monitorVolume: Float = 0.45f,
     val monitorHeadphonesOnly: Boolean = true
@@ -705,7 +972,7 @@ object LiveCasterSession {
     private val streamKeyPlaceholder = Regex("\\{stream_key\\}", RegexOption.IGNORE_CASE)
     private val bearerTokenPattern = Regex("\\b(Bearer|OAuth)\\s+[A-Za-z0-9._~+/=-]{12,}", RegexOption.IGNORE_CASE)
     private val authorizationHeaderPattern = Regex("\\b(Authorization\\s*:\\s*)(Bearer|OAuth)\\s+[^\\s,;]+", RegexOption.IGNORE_CASE)
-    private val listeners = mutableSetOf<(WritableMap) -> Unit>()
+    private val listeners = AndroidSessionListenerRegistry<(WritableMap) -> Unit>()
 
     var status: LiveCasterStatus = LiveCasterStatus.Idle
         private set
@@ -715,6 +982,7 @@ object LiveCasterSession {
         private set
     var renderGraphJson: String = "[]"
         private set
+    private var pendingTransitionJson: String = ""
     var nativeRuntime: NativeRuntimeTelemetry? = null
         private set
     var captureResultCode: Int? = null
@@ -722,65 +990,254 @@ object LiveCasterSession {
     var captureData: Intent? = null
         private set
     private var startedAtMillis: Long? = null
+    private var snapshotSequence = 0L
     private var preparationGeneration = 0L
+    private val liveSceneUpdateCommitGuard = AndroidLiveSceneUpdateCommitGuard()
+    private val liveQualityUpdateCommitGuard = AndroidLiveQualityUpdateCommitGuard()
+    private var currentPreparationId: String? = null
     @Volatile
     private var streamStartCommitted = false
 
     fun addListener(listener: (WritableMap) -> Unit) {
-        listeners.add(listener)
-        listener(snapshot())
+        listeners.add(
+            listener = listener,
+            snapshotFactory = ::snapshot,
+            notify = { registeredListener, initialSnapshot ->
+                registeredListener(initialSnapshot)
+            }
+        )
     }
 
     fun removeListener(listener: (WritableMap) -> Unit) {
         listeners.remove(listener)
     }
 
-    @Synchronized
-    fun prepare(renderGraphJson: String, profileJson: String) {
-        check(!streamStartCommitted) {
-            "The current stream start has already been committed. Stop it before preparing another stream"
+    fun prepare(
+        renderGraphJson: String,
+        profileJson: String,
+        preparationId: String,
+        isCancelled: () -> Boolean
+    ) {
+        require(preparationId.matches(Regex("[A-Za-z0-9_-]{8,128}"))) {
+            "Native preparation ID is invalid"
         }
+        val expectedPreparationGeneration = synchronized(this) { preparationGeneration }
+        throwIfPreparationInvalidated(expectedPreparationGeneration, isCancelled)
         val parsedProfile = parseProfile(profileJson)
-        preparationGeneration = if (preparationGeneration == Long.MAX_VALUE) 1L else preparationGeneration + 1L
-        this.renderGraphJson = renderGraphJson
-        profile = parsedProfile
+        throwIfPreparationInvalidated(expectedPreparationGeneration, isCancelled)
+        AndroidMediaCodecProbe.requireRecentPassing(parsedProfile)
+        throwIfPreparationInvalidated(expectedPreparationGeneration, isCancelled)
+
+        synchronized(this) {
+            if (preparationGeneration != expectedPreparationGeneration) {
+                throw AndroidPreparationCancelledException()
+            }
+            check(!streamStartCommitted) {
+                "The current stream start has already been committed. Stop it before preparing another stream"
+            }
+            throwIfPreparationCancelled(isCancelled)
+            advancePreparationGenerationLocked()
+            currentPreparationId = preparationId
+            this.renderGraphJson = renderGraphJson
+            pendingTransitionJson = ""
+            profile = parsedProfile
+            captureResultCode = null
+            captureData = null
+            startedAtMillis = null
+            nativeRuntime = null
+            setStatus(LiveCasterStatus.Preparing, "Waiting for screen capture permission")
+        }
+    }
+
+    @Synchronized
+    fun cancelPreparation(preparationId: String): Boolean {
+        if (!shouldCancelPreparation(preparationId, currentPreparationId, status, streamStartCommitted)) {
+            return false
+        }
+        advancePreparationGenerationLocked()
+        currentPreparationId = null
+        renderGraphJson = "[]"
+        pendingTransitionJson = ""
+        profile = null
         captureResultCode = null
         captureData = null
         startedAtMillis = null
         nativeRuntime = null
-        setStatus(LiveCasterStatus.Preparing, "Waiting for screen capture permission")
+        status = LiveCasterStatus.Idle
+        health = LiveCasterHealth(message = "Ready")
+        emit()
+        return true
     }
 
-    fun updateScene(renderGraphJson: String) {
-        this.renderGraphJson = renderGraphJson
+    private fun throwIfPreparationCancelled(isCancelled: () -> Boolean) {
+        if (isCancelled()) {
+            throw AndroidPreparationCancelledException()
+        }
     }
 
-    fun updateQuality(profileJson: String): LiveCasterProfile {
+    private fun throwIfPreparationInvalidated(expectedGeneration: Long, isCancelled: () -> Boolean) {
+        throwIfPreparationCancelled(isCancelled)
+        synchronized(this) {
+            if (preparationGeneration != expectedGeneration) {
+                throw AndroidPreparationCancelledException()
+            }
+        }
+    }
+
+    private fun advancePreparationGenerationLocked() {
+        preparationGeneration = if (preparationGeneration == Long.MAX_VALUE) 1L else preparationGeneration + 1L
+    }
+
+    @Synchronized
+    internal fun updateScene(renderGraphJson: String, transitionJson: String): AndroidSceneUpdateResult {
+        if (transitionJson.isNotEmpty()) {
+            parseAndroidSceneTransition(transitionJson)
+        }
+        val liveUpdate = status == LiveCasterStatus.Live || status == LiveCasterStatus.Reconnecting
+        val target = liveSceneUpdateCommitGuard.begin(
+            renderGraphJson = renderGraphJson,
+            transitionJson = transitionJson,
+            preparationGeneration = preparationGeneration
+        )
+        if (!liveUpdate) {
+            this.renderGraphJson = renderGraphJson
+            if (transitionJson.isNotEmpty()) {
+                pendingTransitionJson = transitionJson
+            }
+        }
+        return AndroidSceneUpdateResult(
+            target = target,
+            requiresNativeDispatch = liveUpdate
+        )
+    }
+
+    @Synchronized
+    internal fun consumeSceneUpdate(): AndroidSceneUpdate = AndroidSceneUpdate(
+        renderGraphJson = renderGraphJson,
+        transitionJson = pendingTransitionJson
+    ).also {
+        pendingTransitionJson = ""
+    }
+
+    @Synchronized
+    internal fun isCurrentLiveSceneUpdate(target: AndroidLiveSceneUpdateTarget): Boolean =
+        (status == LiveCasterStatus.Live || status == LiveCasterStatus.Reconnecting) &&
+            liveSceneUpdateCommitGuard.isCurrent(target, preparationGeneration)
+
+    @Synchronized
+    internal fun applyAndCommitLiveSceneUpdate(
+        target: AndroidLiveSceneUpdateTarget,
+        nativeApply: () -> Unit
+    ): Boolean {
+        if (status != LiveCasterStatus.Live && status != LiveCasterStatus.Reconnecting) return false
+        return liveSceneUpdateCommitGuard.runIfCurrent(target, preparationGeneration) {
+            nativeApply()
+            renderGraphJson = target.renderGraphJson
+            pendingTransitionJson = ""
+        }
+    }
+
+    @Synchronized
+    internal fun recordLiveSceneUpdateFailure(
+        target: AndroidLiveSceneUpdateTarget,
+        errorMessage: String
+    ): Boolean {
+        if (!liveSceneUpdateCommitGuard.isCurrent(target, preparationGeneration)) return false
+        val safeError = redactSensitiveText(errorMessage.ifBlank { "Native scene update failed" }).take(160)
+        val message = "Live scene update rejected: $safeError"
+        health = health.copy(message = message)
+        nativeRuntime = nativeRuntime?.copy(
+            updatedAt = System.currentTimeMillis(),
+            message = message
+        )
+        emit()
+        return true
+    }
+
+    @Synchronized
+    internal fun updateQuality(profileJson: String): AndroidQualityUpdateResult {
         val currentProfile = profile ?: throw IllegalStateException("Stream profile is missing")
         val nextProfile = parseProfile(profileJson)
         require(nextProfile.endpoint == currentProfile.endpoint && nextProfile.streamKey == currentProfile.streamKey) {
             "Quality update cannot change the stream destination"
         }
+        val liveUpdate = status == LiveCasterStatus.Live || status == LiveCasterStatus.Reconnecting
+        val updatedProfile = AndroidLiveQualityUpdatePolicy.apply(
+            currentProfile = currentProfile,
+            nextProfile = nextProfile,
+            liveUpdate = liveUpdate
+        )
+        val target = liveQualityUpdateCommitGuard.begin(
+            profile = updatedProfile,
+            preparationGeneration = preparationGeneration
+        )
+        if (!liveUpdate) {
+            profile = updatedProfile
+            updateHealth(
+                fps = updatedProfile.fps,
+                message = "Quality target updated to ${updatedProfile.videoBitrate / 1000} kbps / ${updatedProfile.fps}fps"
+            )
+        }
+        return AndroidQualityUpdateResult(
+            target = target,
+            requiresNativeDispatch = liveUpdate
+        )
+    }
 
-        val updatedProfile = currentProfile.copy(
-            width = nextProfile.width,
-            height = nextProfile.height,
-            fps = nextProfile.fps,
-            videoBitrate = nextProfile.videoBitrate,
-            audioBitrate = nextProfile.audioBitrate,
-            micEffects = nextProfile.micEffects,
-            broadcastMixer = nextProfile.broadcastMixer
-        )
-        profile = updatedProfile
-        updateHealth(
-            fps = updatedProfile.fps,
-            message = "Quality target updated to ${updatedProfile.videoBitrate / 1000} kbps / ${updatedProfile.fps}fps"
-        )
-        return updatedProfile
+    @Synchronized
+    internal fun isCurrentLiveQualityUpdate(target: AndroidLiveQualityUpdateTarget): Boolean =
+        (status == LiveCasterStatus.Live || status == LiveCasterStatus.Reconnecting) &&
+            liveQualityUpdateCommitGuard.isCurrent(target, preparationGeneration)
+
+    @Synchronized
+    internal fun commitLiveQualityUpdate(
+        target: AndroidLiveQualityUpdateTarget,
+        appliedVideoBitrateKbps: Int
+    ): Boolean {
+        if (status != LiveCasterStatus.Live && status != LiveCasterStatus.Reconnecting) return false
+        return liveQualityUpdateCommitGuard.runIfCurrent(target, preparationGeneration) {
+            profile = target.profile
+            val requestedVideoBitrateKbps = target.profile.videoBitrate / 1_000
+            val message = if (requestedVideoBitrateKbps == appliedVideoBitrateKbps) {
+                "Live video bitrate updated to $appliedVideoBitrateKbps kbps"
+            } else {
+                "Live video bitrate updated to $appliedVideoBitrateKbps kbps; target $requestedVideoBitrateKbps kbps"
+            }
+            updateHealth(fps = target.profile.fps, message = message)
+        }
+    }
+
+    @Synchronized
+    internal fun recordLiveQualityUpdateFailure(
+        target: AndroidLiveQualityUpdateTarget,
+        errorMessage: String
+    ): Boolean {
+        if (!liveQualityUpdateCommitGuard.isCurrent(target, preparationGeneration)) return false
+        val safeError = redactSensitiveText(errorMessage.ifBlank { "Native video bitrate update failed" }).take(160)
+        val message = "Live quality update rejected: $safeError"
+        health = health.copy(message = message)
+        nativeRuntime = nativeRuntime?.let { current ->
+            current.copy(
+                updatedAt = System.currentTimeMillis(),
+                publisher = current.publisher.copy(lastError = safeError),
+                message = message
+            )
+        }
+        emit()
+        return true
     }
 
     @Synchronized
     fun currentPreparationGeneration(): Long = preparationGeneration
+
+    @Synchronized
+    fun runIfPreparationGeneration(expectedGeneration: Long, operation: () -> Unit): Boolean {
+        if (preparationGeneration != expectedGeneration) {
+            return false
+        }
+        operation()
+        return true
+    }
 
     fun isStreamStartCommitted(): Boolean = streamStartCommitted
 
@@ -813,26 +1270,34 @@ object LiveCasterSession {
         setStatus(LiveCasterStatus.Preparing, "Starting Android screen encoder")
     }
 
+    @Synchronized
     fun markLive(message: String = "Live") {
         startedAtMillis = startedAtMillis ?: System.currentTimeMillis()
         status = LiveCasterStatus.Live
         updateHealth(reconnectAttempts = 0, message = message)
     }
 
+    @Synchronized
     fun markReconnecting(attempt: Int = health.reconnectAttempts + 1, message: String = "Reconnecting") {
         status = LiveCasterStatus.Reconnecting
         health = health.copy(reconnectAttempts = attempt.coerceAtLeast(1), message = message)
         emit()
     }
 
+    @Synchronized
     fun markStopping() {
+        advancePreparationGenerationLocked()
         setStatus(LiveCasterStatus.Stopping, "Stopping")
     }
 
+    @Synchronized
     fun markStopped() {
+        advancePreparationGenerationLocked()
         status = LiveCasterStatus.Idle
         health = LiveCasterHealth(message = "Ready")
         startedAtMillis = null
+        currentPreparationId = null
+        pendingTransitionJson = ""
         streamStartCommitted = false
         nativeRuntime = nativeRuntime?.copy(
             runtimeStatus = status.jsValue,
@@ -852,11 +1317,22 @@ object LiveCasterSession {
         emit()
     }
 
+    @Synchronized
+    fun markStoppedIfPreparationGeneration(expectedGeneration: Long): Boolean {
+        if (preparationGeneration != expectedGeneration) return false
+        markStopped()
+        return true
+    }
+
+    @Synchronized
     fun fail(message: String) {
+        advancePreparationGenerationLocked()
         val safeMessage = redactSensitiveText(message)
         status = LiveCasterStatus.Failed
         health = health.copy(message = safeMessage)
         startedAtMillis = null
+        currentPreparationId = null
+        pendingTransitionJson = ""
         streamStartCommitted = false
         clearCaptureConsent()
         nativeRuntime = nativeRuntime?.let { current ->
@@ -884,13 +1360,21 @@ object LiveCasterSession {
         emit()
     }
 
-    fun updateNativeRuntime(
+    @Synchronized
+    fun failIfPreparationGeneration(expectedGeneration: Long, message: String): Boolean {
+        if (preparationGeneration != expectedGeneration) return false
+        fail(message)
+        return true
+    }
+
+    internal fun updateNativeRuntime(
         publisherState: String? = null,
         compositionResult: AndroidCompositionResult? = null,
         runtimeCompositorBackend: String? = null,
         runtimeCompositedFrameCount: Long? = null,
         runtimeDroppedFrameCount: Long? = null,
         runtimeCompositionFailureCount: Long? = null,
+        transitionTelemetry: AndroidSceneTransitionTelemetry? = null,
         videoFrames: Long? = null,
         encodedBytes: Long? = null,
         sentVideoFrames: Long? = null,
@@ -921,14 +1405,42 @@ object LiveCasterSession {
         message: String = health.message
     ) {
         val current = nativeRuntime
+        val currentComposition = current?.composition
         val composition = compositionResult?.toNativeRuntimeComposition()
-            ?: current?.composition
+            ?: currentComposition
             ?: NativeRuntimeComposition()
         val nextComposition = composition.copy(
             runtimeCompositorBackend = runtimeCompositorBackend ?: composition.runtimeCompositorBackend,
             runtimeCompositedFrameCount = runtimeCompositedFrameCount ?: composition.runtimeCompositedFrameCount,
             runtimeDroppedFrameCount = runtimeDroppedFrameCount ?: composition.runtimeDroppedFrameCount,
-            runtimeCompositionFailureCount = runtimeCompositionFailureCount ?: composition.runtimeCompositionFailureCount
+            runtimeCompositionFailureCount = runtimeCompositionFailureCount ?: composition.runtimeCompositionFailureCount,
+            transitionStatus = transitionTelemetry?.status
+                ?: currentComposition?.transitionStatus
+                ?: composition.transitionStatus,
+            transitionId = transitionTelemetry?.transitionId
+                ?: currentComposition?.transitionId
+                ?: composition.transitionId,
+            transitionKind = transitionTelemetry?.kind
+                ?: currentComposition?.transitionKind
+                ?: composition.transitionKind,
+            transitionDurationMs = transitionTelemetry?.durationMs
+                ?: currentComposition?.transitionDurationMs
+                ?: composition.transitionDurationMs,
+            transitionProgress = transitionTelemetry?.progress
+                ?: currentComposition?.transitionProgress
+                ?: composition.transitionProgress,
+            transitionCompletedCount = transitionTelemetry?.completedCount
+                ?: currentComposition?.transitionCompletedCount
+                ?: composition.transitionCompletedCount,
+            transitionInterruptedCount = transitionTelemetry?.interruptedCount
+                ?: currentComposition?.transitionInterruptedCount
+                ?: composition.transitionInterruptedCount,
+            transitionDowngradedCount = transitionTelemetry?.downgradedCount
+                ?: currentComposition?.transitionDowngradedCount
+                ?: composition.transitionDowngradedCount,
+            transitionLastCompletedAt = transitionTelemetry?.lastCompletedAt
+                ?: currentComposition?.transitionLastCompletedAt
+                ?: composition.transitionLastCompletedAt
         )
         val publisher = current?.publisher ?: NativeRuntimePublisher()
         val nextPublisher = publisher.copy(
@@ -992,6 +1504,7 @@ object LiveCasterSession {
         emit()
     }
 
+    @Synchronized
     fun snapshot(): WritableMap {
         val healthMap = Arguments.createMap().apply {
             putInt("bitrateKbps", health.bitrateKbps)
@@ -1009,6 +1522,7 @@ object LiveCasterSession {
         }
         return Arguments.createMap().apply {
             putString("platform", "android")
+            putDouble("snapshotSequence", (++snapshotSequence).toDouble())
             putMap("state", stateMap)
             putMap("health", healthMap)
             nativeRuntime?.let { putMap("nativeRuntime", it.asWritableMap()) }
@@ -1023,15 +1537,16 @@ object LiveCasterSession {
 
     private fun emit() {
         val snapshot = snapshot()
-        listeners.forEach { listener -> listener(snapshot.copy()) }
+        listeners.dispatch(
+            snapshotFactory = { snapshot.copy() },
+            notify = { listener, listenerSnapshot -> listener(listenerSnapshot) }
+        )
     }
 
     private fun parseProfile(profileJson: String): LiveCasterProfile {
         val root = JSONObject(profileJson)
         val destination = root.getJSONObject("destination")
         val quality = root.getJSONObject("quality")
-        val micEffects = parseMicEffects(root.optJSONObject("micEffects"))
-        val broadcastMixer = parseBroadcastMixer(root.optJSONObject("broadcastMixer"))
         val endpointParts = buildEndpointParts(
             destination.getString("serverUrl"),
             destination.optString("streamKey", "")
@@ -1041,18 +1556,55 @@ object LiveCasterSession {
             "Only RTMP and RTMPS endpoints are supported"
         }
 
+        return buildProfile(root, quality, endpointParts.endpoint, endpointParts.streamKey)
+    }
+
+    /**
+     * Parses only the quality fields for a standalone encoder capability check. Destination
+     * fields are intentionally not required or validated here: manual encoder inspection must
+     * work before a stream key is entered. Does not touch any LiveCasterSession state.
+     */
+    internal fun parseProfileForInspection(profileJson: String): LiveCasterProfile {
+        val root = JSONObject(profileJson)
+        val quality = root.getJSONObject("quality")
+        return buildProfile(root, quality, endpoint = "", streamKey = "")
+    }
+
+    private fun buildProfile(root: JSONObject, quality: JSONObject, endpoint: String, streamKey: String): LiveCasterProfile {
+        val width = requiredQualityInteger(quality, "width", 360..3_840)
+        val height = requiredQualityInteger(quality, "height", 360..2_160)
+        val fps = requiredQualityInteger(quality, "fps", 15..60)
+        require(fps in SUPPORTED_STREAM_FRAME_RATES) {
+            "Stream quality field fps must be one of ${SUPPORTED_STREAM_FRAME_RATES.sorted().joinToString()}"
+        }
+        val videoBitrateKbps = requiredQualityInteger(quality, "videoBitrateKbps", 800..20_000)
+        val audioBitrateKbps = requiredQualityInteger(quality, "audioBitrateKbps", 64..320)
+
         return LiveCasterProfile(
-            endpoint = endpointParts.endpoint,
-            streamKey = endpointParts.streamKey,
+            endpoint = endpoint,
+            streamKey = streamKey,
             androidPublisherMode = normalizeAndroidPublisherMode(root.optString("androidPublisherMode", "rootencoder")),
-            width = quality.getInt("width"),
-            height = quality.getInt("height"),
-            fps = quality.getInt("fps"),
-            videoBitrate = quality.getInt("videoBitrateKbps") * 1000,
-            audioBitrate = quality.getInt("audioBitrateKbps") * 1000,
-            micEffects = micEffects,
-            broadcastMixer = broadcastMixer
+            width = width,
+            height = height,
+            fps = fps,
+            videoBitrate = videoBitrateKbps * 1_000,
+            audioBitrate = audioBitrateKbps * 1_000,
+            micEffects = parseMicEffects(root.optJSONObject("micEffects")),
+            broadcastMixer = parseBroadcastMixer(root.optJSONObject("broadcastMixer"))
         )
+    }
+
+    private fun requiredQualityInteger(quality: JSONObject, key: String, range: IntRange): Int {
+        val rawValue = quality.get(key)
+        require(rawValue is Number) { "Stream quality field $key must be an integer" }
+        val value = rawValue.toDouble()
+        require(value.isFinite() && value % 1.0 == 0.0) {
+            "Stream quality field $key must be a finite integer"
+        }
+        require(value >= range.first.toDouble() && value <= range.last.toDouble()) {
+            "Stream quality field $key is outside the supported mobile encoder range"
+        }
+        return value.toInt()
     }
 
     private fun normalizeAndroidPublisherMode(mode: String): String =
@@ -1063,14 +1615,41 @@ object LiveCasterSession {
             return MicEffectsProfile()
         }
 
+        fun boundedFloat(key: String, fallback: Float, minimum: Float, maximum: Float): Float {
+            val rawValue = micEffects.optDouble(key, fallback.toDouble())
+            return if (rawValue.isFinite()) {
+                rawValue.coerceIn(minimum.toDouble(), maximum.toDouble()).toFloat()
+            } else {
+                fallback
+            }
+        }
+
         return MicEffectsProfile(
             enabled = micEffects.optBoolean("enabled", false),
             presetId = micEffects.optString("presetId", "clean"),
-            inputGainDb = micEffects.optDouble("inputGainDb", 0.0).toFloat().coerceIn(-12f, 12f),
-            noiseGateDb = micEffects.optDouble("noiseGateDb", -60.0).toFloat().coerceIn(-70f, -25f),
-            compression = micEffects.optDouble("compression", 0.15).toFloat().coerceIn(0f, 1f),
+            inputGainDb = boundedFloat("inputGainDb", 0f, -12f, 12f),
+            noiseGateDb = boundedFloat("noiseGateDb", -60f, -70f, -25f),
+            compression = boundedFloat("compression", 0.15f, 0f, 1f),
+            compressorAdvancedEnabled = micEffects.optBoolean("compressorAdvancedEnabled", false),
+            compressorThresholdDb = boundedFloat("compressorThresholdDb", -12f, -40f, -3f),
+            compressorRatio = boundedFloat("compressorRatio", 4f, 1f, 20f),
+            compressorKneeDb = boundedFloat("compressorKneeDb", 6f, 0f, 12f),
+            compressorAttackMs = boundedFloat("compressorAttackMs", 8f, 1f, 100f),
+            compressorReleaseMs = boundedFloat("compressorReleaseMs", 120f, 20f, 1_000f),
+            compressorMakeupGainDb = boundedFloat("compressorMakeupGainDb", 0f, 0f, 12f),
+            eqLowDb = boundedFloat("eqLowDb", 0f, -12f, 12f),
+            eqMidDb = boundedFloat("eqMidDb", 0f, -12f, 12f),
+            eqHighDb = boundedFloat("eqHighDb", 0f, -12f, 12f),
+            voicePitchSemitones = boundedFloat("voicePitchSemitones", 0f, -12f, 12f),
+            reverbMix = boundedFloat("reverbMix", 0f, 0f, 0.5f),
+            duckingEnabled = micEffects.optBoolean("duckingEnabled", false),
+            duckingThresholdDb = boundedFloat("duckingThresholdDb", -32f, -60f, -10f),
+            duckingAttenuationDb = boundedFloat("duckingAttenuationDb", 12f, 0f, 24f),
+            duckingAttackMs = boundedFloat("duckingAttackMs", 20f, 5f, 250f),
+            duckingHoldMs = boundedFloat("duckingHoldMs", 180f, 0f, 1_000f),
+            duckingReleaseMs = boundedFloat("duckingReleaseMs", 350f, 50f, 2_000f),
             monitorEnabled = micEffects.optBoolean("monitorEnabled", false),
-            monitorVolume = micEffects.optDouble("monitorVolume", 0.45).toFloat().coerceIn(0f, 1f),
+            monitorVolume = boundedFloat("monitorVolume", 0.45f, 0f, 1f),
             monitorHeadphonesOnly = micEffects.optBoolean("monitorHeadphonesOnly", true)
         )
     }

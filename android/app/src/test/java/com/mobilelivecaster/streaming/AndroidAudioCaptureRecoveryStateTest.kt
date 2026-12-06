@@ -46,6 +46,7 @@ class AndroidAudioCaptureRecoveryStateTest {
         assertEquals("capture-bad-value", state.snapshot().lastRecoveryReason)
         assertNull(state.pendingRecovery())
         assertFalse(state.snapshot().suspended)
+        assertTrue(state.hasTerminalFailure())
     }
 
     @Test
@@ -75,6 +76,50 @@ class AndroidAudioCaptureRecoveryStateTest {
 
         assertNull(state.recordReadResult(0))
         assertEquals(0L, state.snapshot().interruptionCount)
+    }
+
+    @Test
+    fun `zero-read stall recovery restores capture and a fresh underrun grace period`() {
+        var monotonicMs = 5_000L
+        val state = state(monotonicNowMs = { monotonicMs })
+        state.activate(10)
+
+        assertNull(state.recordReadResult(0))
+        monotonicMs += AndroidAudioCaptureRecoveryState.ZERO_READ_STALL_MS
+        val request = checkNotNull(state.recordReadResult(0))
+        assertEquals("capture-zero-read-stall", request.reason)
+        assertTrue(state.recordRecoverySuccess(request, 10))
+        assertEquals("capturing", state.snapshot().status)
+        assertEquals(0L, state.snapshot().unrecoveredEventCount)
+
+        monotonicMs += AndroidAudioCaptureRecoveryState.ZERO_READ_STALL_MS
+        assertNull(state.recordReadResult(0))
+        monotonicMs += AndroidAudioCaptureRecoveryState.ZERO_READ_STALL_MS - 1L
+        assertNull(state.recordReadResult(0))
+        assertEquals(1L, state.snapshot().interruptionCount)
+        assertEquals(1L, state.snapshot().recoveryCount)
+    }
+
+    @Test
+    fun `delivery generation closes during recovery and changes after recreation`() {
+        var monotonicMs = 8_000L
+        val state = state(monotonicNowMs = { monotonicMs })
+        state.activate(10)
+        val firstGeneration = state.currentDeliveryGeneration()
+
+        assertTrue(firstGeneration > 0L)
+        assertTrue(state.isCurrentDeliveryGeneration(firstGeneration))
+        state.recordReadResult(0)
+        monotonicMs += AndroidAudioCaptureRecoveryState.ZERO_READ_STALL_MS
+        val request = checkNotNull(state.recordReadResult(0))
+
+        assertEquals(0L, state.currentDeliveryGeneration())
+        assertFalse(state.isCurrentDeliveryGeneration(firstGeneration))
+        assertTrue(state.recordRecoverySuccess(request, 10))
+        val recoveredGeneration = state.currentDeliveryGeneration()
+        assertTrue(recoveredGeneration > 0L)
+        assertNotEquals(firstGeneration, recoveredGeneration)
+        assertTrue(state.isCurrentDeliveryGeneration(recoveredGeneration))
     }
 
     @Test
@@ -280,6 +325,30 @@ class AndroidAudioCaptureRecoveryStateTest {
 
         assertEquals("failed", state.snapshot().status)
         assertEquals("capture-permission-denied", state.snapshot().lastRecoveryReason)
+    }
+
+    @Test
+    fun `scalar error query matches suspended and terminal snapshot policy`() {
+        val state = state()
+        state.activate(40)
+
+        assertFalse(state.shouldSurfaceError())
+        val request = checkNotNull(state.recordStopped())
+        assertTrue(state.snapshot().suspended)
+        assertTrue(state.shouldSurfaceError())
+
+        assertTrue(state.recordRecoverySuccess(request, 40))
+        assertFalse(state.snapshot().suspended)
+        assertFalse(state.shouldSurfaceError())
+
+        state.recordSilenced(true)
+        assertTrue(state.snapshot().suspended)
+        assertTrue(state.shouldSurfaceError())
+
+        state.recordFatal("capture-permission-denied")
+        assertFalse(state.snapshot().suspended)
+        assertFalse(state.shouldSurfaceError())
+        assertTrue(state.shouldSurfaceError(includeTerminalFailure = true))
     }
 
     private fun state(

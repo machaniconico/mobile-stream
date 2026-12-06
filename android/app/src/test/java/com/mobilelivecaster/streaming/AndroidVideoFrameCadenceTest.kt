@@ -30,12 +30,24 @@ class AndroidVideoFrameCadenceTest {
     }
 
     @Test
-    fun `rejects frame rates outside the native encoder contract`() {
-        assertThrows(IllegalArgumentException::class.java) {
-            AndroidVideoFrameCadence(fps = 0, startNanos = 0L)
+    fun `uses the configured interval for every operator frame rate`() {
+        SUPPORTED_STREAM_FRAME_RATES.forEach { fps ->
+            val cadence = AndroidVideoFrameCadence(fps = fps, startNanos = 0L)
+            val expectedInterval = 1_000_000_000L / fps
+
+            assertEquals(expectedInterval, cadence.frameIntervalNanos)
+            cadence.advanceAfterRender(0L)
+            assertFalse(cadence.shouldRender(expectedInterval - 1L))
+            assertTrue(cadence.shouldRender(expectedInterval))
         }
-        assertThrows(IllegalArgumentException::class.java) {
-            AndroidVideoFrameCadence(fps = 121, startNanos = 0L)
+    }
+
+    @Test
+    fun `rejects every frame rate outside the native encoder allowlist`() {
+        listOf(0, 15, 23, 26, 48, 59, 61, 121).forEach { fps ->
+            assertThrows(IllegalArgumentException::class.java) {
+                AndroidVideoFrameCadence(fps = fps, startNanos = 0L)
+            }
         }
     }
 }
