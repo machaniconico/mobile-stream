@@ -36,6 +36,14 @@ export interface AudioMonitorSafetyStatus {
   recommendation: string;
 }
 
+type AudioMonitorSettings = Pick<MicEffectsProfile, "monitorEnabled" | "monitorHeadphonesOnly" | "monitorVolume">;
+
+export interface AudioMonitorRouteReadout {
+  label: string;
+  detail: string;
+  tone: AudioRouteMonitorStatus;
+}
+
 const headphoneRouteKinds = new Set<AudioOutputRouteKind>([
   "wired-headphones",
   "wired-headset",
@@ -92,7 +100,7 @@ export const normalizeAudioRouteState = (value: Partial<AudioRouteState> | null 
 };
 
 export const createAudioMonitorSafetyStatus = (
-  micEffects: Pick<MicEffectsProfile, "monitorEnabled" | "monitorHeadphonesOnly" | "monitorVolume">,
+  micEffects: AudioMonitorSettings,
   routeState: AudioRouteState
 ): AudioMonitorSafetyStatus => {
   const route = normalizeAudioRouteState(routeState);
@@ -158,6 +166,36 @@ export const createAudioMonitorSafetyStatus = (
     stale: route.stale,
     summary: `Headphones-only monitoring is routed to ${route.outputName}.`,
     recommendation: "Keep this route connected during the private validation run."
+  };
+};
+
+export const describeAudioMonitorRoute = (
+  settings: AudioMonitorSettings,
+  safety: AudioMonitorSafetyStatus
+): AudioMonitorRouteReadout => {
+  if (!settings.monitorEnabled) {
+    return { label: "Off", detail: "Self-monitoring is disabled.", tone: "info" };
+  }
+  if (settings.monitorVolume <= 0) {
+    return { label: "Volume at zero", detail: "Monitor output gain is 0%.", tone: "info" };
+  }
+  if (!settings.monitorHeadphonesOnly) {
+    return { label: "Speaker output allowed", detail: "Self-monitoring is not limited to headphones.", tone: "warn" };
+  }
+  if (safety.stale || safety.route === "unknown" || !safety.checkedAt) {
+    return { label: "Output not confirmed", detail: "The current headphone route is not verified.", tone: "warn" };
+  }
+  if (!safety.headphonesConnected) {
+    return {
+      label: "Headphones required",
+      detail: `Current output: ${safety.outputName}. Headphones-only monitoring needs a headphone route.`,
+      tone: "fail"
+    };
+  }
+  return {
+    label: "Headphones connected",
+    detail: `Current output: ${safety.outputName}. Monitor playback is not confirmed by route detection.`,
+    tone: "pass"
   };
 };
 

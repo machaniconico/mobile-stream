@@ -10,7 +10,8 @@ export const redactSecretsFromText = (value: string, secrets: string[] = []): st
   return redactText(value, candidates);
 };
 
-const generatedFingerprintPattern = /^(?:scene1|sve1|svr1)-[0-9a-f]{8}-[0-9a-z]+$/;
+const generatedFingerprintPattern =
+  /^(?:(?:scene1|sve1|svr1)-[0-9a-f]{8}-[0-9a-z]+|scene2-h[0-9a-f]{8}-n[0-9a-z]+-scene-topology1-h[0-9a-f]{8}-n[0-9a-z]+)$/;
 
 export const isSafeGeneratedFingerprint = (
   value: string | null | undefined,

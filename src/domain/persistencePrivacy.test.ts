@@ -123,6 +123,10 @@ describe("persistence privacy", () => {
       "svr1-[phone redacted]"
     );
     expect(isSafeGeneratedFingerprint("svr1-97471090-868")).toBe(true);
+    expect(
+      isSafeGeneratedFingerprint("scene2-ha74c1090-n868-scene-topology1-h58822087-n18")
+    ).toBe(true);
+    expect(isSafeGeneratedFingerprint("scene2-ha74c1090-n868-scene-topology1-58822087-18")).toBe(false);
     expect(isSafeGeneratedFingerprint("svr1-9747109z-868")).toBe(false);
     expect(isSafeGeneratedFingerprint("custom1-97471090-868")).toBe(false);
   });

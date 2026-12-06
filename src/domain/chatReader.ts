@@ -1,3 +1,4 @@
+import { graphemeSegments } from "unicode-segmenter/grapheme";
 import { redactSensitiveText } from "./sensitiveText";
 
 export interface ChatMessage {
@@ -66,6 +67,7 @@ export interface ChatOverlayDisplayMessage {
 }
 
 const MAX_QUEUE_LENGTH = 24;
+const MAX_AUTHOR_LENGTH = 48;
 const MAX_HISTORY_LENGTH = 16;
 const MAX_AUTHOR_ACTIVITY_LENGTH = 500;
 const AUTHOR_RATE_WINDOW_MILLIS = 60 * 1000;
@@ -105,7 +107,7 @@ export const createChatMessage = ({ id, source = "manual", author, body, receive
   return {
     id: stableId ? `chat-${source}-${hashMessage(stableId)}` : `chat-${receivedAt}-${hashMessage(`${source}:${cleanAuthor}:${cleanBody}`)}`,
     source,
-    author: cleanAuthor.slice(0, 48),
+    author: cleanAuthor.slice(0, MAX_AUTHOR_LENGTH),
     body: cleanBody,
     receivedAt
   };
@@ -158,7 +160,9 @@ export const enqueueChatMessage = (state: ChatReaderState, message: ChatMessage)
     };
   }
 
-  const queue = [...state.queue.filter((item) => item.id !== message.id), message].slice(-state.settings.maxQueueLength);
+  const queue = state.settings.enabled
+    ? [...state.queue.filter((item) => item.id !== message.id), message].slice(-state.settings.maxQueueLength)
+    : [];
 
   return {
     ...state,
@@ -179,7 +183,7 @@ export const updateChatReaderSettings = (
   return {
     ...state,
     settings,
-    queue: state.queue.slice(-settings.maxQueueLength)
+    queue: settings.enabled ? state.queue.slice(-settings.maxQueueLength) : []
   };
 };
 
@@ -195,10 +199,10 @@ export const markChatMessageSpeaking = (state: ChatReaderState, messageId: strin
   speakingMessageId: messageId
 });
 
-export const markChatMessageSpoken = (state: ChatReaderState, messageId: string): ChatReaderState => ({
+export const markChatMessageSpoken = (state: ChatReaderState, message: ChatMessage): ChatReaderState => ({
   ...state,
-  queue: state.queue.filter((message) => message.id !== messageId),
-  speakingMessageId: state.speakingMessageId === messageId ? null : state.speakingMessageId
+  queue: state.queue.filter((queued) => queued !== message),
+  speakingMessageId: state.speakingMessageId === message.id ? null : state.speakingMessageId
 });
 
 export const clearChatReaderQueue = (state: ChatReaderState): ChatReaderState => ({
@@ -249,11 +253,12 @@ export const selectChatOverlayMessages = (state: ChatReaderState, limit = 4): Ch
   ];
   return messages
     .filter((message) => !isMutedMessage(message, state.settings))
+    .filter((message) => !shouldSkipCommandMessage(message, state.settings))
     .filter((message) => !isMessageContentBlockedByModeration(message, state.settings))
     .slice(0, Math.round(clamp(limit, 1, 8)))
     .map((message) => {
       const displayMessage = {
-        author: message.author,
+        author: state.settings.redactUrls ? redactAuthorUrls(message.author) : message.author,
         body: state.settings.redactUrls ? stripUrls(message.body) : message.body,
         source: message.source
       };
@@ -271,7 +276,11 @@ export const createSpeechText = (message: ChatMessage, settings: ChatReaderSetti
     return null;
   }
 
-  return settings.readAuthorName ? `${message.author} says ${body}` : body;
+  if (!settings.readAuthorName) {
+    return body;
+  }
+  const author = settings.redactUrls ? redactAuthorUrls(message.author) : message.author;
+  return `${author} says ${body}`;
 };
 
 export const normalizeMutedWordsInput = (value: string): string[] =>
@@ -388,6 +397,11 @@ const omitUrlToken = (token: string): string => {
   return `link omitted${trailing}`;
 };
 
+const redactAuthorUrls = (author: string): string => {
+  const redacted = stripUrls(author);
+  return redacted.length <= MAX_AUTHOR_LENGTH ? redacted : "viewer";
+};
+
 const hasExcessiveCaps = (value: string): boolean => {
   const letters = value.replace(/[^a-z]/gi, "");
   if (letters.length < 12) {
@@ -402,7 +416,18 @@ const truncateForSpeech = (value: string, maxLength: number): string => {
   if (clean.length <= maxLength) {
     return clean;
   }
-  return `${clean.slice(0, Math.max(0, maxLength - 1)).trim()}...`;
+  const ellipsis = "...";
+  const budget = Math.max(0, maxLength - ellipsis.length);
+  let end = 0;
+  for (const { index, segment } of graphemeSegments(clean)) {
+    if (index + segment.length > budget) {
+      break;
+    }
+    if (!/^\s+$/.test(segment)) {
+      end = index + segment.length;
+    }
+  }
+  return end === 0 ? "" : clean.slice(0, end) + ellipsis;
 };
 
 const sanitizeChatText = (value: string): string => normalizeWhitespace(redactSensitiveText(value));

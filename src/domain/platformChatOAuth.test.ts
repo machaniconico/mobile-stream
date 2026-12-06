@@ -147,6 +147,30 @@ describe("platformChatOAuth", () => {
     expect(flow.codeVerifier).toBeNull();
   });
 
+  it.each(["youtube", "twitch"] as const)("preserves %s authorization query encoding byte for byte", (platform) => {
+    const redirectUri = "https://fixture.invalid/return?name=%E6%97%A5+text&literal=%2B#done";
+    const settings = { ...oauthSettings(), youtubeRedirectUri: redirectUri, twitchRedirectUri: redirectUri };
+    const flow = createPlatformChatOAuthFlow(platform, settings, 10);
+    const youtube = platform === "youtube";
+    const endpoint = youtube ? "https://accounts.google.com/o/oauth2/v2/auth" : "https://id.twitch.tv/oauth2/authorize";
+    const params = new URLSearchParams({
+      client_id: youtube ? settings.youtubeClientId : settings.twitchClientId,
+      redirect_uri: redirectUri,
+      response_type: youtube ? "code" : "token",
+      scope: youtube
+        ? "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl"
+        : "chat:read channel:read:stream_key channel:manage:broadcast",
+      state: flow.state
+    });
+    if (youtube && flow.codeVerifier) {
+      params.set("code_challenge", createPkceS256Challenge(flow.codeVerifier));
+      params.set("code_challenge_method", "S256");
+      params.set("access_type", "offline");
+      params.set("prompt", "consent");
+    }
+    expect(flow.authorizationUrl).toBe(`${endpoint}?${params}`);
+  });
+
   it("parses query and fragment OAuth callbacks", () => {
     expect(parseOAuthCallback("mobilelivecaster://oauth/youtube?code=yt-code&state=abc")).toMatchObject({
       code: "yt-code",

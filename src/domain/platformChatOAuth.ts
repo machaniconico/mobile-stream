@@ -178,7 +178,7 @@ export const createPlatformChatOAuthFlow = (
 
     return {
       platform,
-      authorizationUrl: `${YOUTUBE_AUTH_URL}?${params}`,
+      authorizationUrl: createAuthorizationUrl(YOUTUBE_AUTH_URL, params),
       state,
       codeVerifier,
       createdAt
@@ -199,7 +199,7 @@ export const createPlatformChatOAuthFlow = (
 
   return {
     platform,
-    authorizationUrl: `${TWITCH_AUTH_URL}?${params}`,
+    authorizationUrl: createAuthorizationUrl(TWITCH_AUTH_URL, params),
     state,
     codeVerifier: null,
     createdAt
@@ -942,6 +942,12 @@ const hydrateTwitchCredential = async (
     clientId,
     redirectUri
   };
+};
+
+const createAuthorizationUrl = (endpoint: string, query: string): string => {
+  const url = new URL(endpoint);
+  url.search = query;
+  return url.toString();
 };
 
 const createQueryParams = (params: Record<string, string>): string => {
