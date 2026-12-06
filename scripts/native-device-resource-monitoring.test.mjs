@@ -13,8 +13,14 @@ const androidService = readFileSync(
   "android/app/src/main/java/com/mobilelivecaster/streaming/MediaProjectionService.kt",
   "utf8"
 );
+const androidManifest = readFileSync("android/app/src/main/AndroidManifest.xml", "utf8");
 const iosBridge = readFileSync("ios/MobileLiveCaster/LiveCasterBridge.swift", "utf8");
 const iosBroadcastExtension = readFileSync("ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift", "utf8");
+const iosNetworkPathTracker = readFileSync(
+  "ios/MobileLiveCasterBroadcastUpload/NetworkPathTracker.swift",
+  "utf8"
+);
+const iosProject = readFileSync("ios/MobileLiveCaster.xcodeproj/project.pbxproj", "utf8");
 
 describe("native device resource monitoring", () => {
   it("samples Android thermal, battery, charging, and power-save state", () => {
@@ -46,6 +52,20 @@ describe("native device resource monitoring", () => {
     expect(androidSession).toContain("nativeRuntime = nativeRuntime?.copy(");
   });
 
+  it("owns Android network-path monitoring for the full capture-service lifecycle", () => {
+    expect(androidManifest).toContain("android.permission.ACCESS_NETWORK_STATE");
+    expect(androidMonitor).toContain("ConnectivityManager.NetworkCallback");
+    expect(androidMonitor).toContain("registerDefaultNetworkCallback");
+    expect(androidMonitor).toContain("unregisterNetworkCallback");
+    expect(androidMonitor).toContain("NetworkCapabilities.NET_CAPABILITY_VALIDATED");
+    expect(androidMonitor).toContain("NetworkCapabilities.NET_CAPABILITY_NOT_METERED");
+    expect(androidMonitor).toContain("NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED");
+    expect(androidMonitor).toContain("NetworkCapabilities.TRANSPORT_VPN");
+    expect(androidMonitor).toContain('putMap("network"');
+    expect(androidService).toContain("deviceResourceMonitor.start()");
+    expect(androidService).toContain("deviceResourceMonitor.stop()");
+  });
+
   it("samples iOS owner-process resources on the safe queue and prefers extension telemetry", () => {
     expect(iosBroadcastExtension).toContain("ProcessInfo.processInfo");
     expect(iosBroadcastExtension).toContain("processInfo.thermalState");
@@ -61,6 +81,27 @@ describe("native device resource monitoring", () => {
     expect(iosBridge).toContain('"device": device');
   });
 
+  it("owns iOS network-path monitoring and packages its pure change tracker", () => {
+    expect(iosBroadcastExtension).toContain("NWPathMonitor");
+    expect(iosBroadcastExtension).toContain("pathUpdateHandler");
+    expect(iosBroadcastExtension).toContain("path.isExpensive");
+    expect(iosBroadcastExtension).toContain("path.isConstrained");
+    expect(iosBroadcastExtension).toContain("networkPathMonitor.start()");
+    expect(iosBroadcastExtension).toContain("networkPathMonitor.stop()");
+    expect(iosBroadcastExtension).toContain("networkPathMonitor.setUpdateHandler(networkPathUpdateHandler)");
+    expect(iosBroadcastExtension).toContain("pipeline.updateNetworkPath(snapshot)");
+    expect(iosBroadcastExtension).toContain("publisher?.updateNetworkStatus(snapshot.status)");
+    expect(iosBroadcastExtension).toContain('"network": network');
+    expect(iosNetworkPathTracker).toContain("BroadcastNetworkPathTracker");
+    expect(iosNetworkPathTracker).toContain("changeCount");
+    expect(iosNetworkPathTracker).toContain("changedAt");
+    expect(iosProject).toContain("NetworkPathTracker.swift");
+    expect(iosBridge).toContain('"available", "limited", "unavailable", "unknown"');
+    expect(iosBridge).toContain('"wifi", "cellular", "ethernet", "vpn", "bluetooth", "other", "unknown"');
+    expect(iosBridge).toContain("downstreamKbps >= -1");
+    expect(iosBridge).toContain("upstreamKbps >= -1");
+  });
+
   it("publishes the iOS memory-pressure contract from the extension and host fallback", () => {
     for (const field of ["memoryPressureState", "availableMemoryBytes", "memoryThresholdBytes"]) {
       expect(iosBroadcastExtension).toContain(`"${field}":`);
@@ -72,12 +113,22 @@ describe("native device resource monitoring", () => {
     expect(iosBroadcastExtension).toContain("memoryWarningThresholdBytes: UInt64 = 128 * 1_024 * 1_024");
     expect(iosBridge).toContain("liveCasterMemoryCriticalThresholdBytes: UInt64 = 64 * 1_024 * 1_024");
     expect(iosBridge).toContain("liveCasterMemoryWarningThresholdBytes: UInt64 = 128 * 1_024 * 1_024");
-    expect(iosBroadcastExtension).toContain("MemoryPressureState.worse(eventState, availableMemoryState)");
+    expect(iosBroadcastExtension).toContain(
+      "MemoryPressureState.worse(memoryPressureEventState, availableMemoryState)",
+    );
+    expect(iosBroadcastExtension).toContain("private static func allowsStillImageCaching(");
+    expect(iosBroadcastExtension).toContain("state == .unknown || state == .normal");
+    expect(iosBroadcastExtension).toContain(
+      "BroadcastStillImageCache.shared.setStorageEnabled(Self.allowsStillImageCaching(for: state))",
+    );
     expect(iosBridge).toContain('["unknown", "normal", "warning", "critical"].contains(memoryPressureState)');
     expect(iosBridge).toContain("memoryThresholdBytes == liveCasterMemoryWarningThresholdBytes");
 
     const extensionPolicyStart = iosBroadcastExtension.indexOf("if availableMemoryBytes == 0");
-    const extensionPolicyEnd = iosBroadcastExtension.indexOf("let eventState", extensionPolicyStart);
+    const extensionPolicyEnd = iosBroadcastExtension.indexOf(
+      "let state = memoryPressureLock.performLocked",
+      extensionPolicyStart,
+    );
     const extensionPolicy = iosBroadcastExtension.slice(extensionPolicyStart, extensionPolicyEnd);
     expect(extensionPolicy).toContain("availableMemoryState = .unknown");
     expect(extensionPolicy).toContain("availableMemoryBytes <= Self.memoryCriticalThresholdBytes");

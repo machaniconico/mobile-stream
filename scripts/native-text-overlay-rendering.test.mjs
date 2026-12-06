@@ -25,7 +25,7 @@ describe("native text overlay rendering", () => {
     const bridge = readFileSync("ios/MobileLiveCaster/LiveCasterBridge.swift", "utf8");
     const handler = readFileSync("ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift", "utf8");
 
-    expect(bridge).toContain('"renderGraphUpdatedAt": now');
+    expect(bridge).toContain('payload["renderGraphUpdatedAt"] = resolvedRenderGraphUpdatedAt');
     expect(handler).toContain("private var activeRenderGraphJSON: String?");
     expect(handler).toContain("private var liveRenderGraphReloadCount = 0");
     expect(handler).toContain("private var liveRenderGraphRejectedUpdateCount = 0");
@@ -35,12 +35,15 @@ describe("native text overlay rendering", () => {
     expect(handler).toContain("expectedHandoffID: handoffID");
     expect(handler).toContain("let metadataChanged = nextConfiguration.renderGraphUpdatedAt != activeRenderGraphUpdatedAt");
     expect(handler).toContain("let renderGraphChanged = nextRenderGraphJSON != currentRenderGraphJSON");
-    expect(handler).toContain("guard metadataChanged || renderGraphChanged || videoBitrateChanged else");
+    expect(handler).toContain("let transitionChanged = nextTransitionJSON != currentTransitionJSON");
+    expect(handler).toMatch(
+      /guard\s+metadataChanged \|\| renderGraphChanged \|\| transitionChanged \|\| videoBitrateChanged \|\|\s+micEffectsChanged \|\| broadcastMixerChanged \|\| qualityUpdateChanged\s+else/,
+    );
     expect(handler).toContain("lastRejectedRenderGraphUpdateKey != nextRenderGraphUpdateKey");
     expect(handler).toContain("liveRenderGraphRejectedUpdateCount += 1");
     expect(handler).toContain("liveRenderGraphReloadCount += 1");
     expect(handler).toMatch(
-      /saveRuntimeState\(\s*sceneCompositionSummary: finalSceneCompositionSummary,\s*videoEncoderStats: finalVideoEncoderStats,\s*audioEncoderStats: finalAudioEncoderStats,\s*publisherStats: terminalPublisherStats,\s*continuitySnapshot: finalContinuitySnapshot,\s*stopRequestID: publisherStopped \? stopRequestID : nil\s*\)/,
+      /saveRuntimeState\(\s*sceneCompositionSummary: finalSceneCompositionSummary,\s*videoEncoderStats: finalVideoEncoderStats,\s*audioEncoderStats: finalAudioEncoderStats,\s*publisherStats: terminalPublisherStats,\s*continuitySnapshot: finalContinuitySnapshot,\s*stopRequestID: effectiveStopRequestID,\s*publisherShutdownConfirmed: publisherStopped\s*\)/,
     );
     expect(handler).toContain("saveRuntimeState()");
     expect(handler).toContain('"liveRenderGraphReloadCount": liveRenderGraphReloadCount');
