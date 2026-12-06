@@ -32,6 +32,57 @@ struct LiveCasterBroadcastControlCommand: Equatable {
     }
 }
 
+enum LiveCasterBroadcastStopEvidencePolicy {
+    static func terminalRuntimeStatus(
+        previousStatus: String?,
+        stopRequestID: String?,
+        publisherShutdownConfirmed: Bool
+    ) -> String {
+        guard publisherShutdownConfirmed else {
+            return "failed"
+        }
+        return stopRequestID != nil || previousStatus != "failed" ? "idle" : "failed"
+    }
+
+    static func acknowledgesPendingStop(
+        pendingRequestID: String?,
+        runtimeRequestID: String?,
+        extensionFinishedAt: Double,
+        publisherShutdownConfirmed: Bool?,
+        extensionLeaseActive: Bool
+    ) -> Bool {
+        // An unconfirmed shutdown keeps the lease held; lease loss then proves owner teardown.
+        guard
+            let pendingRequestID,
+            runtimeRequestID == pendingRequestID,
+            extensionFinishedAt > 0,
+            publisherShutdownConfirmed != nil,
+            !extensionLeaseActive
+        else {
+            return false
+        }
+        return true
+    }
+
+    static func shouldReleaseExtensionLease(publisherShutdownConfirmed: Bool) -> Bool {
+        publisherShutdownConfirmed
+    }
+
+    static func requiresPublisherShutdownGuard(
+        publisherShutdownConfirmed: Bool?,
+        extensionLeaseActive: Bool
+    ) -> Bool {
+        publisherShutdownConfirmed == false && extensionLeaseActive
+    }
+
+    static func canReleaseRetainedExtensionLease(
+        retainedOwnerID: String?,
+        requestingOwnerID: String
+    ) -> Bool {
+        !requestingOwnerID.isEmpty && retainedOwnerID == requestingOwnerID
+    }
+}
+
 enum LiveCasterBroadcastControlStoreError: LocalizedError {
     case sharedStoreUnavailable
     case invalidHandoffID
@@ -71,6 +122,14 @@ final class LiveCasterBroadcastExtensionLease {
 }
 
 enum LiveCasterBroadcastControlStore {
+    private struct RetainedExtensionLease {
+        let ownerID: String
+        let lease: LiveCasterBroadcastExtensionLease
+    }
+
+    private static let retainedExtensionLeaseLock = NSLock()
+    private static var retainedExtensionLease: RetainedExtensionLease?
+
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: liveCasterBroadcastControlAppGroup)
     }
@@ -146,12 +205,47 @@ enum LiveCasterBroadcastControlStore {
     }
 
     static func acquireExtensionLease() throws -> LiveCasterBroadcastExtensionLease {
+        retainedExtensionLeaseLock.lock()
+        let hasRetainedProcessLease = retainedExtensionLease != nil
+        retainedExtensionLeaseLock.unlock()
+        guard !hasRetainedProcessLease else {
+            throw LiveCasterBroadcastControlStoreError.lifecycleLockUnavailable
+        }
         let descriptor = try openLockFile(named: liveCasterBroadcastExtensionLeaseName)
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
             _ = Darwin.close(descriptor)
             throw LiveCasterBroadcastControlStoreError.lifecycleLockUnavailable
         }
         return LiveCasterBroadcastExtensionLease(descriptor: descriptor)
+    }
+
+    static func retainExtensionLeaseUntilProcessExit(
+        _ lease: LiveCasterBroadcastExtensionLease,
+        ownerID: String
+    ) {
+        retainedExtensionLeaseLock.lock()
+        if retainedExtensionLease == nil {
+            retainedExtensionLease = RetainedExtensionLease(ownerID: ownerID, lease: lease)
+            retainedExtensionLeaseLock.unlock()
+            return
+        }
+        retainedExtensionLeaseLock.unlock()
+        lease.release()
+    }
+
+    static func releaseRetainedExtensionLease(ownerID: String) {
+        retainedExtensionLeaseLock.lock()
+        guard LiveCasterBroadcastStopEvidencePolicy.canReleaseRetainedExtensionLease(
+            retainedOwnerID: retainedExtensionLease?.ownerID,
+            requestingOwnerID: ownerID
+        ) else {
+            retainedExtensionLeaseLock.unlock()
+            return
+        }
+        let lease = retainedExtensionLease?.lease
+        retainedExtensionLease = nil
+        retainedExtensionLeaseLock.unlock()
+        lease?.release()
     }
 
     static func isExtensionLeaseActive() -> Bool {

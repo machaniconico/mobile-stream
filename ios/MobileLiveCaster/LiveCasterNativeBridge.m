@@ -9,8 +9,17 @@ RCT_EXTERN_METHOD(getSnapshot:(RCTPromiseResolveBlock)resolve
 RCT_EXTERN_METHOD(getAudioRoute:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(inspectEncoder:(NSString *)profileJson
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(prepare:(NSString *)renderGraphJson
                   profileJson:(NSString *)profileJson
+                  preparationId:(NSString *)preparationId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(cancelPrepare:(NSString *)preparationId
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
@@ -24,6 +33,7 @@ RCT_EXTERN_METHOD(reconnect:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
 RCT_EXTERN_METHOD(updateScene:(NSString *)renderGraphJson
+                  transitionJson:(NSString *)transitionJson
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 

@@ -4,8 +4,9 @@ import React
 
 @objc(LiveCasterSpeech)
 final class LiveCasterSpeech: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    private static let maximumPendingUtterances = 24
     private let synthesizer = AVSpeechSynthesizer()
-    private var activeRequest: SpeechRequest?
+    private var activeRequest: (request: SpeechRequest, utterance: AVSpeechUtterance)?
     private var requestQueue: [SpeechRequest] = []
 
     override init() {
@@ -25,7 +26,7 @@ final class LiveCasterSpeech: NSObject, AVSpeechSynthesizerDelegate, @unchecked 
         pitch: NSNumber,
         volume: NSNumber,
         resolver resolve: @escaping RCTPromiseResolveBlock,
-        rejecter reject: RCTPromiseRejectBlock
+        rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolve(false)
@@ -44,6 +45,10 @@ final class LiveCasterSpeech: NSObject, AVSpeechSynthesizerDelegate, @unchecked 
                 request.resolve(false)
                 return
             }
+            guard self.requestQueue.count + (self.activeRequest == nil ? 0 : 1) < Self.maximumPendingUtterances else {
+                reject("speech_queue_full", "Text-to-speech queue is full", nil)
+                return
+            }
             self.requestQueue.append(request)
             self.drainQueue()
         }
@@ -56,28 +61,32 @@ final class LiveCasterSpeech: NSObject, AVSpeechSynthesizerDelegate, @unchecked 
     ) {
         performOnMain { [weak self] in
             guard let self else {
-                resolve(false)
+                resolve(true)
                 return
             }
             self.requestQueue.forEach { request in request.resolve(false) }
             self.requestQueue.removeAll()
-            let activeRequest = self.activeRequest
+            let activeRequest = self.activeRequest?.request
             self.activeRequest = nil
-            self.synthesizer.stopSpeaking(at: .immediate)
             activeRequest?.resolve(false)
-            resolve(true)
+            let needsStop = activeRequest != nil || self.synthesizer.isSpeaking
+            let acknowledged = !needsStop || self.synthesizer.stopSpeaking(at: .immediate) || !self.synthesizer.isSpeaking
+            resolve(acknowledged)
         }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        performOnMain { [weak self] in
-            self?.completeActiveRequest(true)
-        }
+        completeOnMain(utterance, completed: true)
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        completeOnMain(utterance, completed: false)
+    }
+
+    private func completeOnMain(_ utterance: AVSpeechUtterance, completed: Bool) {
+        let callback = SpeechCallback(utterance: utterance)
         performOnMain { [weak self] in
-            self?.completeActiveRequest(false)
+            self?.completeActiveRequest(callback.utterance, completed: completed)
         }
     }
 
@@ -88,20 +97,24 @@ final class LiveCasterSpeech: NSObject, AVSpeechSynthesizerDelegate, @unchecked 
         }
 
         let request = requestQueue.removeFirst()
-        activeRequest = request
-
         let utterance = AVSpeechUtterance(string: request.text)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * Float(clamp(request.rate, min: 0.5, max: 1.5))
         utterance.pitchMultiplier = Float(clamp(request.pitch, min: 0.5, max: 1.5))
         utterance.volume = Float(clamp(request.volume, min: 0, max: 1))
         utterance.voice = AVSpeechSynthesisVoice(language: Locale.preferredLanguages.first ?? "en-US")
+        activeRequest = (request, utterance)
         synthesizer.speak(utterance)
     }
 
-    private func completeActiveRequest(_ completed: Bool) {
+    private func completeActiveRequest(_ utterance: AVSpeechUtterance, completed: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
-        activeRequest?.resolve(completed)
-        activeRequest = nil
+        guard let activeRequest else {
+            drainQueue()
+            return
+        }
+        guard activeRequest.utterance === utterance else { return }
+        self.activeRequest = nil
+        activeRequest.request.resolve(completed)
         drainQueue()
     }
 
@@ -123,5 +136,10 @@ final class LiveCasterSpeech: NSObject, AVSpeechSynthesizerDelegate, @unchecked 
         let pitch: Double
         let volume: Double
         let resolve: RCTPromiseResolveBlock
+    }
+
+    // Retain the callback object across the queue hop; only compare its identity on main.
+    private struct SpeechCallback: @unchecked Sendable {
+        let utterance: AVSpeechUtterance
     }
 }

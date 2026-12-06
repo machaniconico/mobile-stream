@@ -2,13 +2,19 @@ import Foundation
 import React
 import UIKit
 import UniformTypeIdentifiers
+import Vision
 
 private let liveCasterSceneAppGroup = "group.com.mobilelivecaster.app"
 
 @objc(LiveCasterSceneStore)
-final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
+final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalidating {
     private let fileName = "mobile-live-caster-scene.json"
     private let sceneAssetsDirectoryName = "scene-assets"
+    private let reservedSceneAssetPrefixes = [
+        "live2d-package-",
+        "live2d-staging-",
+        "scene-asset-staging-"
+    ]
     private let sessionSummariesStore = LiveCasterDiagnosticHistoryStore(
         encryptedFileName: "mobile-live-caster-session-summaries.encrypted-v1",
         legacyFileName: "mobile-live-caster-session-summaries.json",
@@ -23,10 +29,38 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
     private var stillImagePickerReject: RCTPromiseRejectBlock?
     private var stillImagePickerFilenameHint = "still-image"
     private var stillImagePickerAssetKind = SceneAssetKind.stillImage
+    private weak var activeDocumentPicker: UIDocumentPickerViewController?
+    private let sceneAssetIOQueue = DispatchQueue(
+        label: "com.mobilelivecaster.scene-assets.io",
+        qos: .userInitiated
+    )
+    private let sceneAssetStateLock = NSLock()
+    private var pendingAssetOperations: [UUID: RCTPromiseRejectBlock] = [:]
+    private var live2DImportInFlight = false
+    private var moduleInvalidated = false
 
     @objc
     static func requiresMainQueueSetup() -> Bool {
         false
+    }
+
+    @objc
+    func invalidate() {
+        performPromiseSettlementSynchronously {
+            sceneAssetStateLock.lock()
+            moduleInvalidated = true
+            live2DImportInFlight = false
+            let pendingRejects = Array(pendingAssetOperations.values)
+            pendingAssetOperations.removeAll()
+            let pendingPicker = clearStillImagePickerLocked()
+            sceneAssetStateLock.unlock()
+
+            pendingRejects.forEach { reject in
+                reject("scene_store_invalidated", "The scene store was invalidated", nil)
+            }
+            pendingPicker?.controller?.dismiss(animated: false)
+            pendingPicker?.reject("scene_store_invalidated", "The scene store was invalidated", nil)
+        }
     }
 
     @objc(saveScene:resolver:rejecter:)
@@ -93,8 +127,8 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
     func prepareStillImageAsset(
         _ sourceURI: String,
         filenameHint: String,
-        resolver resolve: RCTPromiseResolveBlock,
-        rejecter reject: RCTPromiseRejectBlock
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
         let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURI.isEmpty else {
@@ -107,12 +141,13 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
             return
         }
 
-        do {
-            let destinationURL = try copySceneAsset(sourceURL: sourceURL, filenameHint: filenameHint, assetKind: .stillImage)
-            resolve(destinationURL.absoluteString)
-        } catch {
-            reject("scene_asset_copy_failed", "Still-image asset copy failed", error)
-        }
+        enqueueSceneAssetCopy(
+            sourceURL: sourceURL,
+            filenameHint: filenameHint,
+            assetKind: .stillImage,
+            resolve: resolve,
+            reject: reject
+        )
     }
 
     @objc(pickStillImageAsset:resolver:rejecter:)
@@ -121,35 +156,24 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
         resolver resolve: @escaping RCTPromiseResolveBlock,
         rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
-        DispatchQueue.main.async {
-            guard self.stillImagePickerResolve == nil else {
-                reject("scene_asset_picker_busy", "A still-image picker is already open", nil)
-                return
-            }
-
-            guard let presenter = RCTPresentedViewController() else {
-                reject("scene_asset_picker_unavailable", "No view controller is available to present the image picker", nil)
-                return
-            }
-
-            self.stillImagePickerResolve = resolve
-            self.stillImagePickerReject = reject
-            self.stillImagePickerFilenameHint = filenameHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "still-image" : filenameHint
-            self.stillImagePickerAssetKind = .stillImage
-
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: false)
-            picker.allowsMultipleSelection = false
-            picker.delegate = self
-            presenter.present(picker, animated: true)
-        }
+        presentSceneAssetPicker(
+            filenameHint: filenameHint,
+            fallbackFilename: "still-image",
+            assetKind: .stillImage,
+            contentTypes: [.image],
+            busyMessage: "A still-image picker is already open",
+            unavailableMessage: "No view controller is available to present the image picker",
+            resolve: resolve,
+            reject: reject
+        )
     }
 
     @objc(prepareVrmModelAsset:filenameHint:resolver:rejecter:)
     func prepareVrmModelAsset(
         _ sourceURI: String,
         filenameHint: String,
-        resolver resolve: RCTPromiseResolveBlock,
-        rejecter reject: RCTPromiseRejectBlock
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
         let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURI.isEmpty else {
@@ -162,12 +186,13 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
             return
         }
 
-        do {
-            let destinationURL = try copySceneAsset(sourceURL: sourceURL, filenameHint: filenameHint, assetKind: .vrmModel)
-            resolve(destinationURL.absoluteString)
-        } catch {
-            reject("scene_asset_copy_failed", "VRM model asset copy failed", error)
-        }
+        enqueueSceneAssetCopy(
+            sourceURL: sourceURL,
+            filenameHint: filenameHint,
+            assetKind: .vrmModel,
+            resolve: resolve,
+            reject: reject
+        )
     }
 
     @objc(pickVrmModelAsset:resolver:rejecter:)
@@ -176,75 +201,171 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
         resolver resolve: @escaping RCTPromiseResolveBlock,
         rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
-        DispatchQueue.main.async {
-            guard self.stillImagePickerResolve == nil else {
-                reject("scene_asset_picker_busy", "A scene asset picker is already open", nil)
-                return
+        presentSceneAssetPicker(
+            filenameHint: filenameHint,
+            fallbackFilename: "avatar.vrm",
+            assetKind: .vrmModel,
+            contentTypes: [
+                UTType(filenameExtension: "vrm") ?? .data,
+                UTType(filenameExtension: "glb") ?? .data
+            ],
+            busyMessage: "A scene asset picker is already open",
+            unavailableMessage: "No view controller is available to present the VRM model picker",
+            resolve: resolve,
+            reject: reject
+        )
+    }
+
+    @objc(prepareLive2DModelAsset:filenameHint:resolver:rejecter:)
+    func prepareLive2DModelAsset(
+        _ sourceURI: String,
+        filenameHint: String,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURI.isEmpty else {
+            reject("scene_asset_empty_uri", "Live2D model package URI is empty", nil)
+            return
+        }
+
+        guard let sourceURL = localSourceURL(trimmedURI) else {
+            reject("scene_asset_unsupported_uri", "Live2D model package must be a file URL or absolute directory on iOS", nil)
+            return
+        }
+
+        enqueueLive2DModelPackageImport(
+            sourceURL: sourceURL,
+            filenameHint: filenameHint,
+            resolve: resolve,
+            reject: reject
+        )
+    }
+
+    @objc(pickLive2DModelAsset:resolver:rejecter:)
+    func pickLive2DModelAsset(
+        _ filenameHint: String,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        presentSceneAssetPicker(
+            filenameHint: filenameHint,
+            fallbackFilename: "live2d-model",
+            assetKind: .live2DModelPackage,
+            contentTypes: [.folder],
+            busyMessage: "A scene asset picker is already open",
+            unavailableMessage: "No view controller is available to present the Live2D model picker",
+            resolve: resolve,
+            reject: reject
+        )
+    }
+
+    @objc(discardLive2DModelAsset:resolver:rejecter:)
+    func discardLive2DModelAsset(
+        _ modelJsonURI: String,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard
+            let modelJsonURL = localSourceURL(modelJsonURI.trimmingCharacters(in: .whitespacesAndNewlines)),
+            let destinationDirectory = sceneAssetsURL()
+        else {
+            resolve(false)
+            return
+        }
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("scene_asset_cleanup_unavailable", "Live2D model package cleanup is unavailable", nil)
+            return
+        }
+        sceneAssetIOQueue.async { [self] in
+            do {
+                let removed = try LiveCasterLive2DModelPackage.discardImportedPackage(
+                    modelJsonURL: modelJsonURL,
+                    from: destinationDirectory
+                )
+                completeAssetOperation(operationID) { resolve(removed) }
+            } catch {
+                completeAssetOperation(operationID) {
+                    reject("scene_asset_cleanup_failed", "Live2D model package cleanup failed", error)
+                }
             }
-
-            guard let presenter = RCTPresentedViewController() else {
-                reject("scene_asset_picker_unavailable", "No view controller is available to present the VRM model picker", nil)
-                return
-            }
-
-            self.stillImagePickerResolve = resolve
-            self.stillImagePickerReject = reject
-            self.stillImagePickerFilenameHint = filenameHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "avatar.vrm" : filenameHint
-            self.stillImagePickerAssetKind = .vrmModel
-
-            let picker = UIDocumentPickerViewController(
-                forOpeningContentTypes: [
-                    UTType(filenameExtension: "vrm") ?? .data,
-                    UTType(filenameExtension: "glb") ?? .data
-                ],
-                asCopy: false
-            )
-            picker.allowsMultipleSelection = false
-            picker.delegate = self
-            presenter.present(picker, animated: true)
         }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        let pending = clearStillImagePicker()
-        pending.resolve?(nil)
+        performPromiseSettlementSynchronously {
+            guard let pending = takeStillImagePicker(matching: controller) else {
+                return
+            }
+            pending.resolve(nil)
+        }
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        let pending = clearStillImagePicker()
-        guard let sourceURL = urls.first else {
-            pending.resolve?(nil)
-            return
-        }
+        performPromiseSettlementSynchronously {
+            guard let pending = takeStillImagePicker(matching: controller) else {
+                return
+            }
+            guard let sourceURL = urls.first else {
+                pending.resolve(nil)
+                return
+            }
 
-        do {
-            let destinationURL = try copySceneAsset(sourceURL: sourceURL, filenameHint: pending.filenameHint, assetKind: pending.assetKind)
-            pending.resolve?(destinationURL.absoluteString)
-        } catch {
-            pending.reject?("scene_asset_copy_failed", "\(pending.assetKind.label) asset copy failed", error)
+            switch pending.assetKind {
+            case .live2DModelPackage:
+                enqueueLive2DModelPackageImport(
+                    sourceURL: sourceURL,
+                    filenameHint: pending.filenameHint,
+                    resolve: pending.resolve,
+                    reject: pending.reject
+                )
+            case .stillImage, .vrmModel:
+                enqueueSceneAssetCopy(
+                    sourceURL: sourceURL,
+                    filenameHint: pending.filenameHint,
+                    assetKind: pending.assetKind,
+                    resolve: pending.resolve,
+                    reject: pending.reject
+                )
+            }
         }
     }
 
     @objc(analyzeStillImageAsset:resolver:rejecter:)
     func analyzeStillImageAsset(
         _ sourceURI: String,
-        resolver resolve: RCTPromiseResolveBlock,
-        rejecter reject: RCTPromiseRejectBlock
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
         let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURI.isEmpty, let sourceURL = localSourceURL(trimmedURI) else {
             resolve(nil)
             return
         }
-        guard let image = UIImage(contentsOfFile: sourceURL.path), let result = analyzeStillImage(image) else {
-            resolve(nil)
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("scene_asset_analysis_unavailable", "Still-image analysis is unavailable", nil)
             return
         }
-        do {
-            let data = try JSONSerialization.data(withJSONObject: result, options: [])
-            resolve(String(data: data, encoding: .utf8))
-        } catch {
-            reject("scene_asset_analysis_failed", "Still-image asset analysis failed", error)
+        sceneAssetIOQueue.async { [self] in
+            autoreleasepool {
+                guard isAssetOperationActive(operationID) else {
+                    return
+                }
+                guard let image = UIImage(contentsOfFile: sourceURL.path), let result = analyzeStillImage(image) else {
+                    completeAssetOperation(operationID) { resolve(nil) }
+                    return
+                }
+                do {
+                    let data = try JSONSerialization.data(withJSONObject: result, options: [])
+                    completeAssetOperation(operationID) {
+                        resolve(String(data: data, encoding: .utf8))
+                    }
+                } catch {
+                    completeAssetOperation(operationID) {
+                        reject("scene_asset_analysis_failed", "Still-image asset analysis failed", error)
+                    }
+                }
+            }
         }
     }
 
@@ -346,21 +467,54 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
         return nil
     }
 
+    private func isAppOwnedSourceURL(_ sourceURL: URL) -> Bool {
+        let candidate = sourceURL.standardizedFileURL.resolvingSymlinksInPath().path
+        var roots = [URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)]
+        if let appGroupRoot = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: liveCasterSceneAppGroup
+        ) {
+            roots.append(appGroupRoot)
+        }
+        return roots.contains { root in
+            let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+            return candidate == rootPath || candidate.hasPrefix(rootPath + "/")
+        }
+    }
+
     private func sceneAssetDestinationFileName(sourceURL: URL, filenameHint: String, assetKind: SceneAssetKind) throws -> String {
         let sourceExtension = sourceURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         let hintExtension = URL(fileURLWithPath: filenameHint).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateExtension = sourceExtension.isEmpty ? hintExtension : sourceExtension
-        let fileExtension = candidateExtension.isEmpty ? assetKind.fallbackExtension : candidateExtension.lowercased()
+        let allowedExtensionCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789")
+        let sanitizedExtension = candidateExtension
+            .lowercased()
+            .unicodeScalars
+            .filter { allowedExtensionCharacters.contains($0) }
+            .prefix(16)
+            .map(String.init)
+            .joined()
+        let fileExtension = sanitizedExtension.isEmpty ? assetKind.fallbackExtension : sanitizedExtension
         if assetKind == .vrmModel && fileExtension != "vrm" && fileExtension != "glb" {
             throw LiveCasterSceneStoreError.unsupportedVrmModelExtension
         }
         let sourceBaseName = sourceURL.deletingPathExtension().lastPathComponent
         let hintBaseName = URL(fileURLWithPath: filenameHint).deletingPathExtension().lastPathComponent
-        let safeBaseName = sanitizedAssetFileComponent(sourceBaseName.isEmpty ? hintBaseName : sourceBaseName, fallback: assetKind.fallbackBaseName)
+        let rawBaseName = sanitizedAssetFileComponent(
+            sourceBaseName.isEmpty ? hintBaseName : sourceBaseName,
+            fallback: assetKind.fallbackBaseName
+        )
+        let safeBaseName = reservedSceneAssetPrefixes.contains { prefix in
+            rawBaseName.lowercased().hasPrefix(prefix)
+        } ? "asset-\(rawBaseName)" : rawBaseName
         return "\(safeBaseName)-\(UUID().uuidString).\(fileExtension)"
     }
 
-    private func copySceneAsset(sourceURL: URL, filenameHint: String, assetKind: SceneAssetKind) throws -> URL {
+    private func copySceneAsset(
+        sourceURL: URL,
+        filenameHint: String,
+        assetKind: SceneAssetKind,
+        operationID: UUID
+    ) throws -> URL {
         guard let destinationDirectory = sceneAssetsURL() else {
             throw LiveCasterSceneStoreError.appGroupUnavailable
         }
@@ -371,20 +525,221 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
                 sourceURL.stopAccessingSecurityScopedResource()
             }
         }
+        guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
+            throw LiveCasterSceneStoreError.untrustedSceneAssetSource
+        }
 
-        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+        let destinationFileName = try sceneAssetDestinationFileName(
+            sourceURL: sourceURL,
+            filenameHint: filenameHint,
+            assetKind: assetKind
+        )
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var copyResult: Result<URL, Error>?
+        coordinator.coordinate(
+            readingItemAt: sourceURL,
+            options: [.withoutChanges],
+            error: &coordinationError
+        ) { coordinatedURL in
+            copyResult = Result {
+                try LiveCasterSceneAssetFile.copy(
+                    from: coordinatedURL,
+                    into: destinationDirectory,
+                    destinationFileName: destinationFileName,
+                    maximumBytes: assetKind.maximumBytes,
+                    shouldContinue: { [weak self] in
+                        self?.isAssetOperationActive(operationID) == true
+                    }
+                )
+            }
+        }
+        if let coordinationError {
+            throw coordinationError
+        }
+        guard let copyResult else {
             throw LiveCasterSceneStoreError.sourceMissing
         }
+        return try copyResult.get()
+    }
 
-        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        let destinationURL = destinationDirectory.appendingPathComponent(
-            try sceneAssetDestinationFileName(sourceURL: sourceURL, filenameHint: filenameHint, assetKind: assetKind)
-        )
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
+    private func enqueueSceneAssetCopy(
+        sourceURL: URL,
+        filenameHint: String,
+        assetKind: SceneAssetKind,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("scene_asset_copy_unavailable", "\(assetKind.label) asset copy is unavailable", nil)
+            return
         }
-        try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
-        return destinationURL
+        sceneAssetIOQueue.async { [self] in
+            do {
+                let destinationURL = try copySceneAsset(
+                    sourceURL: sourceURL,
+                    filenameHint: filenameHint,
+                    assetKind: assetKind,
+                    operationID: operationID
+                )
+                let settled = completeAssetOperation(operationID) {
+                    resolve(destinationURL.absoluteString)
+                }
+                if !settled {
+                    discardCopiedSceneAsset(destinationURL)
+                }
+            } catch {
+                completeAssetOperation(operationID) {
+                    reject("scene_asset_copy_failed", "\(assetKind.label) asset copy failed", error)
+                }
+            }
+        }
+    }
+
+    private func discardCopiedSceneAsset(_ assetURL: URL) {
+        guard let destinationDirectory = sceneAssetsURL() else {
+            return
+        }
+        let destination = destinationDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = assetURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard candidate.deletingLastPathComponent().path == destination.path else {
+            return
+        }
+        try? FileManager.default.removeItem(at: candidate)
+    }
+
+    private func copyLive2DModelPackage(
+        sourceURL: URL,
+        filenameHint: String,
+        operationID: UUID
+    ) throws -> URL {
+        guard let destinationDirectory = sceneAssetsURL() else {
+            throw LiveCasterSceneStoreError.appGroupUnavailable
+        }
+
+        let accessGranted = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessGranted {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
+            throw LiveCasterSceneStoreError.untrustedLive2DSource
+        }
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var importResult: Result<URL, Error>?
+        coordinator.coordinate(
+            readingItemAt: sourceURL,
+            options: [.withoutChanges],
+            error: &coordinationError
+        ) { coordinatedURL in
+            importResult = Result {
+                try LiveCasterLive2DModelPackage.importPackage(
+                    from: coordinatedURL,
+                    into: destinationDirectory,
+                    filenameHint: filenameHint,
+                    shouldContinue: { [weak self] in
+                        self?.isAssetOperationActive(operationID) == true
+                    }
+                )
+            }
+        }
+        if let coordinationError {
+            throw coordinationError
+        }
+        guard let importResult else {
+            throw LiveCasterSceneStoreError.sourceMissing
+        }
+        return try importResult.get()
+    }
+
+    private func enqueueLive2DModelPackageImport(
+        sourceURL: URL,
+        filenameHint: String,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: true) else {
+            reject("scene_asset_import_busy", "A Live2D model package import is already running", nil)
+            return
+        }
+
+        sceneAssetIOQueue.async { [self] in
+            do {
+                let manifestURL = try copyLive2DModelPackage(
+                    sourceURL: sourceURL,
+                    filenameHint: filenameHint,
+                    operationID: operationID
+                )
+                let settled = completeAssetOperation(operationID, releaseExclusiveLive2DImport: true) {
+                    resolve(manifestURL.absoluteString)
+                }
+                if !settled, let destinationDirectory = sceneAssetsURL() {
+                    _ = try? LiveCasterLive2DModelPackage.discardImportedPackage(
+                        modelJsonURL: manifestURL,
+                        from: destinationDirectory
+                    )
+                }
+            } catch {
+                completeAssetOperation(operationID, releaseExclusiveLive2DImport: true) {
+                    reject("scene_asset_copy_failed", "Live2D model package copy failed", error)
+                }
+            }
+        }
+    }
+
+    private func registerAssetOperation(
+        reject: @escaping RCTPromiseRejectBlock,
+        exclusiveLive2DImport: Bool
+    ) -> UUID? {
+        sceneAssetStateLock.lock()
+        defer { sceneAssetStateLock.unlock() }
+        guard !moduleInvalidated, !exclusiveLive2DImport || !live2DImportInFlight else {
+            return nil
+        }
+        if exclusiveLive2DImport {
+            live2DImportInFlight = true
+        }
+        let operationID = UUID()
+        pendingAssetOperations[operationID] = reject
+        return operationID
+    }
+
+    private func isAssetOperationActive(_ operationID: UUID) -> Bool {
+        sceneAssetStateLock.lock()
+        defer { sceneAssetStateLock.unlock() }
+        return !moduleInvalidated && pendingAssetOperations[operationID] != nil
+    }
+
+    @discardableResult
+    private func completeAssetOperation(
+        _ operationID: UUID,
+        releaseExclusiveLive2DImport: Bool = false,
+        completion: () -> Void
+    ) -> Bool {
+        performPromiseSettlementSynchronously {
+            sceneAssetStateLock.lock()
+            if releaseExclusiveLive2DImport {
+                live2DImportInFlight = false
+            }
+            let shouldComplete = !moduleInvalidated &&
+                pendingAssetOperations.removeValue(forKey: operationID) != nil
+            sceneAssetStateLock.unlock()
+            guard shouldComplete else {
+                return false
+            }
+            completion()
+            return true
+        }
+    }
+
+    private func performPromiseSettlementSynchronously<T>(_ action: () -> T) -> T {
+        if Thread.isMainThread {
+            return action()
+        }
+        return DispatchQueue.main.sync(execute: action)
     }
 
     private func analyzeStillImage(_ image: UIImage) -> [String: Any]? {
@@ -439,6 +794,9 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
         ]
         if let landmarkAnalysis = createPixelFeatureLandmarks(pixels: pixels, width: width, height: height, sampleStep: sampleStep, bounds: bounds) {
             result["landmarkAnalysis"] = landmarkAnalysis
+        }
+        if let detectorInput = createVisionDetectorInput(image: renderedImage, width: width, height: height) {
+            result["detectorInput"] = detectorInput
         }
         return result
     }
@@ -569,8 +927,44 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
                 )
             }
         }
-        guard foregroundSamples > 0, candidates.count >= 8, Double(darkSamples) / Double(foregroundSamples) <= 0.42 else {
+        guard foregroundSamples > 0, candidates.count >= 8 else {
             return nil
+        }
+        let centerX = activeBounds.left + activeBounds.width / 2
+        let useLocalContrast = Double(darkSamples) / Double(foregroundSamples) > 0.42
+        func filterCentralStrokes(_ points: [NativeRigFeatureCandidate], heightFraction: Double) -> [NativeRigFeatureCandidate] {
+            let radius = activeBounds.width * 0.16
+            let distance = max(1, Int((activeBounds.height * Double(height) * heightFraction).rounded()))
+            func opaqueLuma(x: Int, y: Int) -> Double {
+                let offset = (y * width + x) * 4
+                guard pixels[offset + 3] > 16 else { return -255 }
+                return 0.2126 * Double(pixels[offset]) + 0.7152 * Double(pixels[offset + 1]) + 0.0722 * Double(pixels[offset + 2])
+            }
+            return points.filter { point in
+                guard abs(point.x - centerX) <= radius else { return false }
+                let x = Int((point.x * Double(width) - Double(sampleStep) / 2).rounded())
+                let y = Int((point.y * Double(height) - Double(sampleStep) / 2).rounded())
+                return x >= 0 && x < width && y >= distance && y + distance < height &&
+                    min(opaqueLuma(x: x, y: y - distance), opaqueLuma(x: x, y: y + distance)) - opaqueLuma(x: x, y: y) >= 35
+            }
+        }
+        func hasGapBetweenEyes(_ points: [NativeRigFeatureCandidate], leftX: Double, rightX: Double) -> Bool {
+            let sampleWidth = Double(sampleStep) / Double(width)
+            let midpoint = (leftX + rightX) / 2
+            let radius = max((rightX - leftX) * 0.15, sampleWidth)
+            let start = midpoint - radius
+            let end = midpoint + radius
+            let columns = points.map { $0.x }.filter { $0 > start && $0 < end }.sorted()
+            var previous = start
+            for x in columns {
+                if x - previous >= sampleWidth * 1.5 { return true }
+                previous = x
+            }
+            return end - previous >= sampleWidth * 1.5
+        }
+        if useLocalContrast {
+            candidates = filterCentralStrokes(candidates, heightFraction: 0.012)
+            guard candidates.count >= 8 else { return nil }
         }
         guard let eyeLine = findFeatureLine(
             candidates: candidates,
@@ -581,24 +975,44 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
         ) else {
             return nil
         }
-        guard let mouthLine = findFeatureLine(
-            candidates: candidates,
-            minY: max(activeBounds.top + activeBounds.height * 0.36, eyeLine.y + max(0.08, activeBounds.height * 0.12)),
-            maxY: activeBounds.top + activeBounds.height * 0.76,
-            imageHeight: height,
-            sampleStep: sampleStep
-        ) else {
-            return nil
-        }
-        let eyeMouthGap = mouthLine.y - eyeLine.y
-        guard eyeMouthGap >= 0.1, eyeMouthGap <= 0.34 else {
-            return nil
-        }
-        let centerX = activeBounds.left + activeBounds.width / 2
+        let mouthSearchTop = max(activeBounds.top + activeBounds.height * 0.36, eyeLine.y + max(0.08, activeBounds.height * 0.12))
+        let mouthSearchBottom = activeBounds.top + activeBounds.height * 0.76
+        let minMouthY = eyeLine.y + 0.1
+        let maxMouthY = eyeLine.y + 0.34
         let leftEye = createFeaturePoint(candidates: eyeLine.candidates.filter { $0.x <= centerX })
         let rightEye = createFeaturePoint(candidates: eyeLine.candidates.filter { $0.x > centerX })
+        var selectedMouthLine = findFeatureLine(
+            candidates: candidates,
+            minY: mouthSearchTop,
+            maxY: mouthSearchBottom,
+            imageHeight: height,
+            sampleStep: sampleStep
+        )
+        var eyeMouthGap = selectedMouthLine.map { $0.y - eyeLine.y } ?? 0
+        if eyeMouthGap < 0.1 || eyeMouthGap > 0.34, let leftEye, let rightEye {
+            // Retry under the eye midpoint if a distant stroke wins the broad search.
+            let midpoint = (leftEye.x + rightEye.x) / 2
+            let radius = (rightEye.x - leftEye.x) / 5
+            let minY = max(mouthSearchTop, minMouthY)
+            let maxY = min(mouthSearchBottom, maxMouthY)
+            selectedMouthLine = findFeatureLine(
+                candidates: candidates.filter { abs($0.x - midpoint) <= radius && $0.y >= minY && $0.y <= maxY },
+                minY: minY, maxY: maxY, imageHeight: height, sampleStep: sampleStep
+            )
+            eyeMouthGap = selectedMouthLine.map { $0.y - eyeLine.y } ?? 0
+        }
+        guard let mouthLine = selectedMouthLine, eyeMouthGap >= 0.1, eyeMouthGap <= 0.34 else {
+            return nil
+        }
         guard let mouthCenter = createFeaturePoint(candidates: mouthLine.candidates), leftEye != nil || rightEye != nil else {
             return nil
+        }
+        if useLocalContrast {
+            guard let leftEye, let rightEye else { return nil }
+            let spread = rightEye.x - leftEye.x
+            let midpoint = (leftEye.x + rightEye.x) / 2
+            guard spread >= activeBounds.width * 0.08, abs(mouthCenter.x - midpoint) <= spread / 3 else { return nil }
+            guard hasGapBetweenEyes(eyeLine.candidates, leftX: leftEye.x, rightX: rightEye.x) else { return nil }
         }
         let eyePairSpread: Double
         if let leftEye, let rightEye {
@@ -607,20 +1021,126 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
             eyePairSpread = 0.45
         }
         let lineStrength = clamp01((eyeLine.weight + mouthLine.weight) / max(Double(candidates.count) * 0.34, 1))
-        let confidence = clamp01(0.56 + lineStrength * 0.24 + eyePairSpread * 0.12 + clamp01(eyeMouthGap / 0.2) * 0.08)
+        let score = 0.56 + lineStrength * 0.24 + eyePairSpread * 0.12 + clamp01(eyeMouthGap / 0.2) * 0.08
+        let confidence = min(useLocalContrast ? 0.8 : 1, clamp01(score))
+        var outputLeftEye = leftEye
+        var outputRightEye = rightEye
+        if !useLocalContrast, let leftEye, let rightEye, abs(mouthCenter.x - centerX) <= activeBounds.width * 0.08 {
+            let central = filterCentralStrokes(eyeLine.candidates, heightFraction: 0.008)
+            let leftStrokes = central.filter { $0.x <= centerX }
+            let rightStrokes = central.filter { $0.x > centerX }
+            let stepWidth = Double(sampleStep) / Double(width)
+            if leftStrokes.count >= 2, rightStrokes.count >= 2,
+               let refinedLeft = createFeaturePoint(candidates: leftStrokes),
+               let refinedRight = createFeaturePoint(candidates: rightStrokes),
+               refinedRight.x - refinedLeft.x >= activeBounds.width * 0.12,
+               refinedLeft.x - leftEye.x >= stepWidth, rightEye.x - refinedRight.x >= stepWidth,
+               abs(mouthCenter.x - (refinedLeft.x + refinedRight.x) / 2) <= (refinedRight.x - refinedLeft.x) / 4,
+               hasGapBetweenEyes(central, leftX: refinedLeft.x, rightX: refinedRight.x) {
+                outputLeftEye = NativeRigPoint(x: refinedLeft.x, y: leftEye.y, confidence: confidence)
+                outputRightEye = NativeRigPoint(x: refinedRight.x, y: rightEye.y, confidence: confidence)
+            }
+        }
         return [
             "confidence": confidence,
+            "source": "pixel-features",
             "faceCenter": NativeRigPoint(
                 x: mouthCenter.x,
                 y: clamp(eyeLine.y + eyeMouthGap * 0.44, minValue: activeBounds.top + 0.08, maxValue: activeBounds.bottom - 0.08),
                 confidence: confidence
             ).dictionary(),
-            "leftEye": leftEye?.withConfidence(confidence).dictionary() ?? NSNull(),
-            "rightEye": rightEye?.withConfidence(confidence).dictionary() ?? NSNull(),
+            "leftEye": outputLeftEye?.withConfidence(confidence).dictionary() ?? NSNull(),
+            "rightEye": outputRightEye?.withConfidence(confidence).dictionary() ?? NSNull(),
             "mouthCenter": mouthCenter.withConfidence(confidence).dictionary(),
             "hairLineY": clamp01(max(activeBounds.top, eyeLine.y - eyeMouthGap * 0.85)),
             "shoulderLineY": clamp01(min(activeBounds.bottom, mouthLine.y + eyeMouthGap * 1.45))
         ]
+    }
+
+    private func createVisionDetectorInput(image: CGImage, width: Int, height: Int) -> [String: Any]? {
+        guard width > 0, height > 0 else {
+            return nil
+        }
+        let request = VNDetectFaceLandmarksRequest()
+        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return nil
+        }
+        let faces = (request.results ?? [])
+            .filter { observation in observation.boundingBox.width > 0 && observation.boundingBox.height > 0 }
+            .sorted { left, right in
+                left.boundingBox.width * left.boundingBox.height * CGFloat(left.confidence) >
+                    right.boundingBox.width * right.boundingBox.height * CGFloat(right.confidence)
+            }
+            .prefix(4)
+            .map { observation -> [String: Any] in
+                let box = observation.boundingBox
+                var landmarks: [[String: Any]] = []
+                if let leftEye = detectorLandmark(
+                    type: "eye",
+                    region: observation.landmarks?.leftEye,
+                    faceBox: box,
+                    width: width,
+                    height: height
+                ) {
+                    landmarks.append(leftEye)
+                }
+                if let rightEye = detectorLandmark(
+                    type: "eye",
+                    region: observation.landmarks?.rightEye,
+                    faceBox: box,
+                    width: width,
+                    height: height
+                ) {
+                    landmarks.append(rightEye)
+                }
+                if let mouth = detectorLandmark(
+                    type: "mouth",
+                    region: observation.landmarks?.outerLips,
+                    faceBox: box,
+                    width: width,
+                    height: height
+                ) {
+                    landmarks.append(mouth)
+                }
+                return [
+                    "boundingBox": [
+                        "x": Double(box.minX) * Double(width),
+                        "y": (1 - Double(box.maxY)) * Double(height),
+                        "width": Double(box.width) * Double(width),
+                        "height": Double(box.height) * Double(height)
+                    ],
+                    "confidence": clamp01(Double(observation.confidence)),
+                    "landmarks": landmarks
+                ]
+            }
+        guard !faces.isEmpty else {
+            return nil
+        }
+        return ["width": width, "height": height, "faces": Array(faces)]
+    }
+
+    private func detectorLandmark(
+        type: String,
+        region: VNFaceLandmarkRegion2D?,
+        faceBox: CGRect,
+        width: Int,
+        height: Int
+    ) -> [String: Any]? {
+        guard let region, region.pointCount > 0 else {
+            return nil
+        }
+        let locations = region.normalizedPoints.prefix(64).map { point -> [String: Double] in
+            let imageX = faceBox.minX + point.x * faceBox.width
+            let imageY = faceBox.minY + point.y * faceBox.height
+            return [
+                "x": Double(imageX) * Double(width),
+                "y": (1 - Double(imageY)) * Double(height)
+            ]
+        }
+        return locations.isEmpty ? nil : ["type": type, "locations": locations]
     }
 
     private func sanitizedAssetFileComponent(_ value: String, fallback: String) -> String {
@@ -632,17 +1152,93 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
         return sanitized.isEmpty ? fallback : String(sanitized.prefix(48))
     }
 
-    private func clearStillImagePicker() -> (
-        resolve: RCTPromiseResolveBlock?,
-        reject: RCTPromiseRejectBlock?,
+    private func presentSceneAssetPicker(
         filenameHint: String,
-        assetKind: SceneAssetKind
+        fallbackFilename: String,
+        assetKind: SceneAssetKind,
+        contentTypes: [UTType],
+        busyMessage: String,
+        unavailableMessage: String,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
     ) {
-        let pending = (
-            resolve: stillImagePickerResolve,
-            reject: stillImagePickerReject,
+        DispatchQueue.main.async { [self] in
+            guard let presenter = RCTPresentedViewController() else {
+                reject("scene_asset_picker_unavailable", unavailableMessage, nil)
+                return
+            }
+
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
+            picker.allowsMultipleSelection = false
+            picker.delegate = self
+            let normalizedFilename = filenameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch registerSceneAssetPicker(
+                picker,
+                filenameHint: normalizedFilename.isEmpty ? fallbackFilename : filenameHint,
+                assetKind: assetKind,
+                resolve: resolve,
+                reject: reject
+            ) {
+            case .registered:
+                presenter.present(picker, animated: true)
+            case .busy:
+                reject("scene_asset_picker_busy", busyMessage, nil)
+            case .invalidated:
+                reject("scene_asset_picker_unavailable", "The scene store is no longer available", nil)
+            }
+        }
+    }
+
+    private func registerSceneAssetPicker(
+        _ controller: UIDocumentPickerViewController,
+        filenameHint: String,
+        assetKind: SceneAssetKind,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) -> SceneAssetPickerRegistrationResult {
+        sceneAssetStateLock.lock()
+        defer { sceneAssetStateLock.unlock() }
+        guard !moduleInvalidated else {
+            return .invalidated
+        }
+        guard stillImagePickerResolve == nil, stillImagePickerReject == nil, activeDocumentPicker == nil else {
+            return .busy
+        }
+        stillImagePickerResolve = resolve
+        stillImagePickerReject = reject
+        stillImagePickerFilenameHint = filenameHint
+        stillImagePickerAssetKind = assetKind
+        activeDocumentPicker = controller
+        return .registered
+    }
+
+    private func takeStillImagePicker(
+        matching controller: UIDocumentPickerViewController
+    ) -> PendingSceneAssetPicker? {
+        sceneAssetStateLock.lock()
+        defer { sceneAssetStateLock.unlock() }
+        guard activeDocumentPicker === controller else {
+            return nil
+        }
+        return clearStillImagePickerLocked()
+    }
+
+    private func clearStillImagePickerLocked() -> PendingSceneAssetPicker? {
+        let controller = activeDocumentPicker
+        activeDocumentPicker = nil
+        guard let resolve = stillImagePickerResolve, let reject = stillImagePickerReject else {
+            stillImagePickerResolve = nil
+            stillImagePickerReject = nil
+            stillImagePickerFilenameHint = "still-image"
+            stillImagePickerAssetKind = .stillImage
+            return nil
+        }
+        let pending = PendingSceneAssetPicker(
+            resolve: resolve,
+            reject: reject,
             filenameHint: stillImagePickerFilenameHint,
-            assetKind: stillImagePickerAssetKind
+            assetKind: stillImagePickerAssetKind,
+            controller: controller
         )
         stillImagePickerResolve = nil
         stillImagePickerReject = nil
@@ -652,9 +1248,25 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate {
     }
 }
 
+private enum SceneAssetPickerRegistrationResult {
+    case registered
+    case busy
+    case invalidated
+}
+
+private struct PendingSceneAssetPicker {
+    let resolve: RCTPromiseResolveBlock
+    let reject: RCTPromiseRejectBlock
+    let filenameHint: String
+    let assetKind: SceneAssetKind
+    let controller: UIDocumentPickerViewController?
+}
+
 private enum LiveCasterSceneStoreError: LocalizedError {
     case appGroupUnavailable
     case sourceMissing
+    case untrustedSceneAssetSource
+    case untrustedLive2DSource
     case unsupportedVrmModelExtension
 
     var errorDescription: String? {
@@ -663,6 +1275,10 @@ private enum LiveCasterSceneStoreError: LocalizedError {
             return "App Group scene asset storage is unavailable"
         case .sourceMissing:
             return "Scene asset file does not exist"
+        case .untrustedSceneAssetSource:
+            return "External scene assets must be selected through the system picker"
+        case .untrustedLive2DSource:
+            return "External Live2D folders must be selected through the system folder picker"
         case .unsupportedVrmModelExtension:
             return "VRM model asset must be a .vrm or .glb file"
         }
@@ -672,6 +1288,7 @@ private enum LiveCasterSceneStoreError: LocalizedError {
 private enum SceneAssetKind {
     case stillImage
     case vrmModel
+    case live2DModelPackage
 
     var label: String {
         switch self {
@@ -679,6 +1296,8 @@ private enum SceneAssetKind {
             return "Still-image"
         case .vrmModel:
             return "VRM model"
+        case .live2DModelPackage:
+            return "Live2D model package"
         }
     }
 
@@ -688,6 +1307,8 @@ private enum SceneAssetKind {
             return "png"
         case .vrmModel:
             return "vrm"
+        case .live2DModelPackage:
+            return "model3.json"
         }
     }
 
@@ -697,6 +1318,19 @@ private enum SceneAssetKind {
             return "still-image"
         case .vrmModel:
             return "avatar"
+        case .live2DModelPackage:
+            return "live2d-model"
+        }
+    }
+
+    var maximumBytes: Int64 {
+        switch self {
+        case .stillImage:
+            return 64 * 1024 * 1024
+        case .vrmModel:
+            return 80 * 1024 * 1024
+        case .live2DModelPackage:
+            return 256 * 1024 * 1024
         }
     }
 }

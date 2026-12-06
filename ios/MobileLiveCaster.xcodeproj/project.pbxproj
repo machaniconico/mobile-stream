@@ -17,26 +17,46 @@
 		A10000000000000000000003 /* LiveCasterSecureStoreBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* LiveCasterSecureStoreBridge.m */; };
 		A10000000000000000000004 /* LiveCasterSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* LiveCasterSpeech.swift */; };
 		A10000000000000000000005 /* LiveCasterSpeechBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000015 /* LiveCasterSpeechBridge.m */; };
-		A20000000000000000000001 /* LiveCasterSpeechRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* LiveCasterSpeechRecognition.swift */; };
-		A20000000000000000000002 /* LiveCasterSpeechRecognitionBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LiveCasterSpeechRecognitionBridge.m */; };
 		A10000000000000000000006 /* LiveCasterFaceTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000016 /* LiveCasterFaceTracker.swift */; };
+		A10000000000000000000058 /* FaceTrackerSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000059 /* FaceTrackerSessionCoordinator.swift */; };
 		A10000000000000000000007 /* LiveCasterFaceTrackerBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000017 /* LiveCasterFaceTrackerBridge.m */; };
 		A10000000000000000000008 /* LiveCasterNativeBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* LiveCasterNativeBridge.m */; };
 		A10000000000000000000009 /* LiveCasterSceneStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* LiveCasterSceneStore.swift */; };
 		A10000000000000000000010 /* LiveCasterSceneStoreBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */; };
+		A20000000000000000000001 /* LiveCasterSpeechRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* LiveCasterSpeechRecognition.swift */; };
+		A20000000000000000000002 /* LiveCasterSpeechRecognitionBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LiveCasterSpeechRecognitionBridge.m */; };
 		A30000000000000000000001 /* LiveCasterEncoderPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */; };
+		A40000000000000000000001 /* LiveCasterFrameRatePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */; };
+		A40000000000000000000002 /* LiveCasterFrameRatePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */; };
+		A56D3A06F3A11A940E1BAD81 /* libPods-MobileLiveCasterBroadcastUpload.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B57523758063DF9A6D66175E /* libPods-MobileLiveCasterBroadcastUpload.a */; };
 		B10000000000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000003 /* SampleHandler.swift */; };
+		B10000000000000000000002 /* MobileLiveCasterBroadcastUpload.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B20000000000000000000001 /* MediaContinuityTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000003 /* MediaContinuityTracker.swift */; };
 		B30000000000000000000001 /* MediaTimestampTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30000000000000000000003 /* MediaTimestampTracker.swift */; };
 		B40000000000000000000001 /* LiveVideoBitrateTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B40000000000000000000003 /* LiveVideoBitrateTracker.swift */; };
 		B50000000000000000000001 /* NativeAdaptiveBitrateController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B50000000000000000000003 /* NativeAdaptiveBitrateController.swift */; };
 		B60000000000000000000001 /* AudioEncoderRecoveryTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B60000000000000000000003 /* AudioEncoderRecoveryTracker.swift */; };
-		B10000000000000000000002 /* MobileLiveCasterBroadcastUpload.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B70000000000000000000001 /* NetworkPathTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000003 /* NetworkPathTracker.swift */; };
+		B80000000000000000000001 /* BroadcastSceneTransition.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000003 /* BroadcastSceneTransition.swift */; };
+		B90000000000000000000001 /* BroadcastSceneTransitionFrameBlender.swift in Sources */ = {isa = PBXBuildFile; fileRef = B90000000000000000000003 /* BroadcastSceneTransitionFrameBlender.swift */; };
+		BA0000000000000000000001 /* BroadcastStillImageCachePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000003 /* BroadcastStillImageCachePolicy.swift */; };
+		BB0000000000000000000001 /* BroadcastStillImageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000003 /* BroadcastStillImageCache.swift */; };
+		BC0000000000000000000001 /* BroadcastVideoFrameRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */; };
+		BD0000000000000000000001 /* BroadcastPixelBufferPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */; };
+		BE0000000000000000000001 /* BroadcastVrmRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000000003 /* BroadcastVrmRenderer.swift */; };
+		BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */; };
 		C10000000000000000000001 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
 		C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
+		C20000000000000000000001 /* BroadcastAvatarIllustrationMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */; };
+		C30000000000000000000001 /* BroadcastSampleIngressBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */; };
+		C40000000000000000000001 /* BroadcastPCMQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = C40000000000000000000003 /* BroadcastPCMQueue.swift */; };
+		C50000000000000000000001 /* BroadcastRTMPReconnectPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */; };
 		D10000000000000000000001 /* LiveCasterDiagnosticHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000011 /* LiveCasterDiagnosticHistoryStore.swift */; };
 		E10000000000000000000001 /* LiveCasterBroadcastControlStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000011 /* LiveCasterBroadcastControlStore.swift */; };
 		E10000000000000000000002 /* LiveCasterBroadcastControlStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000011 /* LiveCasterBroadcastControlStore.swift */; };
+		E20000000000000000000001 /* BroadcastEncoderFailurePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000003 /* BroadcastEncoderFailurePolicy.swift */; };
+		F61000000000000000000001 /* LiveCasterLive2DModelPackage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */; };
+		F62000000000000000000001 /* LiveCasterSceneAssetFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -68,6 +88,7 @@
 		13B07FB51A68108700A75B9A /* Images.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Images.xcassets; path = MobileLiveCaster/Images.xcassets; sourceTree = "<group>"; };
 		13B07FB61A68108700A75B9A /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = Info.plist; path = MobileLiveCaster/Info.plist; sourceTree = "<group>"; };
 		13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = PrivacyInfo.xcprivacy; path = MobileLiveCaster/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		207F251EABC71E1C3ED2DE03 /* Pods-MobileLiveCasterBroadcastUpload.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MobileLiveCasterBroadcastUpload.release.xcconfig"; path = "Target Support Files/Pods-MobileLiveCasterBroadcastUpload/Pods-MobileLiveCasterBroadcastUpload.release.xcconfig"; sourceTree = "<group>"; };
 		3B4392A12AC88292D35C810B /* Pods-MobileLiveCaster.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MobileLiveCaster.debug.xcconfig"; path = "Target Support Files/Pods-MobileLiveCaster/Pods-MobileLiveCaster.debug.xcconfig"; sourceTree = "<group>"; };
 		5709B34CF0A7D63546082F79 /* Pods-MobileLiveCaster.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MobileLiveCaster.release.xcconfig"; path = "Target Support Files/Pods-MobileLiveCaster/Pods-MobileLiveCaster.release.xcconfig"; sourceTree = "<group>"; };
 		5DCACB8F33CDC322A6C60F78 /* libPods-MobileLiveCaster.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-MobileLiveCaster.a"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -78,28 +99,49 @@
 		A10000000000000000000013 /* LiveCasterSecureStoreBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSecureStoreBridge.m; path = MobileLiveCaster/LiveCasterSecureStoreBridge.m; sourceTree = "<group>"; };
 		A10000000000000000000014 /* LiveCasterSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSpeech.swift; path = MobileLiveCaster/LiveCasterSpeech.swift; sourceTree = "<group>"; };
 		A10000000000000000000015 /* LiveCasterSpeechBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSpeechBridge.m; path = MobileLiveCaster/LiveCasterSpeechBridge.m; sourceTree = "<group>"; };
-		A20000000000000000000011 /* LiveCasterSpeechRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSpeechRecognition.swift; path = MobileLiveCaster/LiveCasterSpeechRecognition.swift; sourceTree = "<group>"; };
-		A20000000000000000000012 /* LiveCasterSpeechRecognitionBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSpeechRecognitionBridge.m; path = MobileLiveCaster/LiveCasterSpeechRecognitionBridge.m; sourceTree = "<group>"; };
 		A10000000000000000000016 /* LiveCasterFaceTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterFaceTracker.swift; path = MobileLiveCaster/LiveCasterFaceTracker.swift; sourceTree = "<group>"; };
+		A10000000000000000000059 /* FaceTrackerSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FaceTrackerSessionCoordinator.swift; path = MobileLiveCaster/FaceTrackerSessionCoordinator.swift; sourceTree = "<group>"; };
 		A10000000000000000000017 /* LiveCasterFaceTrackerBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterFaceTrackerBridge.m; path = MobileLiveCaster/LiveCasterFaceTrackerBridge.m; sourceTree = "<group>"; };
 		A10000000000000000000018 /* LiveCasterNativeBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterNativeBridge.m; path = MobileLiveCaster/LiveCasterNativeBridge.m; sourceTree = "<group>"; };
 		A10000000000000000000019 /* MobileLiveCaster.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = MobileLiveCaster.entitlements; path = MobileLiveCaster/MobileLiveCaster.entitlements; sourceTree = "<group>"; };
 		A10000000000000000000020 /* LiveCasterSceneStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSceneStore.swift; path = MobileLiveCaster/LiveCasterSceneStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSceneStoreBridge.m; path = MobileLiveCaster/LiveCasterSceneStoreBridge.m; sourceTree = "<group>"; };
+		A20000000000000000000011 /* LiveCasterSpeechRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSpeechRecognition.swift; path = MobileLiveCaster/LiveCasterSpeechRecognition.swift; sourceTree = "<group>"; };
+		A20000000000000000000012 /* LiveCasterSpeechRecognitionBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSpeechRecognitionBridge.m; path = MobileLiveCaster/LiveCasterSpeechRecognitionBridge.m; sourceTree = "<group>"; };
 		A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterEncoderPreflight.swift; path = MobileLiveCaster/LiveCasterEncoderPreflight.swift; sourceTree = "<group>"; };
+		A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterFrameRatePolicy.swift; path = MobileLiveCaster/LiveCasterFrameRatePolicy.swift; sourceTree = "<group>"; };
 		B10000000000000000000003 /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
+		B10000000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MobileLiveCasterBroadcastUpload.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000000000000000000017 /* MobileLiveCasterBroadcastUpload.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MobileLiveCasterBroadcastUpload.entitlements; sourceTree = "<group>"; };
 		B20000000000000000000003 /* MediaContinuityTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaContinuityTracker.swift; sourceTree = "<group>"; };
 		B30000000000000000000003 /* MediaTimestampTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaTimestampTracker.swift; sourceTree = "<group>"; };
 		B40000000000000000000003 /* LiveVideoBitrateTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveVideoBitrateTracker.swift; sourceTree = "<group>"; };
 		B50000000000000000000003 /* NativeAdaptiveBitrateController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeAdaptiveBitrateController.swift; sourceTree = "<group>"; };
+		B57523758063DF9A6D66175E /* libPods-MobileLiveCasterBroadcastUpload.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-MobileLiveCasterBroadcastUpload.a"; sourceTree = BUILT_PRODUCTS_DIR; };
 		B60000000000000000000003 /* AudioEncoderRecoveryTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioEncoderRecoveryTracker.swift; sourceTree = "<group>"; };
-		B10000000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MobileLiveCasterBroadcastUpload.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		B10000000000000000000017 /* MobileLiveCasterBroadcastUpload.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MobileLiveCasterBroadcastUpload.entitlements; sourceTree = "<group>"; };
+		B70000000000000000000003 /* NetworkPathTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkPathTracker.swift; sourceTree = "<group>"; };
+		B80000000000000000000003 /* BroadcastSceneTransition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastSceneTransition.swift; sourceTree = "<group>"; };
+		B90000000000000000000003 /* BroadcastSceneTransitionFrameBlender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastSceneTransitionFrameBlender.swift; sourceTree = "<group>"; };
+		BA0000000000000000000003 /* BroadcastStillImageCachePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastStillImageCachePolicy.swift; sourceTree = "<group>"; };
+		BB0000000000000000000003 /* BroadcastStillImageCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastStillImageCache.swift; sourceTree = "<group>"; };
+		BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVideoFrameRenderer.swift; sourceTree = "<group>"; };
+		BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPixelBufferPool.swift; sourceTree = "<group>"; };
+		BE0000000000000000000003 /* BroadcastVrmRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVrmRenderer.swift; sourceTree = "<group>"; };
+		BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = BroadcastVrmRendererBridge.mm; sourceTree = "<group>"; };
+		BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BroadcastVrmRendererBridge.h; sourceTree = "<group>"; };
 		C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterBroadcastCredentialStore.swift; path = MobileLiveCaster/LiveCasterBroadcastCredentialStore.swift; sourceTree = "<group>"; };
+		C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastAvatarIllustrationMesh.swift; sourceTree = "<group>"; };
+		C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastSampleIngressBuffer.swift; sourceTree = "<group>"; };
+		C40000000000000000000003 /* BroadcastPCMQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPCMQueue.swift; sourceTree = "<group>"; };
+		C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastRTMPReconnectPolicy.swift; sourceTree = "<group>"; };
+		C1B46427F18DF23AF8B062D8 /* Pods-MobileLiveCasterBroadcastUpload.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-MobileLiveCasterBroadcastUpload.debug.xcconfig"; path = "Target Support Files/Pods-MobileLiveCasterBroadcastUpload/Pods-MobileLiveCasterBroadcastUpload.debug.xcconfig"; sourceTree = "<group>"; };
 		D10000000000000000000011 /* LiveCasterDiagnosticHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterDiagnosticHistoryStore.swift; path = MobileLiveCaster/LiveCasterDiagnosticHistoryStore.swift; sourceTree = "<group>"; };
 		E10000000000000000000011 /* LiveCasterBroadcastControlStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterBroadcastControlStore.swift; path = MobileLiveCaster/LiveCasterBroadcastControlStore.swift; sourceTree = "<group>"; };
+		E20000000000000000000003 /* BroadcastEncoderFailurePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastEncoderFailurePolicy.swift; sourceTree = "<group>"; };
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
+		F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLive2DModelPackage.swift; path = MobileLiveCaster/LiveCasterLive2DModelPackage.swift; sourceTree = "<group>"; };
+		F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSceneAssetFile.swift; path = MobileLiveCaster/LiveCasterSceneAssetFile.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -115,6 +157,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A56D3A06F3A11A940E1BAD81 /* libPods-MobileLiveCasterBroadcastUpload.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -128,6 +171,7 @@
 				761780EC2CA45674006654EE /* AppDelegate.swift */,
 				A10000000000000000000011 /* LiveCasterBridge.swift */,
 				A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */,
+				A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */,
 				C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */,
 				D10000000000000000000011 /* LiveCasterDiagnosticHistoryStore.swift */,
 				E10000000000000000000011 /* LiveCasterBroadcastControlStore.swift */,
@@ -138,9 +182,12 @@
 				A20000000000000000000011 /* LiveCasterSpeechRecognition.swift */,
 				A20000000000000000000012 /* LiveCasterSpeechRecognitionBridge.m */,
 				A10000000000000000000016 /* LiveCasterFaceTracker.swift */,
+				A10000000000000000000059 /* FaceTrackerSessionCoordinator.swift */,
 				A10000000000000000000017 /* LiveCasterFaceTrackerBridge.m */,
 				A10000000000000000000018 /* LiveCasterNativeBridge.m */,
 				A10000000000000000000020 /* LiveCasterSceneStore.swift */,
+				F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */,
+				F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */,
 				A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
 				81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */,
@@ -155,6 +202,7 @@
 			children = (
 				ED297162215061F000B7C4FE /* JavaScriptCore.framework */,
 				5DCACB8F33CDC322A6C60F78 /* libPods-MobileLiveCaster.a */,
+				B57523758063DF9A6D66175E /* libPods-MobileLiveCasterBroadcastUpload.a */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -194,11 +242,26 @@
 			isa = PBXGroup;
 			children = (
 				B10000000000000000000003 /* SampleHandler.swift */,
+				E20000000000000000000003 /* BroadcastEncoderFailurePolicy.swift */,
+				C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */,
+				C40000000000000000000003 /* BroadcastPCMQueue.swift */,
+				C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */,
+				C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */,
 				B20000000000000000000003 /* MediaContinuityTracker.swift */,
 				B30000000000000000000003 /* MediaTimestampTracker.swift */,
 				B40000000000000000000003 /* LiveVideoBitrateTracker.swift */,
 				B50000000000000000000003 /* NativeAdaptiveBitrateController.swift */,
 				B60000000000000000000003 /* AudioEncoderRecoveryTracker.swift */,
+				B70000000000000000000003 /* NetworkPathTracker.swift */,
+				B80000000000000000000003 /* BroadcastSceneTransition.swift */,
+				B90000000000000000000003 /* BroadcastSceneTransitionFrameBlender.swift */,
+				BA0000000000000000000003 /* BroadcastStillImageCachePolicy.swift */,
+				BB0000000000000000000003 /* BroadcastStillImageCache.swift */,
+				BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */,
+				BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */,
+				BE0000000000000000000003 /* BroadcastVrmRenderer.swift */,
+				BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */,
+				BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */,
 				B10000000000000000000004 /* Info.plist */,
 				B10000000000000000000017 /* MobileLiveCasterBroadcastUpload.entitlements */,
 			);
@@ -210,6 +273,8 @@
 			children = (
 				3B4392A12AC88292D35C810B /* Pods-MobileLiveCaster.debug.xcconfig */,
 				5709B34CF0A7D63546082F79 /* Pods-MobileLiveCaster.release.xcconfig */,
+				C1B46427F18DF23AF8B062D8 /* Pods-MobileLiveCasterBroadcastUpload.debug.xcconfig */,
+				207F251EABC71E1C3ED2DE03 /* Pods-MobileLiveCasterBroadcastUpload.release.xcconfig */,
 			);
 			path = Pods;
 			sourceTree = "<group>";
@@ -244,6 +309,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = B10000000000000000000014 /* Build configuration list for PBXNativeTarget "MobileLiveCasterBroadcastUpload" */;
 			buildPhases = (
+				09CF10BA3A1A2086F05E71A0 /* [CP] Check Pods Manifest.lock */,
 				B10000000000000000000009 /* Sources */,
 				B10000000000000000000007 /* Frameworks */,
 				B10000000000000000000008 /* Resources */,
@@ -347,6 +413,28 @@
 			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-MobileLiveCaster/Pods-MobileLiveCaster-frameworks.sh\"\n";
 			showEnvVarsInLog = 0;
 		};
+		09CF10BA3A1A2086F05E71A0 /* [CP] Check Pods Manifest.lock */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"${PODS_PODFILE_DIR_PATH}/Podfile.lock",
+				"${PODS_ROOT}/Manifest.lock",
+			);
+			name = "[CP] Check Pods Manifest.lock";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/Pods-MobileLiveCasterBroadcastUpload-checkManifestLockResult.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "diff \"${PODS_PODFILE_DIR_PATH}/Podfile.lock\" \"${PODS_ROOT}/Manifest.lock\" > /dev/null\nif [ $? != 0 ] ; then\n    # print error to STDERR\n    echo \"error: The sandbox is not in sync with the Podfile.lock. Run 'pod install' or update your CocoaPods installation.\" >&2\n    exit 1\nfi\n# This output is used by Xcode 'outputs' to avoid re-running this script phase.\necho \"SUCCESS\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
 		C38B50BA6285516D6DCD4F65 /* [CP] Check Pods Manifest.lock */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -396,6 +484,7 @@
 				761780ED2CA45674006654EE /* AppDelegate.swift in Sources */,
 				A10000000000000000000001 /* LiveCasterBridge.swift in Sources */,
 				A30000000000000000000001 /* LiveCasterEncoderPreflight.swift in Sources */,
+				A40000000000000000000001 /* LiveCasterFrameRatePolicy.swift in Sources */,
 				C10000000000000000000001 /* LiveCasterBroadcastCredentialStore.swift in Sources */,
 				D10000000000000000000001 /* LiveCasterDiagnosticHistoryStore.swift in Sources */,
 				E10000000000000000000001 /* LiveCasterBroadcastControlStore.swift in Sources */,
@@ -406,9 +495,12 @@
 				A20000000000000000000001 /* LiveCasterSpeechRecognition.swift in Sources */,
 				A20000000000000000000002 /* LiveCasterSpeechRecognitionBridge.m in Sources */,
 				A10000000000000000000006 /* LiveCasterFaceTracker.swift in Sources */,
+				A10000000000000000000058 /* FaceTrackerSessionCoordinator.swift in Sources */,
 				A10000000000000000000007 /* LiveCasterFaceTrackerBridge.m in Sources */,
 				A10000000000000000000008 /* LiveCasterNativeBridge.m in Sources */,
 				A10000000000000000000009 /* LiveCasterSceneStore.swift in Sources */,
+				F62000000000000000000001 /* LiveCasterSceneAssetFile.swift in Sources */,
+				F61000000000000000000001 /* LiveCasterLive2DModelPackage.swift in Sources */,
 				A10000000000000000000010 /* LiveCasterSceneStoreBridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -418,11 +510,26 @@
 			buildActionMask = 2147483647;
 			files = (
 				B10000000000000000000001 /* SampleHandler.swift in Sources */,
+				E20000000000000000000001 /* BroadcastEncoderFailurePolicy.swift in Sources */,
+				C30000000000000000000001 /* BroadcastSampleIngressBuffer.swift in Sources */,
+				C40000000000000000000001 /* BroadcastPCMQueue.swift in Sources */,
+				C50000000000000000000001 /* BroadcastRTMPReconnectPolicy.swift in Sources */,
+				C20000000000000000000001 /* BroadcastAvatarIllustrationMesh.swift in Sources */,
+				A40000000000000000000002 /* LiveCasterFrameRatePolicy.swift in Sources */,
 				B20000000000000000000001 /* MediaContinuityTracker.swift in Sources */,
 				B30000000000000000000001 /* MediaTimestampTracker.swift in Sources */,
 				B40000000000000000000001 /* LiveVideoBitrateTracker.swift in Sources */,
 				B50000000000000000000001 /* NativeAdaptiveBitrateController.swift in Sources */,
 				B60000000000000000000001 /* AudioEncoderRecoveryTracker.swift in Sources */,
+				B70000000000000000000001 /* NetworkPathTracker.swift in Sources */,
+				B80000000000000000000001 /* BroadcastSceneTransition.swift in Sources */,
+				B90000000000000000000001 /* BroadcastSceneTransitionFrameBlender.swift in Sources */,
+				BA0000000000000000000001 /* BroadcastStillImageCachePolicy.swift in Sources */,
+				BB0000000000000000000001 /* BroadcastStillImageCache.swift in Sources */,
+				BC0000000000000000000001 /* BroadcastVideoFrameRenderer.swift in Sources */,
+				BD0000000000000000000001 /* BroadcastPixelBufferPool.swift in Sources */,
+				BE0000000000000000000001 /* BroadcastVrmRenderer.swift in Sources */,
+				BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */,
 				C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */,
 				E10000000000000000000002 /* LiveCasterBroadcastControlStore.swift in Sources */,
 			);
@@ -476,8 +583,8 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
-				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
 				CODE_SIGN_ENTITLEMENTS = MobileLiveCaster/MobileLiveCaster.entitlements;
+				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "$(MLC_IOS_TEAM_ID)";
@@ -499,62 +606,6 @@
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VERSIONING_SYSTEM = "apple-generic";
-			};
-			name = Release;
-		};
-		B10000000000000000000012 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				APPLICATION_EXTENSION_API_ONLY = YES;
-				CLANG_ENABLE_MODULES = YES;
-				CODE_SIGN_ENTITLEMENTS = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload.entitlements;
-				CURRENT_PROJECT_VERSION = 1;
-				ENABLE_BITCODE = NO;
-				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = MobileLiveCasterBroadcastUpload/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/Frameworks",
-					"@executable_path/../../Frameworks",
-				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.mobilelivecaster.app.BroadcastUpload;
-				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				SKIP_INSTALL = YES;
-				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
-			};
-			name = Debug;
-		};
-		B10000000000000000000013 /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				APPLICATION_EXTENSION_API_ONLY = YES;
-				CLANG_ENABLE_MODULES = YES;
-				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
-				CODE_SIGN_ENTITLEMENTS = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload.entitlements;
-				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = "$(MLC_IOS_TEAM_ID)";
-				ENABLE_BITCODE = NO;
-				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = MobileLiveCasterBroadcastUpload/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/Frameworks",
-					"@executable_path/../../Frameworks",
-				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.mobilelivecaster.app.BroadcastUpload;
-				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				SKIP_INSTALL = YES;
-				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -714,6 +765,66 @@
 			};
 			name = Release;
 		};
+		B10000000000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = C1B46427F18DF23AF8B062D8 /* Pods-MobileLiveCasterBroadcastUpload.debug.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MobileLiveCasterBroadcastUpload/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mobilelivecaster.app.BroadcastUpload;
+				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B10000000000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 207F251EABC71E1C3ED2DE03 /* Pods-MobileLiveCasterBroadcastUpload.release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload.entitlements;
+				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "$(MLC_IOS_TEAM_ID)";
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MobileLiveCasterBroadcastUpload/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mobilelivecaster.app.BroadcastUpload;
+				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -726,20 +837,20 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		B10000000000000000000014 /* Build configuration list for PBXNativeTarget "MobileLiveCasterBroadcastUpload" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				B10000000000000000000012 /* Debug */,
-				B10000000000000000000013 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
 		83CBB9FA1A601CBA00E9B192 /* Build configuration list for PBXProject "MobileLiveCaster" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				83CBBA201A601CBA00E9B192 /* Debug */,
 				83CBBA211A601CBA00E9B192 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B10000000000000000000014 /* Build configuration list for PBXNativeTarget "MobileLiveCasterBroadcastUpload" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B10000000000000000000012 /* Debug */,
+				B10000000000000000000013 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
