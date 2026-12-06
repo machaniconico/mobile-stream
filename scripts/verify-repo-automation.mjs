@@ -62,7 +62,8 @@ export function verifyRepoAutomation({
     check("CI installs the pinned Gitleaks CLI", () => {
       expectIncludes(files.ci, "actions/setup-go@v5");
       expectIncludes(files.ci, "go-version: 1.24.x");
-      expectIncludes(files.ci, "go install github.com/zricethezav/gitleaks/v8@v8.30.1");
+      expectIncludes(files.ci, "-X github.com/zricethezav/gitleaks/v8/version.Version=8.30.1");
+      expectIncludes(files.ci, "github.com/zricethezav/gitleaks/v8@v8.30.1");
       expectIncludes(files.ci, "GITHUB_PATH");
     }),
     check("CI installs locked dependencies", () => {
