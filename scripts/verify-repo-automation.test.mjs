@@ -206,7 +206,7 @@ function ciFixture() {
     "  - uses: actions/setup-go@v5",
     "    with:",
     "      go-version: 1.24.x",
-    "  - run: go install github.com/gitleaks/gitleaks/v8@v8.30.1",
+    "  - run: go install github.com/zricethezav/gitleaks/v8@v8.30.1",
     '  - run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"',
     "  - uses: actions/setup-java@v4",
     "    with:",
