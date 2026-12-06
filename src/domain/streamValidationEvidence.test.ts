@@ -1,17 +1,26 @@
 import { describe, expect, it } from "vitest";
+import type { NativeRuntimeNetwork } from "./nativeRuntime";
 import { applyDestinationPreset, createDefaultStudioProfile, type StudioProfile } from "./profiles";
 import { createReadinessReport } from "./readiness";
 import { createDefaultScene, createSource, defaultAvatarMotion, setVisibility, updateSource } from "./scene";
-import { createStreamDiagnostics } from "./streamDiagnostics";
-import { createStreamSessionSummary } from "./streamSessionSummary";
+import { createStreamDiagnostics as createDomainStreamDiagnostics } from "./streamDiagnostics";
+import { createBroadcastAudioSilenceGuardDiagnostics } from "./streamAudioSilenceGuard";
+import {
+  createNativeRuntimeSessionSummary,
+  createStreamSessionSummary,
+  normalizeStreamSessionSummaries,
+  type StreamSessionSummary
+} from "./streamSessionSummary";
 import {
   appendStreamValidationRun,
   createStreamValidationAudioMonitorPreview,
   createStreamValidationNativeRuntimePreview,
   createStreamValidationRun,
   formatStreamValidationRunAudioLabel,
+  isNativeRuntimeContinuityEvidencePass,
   mergeStreamValidationRuns,
   normalizeStreamValidationRuns,
+  parseMonitorLatencyInput,
   summarizeStreamValidationEvidence
 } from "./streamValidationEvidence";
 import { initialStreamState, type StreamHealth } from "./streamState";
@@ -22,7 +31,7 @@ const health = (update: Partial<StreamHealth> = {}): StreamHealth => ({
 });
 
 const healthSample = (elapsedSeconds: number) => ({
-  at: new Date(Date.UTC(2026, 5, 23, 0, 0, elapsedSeconds)).toISOString(),
+  at: new Date(Date.parse("2026-06-22T23:30:00.000Z") + elapsedSeconds * 1_000).toISOString(),
   status: "live" as const,
   elapsedSeconds,
   bitrateKbps: 3500,
@@ -30,9 +39,12 @@ const healthSample = (elapsedSeconds: number) => ({
   droppedFrames: 0,
   reconnectAttempts: 0
 });
-const stableMonitorSamples = () => [healthSample(0), healthSample(30), healthSample(65)];
+const stableMonitorSamples = () => Array.from({ length: 181 }, (_, index) => healthSample(index * 10));
 const shortMonitorSamples = () => [healthSample(0), healthSample(10), healthSample(20)];
-const nearMinimumMonitorSamples = () => [healthSample(0), healthSample(30), healthSample(59.5)];
+const nearMinimumMonitorSamples = () => [
+  ...Array.from({ length: 179 }, (_, index) => healthSample(index * 10)),
+  healthSample(1_799.5)
+];
 
 const profileWithKey = (streamKey: string): StudioProfile => ({
   ...createDefaultStudioProfile(),
@@ -180,6 +192,8 @@ const nativeMonitorRuntime = (platform: "ios" | "android" = "ios") => ({
     videoWidth: 1280,
     videoHeight: 720,
     videoFps: 30,
+    videoMeasuredFps: 29.97,
+    videoMeasuredFrameIntervalSampleCount: 119,
     audioSampleRate: 44_100,
     audioChannelCount: 2,
     message: "Native encoder output configured for the requested profile."
@@ -213,9 +227,38 @@ const nativeMonitorRuntime = (platform: "ios" | "android" = "ios") => ({
   audioProcessing: {
     micEffectsEnabled: true,
     micEffectsPresetId: "broadcast",
+    micEffectsSettingsReported: true,
+    micEffectsInputGainDb: 3,
+    micEffectsNoiseGateDb: -60,
+    micEffectsCompression: 0.62,
+    micEffectsCompressorAdvancedEnabled: false,
+    micEffectsCompressorThresholdDb: -12,
+    micEffectsCompressorRatio: 4,
+    micEffectsCompressorKneeDb: 6,
+    micEffectsCompressorAttackMs: 8,
+    micEffectsCompressorReleaseMs: 120,
+    micEffectsCompressorMakeupGainDb: 0,
+    micEffectsEqLowDb: 0,
+    micEffectsEqMidDb: 0,
+    micEffectsEqHighDb: 0,
+    micEffectsVoicePitchSemitones: 0,
+    micEffectsReverbMix: 0,
+    micEffectsDuckingEnabled: false,
+    micEffectsDuckingThresholdDb: -32,
+    micEffectsDuckingAttenuationDb: 12,
+    micEffectsDuckingAttackMs: 20,
+    micEffectsDuckingHoldMs: 180,
+    micEffectsDuckingReleaseMs: 350,
+    micEffectsDuckingSupported: true,
+    micEffectsDuckingActive: false,
+    micEffectsDuckedFrames: 0,
+    micEffectsDuckingCurrentGain: 1,
+    micEffectsMaximumDuckingReductionDb: 0,
+    micEffectsDuckingBackend: platform === "ios" ? "ios-replaykit-mixer" : "android-direct-mediacodec",
     micEffectsProcessedFrames: 48,
     micEffectsProcessedSamples: 24_576,
     micEffectsGatedSamples: 64,
+    micEffectsCompressedSamples: 1_024,
     micEffectsLimitedSamples: 2,
     micRmsLevel: 0.18,
     micPeakLevel: 0.62,
@@ -278,7 +321,15 @@ const nativeMonitorRuntime = (platform: "ios" | "android" = "ios") => ({
     monitorDroppedBuffers: 0,
     monitorEstimatedLatencyMs: 0,
     monitorLatencySource: "",
-    monitorLastError: ""
+    monitorLastError: "",
+    monitorLifecycleEventCount: 2,
+    monitorRouteChangeCount: 1,
+    monitorInterruptionCount: 1,
+    monitorRecoveryCount: 1,
+    monitorRecoveryFailureCount: 0,
+    monitorLastRecoveryReason: "route-changed",
+    monitorLastRecoveryAt: Date.parse("2026-06-23T00:00:03.700Z"),
+    monitorSuspended: false
   },
   continuity: {
     status: "healthy" as const,
@@ -312,14 +363,57 @@ const nativeMonitorRuntime = (platform: "ios" | "android" = "ios") => ({
   },
   message: "Live"
 });
+
+const createStreamDiagnostics = (
+  ...args: Parameters<typeof createDomainStreamDiagnostics>
+): ReturnType<typeof createDomainStreamDiagnostics> => {
+  const diagnostics = createDomainStreamDiagnostics(...args);
+  const options = args[9] ?? {};
+  const audio = diagnostics.nativeRuntime?.audioProcessing;
+  const updatedAt = audio?.micLevelUpdatedAt ?? 0;
+  if (
+    Object.prototype.hasOwnProperty.call(options, "audioLevelSamples") ||
+    (audio?.micSampleCount ?? 0) <= 0 ||
+    !Number.isFinite(updatedAt) ||
+    updatedAt <= 0
+  ) {
+    return diagnostics;
+  }
+
+  const audioSilenceGuard = createBroadcastAudioSilenceGuardDiagnostics({
+    samples: [
+      { at: new Date(updatedAt - 2_000).toISOString(), level: 0.12, peakLevel: 0.12, source: "native-pcm" },
+      { at: new Date(updatedAt - 1_000).toISOString(), level: 0.16, peakLevel: 0.16, source: "native-pcm" },
+      { at: new Date(updatedAt).toISOString(), level: 0.2, peakLevel: 0.2, source: "native-pcm" }
+    ],
+    healthSamples: args[5] ?? [],
+    broadcastMixer: diagnostics.audio.broadcastMixer,
+    streamStatus: "live",
+    elapsedSeconds: 30,
+    nativeRuntime: diagnostics.nativeRuntime,
+    now: updatedAt + 500
+  });
+
+  return {
+    ...diagnostics,
+    telemetry: {
+      ...diagnostics.telemetry,
+      streamStatus: "live"
+    },
+    audio: {
+      ...diagnostics.audio,
+      audioSilenceGuard
+    }
+  };
+};
 const nativeVrmMonitorRuntime = (platform: "ios" | "android" = "ios") => {
   const runtime = nativeMonitorRuntime(platform);
   return {
     ...runtime,
     composition: {
       ...runtime.composition,
-      appliedCount: 3,
-      appliedKinds: ["caption", "chat", "text"],
+      appliedCount: 4,
+      appliedKinds: ["caption", "chat", "text", "vrm"],
       vrmSourceCount: 1,
       vrmPosePayloadCount: 1,
       vrmActivePoseCount: 1,
@@ -354,11 +448,18 @@ const nativeVrmMonitorRuntime = (platform: "ios" | "android" = "ios") => {
       vrmPoseExpressionUnsupportedCount: 0,
       vrmRuntimeStatuses: ["active"],
       vrmRendererStatus: "ready" as const,
-      vrmRendererBackend: platform === "ios" ? "metal-scene-kit" : "opengl-es",
+      vrmRendererBackend: platform === "ios" ? "filament-metal" : "filament-opengl-es",
       vrmModelLoadedCount: 1,
       vrmRenderedSourceCount: 1,
       vrmRenderMissingCount: 0,
       vrmRenderFailureCount: 0,
+      vrmRenderAttemptCount: 12,
+      vrmRenderSuccessCount: 12,
+      vrmRenderFailureAttemptCount: 0,
+      vrmRenderCoalescedRequestCount: 4,
+      vrmLastRenderDurationMs: 18,
+      vrmMaxRenderDurationMs: 43,
+      vrmLastRenderFailureCode: "none" as const,
       message: "Native VRM renderer applied"
     }
   };
@@ -378,6 +479,25 @@ const nativeMonitorRuntimeWithLatency = (
     }
   };
 };
+const nativeMonitorRuntimeWithNetwork = (
+  platform: "ios" | "android",
+  network: NativeRuntimeNetwork
+) => ({
+  ...nativeMonitorRuntime(platform),
+  device: {
+    thermalState: "nominal" as const,
+    thermalStatusCode: 0,
+    batteryLevelPercent: 72,
+    charging: false,
+    lowPowerMode: false,
+    powerSource: "battery" as const,
+    memoryPressureState: "normal" as const,
+    availableMemoryBytes: 1_500_000_000,
+    memoryThresholdBytes: 256_000_000,
+    network,
+    sampledAt: network.sampledAt
+  }
+});
 const nativeBluetoothMonitorRuntimeWithLatency = (
   platform: "ios" | "android" = "android",
   latencyMs = 142,
@@ -432,6 +552,579 @@ const physicalDeviceMeta = (platform: "ios" | "android") =>
         osVersion: "Android 15"
       };
 
+const createCommercialMicActivityRun = ({
+  samples = [
+    { at: "2026-06-23T00:00:27.000Z", level: 0.12, peakLevel: 0.12, source: "native-pcm" as const },
+    { at: "2026-06-23T00:00:28.000Z", level: 0.16, peakLevel: 0.16, source: "native-pcm" as const },
+    { at: "2026-06-23T00:00:29.000Z", level: 0.2, peakLevel: 0.2, source: "native-pcm" as const }
+  ],
+  micMuted = false,
+  runtimeStale = false,
+  micSampleCount = 44_100,
+  micLevelUpdatedAt = Date.parse("2026-06-23T00:00:29.000Z"),
+  streamStatus = "live",
+  sessionSummaries = [],
+  sessionSummaryPending = false,
+  sessionMicExpected
+}: {
+  samples?: Array<{
+    at: string;
+    level: number;
+    peakLevel?: number;
+    source: "native-pcm" | "manual";
+  }>;
+  micMuted?: boolean;
+  runtimeStale?: boolean;
+  micSampleCount?: number;
+  micLevelUpdatedAt?: number;
+  streamStatus?: "live" | "idle" | "stopping" | "failed";
+  sessionSummaries?: StreamSessionSummary[];
+  sessionSummaryPending?: boolean;
+  sessionMicExpected?: boolean;
+}) => {
+  const baseProfile = commercialProfileWithKey("validation-key");
+  const profile: StudioProfile = micMuted
+    ? {
+        ...baseProfile,
+        broadcastMixer: {
+          ...baseProfile.broadcastMixer,
+          mic: { muted: true, volume: 0 }
+        }
+      }
+    : baseProfile;
+  const runtime = nativeMonitorRuntime("ios");
+  runtime.updatedAt = Date.parse("2026-06-23T00:00:30.000Z");
+  runtime.elapsedSeconds = 30;
+  runtime.stale = runtimeStale;
+  runtime.audioProcessing.micSampleCount = micSampleCount;
+  runtime.audioProcessing.micLevelUpdatedAt = micLevelUpdatedAt;
+  const diagnostics = createStreamDiagnostics(
+    nativeReadyScene(),
+    profile,
+    createReadinessReport(nativeReadyScene(), profile),
+    {
+      state: { status: streamStatus },
+      health: health({ elapsedSeconds: 30, bitrateKbps: 3500, fps: 30 }),
+      nativeRuntime: runtime
+    },
+    [],
+    [],
+    sessionSummaries,
+    [],
+    null,
+    {
+      audioRoute: headphoneAudioRoute,
+      audioLevelSamples: samples,
+      sessionSummaryPending,
+      sessionMicExpected,
+      now: new Date("2026-06-23T00:00:30.000Z")
+    }
+  );
+
+  return createStreamValidationRun({
+    diagnostics,
+    devicePlatform: "ios",
+    ...physicalDeviceMeta("ios"),
+    audioMonitorTuning: tunedMonitor,
+    result: "pass",
+    now: new Date("2026-06-23T00:00:30.000Z")
+  });
+};
+
+describe("retained commercial microphone activity proof", () => {
+  it("passes and serializes current native PCM activity", () => {
+    const run = createCommercialMicActivityRun({});
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+
+    expect(run.audio).toMatchObject({
+      status: "pass",
+      micExpected: true,
+      micActivityStatus: "pass",
+      micActivitySource: "native-pcm",
+      micActivityObservationCount: 3,
+      micActivityPeakLevel: 0.2,
+      micActivityActivePercent: 100,
+      micActivitySessionId: "active:ios:2026-06-23T00:00:00.000Z",
+      micActivityObservedAt: "2026-06-23T00:00:29.000Z",
+      micActivitySessionStartedAt: "2026-06-23T00:00:00.000Z",
+      micActivitySessionEndedAt: "2026-06-23T00:00:30.000Z",
+      micActivityFreshAtEnd: true
+    });
+    expect(summary.runManifest[0]).toMatchObject({
+      audioMicExpected: true,
+      audioMicActivityStatus: "pass",
+      audioMicActivitySource: "native-pcm",
+      audioMicActivityObservationCount: 3,
+      audioMicActivityPeakLevel: 0.2,
+      audioMicActivityActivePercent: 100,
+      audioMicActivitySessionId: "active:ios:2026-06-23T00:00:00.000Z",
+      audioMicActivityObservedAt: "2026-06-23T00:00:29.000Z",
+      audioMicActivitySessionStartedAt: "2026-06-23T00:00:00.000Z",
+      audioMicActivitySessionEndedAt: "2026-06-23T00:00:30.000Z",
+      audioMicActivityFreshAtEnd: true
+    });
+    expect(formatStreamValidationRunAudioLabel(run)).toContain(
+      "mic expected / activity pass native-pcm / observations 3 / activity peak 20% / active 100%"
+    );
+  });
+
+  it.each([
+    {
+      label: "silent activity",
+      input: {
+        samples: [
+          { at: "2026-06-23T00:00:27.000Z", level: 0, peakLevel: 0, source: "native-pcm" as const },
+          { at: "2026-06-23T00:00:28.000Z", level: 0.01, peakLevel: 0.01, source: "native-pcm" as const },
+          { at: "2026-06-23T00:00:29.000Z", level: 0.02, peakLevel: 0.02, source: "native-pcm" as const }
+        ]
+      },
+      expected: { micActivityObservationCount: 3, micActivityPeakLevel: 0.02, micActivityActivePercent: 0 }
+    },
+    {
+      label: "low peak activity",
+      input: {
+        samples: [
+          { at: "2026-06-23T00:00:27.000Z", level: 0.06, peakLevel: 0.079, source: "native-pcm" as const },
+          { at: "2026-06-23T00:00:28.000Z", level: 0.06, peakLevel: 0.079, source: "native-pcm" as const },
+          { at: "2026-06-23T00:00:29.000Z", level: 0.06, peakLevel: 0.079, source: "native-pcm" as const }
+        ]
+      },
+      expected: { micActivityObservationCount: 3, micActivityPeakLevel: 0.079, micActivityActivePercent: 100 }
+    },
+    {
+      label: "low active percent",
+      input: {
+        samples: Array.from({ length: 10 }, (_, index) => ({
+          at: new Date(Date.parse("2026-06-23T00:00:26.000Z") + index * 300).toISOString(),
+          level: index === 0 ? 0.1 : 0.01,
+          peakLevel: index === 0 ? 0.1 : 0.01,
+          source: "native-pcm" as const
+        })),
+        micLevelUpdatedAt: Date.parse("2026-06-23T00:00:28.700Z")
+      },
+      expected: { micActivityObservationCount: 10, micActivityPeakLevel: 0.1, micActivityActivePercent: 10 }
+    },
+    {
+      label: "missing activity",
+      input: { samples: [], micSampleCount: 0, micLevelUpdatedAt: 0 },
+      expected: { micActivityObservationCount: 0, micActivityPeakLevel: 0, micActivityActivePercent: 0 }
+    },
+    {
+      label: "too few observations",
+      input: {
+        samples: [
+          { at: "2026-06-23T00:00:28.000Z", level: 0.16, peakLevel: 0.16, source: "native-pcm" as const },
+          { at: "2026-06-23T00:00:29.000Z", level: 0.2, peakLevel: 0.2, source: "native-pcm" as const }
+        ]
+      },
+      expected: { micActivityObservationCount: 2, micActivityPeakLevel: 0.2, micActivityActivePercent: 100 }
+    },
+    {
+      label: "stale native telemetry",
+      input: { runtimeStale: true },
+      expected: { micActivityObservationCount: 3, micActivityPeakLevel: 0.2, micActivityActivePercent: 100 }
+    }
+  ])("fails for $label", ({ input, expected }) => {
+    const run = createCommercialMicActivityRun(input);
+
+    expect(run.audio).toMatchObject({
+      status: "warn",
+      micExpected: true,
+      micActivityStatus: "warn",
+      micActivitySource: expected.micActivityObservationCount === 0 ? "none" : "native-pcm",
+      ...expected
+    });
+    expect(run.audio?.recommendation).toBeTruthy();
+  });
+
+  it("marks an intentionally muted mic not-required and passes without activity", () => {
+    const run = createCommercialMicActivityRun({
+      micMuted: true,
+      samples: [],
+      micSampleCount: 0,
+      micLevelUpdatedAt: 0
+    });
+
+    expect(run.audio).toMatchObject({
+      status: "pass",
+      micExpected: false,
+      micActivityStatus: "not-required",
+      micActivitySource: "none",
+      micActivityObservationCount: 0,
+      micActivityPeakLevel: 0,
+      micActivityActivePercent: 0,
+      micActivitySessionId: "active:ios:2026-06-23T00:00:00.000Z",
+      micActivityObservedAt: null,
+      micActivitySessionStartedAt: "2026-06-23T00:00:00.000Z",
+      micActivitySessionEndedAt: "2026-06-23T00:00:30.000Z",
+      micActivityFreshAtEnd: true
+    });
+    expect(run.audio?.summary).toContain("intentionally muted");
+  });
+
+  it("does not turn a late Privacy Shield mute into not-required activity proof", () => {
+    const run = createCommercialMicActivityRun({
+      micMuted: true,
+      sessionMicExpected: true,
+      samples: [],
+      micSampleCount: 0,
+      micLevelUpdatedAt: 0
+    });
+
+    expect(run.audio).toMatchObject({
+      status: "warn",
+      micExpected: true,
+      micActivityStatus: "warn",
+      micActivitySource: "none",
+      micActivityObservationCount: 0,
+      micActivityObservedAt: null,
+      micActivityFreshAtEnd: false
+    });
+  });
+
+  it("uses fresh retained final-session proof after the stream stops", () => {
+    const sessionSummary = createStreamSessionSummary({
+      events: [],
+      healthSamples: [healthSample(1), healthSample(29)],
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:30.000Z"),
+      nativeRuntime: nativeMonitorRuntime("ios"),
+      micExpected: true,
+      audioLevelSamples: [
+        { at: "2026-06-23T00:00:27.000Z", level: 0.12, peakLevel: 0.12, source: "native-pcm" },
+        { at: "2026-06-23T00:00:28.000Z", level: 0.16, peakLevel: 0.16, source: "native-pcm" },
+        { at: "2026-06-23T00:00:29.000Z", level: 0.2, peakLevel: 0.2, source: "native-pcm" }
+      ]
+    });
+    if (!sessionSummary) {
+      throw new Error("Expected session summary.");
+    }
+
+    const run = createCommercialMicActivityRun({
+      streamStatus: "idle",
+      samples: [],
+      sessionSummaries: [sessionSummary]
+    });
+
+    expect(run.audio).toMatchObject({
+      status: "pass",
+      micExpected: true,
+      micActivityStatus: "pass",
+      micActivitySource: "native-pcm",
+      micActivityObservationCount: 3,
+      micActivityPeakLevel: 0.2,
+      micActivityActivePercent: 100,
+      micActivitySessionId: sessionSummary.id,
+      micActivityObservedAt: "2026-06-23T00:00:29.000Z",
+      micActivitySessionStartedAt: sessionSummary.startedAt,
+      micActivitySessionEndedAt: sessionSummary.endedAt,
+      micActivityFreshAtEnd: true
+    });
+    expect(run.audio?.summary).toContain("Fresh retained final-session mic proof at session end");
+    expect(run.audio?.recommendation).toContain("fresh retained final-session mic proof");
+  });
+
+  it("does not replay a previous session proof while the current session is stopping", () => {
+    const previousSummary = createStreamSessionSummary({
+      events: [],
+      healthSamples: [healthSample(1), healthSample(29)],
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:30.000Z"),
+      nativeRuntime: nativeMonitorRuntime("ios"),
+      micExpected: true,
+      audioLevelSamples: [
+        { at: "2026-06-23T00:00:27.000Z", level: 0.12, source: "native-pcm" },
+        { at: "2026-06-23T00:00:28.000Z", level: 0.16, source: "native-pcm" },
+        { at: "2026-06-23T00:00:29.000Z", level: 0.2, source: "native-pcm" }
+      ]
+    });
+    if (!previousSummary) {
+      throw new Error("Expected previous session summary.");
+    }
+
+    const run = createCommercialMicActivityRun({
+      streamStatus: "stopping",
+      samples: [],
+      micSampleCount: 0,
+      micLevelUpdatedAt: 0,
+      sessionSummaries: [previousSummary]
+    });
+
+    expect(run.audio).toMatchObject({
+      status: "warn",
+      micExpected: true,
+      micActivityStatus: "info",
+      micActivitySource: "none",
+      micActivitySessionId: "active:ios:2026-06-23T00:00:00.000Z",
+      micActivityObservedAt: null,
+      micActivityFreshAtEnd: false
+    });
+    expect(run.audio?.micActivitySessionId).not.toBe(previousSummary.id);
+  });
+
+  it("does not replay a previous session proof during the first idle summary-writeback render", () => {
+    const previousSummary = createStreamSessionSummary({
+      events: [],
+      healthSamples: [healthSample(1), healthSample(29)],
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:30.000Z"),
+      nativeRuntime: nativeMonitorRuntime("ios"),
+      micExpected: true,
+      audioLevelSamples: [
+        { at: "2026-06-23T00:00:27.000Z", level: 0.12, source: "native-pcm" },
+        { at: "2026-06-23T00:00:28.000Z", level: 0.16, source: "native-pcm" },
+        { at: "2026-06-23T00:00:29.000Z", level: 0.2, source: "native-pcm" }
+      ]
+    });
+    if (!previousSummary) {
+      throw new Error("Expected previous session summary.");
+    }
+
+    const run = createCommercialMicActivityRun({
+      streamStatus: "idle",
+      sessionSummaryPending: true,
+      samples: [],
+      micSampleCount: 0,
+      micLevelUpdatedAt: 0,
+      sessionSummaries: [previousSummary]
+    });
+
+    expect(run.audio).toMatchObject({
+      status: "warn",
+      micExpected: true,
+      micActivityStatus: "info",
+      micActivitySource: "none",
+      micActivitySessionId: "active:ios:2026-06-23T00:00:00.000Z",
+      micActivityObservedAt: null,
+      micActivityFreshAtEnd: false
+    });
+    expect(run.audio?.micActivitySessionId).not.toBe(previousSummary.id);
+  });
+
+  it("fails closed after stop when a legacy session has no retained mic proof", () => {
+    const sessionSummary = createStreamSessionSummary({
+      events: [],
+      healthSamples: [healthSample(1), healthSample(29)],
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:30.000Z"),
+      nativeRuntime: nativeMonitorRuntime("ios"),
+      micExpected: true,
+      audioLevelSamples: [
+        { at: "2026-06-23T00:00:27.000Z", level: 0.12, peakLevel: 0.12, source: "native-pcm" },
+        { at: "2026-06-23T00:00:28.000Z", level: 0.16, peakLevel: 0.16, source: "native-pcm" },
+        { at: "2026-06-23T00:00:29.000Z", level: 0.2, peakLevel: 0.2, source: "native-pcm" }
+      ]
+    });
+    if (!sessionSummary) {
+      throw new Error("Expected session summary.");
+    }
+    const legacySession = JSON.parse(JSON.stringify(sessionSummary));
+    delete legacySession.micActivityProof;
+    const [normalizedLegacySession] = normalizeStreamSessionSummaries([legacySession]);
+
+    expect(normalizedLegacySession?.micActivityProof).toBeNull();
+    const run = createCommercialMicActivityRun({
+      streamStatus: "idle",
+      samples: [],
+      sessionSummaries: normalizedLegacySession ? [normalizedLegacySession] : []
+    });
+
+    expect(run.audio).toMatchObject({
+      status: "warn",
+      micExpected: true,
+      micActivityStatus: "warn",
+      micActivitySource: "none",
+      micActivityObservationCount: 0,
+      micActivityPeakLevel: 0,
+      micActivityActivePercent: 0
+    });
+    expect(run.audio?.summary).toContain("No retained final-session mic activity proof");
+    expect(run.audio?.recommendation).toContain("Fresh retained final-session mic proof is required");
+  });
+
+  it("normalizes legacy audio summaries fail-closed", () => {
+    const legacyRun = JSON.parse(JSON.stringify(createCommercialMicActivityRun({})));
+    legacyRun.result = "pass";
+    delete legacyRun.audio.micExpected;
+    delete legacyRun.audio.micActivityStatus;
+    delete legacyRun.audio.micActivitySource;
+    delete legacyRun.audio.micActivityObservationCount;
+    delete legacyRun.audio.micActivityPeakLevel;
+    delete legacyRun.audio.micActivityActivePercent;
+
+    const [normalized] = normalizeStreamValidationRuns([legacyRun]);
+
+    expect(normalized).toMatchObject({
+      result: "warn",
+      audio: {
+        status: "warn",
+        micExpected: true,
+        micActivityStatus: "warn",
+        micActivitySource: "none",
+        micActivityObservationCount: 0,
+        micActivityPeakLevel: 0,
+        micActivityActivePercent: 0
+      }
+    });
+    expect(normalized.audio?.summary).toContain("not verified");
+    expect(normalized.audio?.recommendation).toContain("silence guard passes");
+  });
+
+  it.each([
+    ["fractional observations", { micActivityObservationCount: 3.5 }],
+    ["peak above one", { micActivityPeakLevel: 1.01 }],
+    ["active percent above one hundred", { micActivityActivePercent: 101 }]
+  ])("normalizes %s fail-closed", (_label, patch) => {
+    const malformedRun = JSON.parse(JSON.stringify(createCommercialMicActivityRun({})));
+    malformedRun.result = "pass";
+    Object.assign(malformedRun.audio, patch);
+
+    const [normalized] = normalizeStreamValidationRuns([malformedRun]);
+
+    expect(normalized.result).toBe("warn");
+    expect(normalized.audio?.status).toBe("warn");
+  });
+
+  it.each([
+    {
+      label: "coordinated stale session",
+      startedAt: "2026-06-22T22:59:30.000Z",
+      observedAt: "2026-06-22T22:59:59.000Z",
+      endedAt: "2026-06-22T23:00:00.000Z"
+    },
+    {
+      label: "coordinated future session",
+      startedAt: "2026-06-23T00:01:30.000Z",
+      observedAt: "2026-06-23T00:01:59.000Z",
+      endedAt: "2026-06-23T00:02:00.000Z"
+    }
+  ])("normalizes $label provenance against run creation time fail-closed", ({ startedAt, observedAt, endedAt }) => {
+    const malformedRun = JSON.parse(JSON.stringify(createCommercialMicActivityRun({})));
+    malformedRun.result = "pass";
+    malformedRun.nativeRuntimeSessionStartedAt = startedAt;
+    malformedRun.nativeRuntimeSessionEndedAt = endedAt;
+    malformedRun.audio.micActivitySessionStartedAt = startedAt;
+    malformedRun.audio.micActivityObservedAt = observedAt;
+    malformedRun.audio.micActivitySessionEndedAt = endedAt;
+
+    const [normalized] = normalizeStreamValidationRuns([malformedRun]);
+
+    expect(normalized.result).toBe("warn");
+    expect(normalized.audio?.status).toBe("warn");
+  });
+
+  it.each([
+    ["mismatched session", { micActivitySessionId: "previous-session" }],
+    ["mismatched session start", { micActivitySessionStartedAt: "2026-06-22T23:59:59.000Z" }],
+    ["future observation", { micActivityObservedAt: "2026-06-23T00:00:31.000Z" }],
+    ["stale observation", { micActivityObservedAt: "2026-06-23T00:00:20.000Z" }],
+    ["unverified end freshness", { micActivityFreshAtEnd: false }]
+  ])("normalizes %s provenance fail-closed", (_label, patch) => {
+    const malformedRun = JSON.parse(JSON.stringify(createCommercialMicActivityRun({})));
+    malformedRun.result = "pass";
+    Object.assign(malformedRun.audio, patch);
+
+    const [normalized] = normalizeStreamValidationRuns([malformedRun]);
+
+    expect(normalized.result).toBe("warn");
+    expect(normalized.audio?.status).toBe("warn");
+  });
+
+  it("does not infer not-required proof from legacy muted evidence", () => {
+    const legacyMutedRun = JSON.parse(JSON.stringify(createCommercialMicActivityRun({ micMuted: true })));
+    legacyMutedRun.result = "pass";
+    delete legacyMutedRun.audio.micActivityStatus;
+    delete legacyMutedRun.audio.micActivitySource;
+    delete legacyMutedRun.audio.micActivityObservationCount;
+    delete legacyMutedRun.audio.micActivityPeakLevel;
+    delete legacyMutedRun.audio.micActivityActivePercent;
+
+    const [normalized] = normalizeStreamValidationRuns([legacyMutedRun]);
+
+    expect(normalized.result).toBe("warn");
+    expect(normalized.audio).toMatchObject({
+      status: "warn",
+      micExpected: false,
+      micActivityStatus: "warn"
+    });
+  });
+
+  it("rejects a negative retained monitor latency instead of clamping it to zero", () => {
+    const malformedRun = JSON.parse(JSON.stringify(createCommercialMicActivityRun({})));
+    malformedRun.audio.monitorLatencyMs = -1;
+
+    const [normalized] = normalizeStreamValidationRuns([malformedRun]);
+    const summary = summarizeStreamValidationEvidence([normalized], { now: validationNow });
+
+    expect(normalized.audio?.monitorLatencyMs).toBeNull();
+    expect(summary.audioIosPass).toBe(false);
+  });
+});
+
+describe("native runtime continuity commercial evidence", () => {
+  const healthyContinuity = {
+    continuityStatus: "healthy" as const,
+    videoStallCount: 0,
+    audioStallCount: 0,
+    maxVideoStallDurationMs: 0,
+    maxAudioStallDurationMs: 0
+  };
+
+  it.each([
+    ["a current stalled status", { ...healthyContinuity, continuityStatus: "video-stalled" as const }],
+    ["a recovered video stall", { ...healthyContinuity, videoStallCount: 1 }],
+    ["a retained max stall duration with zero incidents", { ...healthyContinuity, maxVideoStallDurationMs: 5_000 }],
+    ["missing legacy continuity fields", {}]
+  ])("fails closed for %s", (_label, continuity) => {
+    expect(isNativeRuntimeContinuityEvidencePass(continuity)).toBe(false);
+  });
+
+  it("passes only healthy zero-incident continuity evidence", () => {
+    expect(isNativeRuntimeContinuityEvidencePass(healthyContinuity)).toBe(true);
+  });
+
+  it.each([
+    { label: "missing continuity status", field: "continuityStatus", remove: true },
+    { label: "missing video stall count", field: "videoStallCount", remove: true },
+    { label: "missing audio stall count", field: "audioStallCount", remove: true },
+    { label: "missing maximum video stall duration", field: "maxVideoStallDurationMs", remove: true },
+    { label: "missing maximum audio stall duration", field: "maxAudioStallDurationMs", remove: true },
+    { label: "fractional audio stall count", field: "audioStallCount", value: 0.5 }
+  ])("rejects $label from a persisted passing session summary", ({ field, value, remove }) => {
+    const sessionSummary = createStreamSessionSummary({
+      events: [],
+      healthSamples: [healthSample(1), healthSample(4)],
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:05.000Z"),
+      nativeRuntime: nativeMonitorRuntime("ios")
+    });
+    if (!sessionSummary?.nativeRuntime) {
+      throw new Error("Expected passing native runtime session evidence.");
+    }
+    const incompleteNativeRuntime: Record<string, unknown> = { ...sessionSummary.nativeRuntime };
+    if (remove) {
+      delete incompleteNativeRuntime[field];
+    } else {
+      incompleteNativeRuntime[field] = value;
+    }
+
+    const [persistedSession] = normalizeStreamSessionSummaries([
+      { ...sessionSummary, nativeRuntime: incompleteNativeRuntime }
+    ]);
+
+    expect(persistedSession?.nativeRuntime).toMatchObject({
+      status: "warn",
+      continuityStatus: "unknown"
+    });
+    expect(isNativeRuntimeContinuityEvidencePass(persistedSession?.nativeRuntime)).toBe(false);
+  });
+});
+
 describe("stream validation evidence", () => {
   it("creates a redacted validation run from diagnostics", () => {
     const scene = nativeReadyScene();
@@ -485,7 +1178,7 @@ describe("stream validation evidence", () => {
     expect(normalizeStreamValidationRuns([{ ...run, fingerprint: "tampered" }])[0]?.fingerprint).toBe(run.fingerprint);
   });
 
-  it("retains native Live2D pose payload evidence in the run manifest", () => {
+  it("retains native Live2D pose and renderer pixel evidence in the run manifest", () => {
     const scene = nativeReadyScene();
     const profile = commercialProfileWithKey("validation-key");
     const readiness = createReadinessReport(scene, profile);
@@ -501,7 +1194,22 @@ describe("stream validation evidence", () => {
           live2dPosePayloadCount: 1,
           live2dActivePoseCount: 1,
           live2dMissingPoseCount: 0,
-          live2dRuntimeStatuses: ["active"]
+          live2dRuntimeStatuses: ["active"],
+          live2dRendererStatus: "ready",
+          live2dRendererBackend: "cubism-native-opengles",
+          live2dSdkAvailable: true,
+          live2dSdkCoreVersion: 0x05030000,
+          live2dSdkFingerprintVerified: true,
+          live2dSdkMode: "release",
+          live2dSdkReleaseTrustVerified: true,
+          live2dModelLoadedCount: 1,
+          live2dRenderedSourceCount: 1,
+          live2dRenderMissingCount: 0,
+          live2dRenderFailureCount: 0,
+          live2dRenderAttemptCount: 120,
+          live2dRenderSuccessCount: 120,
+          live2dRenderedPixelCount: 921_600,
+          live2dPoseAppliedSourceCount: 1
         }
       }
     });
@@ -521,7 +1229,265 @@ describe("stream validation evidence", () => {
       nativeRuntimeLive2dPosePayloadCount: 1,
       nativeRuntimeLive2dActivePoseCount: 1,
       nativeRuntimeLive2dMissingPoseCount: 0,
-      nativeRuntimeLive2dRuntimeStatuses: ["active"]
+      nativeRuntimeLive2dRuntimeStatuses: ["active"],
+      nativeRuntimeLive2dRendererStatus: "ready",
+      nativeRuntimeLive2dRendererBackend: "cubism-native-opengles",
+      nativeRuntimeLive2dSdkAvailable: true,
+      nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+      nativeRuntimeLive2dSdkFingerprintVerified: true,
+      nativeRuntimeLive2dSdkMode: "release",
+      nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+      nativeRuntimeLive2dModelLoadedCount: 1,
+      nativeRuntimeLive2dRenderedSourceCount: 1,
+      nativeRuntimeLive2dRenderMissingCount: 0,
+      nativeRuntimeLive2dRenderFailureCount: 0,
+      nativeRuntimeLive2dRenderAttemptCount: 120,
+      nativeRuntimeLive2dRenderSuccessCount: 120,
+      nativeRuntimeLive2dRenderedPixelCount: 921_600,
+      nativeRuntimeLive2dPoseAppliedSourceCount: 1
+    });
+  });
+
+  it("retains current native runtime network evidence in the run manifest", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const network: NativeRuntimeNetwork = {
+      status: "available",
+      transport: "wifi",
+      constrained: false,
+      metered: false,
+      expensive: false,
+      downstreamKbps: 86_000,
+      upstreamKbps: 24_000,
+      changeCount: 3,
+      changedAt: Date.parse("2026-06-23T00:00:02.000Z"),
+      sampledAt: Date.parse("2026-06-23T00:00:04.000Z")
+    };
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3500, fps: 30 }),
+      nativeRuntime: nativeMonitorRuntimeWithNetwork("android", network)
+    });
+
+    const run = createStreamValidationRun({
+      diagnostics,
+      devicePlatform: "android",
+      ...physicalDeviceMeta("android"),
+      appBuild: "rc-1",
+      result: "pass",
+      now: new Date("2026-06-23T00:00:06.000Z")
+    });
+    if (!run.nativeRuntime) {
+      throw new Error("Expected current native runtime encoder evidence.");
+    }
+    const [changedRun] = normalizeStreamValidationRuns([
+      {
+        ...run,
+        nativeRuntime: {
+          ...run.nativeRuntime,
+          encoderProbeVideoMeasuredFps: 29.5,
+          encoderProbeVideoMeasuredFrameIntervalSampleCount: 120
+        }
+      }
+    ]);
+    if (!changedRun) {
+      throw new Error("Expected normalized native runtime encoder evidence.");
+    }
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+    const changedSummary = summarizeStreamValidationEvidence([changedRun], { now: validationNow });
+
+    expect(summary.runManifest[0]).toMatchObject({
+      nativeRuntimeNetworkReported: true,
+      nativeRuntimeNetworkStatus: "available",
+      nativeRuntimeNetworkTransport: "wifi",
+      nativeRuntimeNetworkConstrained: false,
+      nativeRuntimeNetworkMetered: false,
+      nativeRuntimeNetworkExpensive: false,
+      nativeRuntimeNetworkDownstreamKbps: 86_000,
+      nativeRuntimeNetworkUpstreamKbps: 24_000,
+      nativeRuntimeNetworkChangeCount: 3,
+      nativeRuntimeNetworkChangedAt: Date.parse("2026-06-23T00:00:02.000Z"),
+      nativeRuntimeNetworkSampledAt: Date.parse("2026-06-23T00:00:04.000Z"),
+      nativeRuntimeEncoderProbeVideoMeasuredFps: 29.97,
+      nativeRuntimeEncoderProbeVideoMeasuredFrameIntervalSampleCount: 119
+    });
+    expect(changedSummary.runManifest[0]).toMatchObject({
+      nativeRuntimeEncoderProbeVideoMeasuredFps: 29.5,
+      nativeRuntimeEncoderProbeVideoMeasuredFrameIntervalSampleCount: 120
+    });
+    expect(changedRun.fingerprint).not.toBe(run.fingerprint);
+    expect(changedSummary.fingerprint).not.toBe(summary.fingerprint);
+  });
+
+  it("retains completed-session native runtime network evidence in the run manifest", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const network: NativeRuntimeNetwork = {
+      status: "limited",
+      transport: "cellular",
+      constrained: true,
+      metered: true,
+      expensive: true,
+      downstreamKbps: 7_500,
+      upstreamKbps: 1_800,
+      changeCount: 5,
+      changedAt: Date.parse("2026-06-23T00:00:01.000Z"),
+      sampledAt: Date.parse("2026-06-23T00:00:04.000Z")
+    };
+    const retainedSession = createStreamSessionSummary({
+      events: [],
+      healthSamples: [healthSample(0), healthSample(5)],
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:05.000Z"),
+      nativeRuntime: nativeMonitorRuntimeWithNetwork("ios", network)
+    });
+    if (!retainedSession) {
+      throw new Error("Expected retained session with native runtime network evidence.");
+    }
+    const diagnostics = createStreamDiagnostics(
+      scene,
+      profile,
+      readiness,
+      {
+        state: { status: "idle" },
+        health: health()
+      },
+      [],
+      [],
+      [retainedSession]
+    );
+
+    const run = createStreamValidationRun({
+      diagnostics,
+      devicePlatform: "ios",
+      ...physicalDeviceMeta("ios"),
+      appBuild: "rc-1",
+      result: "pass",
+      now: new Date("2026-06-23T00:00:06.000Z")
+    });
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+
+    expect(summary.runManifest[0]).toMatchObject({
+      nativeRuntimeNetworkReported: true,
+      nativeRuntimeNetworkStatus: "limited",
+      nativeRuntimeNetworkTransport: "cellular",
+      nativeRuntimeNetworkConstrained: true,
+      nativeRuntimeNetworkMetered: true,
+      nativeRuntimeNetworkExpensive: true,
+      nativeRuntimeNetworkDownstreamKbps: 7_500,
+      nativeRuntimeNetworkUpstreamKbps: 1_800,
+      nativeRuntimeNetworkChangeCount: 5,
+      nativeRuntimeNetworkChangedAt: Date.parse("2026-06-23T00:00:01.000Z"),
+      nativeRuntimeNetworkSampledAt: Date.parse("2026-06-23T00:00:04.000Z"),
+      nativeRuntimeEncoderProbeVideoMeasuredFps: 29.97,
+      nativeRuntimeEncoderProbeVideoMeasuredFrameIntervalSampleCount: 119
+    });
+  });
+
+  it("uses compatibility defaults for normalized legacy native runtime summaries", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const nativeRuntime = nativeMonitorRuntime("ios");
+    const run = createStreamValidationRun({
+      diagnostics: createStreamDiagnostics(scene, profile, readiness, {
+        state: { status: "live" },
+        health: health({ bitrateKbps: 3500, fps: 30 }),
+        nativeRuntime: {
+          ...nativeRuntime,
+          composition: {
+            ...nativeRuntime.composition,
+            vrmRenderAttemptCount: 0,
+            vrmRenderSuccessCount: 0,
+            vrmRenderFailureAttemptCount: 0,
+            vrmRenderCoalescedRequestCount: 0,
+            vrmLastRenderDurationMs: 0,
+            vrmMaxRenderDurationMs: 0,
+            vrmLastRenderFailureCode: "none"
+          }
+        }
+      }),
+      devicePlatform: "ios",
+      ...physicalDeviceMeta("ios"),
+      appBuild: "rc-1",
+      result: "pass",
+      now: new Date("2026-06-23T00:00:06.000Z")
+    });
+    const [canonicalRun] = normalizeStreamValidationRuns([run]);
+    if (!canonicalRun?.nativeRuntime) {
+      throw new Error("Expected canonical native runtime evidence.");
+    }
+    const {
+      vrmRenderAttemptCount: _legacyVrmRenderAttemptCount,
+      vrmRenderSuccessCount: _legacyVrmRenderSuccessCount,
+      vrmRenderFailureAttemptCount: _legacyVrmRenderFailureAttemptCount,
+      vrmRenderCoalescedRequestCount: _legacyVrmRenderCoalescedRequestCount,
+      vrmLastRenderDurationMs: _legacyVrmLastRenderDurationMs,
+      vrmMaxRenderDurationMs: _legacyVrmMaxRenderDurationMs,
+      vrmLastRenderFailureCode: _legacyVrmLastRenderFailureCode,
+      ...legacyFingerprintNativeRuntime
+    } = canonicalRun.nativeRuntime;
+    const [normalizedLegacyFingerprintRun] = normalizeStreamValidationRuns([
+      { ...canonicalRun, nativeRuntime: legacyFingerprintNativeRuntime }
+    ]);
+    if (!normalizedLegacyFingerprintRun) {
+      throw new Error("Expected normalized legacy fingerprint evidence.");
+    }
+    expect(normalizedLegacyFingerprintRun.fingerprint).toBe(canonicalRun.fingerprint);
+    expect(
+      summarizeStreamValidationEvidence([normalizedLegacyFingerprintRun], { now: validationNow }).fingerprint
+    ).toBe(summarizeStreamValidationEvidence([canonicalRun], { now: validationNow }).fingerprint);
+
+    const {
+      encoderProbeVideoMeasuredFps: _encoderProbeVideoMeasuredFps,
+      encoderProbeVideoMeasuredFrameIntervalSampleCount: _encoderProbeVideoMeasuredFrameIntervalSampleCount,
+      encoderProbeVideoMeasurementReported: _encoderProbeVideoMeasurementReported,
+      vrmRenderAttemptCount: _vrmRenderAttemptCount,
+      vrmRenderSuccessCount: _vrmRenderSuccessCount,
+      vrmRenderFailureAttemptCount: _vrmRenderFailureAttemptCount,
+      vrmRenderCoalescedRequestCount: _vrmRenderCoalescedRequestCount,
+      vrmLastRenderDurationMs: _vrmLastRenderDurationMs,
+      vrmMaxRenderDurationMs: _vrmMaxRenderDurationMs,
+      vrmLastRenderFailureCode: _vrmLastRenderFailureCode,
+      ...legacyNativeRuntime
+    } = canonicalRun.nativeRuntime;
+    const normalizedRuns = normalizeStreamValidationRuns([{ ...canonicalRun, nativeRuntime: legacyNativeRuntime }]);
+    const summary = summarizeStreamValidationEvidence(normalizedRuns, { now: validationNow });
+
+    expect(normalizedRuns[0]?.nativeRuntime).toMatchObject({
+      vrmRenderAttemptCount: 0,
+      vrmRenderSuccessCount: 0,
+      vrmRenderFailureAttemptCount: 0,
+      vrmRenderCoalescedRequestCount: 0,
+      vrmLastRenderDurationMs: 0,
+      vrmMaxRenderDurationMs: 0,
+      vrmLastRenderFailureCode: "none"
+    });
+    expect(summary.runManifest[0]).toMatchObject({
+      nativeRuntimeNetworkReported: false,
+      nativeRuntimeNetworkStatus: null,
+      nativeRuntimeNetworkTransport: null,
+      nativeRuntimeNetworkConstrained: false,
+      nativeRuntimeNetworkMetered: false,
+      nativeRuntimeNetworkExpensive: false,
+      nativeRuntimeNetworkDownstreamKbps: -1,
+      nativeRuntimeNetworkUpstreamKbps: -1,
+      nativeRuntimeNetworkChangeCount: 0,
+      nativeRuntimeNetworkChangedAt: 0,
+      nativeRuntimeNetworkSampledAt: 0,
+      nativeRuntimeEncoderProbeVideoMeasurementReported: false,
+      nativeRuntimeEncoderProbeVideoMeasuredFps: 0,
+      nativeRuntimeEncoderProbeVideoMeasuredFrameIntervalSampleCount: 0,
+      nativeRuntimeVrmRenderAttemptCount: 0,
+      nativeRuntimeVrmRenderSuccessCount: 0,
+      nativeRuntimeVrmRenderFailureAttemptCount: 0,
+      nativeRuntimeVrmRenderCoalescedRequestCount: 0,
+      nativeRuntimeVrmLastRenderDurationMs: 0,
+      nativeRuntimeVrmMaxRenderDurationMs: 0,
+      nativeRuntimeVrmLastRenderFailureCode: "none"
     });
   });
 
@@ -559,7 +1525,9 @@ describe("stream validation evidence", () => {
           encoderProbeAudioConfigured: false,
           encoderProbeVideoWidth: 1280.5,
           encoderProbeVideoHeight: "720",
-          encoderProbeVideoFps: -30
+          encoderProbeVideoFps: -30,
+          encoderProbeVideoMeasuredFps: Number.POSITIVE_INFINITY,
+          encoderProbeVideoMeasuredFrameIntervalSampleCount: 12.5
         }
       }
     ]);
@@ -576,7 +1544,9 @@ describe("stream validation evidence", () => {
         encoderProbeAudioConfigured: false,
         encoderProbeVideoWidth: 0,
         encoderProbeVideoHeight: 0,
-        encoderProbeVideoFps: 0
+        encoderProbeVideoFps: 0,
+        encoderProbeVideoMeasuredFps: 0,
+        encoderProbeVideoMeasuredFrameIntervalSampleCount: 0
       }
     });
     expect(evidence.runManifest[0]).toMatchObject({
@@ -588,6 +1558,8 @@ describe("stream validation evidence", () => {
       nativeRuntimeEncoderProbeVideoWidth: 0,
       nativeRuntimeEncoderProbeVideoHeight: 0,
       nativeRuntimeEncoderProbeVideoFps: 0,
+      nativeRuntimeEncoderProbeVideoMeasuredFps: 0,
+      nativeRuntimeEncoderProbeVideoMeasuredFrameIntervalSampleCount: 0,
       nativeRuntimeEncoderProbeMatchesRequestedOutput: false
     });
   });
@@ -632,6 +1604,89 @@ describe("stream validation evidence", () => {
       }
     });
     expect(evidence.runManifest[0]?.nativeRuntimeEncoderProbeMatchesRequestedOutput).toBe(false);
+  });
+
+  it("requires two seconds of measured output FPS within broadcast tolerance", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const createMeasuredRun = (measuredFps: number, sampleCount: number, second: number) => {
+      const runtime = nativeMonitorRuntime("android");
+      return createStreamValidationRun({
+        diagnostics: createStreamDiagnostics(scene, profile, readiness, {
+          state: { status: "live" },
+          health: health({ bitrateKbps: 3500, fps: 30 }),
+          nativeRuntime: {
+            ...runtime,
+            encoderProbe: {
+              ...runtime.encoderProbe,
+              videoMeasuredFps: measuredFps,
+              videoMeasuredFrameIntervalSampleCount: sampleCount
+            }
+          }
+        }),
+        devicePlatform: "android",
+        ...physicalDeviceMeta("android"),
+        appBuild: "rc-1",
+        result: "pass",
+        now: new Date(`2026-06-23T00:00:${String(second).padStart(2, "0")}.000Z`)
+      });
+    };
+
+    const matched = createMeasuredRun(29.97, 119, 10);
+    const slow = createMeasuredRun(24, 119, 20);
+    const shortWindow = createMeasuredRun(29.97, 59, 30);
+    const emptyWindow = createMeasuredRun(0, 0, 40);
+
+    expect(matched).toMatchObject({
+      nativeRuntime: {
+        status: "pass",
+        encoderProbeVideoMeasuredFps: 29.97,
+        encoderProbeVideoMeasuredFrameIntervalSampleCount: 119
+      }
+    });
+    expect(slow).toMatchObject({
+      result: "warn",
+      nativeRuntime: {
+        status: "warn",
+        encoderProbeVideoMeasuredFps: 24,
+        encoderProbeVideoMeasuredFrameIntervalSampleCount: 119
+      }
+    });
+    expect(shortWindow).toMatchObject({
+      result: "warn",
+      nativeRuntime: {
+        status: "warn",
+        encoderProbeVideoMeasuredFps: 29.97,
+        encoderProbeVideoMeasuredFrameIntervalSampleCount: 59
+      }
+    });
+    expect(emptyWindow).toMatchObject({
+      result: "warn",
+      nativeRuntime: {
+        status: "warn",
+        encoderProbeVideoMeasurementReported: true,
+        encoderProbeVideoMeasuredFps: 0,
+        encoderProbeVideoMeasuredFrameIntervalSampleCount: 0
+      }
+    });
+
+    expect(
+      summarizeStreamValidationEvidence([matched], { now: validationNow }).runManifest[0]
+        ?.nativeRuntimeEncoderProbeMatchesRequestedOutput
+    ).toBe(true);
+    expect(
+      summarizeStreamValidationEvidence([slow], { now: validationNow }).runManifest[0]
+        ?.nativeRuntimeEncoderProbeMatchesRequestedOutput
+    ).toBe(false);
+    expect(
+      summarizeStreamValidationEvidence([shortWindow], { now: validationNow }).runManifest[0]
+        ?.nativeRuntimeEncoderProbeMatchesRequestedOutput
+    ).toBe(false);
+    expect(
+      summarizeStreamValidationEvidence([emptyWindow], { now: validationNow }).runManifest[0]
+        ?.nativeRuntimeEncoderProbeMatchesRequestedOutput
+    ).toBe(false);
   });
 
   it("stores audio and chat readout evidence and downgrades unvalidated passing runs", () => {
@@ -689,10 +1744,34 @@ describe("stream validation evidence", () => {
     expect(summary.latestChatReadout?.status).toBe("warn");
   });
 
-  it("prefers current native PCM over retained audio from an older session", () => {
+  it("uses current native PCM metering with retained final-session mic proof", () => {
     const scene = nativeReadyScene();
-    const profile = commercialProfileWithKey("validation-key");
+    const baseProfile = commercialProfileWithKey("validation-key");
+    const profile = {
+      ...baseProfile,
+      micEffects: {
+        ...baseProfile.micEffects,
+        compressorAdvancedEnabled: true,
+        compressorThresholdDb: -20,
+        compressorRatio: 8,
+        compressorKneeDb: 3,
+        compressorAttackMs: 5,
+        compressorReleaseMs: 240,
+        compressorMakeupGainDb: 2.5
+      }
+    };
     const readiness = createReadinessReport(scene, profile);
+    const nativeRuntime = nativeMonitorRuntime("ios");
+    nativeRuntime.audioProcessing = {
+      ...nativeRuntime.audioProcessing,
+      micEffectsCompressorAdvancedEnabled: true,
+      micEffectsCompressorThresholdDb: -20,
+      micEffectsCompressorRatio: 8,
+      micEffectsCompressorKneeDb: 3,
+      micEffectsCompressorAttackMs: 5,
+      micEffectsCompressorReleaseMs: 240,
+      micEffectsCompressorMakeupGainDb: 2.5
+    };
     const sessionSummary = createStreamSessionSummary({
       events: [
         {
@@ -707,8 +1786,13 @@ describe("stream validation evidence", () => {
       healthSamples: [healthSample(1), healthSample(4)],
       audioLevelSamples: [
         { at: "2026-06-23T00:00:02.000Z", level: 0.2, source: "manual" },
-        { at: "2026-06-23T00:00:03.000Z", level: 0.8, source: "face-tracking" }
+        { at: "2026-06-23T00:00:02.500Z", level: 0.12, source: "native-pcm" },
+        { at: "2026-06-23T00:00:03.000Z", level: 0.8, source: "face-tracking" },
+        { at: "2026-06-23T00:00:03.500Z", level: 0.16, source: "native-pcm" },
+        { at: "2026-06-23T00:00:04.500Z", level: 0.2, source: "native-pcm" }
       ],
+      micExpected: true,
+      nativeRuntime,
       target: { bitrateKbps: 3500, fps: 30 },
       endReason: "stopped",
       endedAt: new Date("2026-06-23T00:00:05.000Z")
@@ -723,14 +1807,14 @@ describe("stream validation evidence", () => {
       {
         state: { status: "idle" },
         health: health(),
-        nativeRuntime: nativeMonitorRuntime("ios")
+        nativeRuntime
       },
       [],
       [],
       [sessionSummary],
       [],
       null,
-      { ...connectedChatOptions, now: new Date("2026-06-23T00:00:00.500Z") }
+      { ...connectedChatOptions, audioLevelSamples: [], now: new Date("2026-06-23T00:00:00.500Z") }
     );
 
     const run = createStreamValidationRun({
@@ -743,6 +1827,15 @@ describe("stream validation evidence", () => {
 
     expect(run.audio).toMatchObject({
       status: "pass",
+      micEffectsSettingsSource: "native-applied",
+      micEffectsSettingsMatchProfile: true,
+      compressorAdvancedEnabled: true,
+      compressorThresholdDb: -20,
+      compressorRatio: 8,
+      compressorKneeDb: 3,
+      compressorAttackMs: 5,
+      compressorReleaseMs: 240,
+      compressorMakeupGainDb: 2.5,
       monitorRouteStatus: "pass",
       outputRoute: "wired-headphones",
       headphonesConnected: true,
@@ -752,6 +1845,10 @@ describe("stream validation evidence", () => {
       nativeMonitorDroppedFrames: 0,
       nativeMonitorWrittenBuffers: 48,
       nativeMonitorDroppedBuffers: 0,
+      monitorRecoveryCount: 1,
+      monitorRecoveryFailureCount: 0,
+      monitorLastRecoveryReason: "route-changed",
+      monitorSuspended: false,
       monitorLatencyMs: 92,
       monitorLatencyStatus: "pass",
       monitorLatencyBudgetMs: 180,
@@ -763,14 +1860,75 @@ describe("stream validation evidence", () => {
       activeLevelPercent: 100
     });
     expect(formatStreamValidationRunAudioLabel(run)).toBe(
-      "audio pass / broadcast / monitor on / headphones-only yes / route pass Wired headphones / headphones yes / stale no / native monitor running 24576/0 frames Wired headphones route-match yes / latency 92ms pass/180ms manual / meter native-pcm / samples 44100 / peak 62%"
+      "audio pass / broadcast / mic-fx native-applied match yes / mic expected / activity pass native-pcm / observations 3 / activity peak 20% / active 100% / monitor on / headphones-only yes / route pass Wired headphones / headphones yes / stale no / native monitor running 24576/0 frames Wired headphones route-match yes / latency 92ms pass/180ms manual / meter native-pcm / samples 44100 / peak 62%"
     );
     const legacyRun = JSON.parse(JSON.stringify(run));
     delete legacyRun.audio.levelSource;
+    delete legacyRun.audio.compressorAdvancedEnabled;
+    delete legacyRun.audio.compressorThresholdDb;
+    delete legacyRun.audio.compressorRatio;
+    delete legacyRun.audio.compressorKneeDb;
+    delete legacyRun.audio.compressorAttackMs;
+    delete legacyRun.audio.compressorReleaseMs;
+    delete legacyRun.audio.compressorMakeupGainDb;
+    delete legacyRun.audio.micEffectsSettingsSource;
+    delete legacyRun.audio.micEffectsSettingsMatchProfile;
+    delete legacyRun.audio.noiseGateDb;
+    delete legacyRun.audio.eqLowDb;
+    delete legacyRun.audio.eqMidDb;
+    delete legacyRun.audio.eqHighDb;
+    delete legacyRun.audio.voicePitchSemitones;
+    delete legacyRun.audio.reverbMix;
     const [normalizedLegacyRun] = normalizeStreamValidationRuns([legacyRun]);
     const legacySummary = summarizeStreamValidationEvidence([normalizedLegacyRun], { now: validationNow });
     expect(normalizedLegacyRun.audio?.levelSource).toBe("none");
+    expect(normalizedLegacyRun.audio).toMatchObject({
+      micEffectsSettingsSource: "profile-requested",
+      micEffectsSettingsMatchProfile: false,
+      noiseGateDb: -60,
+      compressorAdvancedEnabled: false,
+      compressorThresholdDb: -12,
+      compressorRatio: 4,
+      compressorKneeDb: 6,
+      compressorAttackMs: 8,
+      compressorReleaseMs: 120,
+      compressorMakeupGainDb: 0,
+      eqLowDb: 0,
+      eqMidDb: 0,
+      eqHighDb: 0,
+      voicePitchSemitones: 0,
+      reverbMix: 0
+    });
     expect(legacySummary.audioIosPass).toBe(false);
+    const legacyRecoveryRun = JSON.parse(JSON.stringify(run));
+    delete legacyRecoveryRun.audio.monitorRecoveryCount;
+    delete legacyRecoveryRun.audio.monitorRecoveryFailureCount;
+    delete legacyRecoveryRun.audio.monitorLastRecoveryReason;
+    delete legacyRecoveryRun.audio.monitorSuspended;
+    const [normalizedLegacyRecoveryRun] = normalizeStreamValidationRuns([legacyRecoveryRun]);
+    const legacyRecoverySummary = summarizeStreamValidationEvidence([normalizedLegacyRecoveryRun], {
+      now: validationNow
+    });
+    expect(normalizedLegacyRecoveryRun.audio?.monitorRecoveryFailureCount).toBeUndefined();
+    expect(normalizedLegacyRecoveryRun.audio?.monitorSuspended).toBeUndefined();
+    expect(legacyRecoverySummary.audioIosPass).toBe(false);
+    expect(legacyRecoverySummary.runManifest[0]?.audioMonitorRecoveryFailureCount).toBeUndefined();
+    expect(legacyRecoverySummary.runManifest[0]?.audioMonitorSuspended).toBeUndefined();
+    for (const malformedValue of [-1, 0.5, Number.POSITIVE_INFINITY]) {
+      const malformedRecoveryRun = JSON.parse(JSON.stringify(run));
+      malformedRecoveryRun.audio.monitorRecoveryFailureCount = malformedValue;
+      const [normalizedMalformedRecoveryRun] = normalizeStreamValidationRuns([malformedRecoveryRun]);
+      const malformedRecoverySummary = summarizeStreamValidationEvidence(
+        [normalizedMalformedRecoveryRun],
+        { now: validationNow }
+      );
+      expect(normalizedMalformedRecoveryRun.audio?.monitorRecoveryFailureCount).toBeUndefined();
+      expect(malformedRecoverySummary.audioIosPass).toBe(false);
+    }
+    const malformedRecoveryCountRun = JSON.parse(JSON.stringify(run));
+    malformedRecoveryCountRun.audio.monitorRecoveryCount = -1;
+    const [normalizedMalformedRecoveryCountRun] = normalizeStreamValidationRuns([malformedRecoveryCountRun]);
+    expect(normalizedMalformedRecoveryCountRun.audio?.monitorRecoveryCount).toBeUndefined();
     expect(run.chatReadout).toMatchObject({
       platformChatEnabled: true,
       readerEnabled: true,
@@ -780,8 +1938,215 @@ describe("stream validation evidence", () => {
       speechFailureCount: 0
     });
     expect(run.audio?.summary).not.toContain("Audio meter retained 2 sam");
-    expect(run.audio?.summary).toContain("broadcast mic effects are active");
+    expect(run.audio?.summary).toContain("Mic activity is present");
     expect(run.chatReadout?.summary).toContain("Chat speech retained 1 spoken / 0 failed");
+  });
+
+  it("fails audio evidence closed when native mic effect settings differ or are unreported", () => {
+    const scene = nativeReadyScene();
+    const baseProfile = commercialProfileWithKey("validation-key");
+    const profile = {
+      ...baseProfile,
+      micEffects: {
+        ...baseProfile.micEffects,
+        compressorAdvancedEnabled: true,
+        compressorThresholdDb: -20,
+        compressorRatio: 8,
+        compressorKneeDb: 3,
+        compressorAttackMs: 5,
+        compressorReleaseMs: 240,
+        compressorMakeupGainDb: 2.5
+      }
+    };
+    const readiness = createReadinessReport(scene, profile);
+    const createRun = (runtime: ReturnType<typeof nativeMonitorRuntime>) =>
+      createStreamValidationRun({
+        diagnostics: createStreamDiagnostics(
+          scene,
+          profile,
+          readiness,
+          {
+            state: { status: "idle" },
+            health: health(),
+            nativeRuntime: runtime
+          },
+          [],
+          [],
+          [],
+          [],
+          null,
+          { audioRoute: headphoneAudioRoute }
+        ),
+        devicePlatform: "ios",
+        audioMonitorTuning: tunedMonitor,
+        result: "pass",
+        now: new Date("2026-06-23T00:00:00.000Z")
+      });
+
+    const mismatched = createRun(nativeMonitorRuntime("ios"));
+    expect(mismatched.audio).toMatchObject({
+      status: "warn",
+      micEffectsSettingsSource: "native-applied",
+      micEffectsSettingsMatchProfile: false,
+      compressorAdvancedEnabled: false,
+      compressorThresholdDb: -12,
+      compressorRatio: 4,
+      compressorAttackMs: 8,
+      compressorReleaseMs: 120
+    });
+    expect(mismatched.audio?.summary).toContain("Native mic FX settings mismatch");
+    expect(mismatched.audio?.recommendation).toContain("Wait for native mic effects to match");
+
+    const unreportedRuntime = nativeMonitorRuntime("ios");
+    unreportedRuntime.audioProcessing.micEffectsSettingsReported = false;
+    const unreported = createRun(unreportedRuntime);
+    expect(unreported.audio).toMatchObject({
+      status: "warn",
+      micEffectsSettingsSource: "profile-requested",
+      micEffectsSettingsMatchProfile: false,
+      compressorAdvancedEnabled: true,
+      compressorThresholdDb: -20
+    });
+    expect(unreported.audio?.summary).toContain("Native mic FX settings unreported");
+    expect(unreported.audio?.recommendation).toContain("current native build");
+  });
+
+  it("requires native mic effect settings proof when mic effects are disabled", () => {
+    const scene = nativeReadyScene();
+    const baseProfile = commercialProfileWithKey("validation-key");
+    const profile = {
+      ...baseProfile,
+      micEffects: {
+        ...baseProfile.micEffects,
+        enabled: false
+      }
+    };
+    const readiness = createReadinessReport(scene, profile);
+    const createRun = (runtime: ReturnType<typeof nativeMonitorRuntime>) =>
+      createStreamValidationRun({
+        diagnostics: createStreamDiagnostics(
+          scene,
+          profile,
+          readiness,
+          {
+            state: { status: "idle" },
+            health: health(),
+            nativeRuntime: runtime
+          },
+          [],
+          [],
+          [],
+          [],
+          null,
+          { audioRoute: headphoneAudioRoute }
+        ),
+        devicePlatform: "ios",
+        audioMonitorTuning: tunedMonitor,
+        result: "pass",
+        now: new Date("2026-06-23T00:00:00.000Z")
+      });
+
+    const mismatched = createRun(nativeMonitorRuntime("ios"));
+    expect(mismatched.audio).toMatchObject({
+      status: "warn",
+      micEffectsEnabled: true,
+      micEffectsSettingsSource: "native-applied",
+      micEffectsSettingsMatchProfile: false
+    });
+    expect(mismatched.audio?.summary).toContain("Native mic FX settings mismatch");
+
+    const unreportedRuntime = nativeMonitorRuntime("ios");
+    unreportedRuntime.audioProcessing.micEffectsSettingsReported = false;
+    const unreported = createRun(unreportedRuntime);
+    expect(unreported.audio).toMatchObject({
+      status: "warn",
+      micEffectsEnabled: false,
+      micEffectsSettingsSource: "profile-requested",
+      micEffectsSettingsMatchProfile: false
+    });
+    expect(unreported.audio?.summary).toContain("Native mic FX settings unreported");
+  });
+
+  it("fails audio evidence closed when auto duck is unavailable on the active backend", () => {
+    const scene = nativeReadyScene();
+    const baseProfile = commercialProfileWithKey("validation-key");
+    const profile = {
+      ...baseProfile,
+      micEffects: {
+        ...baseProfile.micEffects,
+        duckingEnabled: true
+      }
+    };
+    const readiness = createReadinessReport(scene, profile);
+    const createRun = (runtime: ReturnType<typeof nativeMonitorRuntime>) =>
+      createStreamValidationRun({
+        diagnostics: createStreamDiagnostics(
+          scene,
+          profile,
+          readiness,
+          {
+            state: { status: "idle" },
+            health: health(),
+            nativeRuntime: runtime
+          },
+          [],
+          [],
+          [],
+          [],
+          null,
+          { audioRoute: headphoneAudioRoute }
+        ),
+        devicePlatform: "ios",
+        audioMonitorTuning: tunedMonitor,
+        result: "pass",
+        now: new Date("2026-06-23T00:00:00.000Z")
+      });
+
+    const supportedRuntime = nativeMonitorRuntime("ios");
+    supportedRuntime.audioProcessing.micEffectsDuckingEnabled = true;
+    supportedRuntime.audioProcessing.micEffectsDuckedFrames = 960;
+    supportedRuntime.audioProcessing.micEffectsMaximumDuckingReductionDb = 11.8;
+    const supported = createRun(supportedRuntime);
+    expect(supported.audio).toMatchObject({
+      status: "pass",
+      micEffectsSettingsMatchProfile: true,
+      duckingEnabled: true,
+      duckingSupported: true,
+      duckedFrames: 960,
+      maximumDuckingReductionDb: 11.8,
+      duckingBackend: "ios-replaykit-mixer"
+    });
+    expect(supported.audio?.summary).toContain("Native auto duck verified");
+
+    const inactiveRuntime = nativeMonitorRuntime("ios");
+    inactiveRuntime.audioProcessing.micEffectsDuckingEnabled = true;
+    const inactive = createRun(inactiveRuntime);
+    expect(inactive.audio).toMatchObject({
+      status: "warn",
+      micEffectsSettingsMatchProfile: true,
+      duckingEnabled: true,
+      duckingSupported: true,
+      duckedFrames: 0,
+      maximumDuckingReductionDb: 0
+    });
+    expect(inactive.audio?.summary).toContain("no retained attenuation proof");
+    expect(inactive.audio?.recommendation).toContain("positive frames and gain reduction");
+
+    const unsupportedRuntime = nativeMonitorRuntime("ios");
+    unsupportedRuntime.audioProcessing.micEffectsDuckingEnabled = true;
+    unsupportedRuntime.audioProcessing.micEffectsDuckingSupported = false;
+    unsupportedRuntime.audioProcessing.micEffectsDuckingBackend = "none";
+    const unsupported = createRun(unsupportedRuntime);
+    expect(unsupported.audio).toMatchObject({
+      status: "warn",
+      micEffectsSettingsSource: "native-applied",
+      micEffectsSettingsMatchProfile: false,
+      duckingEnabled: true,
+      duckingSupported: false,
+      duckingBackend: "none"
+    });
+    expect(unsupported.audio?.summary).toContain("Native auto duck is unavailable");
+    expect(unsupported.audio?.recommendation).toContain("supports sidechain ducking");
   });
 
   it("does not count connected chat readout evidence as ready without retained connection message proof", () => {
@@ -980,8 +2345,8 @@ describe("stream validation evidence", () => {
       nativeMonitorRoute: "usb-headset",
       nativeMonitorOutputName: "USB headset",
       nativeMonitorRouteMatchesOutput: false,
-      monitorLatencyMs: 104,
-      monitorLatencyStatus: "pass"
+      monitorLatencyMs: null,
+      monitorLatencyStatus: "warn"
     });
     expect(run.audio?.summary).toContain("route does not match app output Wired headphones");
     expect(run.audio?.recommendation).toContain("matches the native self-monitor route");
@@ -1112,6 +2477,117 @@ describe("stream validation evidence", () => {
     expect(reviewed.bluetoothTuningReviewed).toBe(true);
   });
 
+  it.each(["0", "-5", "120ms", "1e2", "1.5", "9007199254740992"])("rejects invalid manual latency text %j", (value) => {
+    expect(parseMonitorLatencyInput(value)).toEqual({ value: null, invalid: true });
+  });
+
+  it("keeps blank and valid manual latency inputs distinct", () => {
+    expect(parseMonitorLatencyInput("  ")).toEqual({ value: null, invalid: false });
+    expect(parseMonitorLatencyInput(" 120 ")).toEqual({ value: 120, invalid: false });
+  });
+
+  it("does not pass or substitute native latency for an explicitly invalid manual measurement", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const diagnostics = createDomainStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "live" }, health: health(), nativeRuntime: nativeMonitorRuntimeWithLatency("android", 104)
+    }, [], [], [], [], null, connectedChatOptions);
+
+    expect(createStreamValidationAudioMonitorPreview(diagnostics, { measuredLatencyMs: null }).monitorLatencyMs).toBe(104);
+    const missing = { monitorLatencyMs: null, monitorLatencyStatus: "warn", monitorLatencySource: "" };
+    for (const measuredLatencyMs of [0, -5, 0.1, 104.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const audioMonitorTuning = { measuredLatencyMs };
+      expect(createStreamValidationAudioMonitorPreview(diagnostics, audioMonitorTuning)).toMatchObject({
+        ...missing, summary: "Manual monitor latency is invalid."
+      });
+      expect(createStreamValidationRun({ diagnostics, devicePlatform: "android", result: "pass", audioMonitorTuning }).audio).toMatchObject(missing);
+    }
+  });
+
+  it("does not reuse retained latency or its Bluetooth budget for a current wired monitor", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const retainedBluetooth = {
+      ...spokenChatSessionSummary(),
+      nativeRuntime: createNativeRuntimeSessionSummary(nativeBluetoothMonitorRuntimeWithLatency("android", 140))
+    };
+    const diagnostics = createDomainStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health(),
+      nativeRuntime: nativeMonitorRuntimeWithLatency("android", 0)
+    }, [], [], [retainedBluetooth], [], null, connectedChatOptions);
+
+    expect(createStreamValidationAudioMonitorPreview(diagnostics, null)).toMatchObject({
+      monitorLatencyMs: null, monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 180, bluetoothRoute: false
+    });
+    expect(createStreamValidationRun({ diagnostics, devicePlatform: "android", result: "pass" }).audio).toMatchObject({
+      monitorLatencyMs: null, monitorLatencySource: "", monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 180
+    });
+    const priorWired = {
+      ...diagnostics,
+      session: { ...diagnostics.session, lastSummary: {
+        ...retainedBluetooth,
+        nativeRuntime: createNativeRuntimeSessionSummary(nativeMonitorRuntimeWithLatency("android", 130))
+      } }
+    };
+    expect(createStreamValidationAudioMonitorPreview(priorWired, null).monitorLatencyMs).toBeNull();
+    expect(createStreamValidationRun({ diagnostics: priorWired, devicePlatform: "android", result: "pass" }).audio?.monitorLatencyMs).toBeNull();
+    expect(createStreamValidationAudioMonitorPreview(diagnostics, {
+      measuredLatencyMs: 210, note: "Wired loopback"
+    })).toMatchObject({ monitorLatencyMs: 210, monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 180 });
+
+    const idle = { ...diagnostics, nativeRuntime: null, telemetry: { ...diagnostics.telemetry, streamStatus: "idle" as const } };
+    expect(createStreamValidationAudioMonitorPreview(idle, null)).toMatchObject({
+      monitorLatencyMs: null, monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 180, bluetoothRoute: false
+    });
+    const manual = { measuredLatencyMs: 210, note: "Wired loopback" };
+    expect(createStreamValidationAudioMonitorPreview(idle, manual)).toMatchObject({
+      monitorLatencyMs: 210, monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 180, bluetoothRoute: false
+    });
+    expect(createStreamValidationRun({
+      diagnostics: idle, devicePlatform: "android", result: "pass", now: new Date("2026-06-23T00:00:08.000Z"), audioMonitorTuning: manual
+    }).audio).toMatchObject({
+      monitorLatencyMs: 210, monitorLatencySource: "manual", monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 180, bluetoothRoute: false
+    });
+
+    const matching = { ...idle, audio: { ...idle.audio, monitorSafety: { ...idle.audio.monitorSafety, route: "bluetooth-a2dp" as const } } };
+    expect(createStreamValidationAudioMonitorPreview(matching, { note: "A2DP reviewed" }).monitorLatencyMs).toBeNull();
+    const withCurrent = { ...matching, nativeRuntime: nativeBluetoothMonitorRuntimeWithLatency("android", 215) };
+    expect(createStreamValidationAudioMonitorPreview(withCurrent, { note: "A2DP reviewed" }).monitorLatencyMs).toBe(215);
+    const record = (input: typeof matching | typeof withCurrent) => createStreamValidationRun({
+      diagnostics: input, devicePlatform: "android", result: "pass", now: new Date("2026-06-23T00:00:08.000Z"),
+      audioMonitorTuning: { note: "A2DP reviewed" }
+    });
+    expect(record(withCurrent).audio).toMatchObject({
+      monitorLatencyMs: 140, monitorLatencySource: "native-session-summary", monitorLatencyStatus: "pass",
+      monitorLatencyBudgetMs: 250, bluetoothRoute: true
+    });
+    expect(record({ ...matching, session: { ...matching.session, summaryPending: true } }).audio?.monitorLatencyMs).toBeNull();
+  });
+
+  it("does not report a stale route or a different Bluetooth transport as current latency", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const runtime = nativeBluetoothMonitorRuntimeWithLatency("android", 140);
+    const diagnostics = createDomainStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" }, health: health(), nativeRuntime: runtime
+    }, [], [], [], [], null, bluetoothChatOptions);
+    expect(createStreamValidationAudioMonitorPreview(diagnostics, { note: "A2DP reviewed" }).monitorLatencyMs).toBe(140);
+    const cases = [
+      { ...diagnostics, nativeRuntime: { ...runtime, stale: true } },
+      { ...diagnostics, nativeRuntime: { ...runtime, audioProcessing: { ...runtime.audioProcessing, monitorSuspended: true } } },
+      { ...diagnostics, nativeRuntime: { ...runtime, audioProcessing: { ...runtime.audioProcessing, monitorRoute: "bluetooth-sco" } } },
+      { ...diagnostics, audio: { ...diagnostics.audio, monitorSafety: { ...diagnostics.audio.monitorSafety, stale: true } } }
+    ];
+    for (const unsafe of cases) {
+      expect(createStreamValidationAudioMonitorPreview(unsafe, { note: "A2DP reviewed" })).toMatchObject({
+        monitorLatencyMs: null, monitorLatencyStatus: "warn", monitorLatencyBudgetMs: 250
+      });
+    }
+  });
+
   it("previews missing native runtime proof before recording validation evidence", () => {
     const scene = nativeReadyScene();
     const profile = commercialProfileWithKey("validation-key");
@@ -1200,6 +2676,8 @@ describe("stream validation evidence", () => {
       activeEncoderInstancesVerified: false,
       videoConfigured: false,
       audioConfigured: false,
+      videoMeasuredFps: 12.5,
+      videoMeasuredFrameIntervalSampleCount: 4,
       message: "Active encoder proof is no longer current because the stream stopped."
     };
     const diagnosticsFor = (runtimeStatus: "idle" | "failed") =>
@@ -1235,8 +2713,10 @@ describe("stream validation evidence", () => {
 
     expect(stoppedPreview).toMatchObject({ status: "pass", encoderOutputReady: true });
     expect(stoppedPreview.summary).toContain("active instances verified");
+    expect(stoppedPreview.summary).toContain("measured 29.97fps/119 samples");
     expect(failedPreview.status).not.toBe("pass");
     expect(failedPreview.encoderOutputReady).toBe(false);
+    expect(failedPreview.summary).toContain("measured 12.5fps/4 samples");
   });
 
   it("blocks the validation preview when native output does not match the requested quality", () => {
@@ -1511,6 +2991,120 @@ describe("stream validation evidence", () => {
     expect(summary.audioIosPass).toBe(false);
   });
 
+  it.each([
+    ["a stopped monitor", { monitorRunning: false }, { nativeMonitorRunning: false }],
+    ["a suspended monitor", { monitorSuspended: true }, { monitorSuspended: true }],
+    [
+      "a monitor recovery failure",
+      { monitorRecoveryFailureCount: 1, monitorLastRecoveryReason: "route-recovery-failed" },
+      { monitorRecoveryFailureCount: 1, monitorLastRecoveryReason: "route-recovery-failed" }
+    ]
+  ])("rejects otherwise healthy audio evidence with %s", (_label, monitorPatch, expectedAudio) => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const runtime = nativeMonitorRuntime("ios");
+    const diagnostics = createStreamDiagnostics(
+      scene,
+      profile,
+      readiness,
+      {
+        state: { status: "idle" },
+        health: health(),
+        nativeRuntime: {
+          ...runtime,
+          audioProcessing: {
+            ...runtime.audioProcessing,
+            ...monitorPatch
+          }
+        }
+      },
+      [],
+      stableMonitorSamples(),
+      [],
+      [],
+      null,
+      connectedChatOptions
+    );
+
+    const run = createStreamValidationRun({
+      diagnostics,
+      devicePlatform: "ios",
+      ...physicalDeviceMeta("ios"),
+      audioMonitorTuning: tunedMonitor,
+      result: "pass",
+      now: new Date("2026-06-23T00:00:00.000Z")
+    });
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+
+    expect(run.result).toBe("warn");
+    expect(run.audio).toMatchObject({
+      status: "warn",
+      ...expectedAudio
+    });
+    expect(summary.audioReadyCount).toBe(0);
+    expect(summary.audioIosPass).toBe(false);
+  });
+
+  it("threads monitor recovery health from retained native session evidence", () => {
+    const scene = nativeReadyScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const runtime = nativeMonitorRuntime("ios");
+    const retainedSession = createStreamSessionSummary({
+      events: [],
+      healthSamples: stableMonitorSamples(),
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:01:05.000Z"),
+      nativeRuntime: {
+        ...runtime,
+        audioProcessing: {
+          ...runtime.audioProcessing,
+          monitorRecoveryCount: 2,
+          monitorRecoveryFailureCount: 0,
+          monitorLastRecoveryReason: "route-changed",
+          monitorSuspended: false
+        }
+      }
+    });
+    if (!retainedSession) {
+      throw new Error("Expected retained monitor recovery evidence.");
+    }
+    const diagnostics = createStreamDiagnostics(
+      scene,
+      profile,
+      readiness,
+      {
+        state: { status: "idle" },
+        health: health()
+      },
+      [],
+      stableMonitorSamples(),
+      [retainedSession],
+      [],
+      null,
+      connectedChatOptions
+    );
+
+    const run = createStreamValidationRun({
+      diagnostics,
+      devicePlatform: "ios",
+      ...physicalDeviceMeta("ios"),
+      audioMonitorTuning: tunedMonitor,
+      result: "pass",
+      now: new Date("2026-06-23T00:02:00.000Z")
+    });
+
+    expect(run.audio).toMatchObject({
+      nativeMonitorRunning: true,
+      monitorRecoveryCount: 2,
+      monitorRecoveryFailureCount: 0,
+      monitorLastRecoveryReason: "route-changed",
+      monitorSuspended: false
+    });
+  });
+
   it("requires a stable monitor hold before validation runs can pass", () => {
     const scene = nativeReadyScene();
     const profile = commercialProfileWithKey("validation-key");
@@ -1549,7 +3143,7 @@ describe("stream validation evidence", () => {
       durationSeconds: 0,
       stability: "unknown"
     });
-    expect(run.recommendation).toContain("60s and 3 samples");
+    expect(run.recommendation).toContain("1800s and 180 samples");
     expect(summary.monitorHoldRunCount).toBe(1);
     expect(summary.monitorHoldReadyCount).toBe(0);
     expect(summary.monitorHoldWarningCount).toBe(1);
@@ -1589,11 +3183,11 @@ describe("stream validation evidence", () => {
     expect(run.result).toBe("warn");
     expect(run.monitorHold).toMatchObject({
       status: "warn",
-      sampleCount: 3,
-      durationSeconds: 59,
+      sampleCount: 180,
+      durationSeconds: 1799,
       stability: "stable"
     });
-    expect(run.recommendation).toContain("60s and 3 samples");
+    expect(run.recommendation).toContain("1800s and 180 samples");
   });
 
   it("does not reuse an older completed stable hold when current validation history is short", () => {
@@ -3279,8 +4873,8 @@ describe("stream validation evidence", () => {
       nativeRuntimeStillImageAssetAppGroupCompositedCount: 1,
       nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: 921_600,
       monitorHoldStatus: "pass",
-      monitorHoldSampleCount: 3,
-      monitorHoldDurationSeconds: 65,
+      monitorHoldSampleCount: 181,
+      monitorHoldDurationSeconds: 1800,
       monitorHoldStability: "stable",
       monitorHoldDroppedFrameIncrease: 0,
       monitorHoldObservedReconnectAttempts: 0,
@@ -3340,11 +4934,16 @@ describe("stream validation evidence", () => {
     expect(summary.runManifest.find((run) => run.devicePlatform === "ios")).toMatchObject({
       audioStatus: "pass",
       audioMonitorHeadphonesOnly: true,
+      audioNativeMonitorRunning: true,
       audioNativeMonitorHeadphonesConnected: true,
       audioNativeMonitorWrittenFrames: 24576,
       audioNativeMonitorDroppedFrames: 0,
       audioNativeMonitorWrittenBuffers: 48,
       audioNativeMonitorDroppedBuffers: 0,
+      audioMonitorRecoveryCount: 1,
+      audioMonitorRecoveryFailureCount: 0,
+      audioMonitorLastRecoveryReason: "route-changed",
+      audioMonitorSuspended: false,
       audioMonitorLatencyStatus: "pass",
       audioMonitorLatencyMs: 92,
       audioMonitorLatencyBudgetMs: 180,
@@ -3468,6 +5067,15 @@ describe("stream validation evidence", () => {
 
     expect(iosRun.nativeRuntime?.status).toBe("pass");
     expect(androidRun.nativeRuntime?.status).toBe("pass");
+    expect(iosRun.nativeRuntime).toMatchObject({
+      vrmRenderAttemptCount: 12,
+      vrmRenderSuccessCount: 12,
+      vrmRenderFailureAttemptCount: 0,
+      vrmRenderCoalescedRequestCount: 4,
+      vrmLastRenderDurationMs: 18,
+      vrmMaxRenderDurationMs: 43,
+      vrmLastRenderFailureCode: "none"
+    });
     expect(iosRun.monitorHold?.status).toBe("pass");
     expect(iosRun.faceTracking?.status).toBe("pass");
     expect(iosRun.audio?.status).toBe("pass");
@@ -3499,6 +5107,13 @@ describe("stream validation evidence", () => {
       nativeRuntimeVrmRendererStatus: "ready",
       nativeRuntimeVrmRenderedSourceCount: 1,
       nativeRuntimeVrmRenderMissingCount: 0,
+      nativeRuntimeVrmRenderAttemptCount: 12,
+      nativeRuntimeVrmRenderSuccessCount: 12,
+      nativeRuntimeVrmRenderFailureAttemptCount: 0,
+      nativeRuntimeVrmRenderCoalescedRequestCount: 4,
+      nativeRuntimeVrmLastRenderDurationMs: 18,
+      nativeRuntimeVrmMaxRenderDurationMs: 43,
+      nativeRuntimeVrmLastRenderFailureCode: "none",
       faceTrackingStatus: "pass",
       faceTrackingPreparedPngTuberCount: 0,
       faceTrackingVisibleVrmCount: 1,
@@ -3510,6 +5125,78 @@ describe("stream validation evidence", () => {
       faceTrackingRigHighFidelityGrade: "ready"
     });
     expect(summary.status).toBe("ready");
+  });
+
+  it("retains recovered VRM render failures as warning evidence and fingerprints the telemetry", () => {
+    const scene = nativeReadyVrmScene();
+    const profile = commercialProfileWithKey("validation-key");
+    const readiness = createReadinessReport(scene, profile);
+    const cleanRuntime = nativeVrmMonitorRuntime("ios");
+    const recoveredRuntime = {
+      ...cleanRuntime,
+      composition: {
+        ...cleanRuntime.composition,
+        vrmRenderSuccessCount: 10,
+        vrmRenderFailureAttemptCount: 2,
+        vrmLastRenderFailureCode: "renderer-state" as const
+      }
+    };
+    const run = createStreamValidationRun({
+      diagnostics: createStreamDiagnostics(scene, profile, readiness, {
+        state: { status: "live" },
+        health: health({ bitrateKbps: 3500, fps: 30 }),
+        nativeRuntime: recoveredRuntime
+      }),
+      devicePlatform: "ios",
+      ...physicalDeviceMeta("ios"),
+      appBuild: "rc-1",
+      result: "pass",
+      now: new Date("2026-06-23T00:00:00.000Z")
+    });
+    if (!run.nativeRuntime) {
+      throw new Error("Expected recovered VRM runtime evidence.");
+    }
+    const [defaultTelemetryRun] = normalizeStreamValidationRuns([
+      {
+        ...run,
+        nativeRuntime: {
+          ...run.nativeRuntime,
+          vrmRenderAttemptCount: 0,
+          vrmRenderSuccessCount: 0,
+          vrmRenderFailureAttemptCount: 0,
+          vrmRenderCoalescedRequestCount: 0,
+          vrmLastRenderDurationMs: 0,
+          vrmMaxRenderDurationMs: 0,
+          vrmLastRenderFailureCode: "none"
+        }
+      }
+    ]);
+    if (!defaultTelemetryRun) {
+      throw new Error("Expected default VRM telemetry comparison evidence.");
+    }
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+
+    expect(run.result).toBe("warn");
+    expect(run.nativeRuntime).toMatchObject({
+      status: "warn",
+      vrmRenderAttemptCount: 12,
+      vrmRenderSuccessCount: 10,
+      vrmRenderFailureAttemptCount: 2,
+      vrmRenderCoalescedRequestCount: 4,
+      vrmLastRenderDurationMs: 18,
+      vrmMaxRenderDurationMs: 43,
+      vrmLastRenderFailureCode: "renderer-state"
+    });
+    expect(run.fingerprint).not.toBe(defaultTelemetryRun.fingerprint);
+    expect(summary.runManifest[0]).toMatchObject({
+      nativeRuntimeVrmRenderAttemptCount: 12,
+      nativeRuntimeVrmRenderSuccessCount: 10,
+      nativeRuntimeVrmRenderFailureAttemptCount: 2,
+      nativeRuntimeVrmRenderCoalescedRequestCount: 4,
+      nativeRuntimeVrmLastRenderDurationMs: 18,
+      nativeRuntimeVrmMaxRenderDurationMs: 43,
+      nativeRuntimeVrmLastRenderFailureCode: "renderer-state"
+    });
   });
 
   it("does not treat VRM avatar motion as retained evidence with a non-production renderer backend", () => {

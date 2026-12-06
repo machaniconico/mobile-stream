@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createDefaultStudioProfile } from "./profiles";
 import {
+  completePublicLaunchStart,
   createPublicLaunchConfirmation,
   formatPublicLaunchConfirmationCancelMessage,
   formatPublicLaunchConfirmationEventMessage
@@ -82,7 +83,7 @@ describe("publicLaunchConfirmation", () => {
     };
 
     expect(formatPublicLaunchConfirmationEventMessage(confirmation)).toBe(
-      "YouTube Public launch confirmation was accepted by the operator."
+      "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded."
     );
     expect(formatPublicLaunchConfirmationCancelMessage(confirmation)).toBe(
       "YouTube Public launch confirmation was cancelled by the operator."
@@ -109,7 +110,7 @@ describe("publicLaunchConfirmation", () => {
     });
 
     expect(formatPublicLaunchConfirmationEventMessage(confirmation!)).toBe(
-      "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status ready. Checklist: 7 pass / 0 warn / 0 fail, 7 public launch checks passed."
+      "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status ready. Checklist: 7 pass / 0 warn / 0 fail, 7 public launch checks passed."
     );
     expect(formatPublicLaunchConfirmationCancelMessage(confirmation!)).not.toContain("secret-stream-key");
   });
@@ -153,4 +154,54 @@ describe("publicLaunchConfirmation", () => {
     expect(acceptedMessage).not.toContain("abcdefghijklmnopqrstuvwxyzABCDE");
     expect(acceptedMessage).not.toContain("abcdefghijklmnopqrstuvwxyz1234567890");
   });
+
+  it("records confirmation only after preparation and start both succeed", async () => {
+    const order: string[] = [];
+
+    await completePublicLaunchStart({
+      confirmation: { platformLabel: "YouTube Public" },
+      prepare: async () => {
+        order.push("prepare");
+      },
+      start: async () => {
+        order.push("start");
+      },
+      onConfirmedStart: async () => {
+        order.push("confirm");
+      }
+    });
+
+    expect(order).toEqual(["prepare", "start", "confirm"]);
+  });
+
+  it.each(["prepare", "start"] as const)(
+    "does not retain confirmation when %s fails",
+    async (failedStage) => {
+      const order: string[] = [];
+      const transaction = completePublicLaunchStart({
+        confirmation: { platformLabel: "Twitch" },
+        prepare: async () => {
+          order.push("prepare");
+          if (failedStage === "prepare") {
+            throw new Error("prepare failed");
+          }
+        },
+        start: async () => {
+          order.push("start");
+          if (failedStage === "start") {
+            throw new Error("start failed");
+          }
+        },
+        onConfirmedStart: async () => {
+          order.push("confirm");
+        }
+      });
+
+      await expect(transaction).rejects.toThrow(`${failedStage} failed`);
+      expect(order).not.toContain("confirm");
+      if (failedStage === "prepare") {
+        expect(order).not.toContain("start");
+      }
+    }
+  );
 });

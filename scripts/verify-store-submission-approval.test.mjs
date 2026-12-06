@@ -73,6 +73,8 @@ const appBuild = "rc-1";
 const storeReleaseReportPath = ".artifacts/store-approval-test/store-release-report.json";
 const approvalReportPath = ".artifacts/store-approval-test/release-report.json";
 const physicalDevicePreflightPath = ".artifacts/store-approval-test/physical-device-preflight.json";
+const emptySceneFingerprint = "scene2-h11111111-n1-scene-topology1-h741638a5-n2";
+const visibleLive2DSceneFingerprint = "scene2-h22222222-n1-scene-topology1-h58822087-n18";
 
 vi.setConfig({ hookTimeout: releaseTestLockHookTimeoutMs });
 
@@ -94,6 +96,16 @@ describe("store submission approval verifier", () => {
 
   it("accepts a passed RC report with final real-device store-submission evidence captured", () => {
     const failures = validateStoreSubmissionApproval(createReport(), readStoreManifest(), approvalOptions());
+
+    expect(failures).toEqual([]);
+  });
+
+  it("accepts store submission approval with one visible Live2D source backed by iOS and Android release proof", () => {
+    const failures = validateStoreSubmissionApproval(
+      createReport({ includeVisibleLive2D: true }),
+      readStoreManifest(),
+      approvalOptions()
+    );
 
     expect(failures).toEqual([]);
   });
@@ -337,12 +349,12 @@ function approvalOptions() {
   };
 }
 
-function createReport() {
+function createReport({ includeVisibleLive2D = false } = {}) {
   const nowMs = Date.now();
   const reportStartedAt = new Date(nowMs - 1_000).toISOString();
   const scanGeneratedAt = new Date(nowMs - 500).toISOString();
   const reportFinishedAt = new Date(nowMs).toISOString();
-  writeSupportBundleFixture({ generatedAt: reportStartedAt });
+  writeSupportBundleFixture({ generatedAt: reportStartedAt, includeVisibleLive2D });
   writeUiEvidenceFile();
   writeGitleaksHistoryScanFixture({ generatedAt: scanGeneratedAt });
   writeSourceSecretScanFixture({ generatedAt: scanGeneratedAt });
@@ -533,13 +545,18 @@ function writeSourceSecretScanFixture(patch = {}) {
   );
 }
 
-function writeSupportBundleFixture({ generatedAt = new Date().toISOString() } = {}) {
+function writeSupportBundleFixture({
+  generatedAt = new Date().toISOString(),
+  includeVisibleLive2D = false
+} = {}) {
+  const supportBundlePath = ".artifacts/store-approval-test/support-bundle.json";
   writeFile(
-    ".artifacts/store-approval-test/support-bundle.json",
+    supportBundlePath,
     JSON.stringify(
       {
-        app: { name: "MobileLiveCaster", reportVersion: 1, bundleVersion: 62 },
+        app: { name: "MobileLiveCaster", reportVersion: 1, bundleVersion: 64 },
         generatedAt,
+        evidencePersistence: readyEvidencePersistence(),
         quality: {
           resolution: "1280x720",
           width: 1280,
@@ -557,7 +574,13 @@ function writeSupportBundleFixture({ generatedAt = new Date().toISOString() } = 
           }
         },
         scene: {
-          fingerprint: "scene1-ready"
+          fingerprint: emptySceneFingerprint,
+          sourceTopologyFingerprint: "scene-topology1-h741638a5-n2",
+          sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+          visibleSourceCount: 0,
+          lockedSourceCount: 0,
+          live2dSourceCount: 0,
+          sources: []
         },
         summary: {
           preflightStatus: "ready",
@@ -572,8 +595,10 @@ function writeSupportBundleFixture({ generatedAt = new Date().toISOString() } = 
           publicLaunchLastConfirmationStatus: "confirmed",
           publicLaunchLastConfirmationAt: generatedAt,
           publicLaunchLastConfirmationMessage:
-            "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
-          sceneFingerprint: "scene1-ready",
+            "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          sceneFingerprint: emptySceneFingerprint,
+          sourceCount: 0,
+          visibleSourceCount: 0,
           textOverlayStatus: "pass",
           textOverlaySourceCount: 2,
           textOverlayVisibleSourceCount: 2,
@@ -680,6 +705,72 @@ function writeSupportBundleFixture({ generatedAt = new Date().toISOString() } = 
       2
     )
   );
+  if (includeVisibleLive2D) {
+    const supportBundle = JSON.parse(readFileSync(supportBundlePath, "utf8"));
+    addVisibleLive2DReleaseProof(supportBundle);
+    writeFile(supportBundlePath, JSON.stringify(supportBundle, null, 2));
+  }
+}
+
+function readyEvidencePersistence() {
+  return {
+    status: "ready",
+    pendingCount: 0,
+    validationRuns: { status: "ready", pendingCount: 0, message: "" },
+    sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+    summary: "Validation runs and session summaries are durably retained in encrypted storage.",
+    action: "No evidence persistence action is required."
+  };
+}
+
+function addVisibleLive2DReleaseProof(bundle) {
+  bundle.scene = visibleLive2DScene();
+  bundle.summary.sceneFingerprint = visibleLive2DSceneFingerprint;
+  bundle.summary.sourceCount = 1;
+  bundle.summary.visibleSourceCount = 1;
+  bundle.summary.validationEvidenceRunManifest = bundle.summary.validationEvidenceRunManifest.map((run) => ({
+    ...run,
+    sceneFingerprint: visibleLive2DSceneFingerprint,
+    ...live2DManifestProof(run.devicePlatform)
+  }));
+}
+
+function visibleLive2DScene() {
+  return {
+    fingerprint: visibleLive2DSceneFingerprint,
+    sourceTopologyFingerprint: "scene-topology1-h58822087-n18",
+    sourceCounts: { screen: 0, pngtuber: 0, live2d: 1, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+    visibleSourceCount: 1,
+    lockedSourceCount: 0,
+    live2dSourceCount: 1,
+    sources: [{ id: "live2d-visible", kind: "live2d", visible: true, locked: false }]
+  };
+}
+
+function live2DManifestProof(devicePlatform) {
+  return {
+    nativeRuntimeLive2dSourceCount: 1,
+    nativeRuntimeLive2dPosePayloadCount: 1,
+    nativeRuntimeLive2dActivePoseCount: 1,
+    nativeRuntimeLive2dMissingPoseCount: 0,
+    nativeRuntimeLive2dRuntimeStatuses: ["active"],
+    nativeRuntimeLive2dRendererStatus: "ready",
+    nativeRuntimeLive2dRendererBackend:
+      devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+    nativeRuntimeLive2dSdkAvailable: true,
+    nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+    nativeRuntimeLive2dSdkFingerprintVerified: true,
+    nativeRuntimeLive2dSdkMode: "release",
+    nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+    nativeRuntimeLive2dModelLoadedCount: 1,
+    nativeRuntimeLive2dRenderedSourceCount: 1,
+    nativeRuntimeLive2dRenderMissingCount: 0,
+    nativeRuntimeLive2dRenderFailureCount: 0,
+    nativeRuntimeLive2dRenderAttemptCount: 120,
+    nativeRuntimeLive2dRenderSuccessCount: 120,
+    nativeRuntimeLive2dRenderedPixelCount: 921_600,
+    nativeRuntimeLive2dPoseAppliedSourceCount: 1
+  };
 }
 
 function writePhysicalDevicePreflightFixture(patch = {}) {
@@ -772,7 +863,7 @@ function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new 
     physicalDeviceStatus: "pass",
     appBuild,
     networkProfile: "controlled weak-network throttle 2mbps",
-    sceneFingerprint: "scene1-ready",
+    sceneFingerprint: emptySceneFingerprint,
     targetPlatform: "YouTube Live",
     transport: "rtmps",
     requestedVideoWidth: 1280,
@@ -788,6 +879,11 @@ function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new 
     nativeRuntimePublisherPublishGeneration: 1,
     nativeRuntimeCurrentPublishVideoFrames: 120,
     nativeRuntimeCurrentPublishAudioFrames: 190,
+    nativeRuntimeContinuityStatus: "healthy",
+    nativeRuntimeVideoStallCount: 0,
+    nativeRuntimeAudioStallCount: 0,
+    nativeRuntimeMaxVideoStallDurationMs: 0,
+    nativeRuntimeMaxAudioStallDurationMs: 0,
     nativeRuntimeVideoEncoderBackend: devicePlatform === "ios" ? "videotoolbox-h264" : "mediacodec-h264",
     nativeRuntimeAudioEncoderBackend: devicePlatform === "ios" ? "audiotoolbox-aac" : "mediacodec-aac",
     nativeRuntimeEncoderProbeStatus: "pass",
@@ -851,11 +947,12 @@ function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new 
     nativeRuntimeAvSyncStatus: "in-sync",
     nativeRuntimeAvSyncSkewMs: 8,
     nativeRuntimeAvSyncMaxAbsSkewMs: 34,
-    nativeRuntimeAvSyncSampleCount: 309,
+    nativeRuntimeAvSyncSampleCount: 3_600,
     nativeRuntimeAvSyncOutOfSyncSampleCount: 0,
     nativeRuntimeAvSyncIncidentCount: 0,
     nativeRuntimeAvSyncCriticalIncidentCount: 0,
     nativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples: 0,
+    nativeRuntimeLive2dSourceCount: 0,
     nativeRuntimeStillImageAssetCount: 1,
     nativeRuntimeStillImageAssetLoadedCount: 1,
     nativeRuntimeStillImageAssetMissingCount: 0,
@@ -876,8 +973,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new 
     nativeRuntimeStillImageAssetAppGroupCompositedCount: devicePlatform === "ios" ? 1 : 0,
     nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: devicePlatform === "ios" ? 921_600 : 0,
     monitorHoldStatus: "pass",
-    monitorHoldSampleCount: 3,
-    monitorHoldDurationSeconds: 65,
+    monitorHoldSampleCount: 180,
+    monitorHoldDurationSeconds: 1800,
     monitorHoldStability: "stable",
     monitorHoldAverageBitrateKbps: 4_400,
     monitorHoldMinimumBitrateKbps: 4_100,
@@ -907,6 +1004,17 @@ function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new 
     faceTrackingRigHighFidelityScore: 100,
     faceTrackingRigHighFidelityGrade: "ready",
     audioStatus: "pass",
+    audioMicExpected: true,
+    audioMicActivityStatus: "pass",
+    audioMicActivitySource: "native-pcm",
+    audioMicActivityObservationCount: 3,
+    audioMicActivityPeakLevel: 0.2,
+    audioMicActivityActivePercent: 100,
+    audioMicActivitySessionId: `session-${devicePlatform}`,
+    audioMicActivityObservedAt: capturedAt,
+    audioMicActivitySessionStartedAt: new Date(Date.parse(capturedAt) - 5 * 60 * 1_000).toISOString(),
+    audioMicActivitySessionEndedAt: capturedAt,
+    audioMicActivityFreshAtEnd: true,
     audioOutputRoute: "wired-headphones",
     audioMonitorHeadphonesOnly: true,
     audioNativeMonitorRoute: "wired-headphones",
@@ -916,6 +1024,11 @@ function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new 
     audioNativeMonitorDroppedFrames: 0,
     audioNativeMonitorWrittenBuffers: 48,
     audioNativeMonitorDroppedBuffers: 0,
+    audioNativeMonitorRunning: true,
+    audioMonitorRecoveryCount: 0,
+    audioMonitorRecoveryFailureCount: 0,
+    audioMonitorLastRecoveryReason: "",
+    audioMonitorSuspended: false,
     audioMonitorLatencyStatus: "pass",
     audioMonitorLatencyMs: 92,
     audioMonitorLatencyBudgetMs: 180,

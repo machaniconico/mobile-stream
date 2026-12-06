@@ -2,12 +2,20 @@ import { lstatSync, readFileSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { argv, cwd, exit } from "node:process";
 import { pathToFileURL } from "node:url";
+import {
+  createSceneSourceTopologyFingerprint,
+  sceneCompositionFingerprintBindsSourceTopology
+} from "./scene-source-topology-fingerprint.mjs";
 
-const minimumSupportBundleVersion = 62;
+const minimumSupportBundleVersion = 64;
 const nativeAdaptiveBitrateEvidenceMaxAgeMs = 30 * 60 * 1_000;
 const nativeAdaptiveBitrateEvidenceFutureSkewMs = 60 * 1_000;
-const minimumValidationMonitorDurationSeconds = 60;
-const minimumValidationMonitorSampleCount = 3;
+const minimumValidationMonitorDurationSeconds = 30 * 60;
+const minimumValidationMonitorSampleCount = 180;
+const broadcastMicActivityFreshnessMs = 3_000;
+const minimumBroadcastMicActivityObservationCount = 3;
+const minimumBroadcastMicActivityPeakLevel = 0.08;
+const minimumBroadcastMicActivityActivePercent = 15;
 const platformPublishingDashboardMaxAgeMinutes = 10;
 const platformPublishingFreshnessFutureSkewToleranceMs = 2 * 60 * 1000;
 const defaultMaxBundleAgeHours = 24;
@@ -17,7 +25,7 @@ const destinationTargetPlatformLabels = {
   custom: "Custom"
 };
 const productionVrmRendererBackendsByPlatform = {
-  ios: new Set(["metal", "metal-scene-kit", "scene-kit"]),
+  ios: new Set(["metal", "metal-scene-kit", "scene-kit", "filament-metal"]),
   android: new Set(["opengl-es", "opengl-es-3", "filament-opengl-es"])
 };
 const productionVideoEncoderBackendsByPlatform = {
@@ -30,6 +38,7 @@ const productionAudioEncoderBackendsByPlatform = {
 };
 const redactedMarker = "[redacted]";
 const emptyNativeOverlayProofRequirements = { total: 0, text: 0, caption: 0, chat: 0 };
+const sceneSourceKinds = ["screen", "pngtuber", "live2d", "vrm", "image", "solid", "text", "chat"];
 const sensitivePropertyNames = new Set([
   "accesstoken",
   "refreshtoken",
@@ -153,34 +162,41 @@ function run() {
 }
 
 export function createCommercialReleaseGate(bundle, { now, maxBundleAgeHours = defaultMaxBundleAgeHours }) {
+  const missingSummaryIssue = summaryIssue(bundle);
   const issues = [
     bundleIdentityIssue(bundle),
+    ...evidencePersistenceIssues(bundle),
     streamOutputQualityIssue(bundle),
     supportBundleRedactionIssue(bundle),
     bundleAgeIssue(bundle, now, maxBundleAgeHours),
-    summaryIssue(bundle),
-    preflightIssue(bundle),
-    androidPublisherModeIssue(bundle),
-    publicLaunchIssue(bundle),
-    publicLaunchConfirmationEvidenceIssue(bundle),
-    streamSessionRecoveryEvidenceIssue(bundle),
-    sceneFingerprintIssue(bundle),
-    nativeCaptionOverlaySummaryIssue(bundle),
-    textOverlayEvidenceIssue(bundle),
-    chatOverlayEvidenceIssue(bundle),
-    liveCaptionEvidenceIssue(bundle),
-    platformPublishingFreshnessIssue(bundle, now),
-    validationIssue(bundle),
-    validationRunbookIssue(bundle),
-    rehearsalIssue(bundle),
-    validationEvidenceIssue(bundle),
-    validationCoverageIssue(bundle),
-    validationManifestIssue(bundle),
-    validationManifestIntegrityIssue(bundle, now),
-    validationSceneManifestIssue(bundle),
-    validationQualityAutomationIssue(bundle),
-    validationFeatureIssue(bundle),
-    staleEvidenceIssue(bundle)
+    missingSummaryIssue,
+    ...(missingSummaryIssue
+      ? []
+      : [
+          preflightIssue(bundle),
+          androidPublisherModeIssue(bundle),
+          publicLaunchIssue(bundle),
+          publicLaunchConfirmationEvidenceIssue(bundle),
+          streamSessionRecoveryEvidenceIssue(bundle),
+          sceneFingerprintIssue(bundle),
+          sceneSourceIntegrityIssue(bundle),
+          nativeCaptionOverlaySummaryIssue(bundle),
+          textOverlayEvidenceIssue(bundle),
+          chatOverlayEvidenceIssue(bundle),
+          liveCaptionEvidenceIssue(bundle),
+          platformPublishingFreshnessIssue(bundle, now),
+          validationIssue(bundle),
+          validationRunbookIssue(bundle),
+          rehearsalIssue(bundle),
+          validationEvidenceIssue(bundle),
+          validationCoverageIssue(bundle),
+          validationManifestIssue(bundle),
+          validationManifestIntegrityIssue(bundle, now),
+          validationSceneManifestIssue(bundle),
+          validationQualityAutomationIssue(bundle),
+          validationFeatureIssue(bundle),
+          staleEvidenceIssue(bundle)
+        ])
   ].filter(Boolean);
   const warningCount = issues.filter((issue) => issue.severity === "warn").length;
   const failureCount = issues.filter((issue) => issue.severity === "fail").length;
@@ -276,10 +292,149 @@ function bundleIdentityIssue(bundle) {
       "bundle-version",
       "Support bundle",
       `Support bundle v${bundle.app.bundleVersion} is older than the required v${minimumSupportBundleVersion}.`,
-      "Export a fresh support bundle so validation fingerprints and retained-run manifest evidence are included."
+      "Export a fresh support bundle so encrypted persistence, validation fingerprints, and retained-run manifest evidence are included."
     );
   }
   return null;
+}
+
+function evidencePersistenceIssues(bundle) {
+  const snapshot = bundle?.evidencePersistence;
+  if (!isEvidencePersistenceProof(snapshot)) {
+    return [
+      fail(
+        "evidence-persistence-missing",
+        "Encrypted evidence persistence",
+        "The support bundle is missing complete encrypted validation-run and session-summary persistence proof.",
+        "Wait for encrypted evidence storage to report ready, then export a fresh v64 support bundle."
+      )
+    ];
+  }
+
+  const issues = [];
+  const expectedPendingCount = snapshot.validationRuns.pendingCount + snapshot.sessionSummaries.pendingCount;
+  const expectedStatus = aggregateEvidencePersistenceStatus(
+    snapshot.validationRuns.status,
+    snapshot.sessionSummaries.status
+  );
+  if (snapshot.status !== expectedStatus || snapshot.pendingCount !== expectedPendingCount) {
+    issues.push(
+      fail(
+        "evidence-persistence-inconsistent",
+        "Encrypted evidence persistence",
+        "Encrypted evidence persistence aggregate status or pending count does not match its validation-run and session-summary histories.",
+        "Wait for encrypted evidence storage to settle, then export a fresh v64 support bundle."
+      )
+    );
+  }
+
+  issues.push(
+    ...validationRunPersistenceIssues(snapshot.validationRuns),
+    ...sessionSummaryPersistenceIssues(snapshot.sessionSummaries)
+  );
+  return issues;
+}
+
+function validationRunPersistenceIssues(persistence) {
+  const issues = [];
+  if (persistence.status === "unavailable") {
+    issues.push(
+      fail(
+        "validation-run-persistence-unavailable",
+        "Validation-run persistence",
+        "Encrypted validation-run persistence is unavailable.",
+        "Restore encrypted validation-run storage, wait for ready status, then export a fresh v64 support bundle."
+      )
+    );
+  } else if (persistence.status === "loading") {
+    issues.push(
+      fail(
+        "validation-run-persistence-loading",
+        "Validation-run persistence",
+        "Encrypted validation-run persistence is still loading.",
+        "Wait for encrypted validation-run storage to finish loading, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  if (persistence.pendingCount > 0) {
+    issues.push(
+      fail(
+        "validation-run-persistence-pending",
+        "Validation-run persistence",
+        `${persistence.pendingCount} validation run${persistence.pendingCount === 1 ? "" : "s"} await encrypted save and read-back confirmation.`,
+        "Keep the app open until every validation run is durably confirmed, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  return issues;
+}
+
+function sessionSummaryPersistenceIssues(persistence) {
+  const issues = [];
+  if (persistence.status === "unavailable") {
+    issues.push(
+      fail(
+        "session-summary-persistence-unavailable",
+        "Session-summary persistence",
+        "Encrypted session-summary persistence is unavailable.",
+        "Restore encrypted session-summary storage, wait for ready status, then export a fresh v64 support bundle."
+      )
+    );
+  } else if (persistence.status === "loading") {
+    issues.push(
+      fail(
+        "session-summary-persistence-loading",
+        "Session-summary persistence",
+        "Encrypted session-summary persistence is still loading.",
+        "Wait for encrypted session-summary storage to finish loading, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  if (persistence.pendingCount > 0) {
+    issues.push(
+      fail(
+        "session-summary-persistence-pending",
+        "Session-summary persistence",
+        `${persistence.pendingCount} session summar${persistence.pendingCount === 1 ? "y awaits" : "ies await"} encrypted save and read-back confirmation.`,
+        "Keep the app open until every session summary is durably confirmed, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  return issues;
+}
+
+function isEvidencePersistenceProof(value) {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    isEvidencePersistenceStatus(value.status) &&
+    isNonNegativeInteger(value.pendingCount) &&
+    isEvidenceHistoryPersistenceProof(value.validationRuns) &&
+    isEvidenceHistoryPersistenceProof(value.sessionSummaries)
+  );
+}
+
+function isEvidenceHistoryPersistenceProof(value) {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    isEvidencePersistenceStatus(value.status) &&
+    isNonNegativeInteger(value.pendingCount)
+  );
+}
+
+function isEvidencePersistenceStatus(value) {
+  return value === "ready" || value === "loading" || value === "unavailable";
+}
+
+function aggregateEvidencePersistenceStatus(validationStatus, sessionStatus) {
+  if (validationStatus === "unavailable" || sessionStatus === "unavailable") {
+    return "unavailable";
+  }
+  if (validationStatus === "loading" || sessionStatus === "loading") {
+    return "loading";
+  }
+  return "ready";
 }
 
 function streamOutputQualityIssue(bundle) {
@@ -295,7 +450,7 @@ function streamOutputQualityIssue(bundle) {
     return fail(
       "stream-output-quality",
       "Stream output quality",
-      "Support bundle v62 is missing a valid current output width, height, FPS, or matching resolution label.",
+      "Support bundle v64 is missing a valid current output width, height, FPS, or matching resolution label.",
       "Select the release output quality, record fresh iOS and Android validation runs without changing it, then export a new support bundle."
     );
   }
@@ -352,7 +507,7 @@ function nativeCaptionOverlaySummaryIssue(bundle) {
     "native-caption-overlay-summary-missing",
     "Native caption overlay evidence",
     "The support bundle is missing native caption overlay count summary evidence.",
-    "Export a support bundle v62 or newer so subtitle and live-caption overlays are retained separately from generic text overlay proof."
+    "Export a support bundle v64 or newer so subtitle and live-caption overlays are retained separately from generic text overlay proof."
   );
 }
 
@@ -412,7 +567,7 @@ function preflightIssue(bundle) {
     return fail(
       "preflight-blocked",
       "Go Live preflight",
-      `${number(summary.launchBlockCount)} launch blocker(s) remain.`,
+      `${number(summary.launchBlockCount)} launch blocker${number(summary.launchBlockCount) === 1 ? " remains" : "s remain"}.`,
       "Resolve Go Live preflight blockers and export a new support bundle."
     );
   }
@@ -488,14 +643,16 @@ function publicLaunchConfirmationEvidenceIssue(bundle) {
       createExpectedManifestScope(bundle)
     ) &&
     typeof lastMessage === "string" &&
-    hasPublicLaunchConfirmationAuditEvidence(lastMessage, expectedTargetPlatformForBundle(bundle));
+    (status === "cancelled"
+      ? hasPublicLaunchConfirmationContextEvidence(lastMessage, expectedTargetPlatformForBundle(bundle))
+      : hasPublicLaunchConfirmationAuditEvidence(lastMessage, expectedTargetPlatformForBundle(bundle)));
 
   if (!hasValidCount || !hasValidStatus || !hasConfirmation) {
     return fail(
       "public-launch-confirmation-evidence",
       "Public launch confirmation audit",
       "The support bundle is missing valid public launch confirmation summary evidence.",
-      "Export a v62 support bundle with retained launch, native publisher, overlay, avatar, ingest, encoder, playback-capture, A/V sync, and native output-format proof."
+      "Accept the final public launch confirmation, complete the confirmed stream start successfully, and export a fresh support bundle with the retained launch evidence."
     );
   }
 
@@ -514,9 +671,20 @@ function publicLaunchConfirmationEvidenceIssue(bundle) {
 function hasPublicLaunchConfirmationAuditEvidence(message, expectedTargetPlatform) {
   const normalizedMessage = message.trim();
   return (
-    hasPublicLaunchConfirmationTargetEvidence(normalizedMessage, expectedTargetPlatform) &&
-    hasPublicLaunchConfirmationSafetyEvidence(normalizedMessage, expectedTargetPlatform) &&
-    hasCleanPublicLaunchConfirmationChecklist(normalizedMessage)
+    hasSuccessfulPublicLaunchStartEvidence(normalizedMessage) &&
+    hasPublicLaunchConfirmationContextEvidence(normalizedMessage, expectedTargetPlatform)
+  );
+}
+
+function hasSuccessfulPublicLaunchStartEvidence(message) {
+  return /\bconfirmed stream start succeeded\b/i.test(message);
+}
+
+function hasPublicLaunchConfirmationContextEvidence(message, expectedTargetPlatform) {
+  return (
+    hasPublicLaunchConfirmationTargetEvidence(message, expectedTargetPlatform) &&
+    hasPublicLaunchConfirmationSafetyEvidence(message, expectedTargetPlatform) &&
+    hasCleanPublicLaunchConfirmationChecklist(message)
   );
 }
 
@@ -607,7 +775,7 @@ function sceneFingerprintIssue(bundle) {
     return fail(
       "scene-fingerprint-missing",
       "Scene fingerprint",
-      "Support bundle v62 is missing scene composition fingerprint evidence.",
+      "Support bundle v64 is missing scene composition fingerprint evidence.",
       "Export a fresh support bundle from the exact scene/profile intended for release."
     );
   }
@@ -641,7 +809,7 @@ function validationSceneManifestIssue(bundle) {
     "validation-evidence-manifest-scene-fingerprint",
     "Validation evidence manifest",
     `${mismatchedRuns.length} fresh retained validation run(s) do not match the current scene fingerprint ${sceneFingerprint}.`,
-    "Record fresh iOS and Android validation runs from the exact scene composition intended for release, then export a v62 support bundle."
+    "Record fresh iOS and Android validation runs from the exact scene composition intended for release, then export a v64 support bundle."
   );
 }
 
@@ -677,7 +845,7 @@ function textOverlayEvidenceIssue(bundle) {
       "text-overlay-evidence-missing",
       "Text overlay evidence",
       "The support bundle is missing text overlay launch evidence.",
-      "Export a support bundle v62 or newer so visible manual text, subtitle, ticker, live-caption, native caption overlay kind proof, and avatar-overlap overlay evidence is summarized."
+      "Export a support bundle v64 or newer so visible manual text, subtitle, ticker, live-caption, native caption overlay kind proof, and avatar-overlap overlay evidence is summarized."
     );
   }
 
@@ -687,6 +855,15 @@ function textOverlayEvidenceIssue(bundle) {
       "Text overlay evidence",
       summary.textOverlaySummary || "Text overlay evidence failed.",
       summary.textOverlayRecommendation || "Resolve text overlay blockers and export a fresh support bundle."
+    );
+  }
+
+  if (number(summary.textOverlayVisibleSourceCount) > 0 && number(summary.textOverlayRenderVisibleSourceCount) <= 0) {
+    return fail(
+      "text-overlay-evidence-incomplete",
+      "Text overlay evidence",
+      summary.textOverlaySummary || "Visible text overlays are missing program-output proof.",
+      summary.textOverlayRecommendation || "Confirm visible text overlay output before approving release."
     );
   }
 
@@ -734,7 +911,16 @@ function chatOverlayEvidenceIssue(bundle) {
       "chat-overlay-evidence-missing",
       "Chat overlay evidence",
       "The support bundle is missing chat overlay launch evidence.",
-      "Export a support bundle v62 or newer so visible chat overlay transparency, URL redaction, layout, safe-area, and avatar-overlap overlay evidence is summarized."
+      "Export a support bundle v64 or newer so visible chat overlay transparency, URL redaction, layout, safe-area, and avatar-overlap overlay evidence is summarized."
+    );
+  }
+
+  if (status === "fail") {
+    return fail(
+      "chat-overlay-evidence-failed",
+      "Chat overlay evidence",
+      summary.chatOverlaySummary || "Chat overlay evidence failed.",
+      summary.chatOverlayRecommendation || "Resolve chat overlay blockers and export a fresh support bundle."
     );
   }
 
@@ -779,7 +965,7 @@ function liveCaptionEvidenceIssue(bundle) {
       "live-caption-evidence-missing",
       "Live caption evidence",
       "The support bundle is missing live caption launch evidence.",
-      "Export a support bundle v62 or newer so live caption enablement, recognition state, source visibility, cue proof, and native caption overlay kind proof are summarized."
+      "Export a support bundle v64 or newer so live caption enablement, recognition state, source visibility, cue proof, and native caption overlay kind proof are summarized."
     );
   }
 
@@ -789,6 +975,21 @@ function liveCaptionEvidenceIssue(bundle) {
       "Live caption evidence",
       summary.liveCaptionSummary || "Live caption evidence failed.",
       summary.liveCaptionRecommendation || "Resolve live caption blockers and export a fresh support bundle."
+    );
+  }
+
+  if (
+    summary.liveCaptionEnabled &&
+    (summary.liveCaptionRecognitionStatus !== "listening" ||
+      number(summary.liveCaptionVisibleRuntimeSourceCount) <= 0 ||
+      number(summary.liveCaptionFinalCueCount) <= 0 ||
+      number(summary.liveCaptionTranscriptCount) <= 0)
+  ) {
+    return fail(
+      "live-caption-evidence-incomplete",
+      "Live caption evidence",
+      summary.liveCaptionSummary || "Enabled live captions are missing final cue evidence.",
+      summary.liveCaptionRecommendation || "Confirm visible final live-caption cue evidence before approving release."
     );
   }
 
@@ -1008,7 +1209,7 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-missing",
       "Validation evidence manifest",
       "The retained validation run manifest is missing.",
-      "Export a support bundle v62 or newer after retaining release-candidate validation runs."
+      "Export a support bundle v64 or newer after retaining release-candidate validation runs."
     );
   }
   const manifestScope = createExpectedManifestScope(bundle);
@@ -1049,10 +1250,11 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-android-publisher-mode",
       "Validation evidence manifest",
       `The latest Android validation manifest row used ${text(latestAndroidRun?.androidPublisherMode) || "missing"} publisher mode.`,
-      "Repeat Android physical validation with direct MediaCodec selected, then export a support bundle v62 or newer."
+      "Repeat Android physical validation with direct MediaCodec selected, then export a support bundle v64 or newer."
     );
   }
   const expectedNativeOverlays = nativeCompositionOverlayProofRequirements(summary);
+  const expectedLive2DSourceCount = expectedVisibleLive2DSourceCount(bundle);
   const expectedYouTubePublishing = youtubePublishingProofRequirements(bundle);
   const expectedTwitchPublishing = twitchPublishingProofRequirements(bundle);
   const eligibleNativeRuntimePlatforms = new Set(
@@ -1061,7 +1263,7 @@ function validationManifestIssue(bundle) {
         (run) =>
           run?.eligible === true &&
           run?.result === "pass" &&
-          isManifestNativeRuntimePass(run, expectedNativeOverlays)
+          isManifestNativeRuntimePass(run, expectedNativeOverlays, expectedLive2DSourceCount)
       )
       .map((run) => run.devicePlatform)
   );
@@ -1073,7 +1275,7 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-native-runtime",
       "Validation evidence manifest",
       "The manifest does not back claimed native runtime evidence with a published publisher state, a positive-integer current publish generation, positive-integer current-generation video/audio frames, platform-matched production video/audio encoder backends, passing video/audio encoder configure flags, verified active encoder instances, positive encoded video/audio output counts, and exact native encoder output width/height/FPS matching the requested run target, cumulative video/audio frames, bytes written, clean RTMP A/V timestamp sync samples, non-congested publisher state, empty native publisher queue, zero publisher video/audio drops, compositor status, zero compositor drops/failures, Android playback-capture telemetry with the production backend, a capturing/stopped state, at least two seconds captured, at most 1% drops, at most 5% underruns, and at most 100ms buffered audio, healthy microphone/playback lifecycle and recovery counters with no suspended capture or recovery failures, live render-graph update proof, applied/skipped native overlay proof, loaded, decoded, and composited still-image assets, and accepted production VRM renderer/backend/model geometry/texture/pose proof when VRM sources are present.",
-      "Export a support bundle v62 or newer after retaining iOS and Android validation runs with exact requested/native encoder output-format proof, published current-generation native publisher/compositor overlay telemetry, clean RTMP A/V timestamp sync samples, Android playback-capture telemetry within the release thresholds, healthy microphone/playback capture recovery proof, and platform-accepted production encoder backends."
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with exact requested/native encoder output-format proof, published current-generation native publisher/compositor overlay telemetry, clean RTMP A/V timestamp sync samples, Android playback-capture telemetry within the release thresholds, healthy microphone/playback capture recovery proof, and platform-accepted production encoder backends."
     );
   }
   const eligibleMonitorHoldPlatforms = new Set(
@@ -1100,31 +1302,13 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-monitor-hold",
       "Validation evidence manifest",
       "The manifest does not back claimed monitor-hold evidence with stable duration, sample count, positive bitrate/FPS telemetry, zero dropped frames, and zero reconnects.",
-      "Export a support bundle v62 or newer after retaining iOS and Android validation runs with at least 60s / 3 samples of stable monitor telemetry including bitrate/FPS proof."
+      `Export a support bundle v64 or newer after retaining iOS and Android validation runs with at least ${minimumValidationMonitorDurationSeconds}s / ${minimumValidationMonitorSampleCount} samples of stable monitor telemetry including bitrate/FPS proof.`
     );
   }
   const eligibleAudioPlatforms = new Set(
     latestEligibleRuns
       .filter(
-        (run) =>
-          run?.eligible === true &&
-          run?.result === "pass" &&
-          run?.audioStatus === "pass" &&
-          isPositiveNumber(run?.audioNativeMonitorWrittenFrames) &&
-          isPositiveNumber(run?.audioNativeMonitorWrittenBuffers) &&
-          isZeroNumber(run?.audioNativeMonitorDroppedFrames) &&
-          isZeroNumber(run?.audioNativeMonitorDroppedBuffers) &&
-          text(run.audioOutputRoute) &&
-          text(run.audioNativeMonitorRoute) &&
-          run.audioNativeMonitorRouteMatchesOutput === true &&
-          run?.audioMonitorLatencyStatus === "pass" &&
-          typeof run.audioMonitorLatencyMs === "number" &&
-          Number.isFinite(run.audioMonitorLatencyMs) &&
-          isPositiveNumber(run.audioMonitorLatencyBudgetMs) &&
-          run.audioMonitorLatencyMs <= run.audioMonitorLatencyBudgetMs &&
-          text(run.audioMonitorLatencySource) &&
-          (run.audioBluetoothRoute !== true || (run.audioBluetoothTuningReviewed === true && text(run.audioMonitorTuningNote))) &&
-          run.audioNativeMonitorHeadphonesConnected === true
+        (run) => run?.eligible === true && run?.result === "pass" && isManifestAudioPass(run)
       )
       .map((run) => run.devicePlatform)
   );
@@ -1135,8 +1319,8 @@ function validationManifestIssue(bundle) {
     return fail(
       "validation-evidence-manifest-audio-monitor",
       "Validation evidence manifest",
-      "The manifest does not back claimed mic/headphone evidence with native monitor write/drop proof, headphone route proof, measured monitor latency source/budget proof, and Bluetooth tuning notes when applicable.",
-      "Export a support bundle v62 or newer after retaining iOS and Android validation runs with mic FX self-monitoring exercised through headphones and retained route-match latency source/budget/tuning proof."
+      "The manifest does not back claimed mic/headphone evidence with passing retained mic-activity proof, a running, unsuspended native monitor, zero monitor recovery failures, native monitor write/drop proof, headphone route proof, measured monitor latency source/budget proof, and Bluetooth tuning notes when applicable.",
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with native PCM mic-activity proof, healthy mic FX self-monitor recovery exercised through headphones, and retained route-match latency source/budget/tuning proof."
     );
   }
   const eligibleAvatarPlatforms = new Set(
@@ -1150,7 +1334,7 @@ function validationManifestIssue(bundle) {
           hasReadyFaceLandmarks(run) &&
           hasMotionAttenuationProof(run) &&
           isPositiveNumber(run?.faceTrackingActiveMotionCount) &&
-          (hasReadyPngTuberMotionProof(run) || hasReadyVrmMotionProof(run))
+          (hasReadyPngTuberMotionProof(run) || hasReadyVrmMotionProof(run, expectedLive2DSourceCount))
       )
       .map((run) => run.devicePlatform)
   );
@@ -1162,7 +1346,7 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-avatar-motion",
       "Validation evidence manifest",
       "The manifest does not back claimed avatar-motion evidence with fresh tracking runtime, ready native face landmarks, retained motion/control attenuation-scale proof, active motion, and either ready high-fidelity PNGTuber rig plus semantic/eye-mouth/horizontal-anchor segment proof or ready native-rendered VRM proof.",
-      "Export a support bundle v62 or newer after retaining iOS and Android validation runs with fresh native-camera avatar motion, retained motion/control attenuation-scale proof, and ready PNGTuber rig quality/high-fidelity/semantic/eye-mouth/horizontal-anchor segment proof or native-rendered VRM proof."
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with fresh native-camera avatar motion, retained motion/control attenuation-scale proof, and ready PNGTuber rig quality/high-fidelity/semantic/eye-mouth/horizontal-anchor segment proof or native-rendered VRM proof."
     );
   }
   const eligibleChatReadoutPlatforms = new Set(
@@ -1190,7 +1374,7 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-chat-readout",
       "Validation evidence manifest",
       "The manifest does not back claimed chat readout evidence with connected platform chat label/message proof, enabled reader, spoken-message success, and zero speech failures.",
-      "Export a support bundle v62 or newer after retaining iOS and Android validation runs with YouTube/Twitch chat readout connection label/message proof and native/browser speech output exercised."
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with YouTube/Twitch chat readout connection label/message proof and native/browser speech output exercised."
     );
   }
   const eligiblePlatformDashboardPlatforms = new Set(
@@ -1211,7 +1395,7 @@ function validationManifestIssue(bundle) {
       "validation-evidence-manifest-platform-dashboard",
       "Validation evidence manifest",
       "The manifest does not back claimed platform dashboard evidence with fresh checked-at proof, YouTube identity/state/privacy/bound-stream proof, and Twitch dashboard status and Twitch title/category/language metadata.",
-      "Export a support bundle v62 or newer after retaining iOS and Android validation runs with fresh YouTube/Twitch dashboard status, YouTube privacy/bound-stream proof, and Twitch title/category/language metadata from the destination receiving the stream."
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with fresh YouTube/Twitch dashboard status, YouTube privacy/bound-stream proof, and Twitch title/category/language metadata from the destination receiving the stream."
     );
   }
   const eligiblePlatformIngestPlatforms = new Set(
@@ -1220,7 +1404,13 @@ function validationManifestIssue(bundle) {
         (run) =>
           run?.eligible === true &&
           run?.result === "pass" &&
-          isManifestPlatformIngestPass(run, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing)
+          isManifestPlatformIngestPass(
+            run,
+            expectedNativeOverlays,
+            expectedYouTubePublishing,
+            expectedTwitchPublishing,
+            expectedLive2DSourceCount
+          )
       )
       .map((run) => run.devicePlatform)
   );
@@ -1322,6 +1512,7 @@ function validationManifestIntegrityIssue(bundle, now) {
   }
 
   const expectedNativeOverlays = nativeCompositionOverlayProofRequirements(summary);
+  const expectedLive2DSourceCount = expectedVisibleLive2DSourceCount(bundle);
   const expectedYouTubePublishing = youtubePublishingProofRequirements(bundle);
   const expectedTwitchPublishing = twitchPublishingProofRequirements(bundle);
   const claimChecks = [
@@ -1329,12 +1520,12 @@ function validationManifestIntegrityIssue(bundle, now) {
     [summary.validationEvidenceAndroidPass, "Android validation pass", isManifestRunPass(androidRun)],
     [summary.validationEvidencePhysicalDeviceIosPass, "iOS physical-device proof", isManifestPhysicalRunPass(iosRun)],
     [summary.validationEvidencePhysicalDeviceAndroidPass, "Android physical-device proof", isManifestPhysicalRunPass(androidRun)],
-    [summary.validationEvidenceNativeRuntimeIosPass, "iOS native runtime proof", isManifestNativeRuntimePass(iosRun, expectedNativeOverlays)],
-    [summary.validationEvidenceNativeRuntimeAndroidPass, "Android native runtime proof", isManifestNativeRuntimePass(androidRun, expectedNativeOverlays)],
+    [summary.validationEvidenceNativeRuntimeIosPass, "iOS native runtime proof", isManifestNativeRuntimePass(iosRun, expectedNativeOverlays, expectedLive2DSourceCount)],
+    [summary.validationEvidenceNativeRuntimeAndroidPass, "Android native runtime proof", isManifestNativeRuntimePass(androidRun, expectedNativeOverlays, expectedLive2DSourceCount)],
     [summary.validationEvidenceMonitorHoldIosPass, "iOS stable monitor-hold proof", isManifestMonitorHoldPass(iosRun)],
     [summary.validationEvidenceMonitorHoldAndroidPass, "Android stable monitor-hold proof", isManifestMonitorHoldPass(androidRun)],
-    [summary.validationEvidenceFaceTrackingIosPass, "iOS avatar-motion proof", isManifestAvatarMotionPass(iosRun)],
-    [summary.validationEvidenceFaceTrackingAndroidPass, "Android avatar-motion proof", isManifestAvatarMotionPass(androidRun)],
+    [summary.validationEvidenceFaceTrackingIosPass, "iOS avatar-motion proof", isManifestAvatarMotionPass(iosRun, expectedLive2DSourceCount)],
+    [summary.validationEvidenceFaceTrackingAndroidPass, "Android avatar-motion proof", isManifestAvatarMotionPass(androidRun, expectedLive2DSourceCount)],
     [summary.validationEvidenceAudioIosPass, "iOS mic/headphone proof", isManifestAudioPass(iosRun)],
     [summary.validationEvidenceAudioAndroidPass, "Android mic/headphone proof", isManifestAudioPass(androidRun)],
     [summary.validationEvidenceChatReadoutIosPass, "iOS spoken chat-readout proof", isManifestChatReadoutPass(iosRun)],
@@ -1344,12 +1535,12 @@ function validationManifestIntegrityIssue(bundle, now) {
     [
       summary.validationEvidencePlatformIngestIosPass,
       "iOS same-run platform ingest proof",
-      isManifestPlatformIngestPass(iosRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing)
+      isManifestPlatformIngestPass(iosRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing, expectedLive2DSourceCount)
     ],
     [
       summary.validationEvidencePlatformIngestAndroidPass,
       "Android same-run platform ingest proof",
-      isManifestPlatformIngestPass(androidRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing)
+      isManifestPlatformIngestPass(androidRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing, expectedLive2DSourceCount)
     ]
   ];
   for (const [claimed, label, backedByManifest] of claimChecks) {
@@ -1443,6 +1634,7 @@ function validationEvidencePlatformIngestPasses(bundle) {
     ? latestEligibleManifestRunsByPlatform(manifest, createExpectedManifestScope(bundle))
     : new Map();
   const expectedNativeOverlays = nativeCompositionOverlayProofRequirements(summary);
+  const expectedLive2DSourceCount = expectedVisibleLive2DSourceCount(bundle);
   const expectedYouTubePublishing = youtubePublishingProofRequirements(bundle);
   const expectedTwitchPublishing = twitchPublishingProofRequirements(bundle);
   return {
@@ -1451,14 +1643,16 @@ function validationEvidencePlatformIngestPasses(bundle) {
       latestRuns.get("ios"),
       expectedNativeOverlays,
       expectedYouTubePublishing,
-      expectedTwitchPublishing
+      expectedTwitchPublishing,
+      expectedLive2DSourceCount
     ),
     android: resolveValidationEvidencePlatformIngestPass(
       summary.validationEvidencePlatformIngestAndroidPass,
       latestRuns.get("android"),
       expectedNativeOverlays,
       expectedYouTubePublishing,
-      expectedTwitchPublishing
+      expectedTwitchPublishing,
+      expectedLive2DSourceCount
     )
   };
 }
@@ -1468,11 +1662,18 @@ function resolveValidationEvidencePlatformIngestPass(
   manifestRun,
   expectedNativeOverlays = emptyNativeOverlayProofRequirements,
   expectedYouTubePublishing = emptyYouTubePublishingProofRequirements,
-  expectedTwitchPublishing = emptyTwitchPublishingProofRequirements
+  expectedTwitchPublishing = emptyTwitchPublishingProofRequirements,
+  expectedLive2DSourceCount = null
 ) {
   return typeof summaryValue === "boolean"
     ? summaryValue
-    : isManifestPlatformIngestPass(manifestRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing);
+    : isManifestPlatformIngestPass(
+        manifestRun,
+        expectedNativeOverlays,
+        expectedYouTubePublishing,
+        expectedTwitchPublishing,
+        expectedLive2DSourceCount
+      );
 }
 
 function staleEvidenceIssue(bundle) {
@@ -1598,19 +1799,106 @@ function isManifestMonitorHoldPass(run) {
   );
 }
 
+function isManifestMicActivityPass(run) {
+  if (!hasManifestMicActivityProvenance(run)) {
+    return false;
+  }
+  if (run?.audioMicExpected === false) {
+    return (
+      run.audioMicActivityStatus === "not-required" &&
+      run.audioMicActivitySource === "none" &&
+      run.audioMicActivityObservationCount === 0 &&
+      run.audioMicActivityPeakLevel === 0 &&
+      run.audioMicActivityActivePercent === 0 &&
+      run.audioMicActivityObservedAt === null
+    );
+  }
+  return (
+    run?.audioMicExpected === true &&
+    run.audioMicActivityStatus === "pass" &&
+    run.audioMicActivitySource === "native-pcm" &&
+    Number.isSafeInteger(run.audioMicActivityObservationCount) &&
+    run.audioMicActivityObservationCount >= minimumBroadcastMicActivityObservationCount &&
+    typeof run.audioMicActivityPeakLevel === "number" &&
+    Number.isFinite(run.audioMicActivityPeakLevel) &&
+    run.audioMicActivityPeakLevel >= minimumBroadcastMicActivityPeakLevel &&
+    run.audioMicActivityPeakLevel <= 1 &&
+    Number.isSafeInteger(run.audioMicActivityActivePercent) &&
+    run.audioMicActivityActivePercent >= minimumBroadcastMicActivityActivePercent &&
+    run.audioMicActivityActivePercent <= 100
+  );
+}
+
+function hasManifestMicActivityProvenance(run) {
+  const sessionId = canonicalNonEmptyText(run?.audioMicActivitySessionId);
+  const sessionStartedAt = canonicalNonEmptyText(run?.audioMicActivitySessionStartedAt);
+  const sessionEndedAt = canonicalNonEmptyText(run?.audioMicActivitySessionEndedAt);
+  const nativeSessionId = canonicalNonEmptyText(run?.nativeRuntimeSessionId);
+  const nativeSessionStartedAt = canonicalNonEmptyText(run?.nativeRuntimeSessionStartedAt);
+  const nativeSessionEndedAt = canonicalNonEmptyText(run?.nativeRuntimeSessionEndedAt);
+  const createdAt = canonicalNonEmptyText(run?.createdAt);
+  if (
+    !sessionId ||
+    !sessionStartedAt ||
+    !sessionEndedAt ||
+    !nativeSessionId ||
+    !nativeSessionStartedAt ||
+    !nativeSessionEndedAt ||
+    !createdAt ||
+    sessionId !== nativeSessionId ||
+    sessionStartedAt !== nativeSessionStartedAt ||
+    sessionEndedAt !== nativeSessionEndedAt ||
+    run.audioMicActivityFreshAtEnd !== true
+  ) {
+    return false;
+  }
+  const startedAtMs = Date.parse(sessionStartedAt);
+  const endedAtMs = Date.parse(sessionEndedAt);
+  const createdAtMs = Date.parse(createdAt);
+  const evidenceAgeMs = createdAtMs - endedAtMs;
+  if (
+    !Number.isFinite(startedAtMs) ||
+    !Number.isFinite(endedAtMs) ||
+    !Number.isFinite(createdAtMs) ||
+    endedAtMs < startedAtMs ||
+    evidenceAgeMs < -nativeAdaptiveBitrateEvidenceFutureSkewMs ||
+    evidenceAgeMs > nativeAdaptiveBitrateEvidenceMaxAgeMs
+  ) {
+    return false;
+  }
+  if (run.audioMicExpected === false) {
+    return run.audioMicActivityObservedAt === null;
+  }
+  const observedAt = canonicalNonEmptyText(run.audioMicActivityObservedAt);
+  if (!observedAt) {
+    return false;
+  }
+  const observedAtMs = Date.parse(observedAt);
+  const observationAgeMs = endedAtMs - observedAtMs;
+  return (
+    Number.isFinite(observedAtMs) &&
+    observedAtMs >= startedAtMs &&
+    observationAgeMs >= 0 &&
+    observationAgeMs <= broadcastMicActivityFreshnessMs
+  );
+}
+
 function isManifestAudioPass(run) {
   return (
     run?.audioStatus === "pass" &&
+    isManifestMicActivityPass(run) &&
     isPositiveNumber(run?.audioNativeMonitorWrittenFrames) &&
     isPositiveNumber(run?.audioNativeMonitorWrittenBuffers) &&
     isZeroNumber(run?.audioNativeMonitorDroppedFrames) &&
     isZeroNumber(run?.audioNativeMonitorDroppedBuffers) &&
+    hasHealthyManifestAudioMonitorRecovery(run) &&
     text(run?.audioOutputRoute) &&
     text(run?.audioNativeMonitorRoute) &&
     run?.audioNativeMonitorRouteMatchesOutput === true &&
     run?.audioMonitorLatencyStatus === "pass" &&
     typeof run.audioMonitorLatencyMs === "number" &&
     Number.isFinite(run.audioMonitorLatencyMs) &&
+    run.audioMonitorLatencyMs >= 0 &&
     isPositiveNumber(run.audioMonitorLatencyBudgetMs) &&
     run.audioMonitorLatencyMs <= run.audioMonitorLatencyBudgetMs &&
     text(run.audioMonitorLatencySource) &&
@@ -1619,14 +1907,22 @@ function isManifestAudioPass(run) {
   );
 }
 
-function isManifestAvatarMotionPass(run) {
+function hasHealthyManifestAudioMonitorRecovery(run) {
+  return (
+    run?.audioNativeMonitorRunning === true &&
+    run?.audioMonitorSuspended === false &&
+    isZeroNumber(run?.audioMonitorRecoveryFailureCount)
+  );
+}
+
+function isManifestAvatarMotionPass(run, expectedLive2DSourceCount) {
   return (
     run?.faceTrackingStatus === "pass" &&
     run?.faceTrackingRuntimeFresh === true &&
     hasReadyFaceLandmarks(run) &&
     hasMotionAttenuationProof(run) &&
     isPositiveNumber(run?.faceTrackingActiveMotionCount) &&
-    (hasReadyPngTuberMotionProof(run) || hasReadyVrmMotionProof(run))
+    (hasReadyPngTuberMotionProof(run) || hasReadyVrmMotionProof(run, expectedLive2DSourceCount))
   );
 }
 
@@ -1785,14 +2081,20 @@ function isManifestQualityAutomationPass(run) {
 }
 
 function hasManifestNativeRuntimeSessionProof(run) {
-  if (!text(run?.nativeRuntimeSessionId)) {
+  const sessionId = canonicalNonEmptyText(run?.nativeRuntimeSessionId);
+  const startedAt = canonicalNonEmptyText(run?.nativeRuntimeSessionStartedAt);
+  const endedAt = canonicalNonEmptyText(run?.nativeRuntimeSessionEndedAt);
+  const decisionAt = canonicalNonEmptyText(run?.nativeRuntimeLastDecisionAt);
+  const updateAt = canonicalNonEmptyText(run?.nativeRuntimeLastVideoBitrateUpdateAt);
+  const createdAt = canonicalNonEmptyText(run?.createdAt);
+  if (!sessionId || !startedAt || !endedAt || !decisionAt || !updateAt || !createdAt) {
     return false;
   }
-  const startedAtMs = Date.parse(text(run?.nativeRuntimeSessionStartedAt));
-  const endedAtMs = Date.parse(text(run?.nativeRuntimeSessionEndedAt));
-  const decisionAtMs = Date.parse(text(run?.nativeRuntimeLastDecisionAt));
-  const updateAtMs = Date.parse(text(run?.nativeRuntimeLastVideoBitrateUpdateAt));
-  const createdAtMs = Date.parse(text(run?.createdAt));
+  const startedAtMs = Date.parse(startedAt);
+  const endedAtMs = Date.parse(endedAt);
+  const decisionAtMs = Date.parse(decisionAt);
+  const updateAtMs = Date.parse(updateAt);
+  const createdAtMs = Date.parse(createdAt);
   if (![startedAtMs, endedAtMs, decisionAtMs, updateAtMs, createdAtMs].every(Number.isFinite)) {
     return false;
   }
@@ -1841,7 +2143,8 @@ function isManifestPlatformIngestPass(
   run,
   expectedNativeOverlays = emptyNativeOverlayProofRequirements,
   expectedYouTubePublishing = emptyYouTubePublishingProofRequirements,
-  expectedTwitchPublishing = emptyTwitchPublishingProofRequirements
+  expectedTwitchPublishing = emptyTwitchPublishingProofRequirements,
+  expectedLive2DSourceCount = null
 ) {
   if (!run) {
     return false;
@@ -1850,7 +2153,7 @@ function isManifestPlatformIngestPass(
     return true;
   }
   return (
-    isManifestNativeRuntimePass(run, expectedNativeOverlays) &&
+    isManifestNativeRuntimePass(run, expectedNativeOverlays, expectedLive2DSourceCount) &&
     isManifestPlatformPublishingPass(run, expectedYouTubePublishing, expectedTwitchPublishing) &&
     isManifestPlatformPublishingTimestampConsistent(run)
   );
@@ -1876,10 +2179,90 @@ function isManifestPlatformPublishingTimestampConsistent(run) {
   );
 }
 
-function isManifestNativeRuntimePass(run, expectedNativeOverlays = emptyNativeOverlayProofRequirements) {
+function inspectSceneSourceIntegrity(bundle) {
+  const scene = bundle?.scene;
+  const summary = bundle?.summary;
+  if (!scene || !Array.isArray(scene.sources) || !scene.sourceCounts || typeof scene.sourceCounts !== "object") {
+    return { valid: false, visibleLive2DSourceCount: 0, detail: "Scene source records or sourceCounts are missing." };
+  }
+
+  const observedCounts = Object.fromEntries(sceneSourceKinds.map((kind) => [kind, 0]));
+  const topologySources = [];
+  let visibleSourceCount = 0;
+  let lockedSourceCount = 0;
+  for (const source of scene.sources) {
+    if (
+      !source ||
+      typeof source !== "object" ||
+      !sceneSourceKinds.includes(source.kind) ||
+      typeof source.visible !== "boolean" ||
+      typeof source.locked !== "boolean"
+    ) {
+      return { valid: false, visibleLive2DSourceCount: 0, detail: "A scene source has invalid kind or visibility metadata." };
+    }
+    observedCounts[source.kind] += 1;
+    visibleSourceCount += source.visible ? 1 : 0;
+    lockedSourceCount += source.locked ? 1 : 0;
+    topologySources.push({ kind: source.kind, visible: source.visible });
+  }
+
+  const retainedCountKeys = Object.keys(scene.sourceCounts);
+  const hasExactKindCounts =
+    retainedCountKeys.length === sceneSourceKinds.length &&
+    sceneSourceKinds.every(
+      (kind) => Number.isSafeInteger(scene.sourceCounts[kind]) && scene.sourceCounts[kind] === observedCounts[kind]
+    );
+  const topologyFingerprint = createSceneSourceTopologyFingerprint(topologySources);
+  if (
+    !hasExactKindCounts ||
+    scene.live2dSourceCount !== observedCounts.live2d ||
+    scene.visibleSourceCount !== visibleSourceCount ||
+    scene.lockedSourceCount !== lockedSourceCount ||
+    summary?.sourceCount !== scene.sources.length ||
+    summary?.visibleSourceCount !== visibleSourceCount ||
+    scene.sourceTopologyFingerprint !== topologyFingerprint ||
+    !sceneCompositionFingerprintBindsSourceTopology(scene.fingerprint, topologyFingerprint)
+  ) {
+    return {
+      valid: false,
+      visibleLive2DSourceCount: 0,
+      detail: "Scene source records, kind counts, visibility totals, topology fingerprint, or trusted scene identity do not agree."
+    };
+  }
+
+  return {
+    valid: true,
+    visibleLive2DSourceCount: topologySources.filter((source) => source.kind === "live2d" && source.visible).length,
+    detail: "Scene source integrity is verified."
+  };
+}
+
+function sceneSourceIntegrityIssue(bundle) {
+  const inspection = inspectSceneSourceIntegrity(bundle);
+  return inspection.valid
+    ? null
+    : fail(
+        "scene-source-integrity",
+        "Scene source integrity",
+        inspection.detail,
+        "Export a fresh support bundle from the unmodified release scene before commercial approval."
+      );
+}
+
+function expectedVisibleLive2DSourceCount(bundle) {
+  const inspection = inspectSceneSourceIntegrity(bundle);
+  return inspection.valid ? inspection.visibleLive2DSourceCount : null;
+}
+
+function isManifestNativeRuntimePass(
+  run,
+  expectedNativeOverlays = emptyNativeOverlayProofRequirements,
+  expectedLive2DSourceCount = null
+) {
   return (
     run?.nativeRuntimeStatus === "pass" &&
     run?.nativeRuntimePlatform === run?.devicePlatform &&
+    hasManifestNativeRuntimeContinuityProof(run) &&
     run?.nativeRuntimePublisherState === "published" &&
     isPositiveInteger(run?.nativeRuntimePublisherPublishGeneration) &&
     isPositiveInteger(run?.nativeRuntimeCurrentPublishVideoFrames) &&
@@ -1904,8 +2287,18 @@ function isManifestNativeRuntimePass(run, expectedNativeOverlays = emptyNativeOv
     hasNativeOverlayProof(run, expectedNativeOverlays) &&
     hasStillImageOverlayProof(run) &&
     hasIosAppGroupStillImageProof(run) &&
-    hasLive2DPoseProof(run) &&
+    hasLive2DReleaseProof(run, expectedLive2DSourceCount) &&
     hasVrmReleaseProof(run)
+  );
+}
+
+function hasManifestNativeRuntimeContinuityProof(run) {
+  return (
+    run?.nativeRuntimeContinuityStatus === "healthy" &&
+    run?.nativeRuntimeVideoStallCount === 0 &&
+    run?.nativeRuntimeAudioStallCount === 0 &&
+    run?.nativeRuntimeMaxVideoStallDurationMs === 0 &&
+    run?.nativeRuntimeMaxAudioStallDurationMs === 0
   );
 }
 
@@ -2248,9 +2641,15 @@ function hasVrmModelStructureProof(run) {
   );
 }
 
-function hasLive2DPoseProof(run) {
+function hasLive2DPoseProof(run, expectedLive2DSourceCount) {
   const live2dSourceCount = run?.nativeRuntimeLive2dSourceCount;
-  if (typeof live2dSourceCount !== "number" || !Number.isFinite(live2dSourceCount) || live2dSourceCount <= 0) {
+  if (!Number.isSafeInteger(expectedLive2DSourceCount) || expectedLive2DSourceCount < 0) {
+    return false;
+  }
+  if (live2dSourceCount !== expectedLive2DSourceCount) {
+    return false;
+  }
+  if (expectedLive2DSourceCount === 0) {
     return true;
   }
 
@@ -2258,6 +2657,45 @@ function hasLive2DPoseProof(run) {
     isAtLeastNumber(run?.nativeRuntimeLive2dPosePayloadCount, live2dSourceCount) &&
     isAtLeastNumber(run?.nativeRuntimeLive2dActivePoseCount, live2dSourceCount) &&
     isZeroNumber(run?.nativeRuntimeLive2dMissingPoseCount)
+  );
+}
+
+function hasLive2DRendererProof(run, expectedLive2DSourceCount) {
+  const live2dSourceCount = run?.nativeRuntimeLive2dSourceCount;
+  if (!Number.isSafeInteger(expectedLive2DSourceCount) || expectedLive2DSourceCount < 0) {
+    return false;
+  }
+  if (live2dSourceCount !== expectedLive2DSourceCount) {
+    return false;
+  }
+  if (expectedLive2DSourceCount === 0) {
+    return true;
+  }
+
+  const expectedBackend = run?.devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles";
+  return (
+    run?.nativeRuntimeLive2dRendererStatus === "ready" &&
+    run.nativeRuntimeLive2dRendererBackend === expectedBackend &&
+    run.nativeRuntimeLive2dSdkAvailable === true &&
+    isPositiveNumber(run.nativeRuntimeLive2dSdkCoreVersion) &&
+    run.nativeRuntimeLive2dSdkFingerprintVerified === true &&
+    run.nativeRuntimeLive2dSdkMode === "release" &&
+    run.nativeRuntimeLive2dSdkReleaseTrustVerified === true &&
+    isAtLeastNumber(run.nativeRuntimeLive2dModelLoadedCount, live2dSourceCount) &&
+    isAtLeastNumber(run.nativeRuntimeLive2dRenderedSourceCount, live2dSourceCount) &&
+    isZeroNumber(run.nativeRuntimeLive2dRenderMissingCount) &&
+    isZeroNumber(run.nativeRuntimeLive2dRenderFailureCount) &&
+    isPositiveNumber(run.nativeRuntimeLive2dRenderAttemptCount) &&
+    isPositiveNumber(run.nativeRuntimeLive2dRenderSuccessCount) &&
+    isPositiveNumber(run.nativeRuntimeLive2dRenderedPixelCount) &&
+    isAtLeastNumber(run.nativeRuntimeLive2dPoseAppliedSourceCount, live2dSourceCount)
+  );
+}
+
+function hasLive2DReleaseProof(run, expectedLive2DSourceCount) {
+  return (
+    hasLive2DPoseProof(run, expectedLive2DSourceCount) &&
+    hasLive2DRendererProof(run, expectedLive2DSourceCount)
   );
 }
 
@@ -2314,12 +2752,12 @@ function hasReadyPngTuberMotionProof(run) {
   );
 }
 
-function hasReadyVrmMotionProof(run) {
+function hasReadyVrmMotionProof(run, expectedLive2DSourceCount) {
   return (
     isPositiveNumber(run?.faceTrackingVisibleVrmCount) &&
     run?.faceTrackingNativeVrmRendererReady === true &&
     isPositiveNumber(run?.nativeRuntimeVrmSourceCount) &&
-    hasLive2DPoseProof(run) &&
+    hasLive2DReleaseProof(run, expectedLive2DSourceCount) &&
     hasVrmReleaseProof(run)
   );
 }
@@ -2432,6 +2870,10 @@ function statusLabel(value) {
 
 function nonEmptyText(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function canonicalNonEmptyText(value) {
+  return typeof value === "string" && value.length > 0 && value.trim() === value ? value : null;
 }
 
 function isDiagnosticStatus(value) {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createEvidencePersistenceSnapshot } from "./evidencePersistence";
 import { normalizeNativeRuntimeAudioProcessing } from "./nativeRuntime";
 import { createDefaultStudioProfile, redactStreamKey } from "./profiles";
 import { createReadinessReport } from "./readiness";
@@ -21,6 +22,11 @@ const health = (update: Partial<StreamHealth> = {}): StreamHealth => ({
 });
 
 const streamKey = "support-demo";
+const readyEvidencePersistence = () =>
+  createEvidencePersistenceSnapshot({
+    validationRuns: { status: "ready", pendingCount: 0, message: "" },
+    sessionSummaries: { status: "ready", pendingCount: 0, message: "" }
+  });
 const nativeReadyAvatarUri = "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar.png";
 const nativeReadyScene = () =>
   updateSource(setVisibility(createDefaultScene(), "source-background", false), "source-avatar", (source) =>
@@ -72,6 +78,14 @@ describe("support bundle", () => {
           cacheSize: 120,
           itemsInCache: 64,
           congested: true,
+          encoderFailurePolicy: {
+            videoConsecutiveFailureCount: 0,
+            audioConsecutiveFailureCount: 2,
+            terminalFailureCount: 0,
+            terminalFailureIssued: false,
+            lastFailureMedia: "audio",
+            lastFailureReason: "AudioToolbox output callback failed (-50)."
+          },
           lastError: ""
         },
         composition: {
@@ -139,6 +153,13 @@ describe("support bundle", () => {
           vrmRenderedSourceCount: 1,
           vrmRenderMissingCount: 0,
           vrmRenderFailureCount: 0,
+          vrmRenderAttemptCount: 12,
+          vrmRenderSuccessCount: 10,
+          vrmRenderFailureAttemptCount: 2,
+          vrmRenderCoalescedRequestCount: 4,
+          vrmLastRenderDurationMs: 18,
+          vrmMaxRenderDurationMs: 43,
+          vrmLastRenderFailureCode: "renderer-state" as const,
           message: "Native screen capture ready"
         },
         audioProcessing: normalizeNativeRuntimeAudioProcessing({
@@ -188,10 +209,34 @@ describe("support bundle", () => {
           monitorInterruptionCount: 1,
           monitorRecoveryCount: 2,
           monitorRecoveryFailureCount: 1,
-          monitorLastRecoveryReason: "route-device-removed",
+          monitorLastRecoveryReason: "audio-track-playback-head-stall",
           monitorLastRecoveryAt: Date.parse("2026-06-23T00:00:04.500Z"),
           monitorSuspended: false
         }),
+        device: {
+          thermalState: "nominal" as const,
+          thermalStatusCode: 0,
+          batteryLevelPercent: 72,
+          charging: false,
+          lowPowerMode: false,
+          powerSource: "battery" as const,
+          memoryPressureState: "normal" as const,
+          availableMemoryBytes: 2_000_000_000,
+          memoryThresholdBytes: 500_000_000,
+          network: {
+            status: "available" as const,
+            transport: "wifi" as const,
+            constrained: false,
+            metered: false,
+            expensive: false,
+            downstreamKbps: 48_000,
+            upstreamKbps: 12_000,
+            changeCount: 2,
+            changedAt: Date.parse("2026-06-23T00:00:03.000Z"),
+            sampledAt: Date.parse("2026-06-23T00:00:05.000Z")
+          },
+          sampledAt: Date.parse("2026-06-23T00:00:05.000Z")
+        },
         message: `Publishing ${streamKey}`
       }
     };
@@ -248,10 +293,31 @@ describe("support bundle", () => {
       endedAt: new Date("2026-06-23T00:00:06.000Z"),
       nativeRuntime: snapshot.nativeRuntime
     });
+    Object.assign(sessionSummary?.nativeRuntime ?? {}, {
+      vrmRenderAttemptCount: 9,
+      vrmRenderSuccessCount: 8,
+      vrmRenderFailureAttemptCount: 1,
+      vrmRenderCoalescedRequestCount: 3,
+      vrmLastRenderDurationMs: 16,
+      vrmMaxRenderDurationMs: 39,
+      vrmLastRenderFailureCode: "render-failure",
+      network: {
+        status: "limited",
+        transport: "cellular",
+        constrained: true,
+        metered: true,
+        expensive: true,
+        downstreamKbps: -1,
+        upstreamKbps: 1_500,
+        changeCount: 4,
+        changedAt: 0,
+        sampledAt: Date.parse("2026-06-23T00:00:05.000Z")
+      }
+    });
     const publicLaunchEvents = [
       createStreamSafetyEvent(
         "public-launch-confirmed",
-        "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status ready. Checklist: 7 pass / 0 warn / 0 fail.",
+        "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status ready. Checklist: 7 pass / 0 warn / 0 fail.",
         new Date("2026-06-23T00:00:02.500Z")
       ),
       createStreamSafetyEvent(
@@ -280,14 +346,26 @@ describe("support bundle", () => {
       readiness,
       preflight,
       diagnostics,
+      evidencePersistence: readyEvidencePersistence(),
       now: new Date("2026-06-23T00:00:00.000Z")
     });
 
-    expect(bundle.app).toEqual({ name: "MobileLiveCaster", reportVersion: 1, bundleVersion: 62 });
+    expect(bundle.app).toEqual({ name: "MobileLiveCaster", reportVersion: 1, bundleVersion: 64 });
+    expect(bundle.evidencePersistence).toEqual({
+      status: "ready",
+      pendingCount: 0,
+      validationRuns: { status: "ready", pendingCount: 0, message: "" },
+      sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+      summary: "Validation runs and session summaries are durably retained in encrypted storage.",
+      action: "No evidence persistence action is required."
+    });
+    expect(JSON.parse(serializeSupportBundle(bundle)).evidencePersistence).toEqual(bundle.evidencePersistence);
     expect(bundle.profile.androidPublisherMode).toBe(profile.androidPublisherMode);
     expect(bundle.generatedAt).toBe("2026-06-23T00:00:00.000Z");
     expect(bundle.summary.sourceCount).toBe(scene.sources.length);
-    expect(bundle.summary.sceneFingerprint).toMatch(/^scene1-[0-9a-f]{8}-[0-9a-z]+$/);
+    expect(bundle.summary.sceneFingerprint).toMatch(
+      /^scene2-h[0-9a-f]{8}-n[0-9a-z]+-scene-topology1-h[0-9a-f]{8}-n[0-9a-z]+$/
+    );
     expect(bundle.scene.fingerprint).toBe(bundle.summary.sceneFingerprint);
     expect(bundle.summary.publicLaunchStatus).toBe(bundle.publicLaunchChecklist.status);
     expect(bundle.summary.publicLaunchCanStart).toBe(bundle.publicLaunchChecklist.canStart);
@@ -329,6 +407,21 @@ describe("support bundle", () => {
     expect(bundle.summary.lastSessionNativeRuntimePlatform).toBe("android");
     expect(bundle.summary.lastSessionNativeRuntimeVideoEncoderBackend).toBe("mediacodec-h264");
     expect(bundle.summary.lastSessionNativeRuntimeAudioEncoderBackend).toBe("mediacodec-aac");
+    expect(bundle.diagnostics.nativeRuntime?.device?.network).toMatchObject({
+      status: "available",
+      transport: "wifi",
+      downstreamKbps: 48_000,
+      upstreamKbps: 12_000,
+      changeCount: 2
+    });
+    expect(bundle.diagnostics.session.lastSummary?.nativeRuntime?.network).toMatchObject({
+      status: "limited",
+      transport: "cellular",
+      downstreamKbps: -1,
+      upstreamKbps: 1_500,
+      changeCount: 4,
+      changedAt: 0
+    });
     expect(bundle.summary).toMatchObject({
       lastSessionNativeRuntimeMicCaptureStatus: "capturing",
       lastSessionNativeRuntimeMicCaptureBackend: "android-audio-record",
@@ -379,6 +472,15 @@ describe("support bundle", () => {
     expect(bundle.summary.lastSessionNativeRuntimeVrmImageCount).toBe(3);
     expect(bundle.summary.lastSessionNativeRuntimeVrmUnsupportedImageMimeCount).toBe(0);
     expect(bundle.summary.lastSessionNativeRuntimeVrmMorphTargetCount).toBe(8);
+    expect(bundle.summary).toMatchObject({
+      lastSessionNativeRuntimeVrmRenderAttemptCount: 9,
+      lastSessionNativeRuntimeVrmRenderSuccessCount: 8,
+      lastSessionNativeRuntimeVrmRenderFailureAttemptCount: 1,
+      lastSessionNativeRuntimeVrmRenderCoalescedRequestCount: 3,
+      lastSessionNativeRuntimeVrmLastRenderDurationMs: 16,
+      lastSessionNativeRuntimeVrmMaxRenderDurationMs: 39,
+      lastSessionNativeRuntimeVrmLastRenderFailureCode: "render-failure"
+    });
     expect(bundle.summary.validationRunbookStatus).toBe("running");
     expect(bundle.summary.validationRunbookPendingCount).toBeGreaterThan(0);
     expect(bundle.summary.rehearsalStatus).toBe("needs-run");
@@ -427,6 +529,14 @@ describe("support bundle", () => {
     expect(bundle.summary.nativeRuntimePlatform).toBe("android");
     expect(bundle.summary.nativeRuntimeVideoEncoderBackend).toBe("mediacodec-h264");
     expect(bundle.summary.nativeRuntimeAudioEncoderBackend).toBe("mediacodec-aac");
+    expect(bundle.summary).toMatchObject({
+      nativeRuntimeEncoderFailureVideoConsecutiveCount: 0,
+      nativeRuntimeEncoderFailureAudioConsecutiveCount: 2,
+      nativeRuntimeEncoderTerminalFailureCount: 0,
+      nativeRuntimeEncoderTerminalFailureIssued: false,
+      nativeRuntimeEncoderLastFailureMedia: "audio",
+      nativeRuntimeEncoderLastFailureReason: "AudioToolbox output callback failed (-50)."
+    });
     expect(bundle.summary.nativeRuntimeCongested).toBe(true);
     expect(bundle.summary.nativeRuntimeQueuedItems).toBe(64);
     expect(bundle.summary.nativeRuntimeCacheSize).toBe(120);
@@ -467,7 +577,7 @@ describe("support bundle", () => {
       nativeRuntimeMonitorInterruptionCount: 1,
       nativeRuntimeMonitorRecoveryCount: 2,
       nativeRuntimeMonitorRecoveryFailureCount: 1,
-      nativeRuntimeMonitorLastRecoveryReason: "route-device-removed",
+      nativeRuntimeMonitorLastRecoveryReason: "audio-track-playback-head-stall",
       nativeRuntimeMonitorLastRecoveryAt: Date.parse("2026-06-23T00:00:04.500Z"),
       nativeRuntimeMonitorSuspended: false
     });
@@ -503,6 +613,15 @@ describe("support bundle", () => {
     expect(bundle.summary.nativeRuntimeVrmImageCount).toBe(3);
     expect(bundle.summary.nativeRuntimeVrmUnsupportedImageMimeCount).toBe(0);
     expect(bundle.summary.nativeRuntimeVrmMorphTargetCount).toBe(8);
+    expect(bundle.summary).toMatchObject({
+      nativeRuntimeVrmRenderAttemptCount: 12,
+      nativeRuntimeVrmRenderSuccessCount: 10,
+      nativeRuntimeVrmRenderFailureAttemptCount: 2,
+      nativeRuntimeVrmRenderCoalescedRequestCount: 4,
+      nativeRuntimeVrmLastRenderDurationMs: 18,
+      nativeRuntimeVrmMaxRenderDurationMs: 43,
+      nativeRuntimeVrmLastRenderFailureCode: "renderer-state"
+    });
     expect(bundle.summary.validationStatus).toBe("needs-test");
     expect(bundle.summary.validationFailCount).toBe(0);
     expect(bundle.summary.validationWarningCount).toBeGreaterThan(0);
@@ -516,6 +635,15 @@ describe("support bundle", () => {
     expect(bundle.summary.validationEvidenceAndroidPublisherModeAndroidPass).toBe(false);
     expect(bundle.summary.validationEvidenceNativeRuntimeRunCount).toBe(0);
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeStatus).toBeNull();
+    expect(bundle.summary).toMatchObject({
+      validationEvidenceLatestNativeRuntimeVrmRenderAttemptCount: 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderSuccessCount: 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderFailureAttemptCount: 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderCoalescedRequestCount: 0,
+      validationEvidenceLatestNativeRuntimeVrmLastRenderDurationMs: 0,
+      validationEvidenceLatestNativeRuntimeVrmMaxRenderDurationMs: 0,
+      validationEvidenceLatestNativeRuntimeVrmLastRenderFailureCode: "none"
+    });
     expect(bundle.summary.validationEvidenceFaceTrackingRunCount).toBe(0);
     expect(bundle.summary.validationEvidenceFaceTrackingIosPass).toBe(false);
     expect(bundle.summary.validationEvidenceFaceTrackingAndroidPass).toBe(false);
@@ -562,6 +690,12 @@ describe("support bundle", () => {
     expect(bundle.summary.platformPublishingFreshnessStatus).toBe("missing");
     expect(bundle.summary.platformPublishingFreshnessCheckedAt).toBe("");
     expect(formatSupportBundle(bundle)).toContain("Completed summaries: 1");
+    expect(formatSupportBundle(bundle)).toContain("Encrypted Evidence Persistence");
+    expect(formatSupportBundle(bundle)).toContain(
+      "Encoder fail-closed: terminal 0 / issued no / consecutive 0 video 2 audio"
+    );
+    expect(formatSupportBundle(bundle)).toContain("Validation runs: ready / 0 pending / -");
+    expect(formatSupportBundle(bundle)).toContain("Session summaries: ready / 0 pending / -");
     expect(formatSupportBundle(bundle)).toContain("Public Launch Checklist");
     expect(formatSupportBundle(bundle)).toContain("Public launch:");
     expect(formatSupportBundle(bundle)).toContain(`Scene fingerprint: ${bundle.summary.sceneFingerprint}`);
@@ -623,9 +757,29 @@ describe("support bundle", () => {
       `Last playback capture recovery: capturing android-audio-playback-capture / 44100 Hz / events 5 / routes 1 / interruptions 2 / recovered 2 / failed 1 / unrecovered 4 / suspended no / last media-projection-${redactStreamKey(streamKey)}-resumed`
     );
     expect(formatSupportBundle(bundle)).toContain(
-      "Audio monitor recovery: events 4 / routes 2 / interruptions 1 / recovered 2 / failed 1 / suspended no / last route-device-removed"
+      "Audio monitor recovery: events 4 / routes 2 / interruptions 1 / recovered 2 / failed 1 / suspended no / last audio-track-playback-head-stall"
     );
-    expect(formatSupportBundle(bundle)).toContain("Last native runtime: warn / android / encoders mediacodec-h264/mediacodec-aac / MediaCodec probe missing none/none / overlays applied 4 kinds caption/chat/pngtuber/text skipped 0 / assets 1/1 loaded / 1 decoded / decoded pixels 921600 / 1 composited / composited pixels 921600 / runtime android-canvas-mediacodec 144 frames 1 dropped 0 failures live reloads 3 rejected 1 / app-group 0/0 loaded / 0 decoded / decoded pixels 0 / 0 composited / composited pixels 0 / 0 missing / live2d 0/0 active payloads 0 missing 0 / vrm 1/1 active payloads 1 missing 0 / renderer ready opengl-es rendered 1/1 models 1 versions 1.0 bones 55 expressions 8 mesh primitives 4 triangles 4 unsupported modes 0 skinned 4 skin joints 55 position accessors 4 normals 4 uvs 4 vertices 12480 indices 36240 bounds 4 skin attrs 4 morphs 8 materials 3 transparent materials 1 textures 3 images 3 unsupported image mimes 0 pose bones 7/7 unsupported 0 pose expressions 3/3 unsupported 0 missing 0 failed 0 / congested yes / queue 64/120");
+    expect(formatSupportBundle(bundle, { secrets: [streamKey] })).toContain(
+      "Audio monitor recovery: events 4 / routes 2 / interruptions 1 / recovered 2 / failed 1 / suspended no / last audio-track-playback-head-stall"
+    );
+    expect(
+      JSON.parse(serializeSupportBundle(bundle, { secrets: [streamKey] })).summary
+        .nativeRuntimeMonitorLastRecoveryReason
+    ).toBe("audio-track-playback-head-stall");
+    expect(formatSupportBundle(bundle)).toContain("Last native runtime: warn / android / encoders mediacodec-h264/mediacodec-aac / MediaCodec probe missing none/none / overlays applied 4 kinds caption/chat/pngtuber/text skipped 0 / assets 1/1 loaded / 1 decoded / decoded pixels 921600 / 1 composited / composited pixels 921600 / runtime android-canvas-mediacodec 144 frames 1 dropped 0 failures live reloads 3 rejected 1 / app-group 0/0 loaded / 0 decoded / decoded pixels 0 / 0 composited / composited pixels 0 / 0 missing / live2d 0/0 active payloads 0 missing 0 / vrm 1/1 active payloads 1 missing 0 / renderer ready opengl-es rendered 1/1 models 1 versions 1.0 bones 55 expressions 8 mesh primitives 4 triangles 4 unsupported modes 0 skinned 4 skin joints 55 position accessors 4 normals 4 uvs 4 vertices 12480 indices 36240 bounds 4 skin attrs 4 morphs 8 materials 3 transparent materials 1 textures 3 images 3 unsupported image mimes 0 pose bones 7/7 unsupported 0 pose expressions 3/3 unsupported 0 missing 0 failed 0");
+    expect(formatSupportBundle(bundle)).toContain(
+      "render attempts 9 success 8 failed 1 coalesced 3 last 16ms max 39ms last failure render-failure"
+    );
+    expect(formatSupportBundle(bundle)).toContain(
+      "Current VRM render telemetry: render attempts 12 success 10 failed 2 coalesced 4 last 18ms max 43ms last failure renderer-state"
+    );
+    expect(formatSupportBundle(bundle)).toContain(
+      "Current native network: available / wifi / bandwidth down 48000 kbps / up 12000 kbps / constrained no / metered no / expensive no / switches 2 / changed 2026-06-23T00:00:03.000Z / sampled 2026-06-23T00:00:05.000Z"
+    );
+    expect(formatSupportBundle(bundle)).toContain(
+      "Last completed session network: limited / cellular / bandwidth down unknown / up 1500 kbps / constrained yes / metered yes / expensive yes / switches 4 / changed not recorded / sampled 2026-06-23T00:00:05.000Z"
+    );
+    expect(serializeSupportBundle(bundle)).toContain('"downstreamKbps": -1');
     expect(formatSupportBundle(bundle)).toContain("Evidence: none / 0 retained / 0 eligible / 0 stale");
     expect(formatSupportBundle(bundle)).toContain("Evidence fingerprint: sve1-");
     expect(formatSupportBundle(bundle)).toContain("Evidence run manifest: -");
@@ -633,6 +787,9 @@ describe("support bundle", () => {
     expect(formatSupportBundle(bundle)).toContain("Evidence monitor hold: 0 retained / 0 ready / 0 warn / 0 fail / iOS missing / Android missing / latest - 0s 0 samples");
     expect(formatSupportBundle(bundle)).toContain(
       "Evidence native runtime: 0 retained / 0 ready / 0 warn / 0 fail / iOS missing / Android missing / latest - - / encoders none/none / MediaCodec probe missing none/none / sent 0 video 0 audio / bytes 0 / frame interval 0 samples avg 0ms max 0ms jitter 0ms / overlays applied 0 skipped 0 / live reloads 0 rejected 0 / assets 0/0 loaded / 0 decoded / decoded pixels 0 / 0 composited / composited pixels 0 / 0 missing / app-group 0/0 loaded / 0 decoded / decoded pixels 0 / 0 composited / composited pixels 0"
+    );
+    expect(formatSupportBundle(bundle)).toContain(
+      "Evidence VRM render telemetry: render attempts 0 success 0 failed 0 coalesced 0 last 0ms max 0ms last failure none"
     );
     expect(formatSupportBundle(bundle)).toContain("Evidence face tracking: 0 retained / 0 ready / 0 warn / iOS missing / Android missing");
     expect(formatSupportBundle(bundle)).toContain("landmarks 0% not-ready");
@@ -646,6 +803,122 @@ describe("support bundle", () => {
     expect(formatSupportBundle(bundle)).toContain(
       "Publishing status freshness: missing / checked - / YouTube dashboard status has no checked-at timestamp."
     );
+  });
+
+  it("defaults omitted evidence persistence proof to unavailable", () => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "idle" },
+      health: health()
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+
+    expect(bundle.evidencePersistence).toMatchObject({
+      status: "unavailable",
+      pendingCount: 0,
+      validationRuns: { status: "unavailable", pendingCount: 0 },
+      sessionSummaries: { status: "unavailable", pendingCount: 0 }
+    });
+    expect(formatSupportBundle(bundle)).toContain("Validation runs: unavailable / 0 pending");
+    expect(formatSupportBundle(bundle)).toContain("Session summaries: unavailable / 0 pending");
+  });
+
+  it("exports advanced compressor settings for support triage", () => {
+    const scene = createDefaultScene();
+    const baseProfile = createDefaultStudioProfile();
+    const profile = {
+      ...baseProfile,
+      micEffects: {
+        ...baseProfile.micEffects,
+        enabled: true,
+        compressorAdvancedEnabled: true,
+        compressorThresholdDb: -20,
+        compressorRatio: 8,
+        compressorKneeDb: 3,
+        compressorAttackMs: 5,
+        compressorReleaseMs: 240,
+        compressorMakeupGainDb: 2.5
+      }
+    };
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "idle" },
+      health: health()
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+
+    expect(formatSupportBundle(bundle)).toContain(
+      "advanced on threshold -20 dB ratio 8:1 knee 3 dB attack 5 ms release 240 ms makeup 2.5 dB"
+    );
+  });
+
+  it("exports sidechain ducking settings for support triage", () => {
+    const scene = createDefaultScene();
+    const baseProfile = createDefaultStudioProfile();
+    const profile = {
+      ...baseProfile,
+      micEffects: {
+        ...baseProfile.micEffects,
+        duckingEnabled: true,
+        duckingThresholdDb: -36,
+        duckingAttenuationDb: 15,
+        duckingAttackMs: 15,
+        duckingHoldMs: 220,
+        duckingReleaseMs: 420
+      }
+    };
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "idle" },
+      health: health()
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+
+    expect(formatSupportBundle(bundle)).toContain(
+      "duck on threshold -36 dB amount 15 dB attack 15 ms hold 220 ms release 420 ms"
+    );
+  });
+
+  it("normalizes supplied evidence persistence before bundling", () => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "idle" },
+      health: health()
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+
+    const bundle = createSupportBundle({
+      scene,
+      profile,
+      readiness,
+      preflight,
+      diagnostics,
+      evidencePersistence: {
+        status: "unavailable",
+        pendingCount: 99,
+        validationRuns: { status: "ready", pendingCount: 1.8, message: "  Pending\nvalidation save.  " },
+        sessionSummaries: { status: "ready", pendingCount: -2, message: "" },
+        summary: "Stale aggregate summary.",
+        action: "Stale aggregate action."
+      }
+    });
+
+    expect(bundle.evidencePersistence).toEqual({
+      status: "ready",
+      pendingCount: 1,
+      validationRuns: { status: "ready", pendingCount: 1, message: "Pending validation save." },
+      sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+      summary: "1 evidence item await encrypted save and read-back verification.",
+      action: "Keep the app open until every pending evidence item is durably verified."
+    });
   });
 
   it("keeps blocking chat overlay readiness evidence as failed support-bundle evidence", () => {
@@ -835,6 +1108,13 @@ describe("support bundle", () => {
           vrmRenderedSourceCount: 1,
           vrmRenderMissingCount: 0,
           vrmRenderFailureCount: 0,
+          vrmRenderAttemptCount: 21,
+          vrmRenderSuccessCount: 21,
+          vrmRenderFailureAttemptCount: 0,
+          vrmRenderCoalescedRequestCount: 6,
+          vrmLastRenderDurationMs: 22,
+          vrmMaxRenderDurationMs: 51,
+          vrmLastRenderFailureCode: "none" as const,
           message: "Native overlays applied"
         },
         continuity: {
@@ -900,6 +1180,19 @@ describe("support bundle", () => {
       null,
       { now: new Date("2026-06-23T00:20:00.000Z") }
     );
+    Object.assign(diagnostics.validationEvidence.runManifest[0] ?? {}, {
+      nativeRuntimeNetworkReported: true,
+      nativeRuntimeNetworkStatus: "available",
+      nativeRuntimeNetworkTransport: "ethernet",
+      nativeRuntimeNetworkConstrained: false,
+      nativeRuntimeNetworkMetered: false,
+      nativeRuntimeNetworkExpensive: false,
+      nativeRuntimeNetworkDownstreamKbps: 95_000,
+      nativeRuntimeNetworkUpstreamKbps: -1,
+      nativeRuntimeNetworkChangeCount: 1,
+      nativeRuntimeNetworkChangedAt: Date.parse("2026-06-23T00:00:10.000Z"),
+      nativeRuntimeNetworkSampledAt: Date.parse("2026-06-23T00:00:45.000Z")
+    });
     const preflight = createStreamStartPreflightReport({
       readiness,
       streamStatus: "idle"
@@ -966,8 +1259,24 @@ describe("support bundle", () => {
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeVrmImageCount).toBe(3);
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeVrmUnsupportedImageMimeCount).toBe(0);
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeVrmMorphTargetCount).toBe(8);
+    expect(bundle.summary).toMatchObject({
+      validationEvidenceLatestNativeRuntimeVrmRenderAttemptCount: 21,
+      validationEvidenceLatestNativeRuntimeVrmRenderSuccessCount: 21,
+      validationEvidenceLatestNativeRuntimeVrmRenderFailureAttemptCount: 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderCoalescedRequestCount: 6,
+      validationEvidenceLatestNativeRuntimeVrmLastRenderDurationMs: 22,
+      validationEvidenceLatestNativeRuntimeVrmMaxRenderDurationMs: 51,
+      validationEvidenceLatestNativeRuntimeVrmLastRenderFailureCode: "none"
+    });
     expect(bundle.summary.validationEvidenceLatestAudioMonitorLatencyStatus).toBe("warn");
     expect(bundle.summary.validationEvidenceLatestAudioMonitorLatencyMs).toBeNull();
+    expect(bundle.summary.validationEvidenceLatestAudioMicExpected).toBe(true);
+    expect(bundle.summary.validationEvidenceLatestAudioMicActivityStatus).toBe("info");
+    expect(bundle.summary.validationEvidenceLatestAudioMicActivitySource).toBe("none");
+    expect(bundle.summary.validationEvidenceLatestAudioMicActivityObservationCount).toBe(0);
+    expect(bundle.summary.validationEvidenceLatestAudioMicActivityPeakLevel).toBe(0);
+    expect(bundle.summary.validationEvidenceLatestAudioMicActivityActivePercent).toBe(0);
+    expect(text).toContain("Evidence mic activity: expected yes / info none / observations 0");
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeEncoderProbeActiveEncoderInstancesVerified).toBe(true);
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeEncoderProbeVideoEncodedOutputCount).toBe(120);
     expect(bundle.summary.validationEvidenceLatestNativeRuntimeEncoderProbeAudioEncodedOutputCount).toBe(190);
@@ -980,6 +1289,12 @@ describe("support bundle", () => {
       matchesScope: true,
       eligible: true,
       nativeRuntimeStatus: "pass",
+      nativeRuntimeNetworkReported: true,
+      nativeRuntimeNetworkStatus: "available",
+      nativeRuntimeNetworkTransport: "ethernet",
+      nativeRuntimeNetworkDownstreamKbps: 95_000,
+      nativeRuntimeNetworkUpstreamKbps: -1,
+      nativeRuntimeNetworkChangeCount: 1,
       nativeRuntimePublisherState: "published",
       nativeRuntimePublisherPublishGeneration: 1,
       nativeRuntimeCurrentPublishVideoFrames: 45,
@@ -1039,6 +1354,13 @@ describe("support bundle", () => {
       nativeRuntimeVrmImageCount: 3,
       nativeRuntimeVrmUnsupportedImageMimeCount: 0,
       nativeRuntimeVrmMorphTargetCount: 8,
+      nativeRuntimeVrmRenderAttemptCount: 21,
+      nativeRuntimeVrmRenderSuccessCount: 21,
+      nativeRuntimeVrmRenderFailureAttemptCount: 0,
+      nativeRuntimeVrmRenderCoalescedRequestCount: 6,
+      nativeRuntimeVrmLastRenderDurationMs: 22,
+      nativeRuntimeVrmMaxRenderDurationMs: 51,
+      nativeRuntimeVrmLastRenderFailureCode: "none",
       audioStatus: "warn",
       platformPublishingFreshnessStatus: "fresh",
       platformPublishingCheckedAt: "2026-06-23T00:00:00.000Z"
@@ -1046,14 +1368,24 @@ describe("support bundle", () => {
     expect(text).toContain("Evidence monitor hold: 1 retained / 0 ready / 1 warn / 0 fail / iOS missing / Android missing / latest warn 0s 0 samples");
     expect(text).toContain(`Evidence fingerprint: ${bundle.summary.validationEvidenceFingerprint} / latest ${latestRunFingerprint ?? "-"}`);
     expect(text).toContain("Evidence run manifest: ios warn eligible");
+    expect(text).toContain(
+      "vrm render attempts 21 success 21 failed 0 coalesced 6 last 22ms max 51ms last failure none"
+    );
+    expect(text).toContain(
+      "network available / ethernet / bandwidth down 95000 kbps / up unknown / constrained no / metered no / expensive no / switches 1 / changed 2026-06-23T00:00:10.000Z / sampled 2026-06-23T00:00:45.000Z"
+    );
     expect(text).toContain(latestRunFingerprint ?? "-");
     const serialized = serializeSupportBundle(bundle);
     expect(serialized).toContain(latestRunFingerprint ?? "-");
+    expect(serialized).toContain('"nativeRuntimeNetworkDownstreamKbps": 95000');
     expect(JSON.parse(serialized).diagnostics.validationEvidence.latestRun.fingerprint).toBe(latestRunFingerprint);
     expect(formatSupportBundle(bundle, { secrets: [latestRunFingerprint ?? ""] })).not.toContain(latestRunFingerprint ?? "-");
     expect(text).toContain("avatar landmarks 0% not-ready attenuation motion 100% controls 0%");
     expect(text).toContain(
       "Evidence native runtime: 1 retained / 0 ready / 0 warn / 0 fail / iOS missing / Android missing / latest pass ios / encoders videotoolbox-h264/audiotoolbox-aac / MediaCodec probe pass videotoolbox-h264/audiotoolbox-aac / sent 0 video 0 audio / bytes 0 / frame interval 119 samples avg 33.3ms max 42ms jitter 8.7ms / overlays applied 4 kinds caption/chat/pngtuber/text skipped 0 / live reloads 2 rejected 1 / assets 1/1 loaded / 1 decoded / decoded pixels 921600 / 1 composited / composited pixels 921600 / 0 missing / app-group 1/1 loaded / 1 decoded / decoded pixels 921600 / 1 composited / composited pixels 921600"
+    );
+    expect(text).toContain(
+      "Evidence VRM render telemetry: render attempts 21 success 21 failed 0 coalesced 6 last 22ms max 51ms last failure none"
     );
     expect(text).toContain("latency missing warn / source - / budget 180ms");
     expect(text).toContain("Evidence quality automation: 1 retained / live 1 / next-start 0 / failed 0");
@@ -1149,7 +1481,9 @@ describe("support bundle", () => {
     expect(json).not.toContain(streamKey);
     expect(text).not.toContain(streamKey);
     expect(json).not.toContain("private label");
-    expect(bundle.summary.sceneFingerprint).toMatch(/^scene1-[0-9a-f]{8}-[0-9a-z]+$/);
+    expect(bundle.summary.sceneFingerprint).toMatch(
+      /^scene2-h[0-9a-f]{8}-n[0-9a-z]+-scene-topology1-h[0-9a-f]{8}-n[0-9a-z]+$/
+    );
     expect(bundle.scene.sources.find((source) => source.id === "source-sensitive-label")?.payload.textLength).toBeGreaterThan(0);
   });
 
@@ -1274,6 +1608,70 @@ describe("support bundle", () => {
     expect(text).not.toContain(streamKey);
   });
 
+  it("keeps active encoder mismatch evidence in JSON and formatted support bundles", () => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3600, fps: 30, elapsedSeconds: 20 })
+    });
+    diagnostics.qualityIncidents = {
+      summary: "2 critical quality incidents and 1 warning active.",
+      incidents: [
+        {
+          code: "encoder-resolution-mismatch",
+          severity: "fail",
+          label: "Encoder resolution mismatch",
+          message: "The active encoder is producing 1920x1080, not the selected 1280x720 target.",
+          recommendation: "Stop and restart with the selected target."
+        },
+        {
+          code: "encoder-fps-mismatch",
+          severity: "fail",
+          label: "Encoder FPS mismatch",
+          message: "Measured encoder output is 24 fps, outside tolerance for the selected 30 fps target.",
+          recommendation: "Select a lower frame-rate target.",
+          observedFps: 24,
+          targetFps: 30
+        },
+        {
+          code: "encoder-output-unverified",
+          severity: "warn",
+          label: "Encoder output unverified",
+          message: "Native encoder output evidence is stale.",
+          recommendation: "Wait for fresh native telemetry."
+        }
+      ]
+    };
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+    const json = serializeSupportBundle(bundle);
+    const text = formatSupportBundle(bundle);
+
+    expect(bundle.diagnostics.qualityIncidents.incidents.map((incident) => incident.code)).toEqual([
+      "encoder-resolution-mismatch",
+      "encoder-fps-mismatch",
+      "encoder-output-unverified"
+    ]);
+    for (const code of [
+      "encoder-resolution-mismatch",
+      "encoder-fps-mismatch",
+      "encoder-output-unverified"
+    ]) {
+      expect(json).toContain(`"code": "${code}"`);
+    }
+    expect(json).toContain('"observedFps": 24');
+    expect(json).toContain('"targetFps": 30');
+    expect(text).toContain(
+      "[FAIL] Encoder resolution mismatch: The active encoder is producing 1920x1080, not the selected 1280x720 target."
+    );
+    expect(text).toContain("[FAIL] Encoder FPS mismatch: Measured encoder output is 24 fps");
+    expect(text).toContain("[WARN] Encoder output unverified: Native encoder output evidence is stale.");
+    expect(text).toContain("Recommendation: Stop and restart with the selected target.");
+  });
+
   it("summarizes VRM source model readiness without exposing local paths", () => {
     const vrm = createSource("vrm");
     if (vrm.kind !== "vrm") {
@@ -1307,6 +1705,8 @@ describe("support bundle", () => {
       runtimePoseStatus: "active",
       trackingConfidence: 0.7
     });
+    expect(formatSupportBundle(bundle)).toContain("Current native network: not reported");
+    expect(formatSupportBundle(bundle)).toContain("Last completed session network: not reported");
     expect(serializeSupportBundle(bundle)).not.toContain("avatar.vrm");
   });
 });

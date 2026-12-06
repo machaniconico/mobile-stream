@@ -52,7 +52,7 @@ export const formatPublicLaunchConfirmationEventMessage = (
     Partial<Pick<PublicLaunchConfirmation, "targetSummary" | "checklistSummary">>
 ): string =>
   [
-    `${confirmation.platformLabel} launch confirmation was accepted by the operator.`,
+    `${confirmation.platformLabel} launch confirmation was accepted by the operator, and the confirmed stream start succeeded.`,
     createAuditEvidenceFragment("Target", confirmation.targetSummary),
     createAuditEvidenceFragment("Checklist", confirmation.checklistSummary)
   ]
@@ -70,6 +70,26 @@ export const formatPublicLaunchConfirmationCancelMessage = (
   ]
     .filter(Boolean)
     .join(" ");
+
+export interface PublicLaunchStartTransaction<TConfirmation> {
+  confirmation: TConfirmation | null;
+  prepare: () => Promise<void>;
+  start: () => Promise<void>;
+  onConfirmedStart: (confirmation: TConfirmation) => void | Promise<void>;
+}
+
+export const completePublicLaunchStart = async <TConfirmation>({
+  confirmation,
+  prepare,
+  start,
+  onConfirmedStart
+}: PublicLaunchStartTransaction<TConfirmation>): Promise<void> => {
+  await prepare();
+  await start();
+  if (confirmation !== null) {
+    await onConfirmedStart(confirmation);
+  }
+};
 
 const createTargetSummary = (profile: Pick<StudioProfile, "destination" | "platformPublishing">): string => {
   const destinationName = normalizeAuditText(profile.destination.name) || "Unnamed destination";

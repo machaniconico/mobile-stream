@@ -66,10 +66,20 @@ const files = {
   sensitiveTextDomain: read("src/domain/sensitiveText.ts"),
   sensitiveTextDomainTest: read("src/domain/sensitiveText.test.ts"),
   diagnosticSecretsDomain: read("src/domain/diagnosticSecrets.ts"),
+  evidencePersistenceDomain: read("src/domain/evidencePersistence.ts"),
+  validationRunStore: read("src/mobile/validationRunStore.ts"),
+  validationRunStoreTest: read("src/mobile/validationRunStore.test.ts"),
+  sessionSummaryStore: read("src/mobile/sessionSummaryStore.ts"),
+  sessionSummaryStoreTest: read("src/mobile/sessionSummaryStore.test.ts"),
+  streamSessionSummariesHook: read("src/native/useStreamSessionSummaries.ts"),
+  streamSessionSummariesHookTest: read("src/native/useStreamSessionSummaries.test.ts"),
   localStoreDomain: read("src/storage/localStore.ts"),
   secureProfileStoreDomain: read("src/mobile/secureProfileStore.ts"),
   webApp: read("src/app/App.tsx"),
   mobileApp: read("src/mobile/MobileApp.tsx"),
+  mobileAppTest: read("src/mobile/MobileApp.test.ts"),
+  mobileSceneStore: read("src/mobile/sceneStore.ts"),
+  mobileSceneStoreTest: read("src/mobile/sceneStore.test.ts"),
   webLiveSetupScreen: read("src/screens/LiveSetupScreen.tsx"),
   webStudioScreen: read("src/screens/StudioScreen.tsx"),
   mobileStudioScreen: read("src/mobile/MobileStudioScreen.tsx"),
@@ -85,13 +95,17 @@ const files = {
   streamValidationEvidenceDomain: read("src/domain/streamValidationEvidence.ts"),
   streamValidationEvidenceDomainTest: read("src/domain/streamValidationEvidence.test.ts"),
   nativeRuntimeDomain: read("src/domain/nativeRuntime.ts"),
+  iosSceneStore: read("ios/MobileLiveCaster/LiveCasterSceneStore.swift"),
   liveCasterBridge: read("ios/MobileLiveCaster/LiveCasterBridge.swift"),
   liveCasterSpeech: read("ios/MobileLiveCaster/LiveCasterSpeech.swift"),
   broadcastCredentialStore: read("ios/MobileLiveCaster/LiveCasterBroadcastCredentialStore.swift"),
   diagnosticHistoryStore: read("ios/MobileLiveCaster/LiveCasterDiagnosticHistoryStore.swift"),
   broadcastHandler: read("ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift"),
   androidDiagnosticHistoryCipher: read("android/app/src/main/java/com/mobilelivecaster/streaming/DiagnosticHistoryCipher.kt"),
-  androidSceneStore: read("android/app/src/main/java/com/mobilelivecaster/streaming/SceneStoreModule.kt")
+  androidSceneStore: read("android/app/src/main/java/com/mobilelivecaster/streaming/SceneStoreModule.kt"),
+  androidStillImageFaceDetectionTaskTest: read(
+    "android/app/src/test/java/com/mobilelivecaster/streaming/StillImageFaceDetectionTaskTest.kt"
+  )
 };
 
 const productionNativeSourceFiles = [
@@ -334,7 +348,27 @@ const checks = [
     expectIncludes(files.iosNativeVerificationScript, "MobileLiveCaster.debug.dylib");
     expectIncludes(files.iosNativeVerificationScript, "embedded and standalone ReplayKit executable hashes do not match");
     expectIncludes(files.releaseCandidateScript, "runCommercialSupportBundleGate(report, options);");
-    expectIncludes(files.supportBundleDomain, "bundleVersion: 62");
+    expectIncludes(files.supportBundleDomain, "bundleVersion: 64");
+    expectIncludes(files.evidencePersistenceDomain, "export interface EvidencePersistenceSnapshot");
+    expectIncludes(files.evidencePersistenceDomain, "createUnavailableEvidencePersistenceSnapshot");
+    expectIncludes(files.evidencePersistenceDomain, "transitionEvidencePersistenceClear");
+    expectIncludes(files.validationRunStore, "storedValue.length !== normalizedStoredRuns.length");
+    expectIncludes(files.validationRunStoreTest, "without rewriting them as an empty history");
+    expectIncludes(files.validationRunStoreTest, "serializes an initial validation-run load before a concurrent clear");
+    expectIncludes(files.sessionSummaryStore, "storedValue.length !== normalizedStoredSummaries.length");
+    expectIncludes(files.sessionSummaryStoreTest, "without rewriting them as an empty history");
+    expectIncludes(files.sessionSummaryStoreTest, "serializes an initial session-summary load before a concurrent clear");
+    expectIncludes(files.streamSessionSummariesHook, "persistenceRevision?: number");
+    expectIncludes(files.streamSessionSummariesHookTest, "diagnostic secret generation changes");
+    expectIncludes(files.mobileApp, "setStreamSessionSummariesLoaded(settled.loaded)");
+    expectIncludes(files.mobileApp, "setStreamValidationRunsLoaded(settled.loaded)");
+    expectIncludes(files.mobileApp, "persistenceRevision: persistedDiagnosticSecretsRevision");
+    expectIncludes(files.mobileAppTest, "setPersistedDiagnosticSecretsRevision((current) => current + 1)");
+    expectIncludes(files.supportBundleDomain, "evidencePersistence?: EvidencePersistenceSnapshot");
+    expectIncludes(files.supportBundleDomain, "createUnavailableEvidencePersistenceSnapshot()");
+    expectIncludes(files.supportBundleDomain, "evidencePersistence: normalizedEvidencePersistence");
+    expectIncludes(files.supportBundleDomainTest, "defaults omitted evidence persistence proof to unavailable");
+    expectIncludes(files.supportBundleDomainTest, "normalizes supplied evidence persistence before bundling");
     expectIncludes(files.nativeRuntimeDomain, "micCaptureUnrecoveredEventCount?: number");
     expectIncludes(files.nativeRuntimeDomain, "playbackCaptureUnrecoveredEventCount?: number");
     expectIncludes(files.streamSessionSummaryDomain, "micCaptureUnrecoveredEventCount?: number");
@@ -371,7 +405,20 @@ const checks = [
     expectIncludes(files.streamValidationEvidenceDomain, "requestedVideoWidth: number");
     expectIncludes(files.streamValidationEvidenceDomain, "nativeRuntimeEncoderProbeMatchesRequestedOutput: boolean");
     expectIncludes(files.streamValidationEvidenceDomainTest, "nativeRuntimePublisherPublishGeneration: 7");
-    expectIncludes(files.commercialReleaseGateDomain, "const minimumSupportBundleVersion = 62");
+    expectIncludes(files.commercialReleaseGateDomain, "const minimumSupportBundleVersion = 64");
+    expectIncludes(files.commercialReleaseGateDomain, "evidence-persistence-missing");
+    expectIncludes(files.commercialReleaseGateDomain, "evidence-persistence-inconsistent");
+    expectIncludes(files.commercialReleaseGateDomain, "validation-run-persistence-unavailable");
+    expectIncludes(files.commercialReleaseGateDomain, "validation-run-persistence-loading");
+    expectIncludes(files.commercialReleaseGateDomain, "validation-run-persistence-pending");
+    expectIncludes(files.commercialReleaseGateDomain, "session-summary-persistence-unavailable");
+    expectIncludes(files.commercialReleaseGateDomain, "session-summary-persistence-loading");
+    expectIncludes(files.commercialReleaseGateDomain, "session-summary-persistence-pending");
+    expectIncludes(files.commercialReleaseGateDomainTest, "blocks support bundles without encrypted evidence persistence proof");
+    expectIncludes(files.commercialReleaseGateDomainTest, "blocks unavailable encrypted validation-run storage");
+    expectIncludes(files.commercialReleaseGateDomainTest, "blocks loading encrypted session-summary storage");
+    expectIncludes(files.commercialReleaseGateDomainTest, "blocks pending unconfirmed validation runs and session summaries");
+    expectIncludes(files.commercialReleaseGateDomainTest, "blocks malformed support bundles without a summary instead of throwing");
     expectIncludes(files.commercialReleaseGateDomain, "Number(unrecoveredEventCount) === 0");
     expectIncludes(
       files.commercialReleaseGateDomainTest,
@@ -431,7 +478,20 @@ const checks = [
     expectIncludes(files.commercialReleaseGateDomain, "validation-evidence-manifest-android-publisher-mode");
     expectIncludes(files.commercialReleaseBundleScript, "isFirstPartyManifestPublishingDestination");
     expectIncludes(files.commercialReleaseBundleScriptTest, "blocks first-party platform dashboard manifests marked not-applicable");
-    expectIncludes(files.commercialReleaseBundleScript, "const minimumSupportBundleVersion = 62");
+    expectIncludes(files.commercialReleaseBundleScript, "const minimumSupportBundleVersion = 64");
+    expectIncludes(files.commercialReleaseBundleScript, "evidence-persistence-missing");
+    expectIncludes(files.commercialReleaseBundleScript, "evidence-persistence-inconsistent");
+    expectIncludes(files.commercialReleaseBundleScript, "validation-run-persistence-unavailable");
+    expectIncludes(files.commercialReleaseBundleScript, "validation-run-persistence-loading");
+    expectIncludes(files.commercialReleaseBundleScript, "validation-run-persistence-pending");
+    expectIncludes(files.commercialReleaseBundleScript, "session-summary-persistence-unavailable");
+    expectIncludes(files.commercialReleaseBundleScript, "session-summary-persistence-loading");
+    expectIncludes(files.commercialReleaseBundleScript, "session-summary-persistence-pending");
+    expectIncludes(files.commercialReleaseBundleScriptTest, "blocks support bundles without encrypted evidence persistence proof");
+    expectIncludes(files.commercialReleaseBundleScriptTest, "blocks unavailable encrypted validation-run storage");
+    expectIncludes(files.commercialReleaseBundleScriptTest, "blocks loading encrypted session-summary storage");
+    expectIncludes(files.commercialReleaseBundleScriptTest, "blocks pending unconfirmed validation runs and session summaries");
+    expectIncludes(files.commercialReleaseBundleScriptTest, "exact parity");
     expectIncludes(files.commercialReleaseBundleScript, "unrecoveredEventCount === 0");
     expectIncludes(
       files.commercialReleaseBundleScriptTest,
@@ -466,7 +526,7 @@ const checks = [
     expectIncludes(files.commercialReleaseBundleScript, "stream-rehearsal-not-ready");
     expectIncludes(files.commercialReleaseGateDomain, "validation-evidence-manifest-scope");
     expectIncludes(files.commercialReleaseBundleScript, "validation-evidence-manifest-scope");
-    expectIncludes(files.readme, "schema v62+");
+    expectIncludes(files.readme, "schema v64+");
     expectIncludes(
       files.readme,
       "exact equality across the current bundle quality, each run's requested output target, and the active native encoder's configured output"
@@ -506,9 +566,15 @@ const checks = [
     expectIncludes(files.streamValidationEvidenceDomain, "nativeRuntimeStillImageAssetAppGroupCompositedPixelCount");
     expectIncludes(files.streamValidationEvidenceDomain, "nativeRuntimeLive2dPosePayloadCount");
     expectIncludes(files.streamValidationEvidenceDomain, "hasNativeRuntimeLive2DPoseProof");
+    expectIncludes(files.streamValidationEvidenceDomain, "hasNativeRuntimeLive2DRendererProof");
+    expectIncludes(files.streamValidationEvidenceDomain, "nativeRuntimeLive2dRenderedPixelCount");
     expectIncludes(files.supportBundleDomain, "nativeRuntimeLive2dPosePayloadCount");
+    expectIncludes(files.supportBundleDomain, "nativeRuntimeLive2dRenderedPixelCount");
     expectIncludes(files.commercialReleaseGateDomain, "hasManifestLive2DPoseProof");
+    expectIncludes(files.commercialReleaseGateDomain, "hasManifestLive2DRendererProof");
     expectIncludes(files.commercialReleaseBundleScript, "hasLive2DPoseProof");
+    expectIncludes(files.commercialReleaseBundleScript, "hasLive2DRendererProof");
+    expectIncludes(files.commercialReleaseGateDomainTest, "blocks Live2D native runtime claims with");
     expectIncludes(files.streamValidationEvidenceDomain, "isProductionVrmRendererBackend");
     expectIncludes(files.commercialReleaseGateDomain, "hasManifestIosAppGroupStillImageProof");
     expectIncludes(files.commercialReleaseBundleScript, "hasIosAppGroupStillImageProof");
@@ -1094,7 +1160,7 @@ const checks = [
   check("iOS broadcast credentials use the shared Keychain instead of App Group UserDefaults", () => {
     const handoffPayload = swiftFunctionBlock(
       files.liveCasterBridge,
-      "func payload(renderGraphJSON: String, handoffID: String, expiresAt: Double)"
+      "func payload("
     );
     expectNotIncludes(handoffPayload, '"serverUrl"');
     expectNotIncludes(handoffPayload, '"streamKey"');
@@ -1145,6 +1211,24 @@ const checks = [
     expectIncludes(files.androidSceneStore, "VALIDATION_RUNS_ENCRYPTED");
     expectNotIncludes(files.androidSceneStore, "putString(SESSION_SUMMARIES_JSON, summariesJson)");
     expectNotIncludes(files.androidSceneStore, "putString(VALIDATION_RUNS_JSON, runsJson)");
+  }),
+  check("Native still-image auto rig uses bounded semantic face landmarks with pixel fallback", () => {
+    expectIncludes(files.sceneDomain, "selectAvatarIllustrationLandmarkAnalysis");
+    expectIncludes(files.sceneDomain, 'source: "semantic-detector"');
+    expectIncludes(files.sceneDomainTest, "mirrors a single semantic eye around the detected face center");
+    expectIncludes(files.mobileSceneStore, "normalizeNativeDetectorInput(parsed.detectorInput)");
+    expectIncludes(files.mobileSceneStore, ".slice(0, 8)");
+    expectIncludes(files.mobileSceneStore, ".slice(0, 64)");
+    expectIncludes(files.mobileSceneStoreTest, "maps native semantic detector faces through the shared auto-rig contract");
+    expectIncludes(files.androidSceneStore, "FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE");
+    expectIncludes(files.androidSceneStore, 'result.put("detectorInput", detectorInput)');
+    expectIncludes(files.androidSceneStore, "observeStillImageFaceDetectionTask(");
+    expectIncludes(files.androidSceneStore, "task.addOnCompleteListener(executor)");
+    expectIncludes(files.androidStillImageFaceDetectionTaskTest, "cancelled detector task settles pixel fallback");
+    expectIncludes(files.sceneDomainTest, "does not promote unusable detector landmarks above valid pixel evidence");
+    expectIncludes(files.mobileSceneStoreTest, "drops out-of-frame native landmarks before semantic selection");
+    expectIncludes(files.iosSceneStore, "VNDetectFaceLandmarksRequest()");
+    expectIncludes(files.iosSceneStore, 'result["detectorInput"] = detectorInput');
   }),
   check("iOS speech synthesis is serialized on the main queue", () => {
     expectIncludes(files.liveCasterSpeech, "AVSpeechSynthesizerDelegate, @unchecked Sendable");

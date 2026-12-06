@@ -433,6 +433,16 @@ function createPhysicalDeviceValidationRunbook({ mode, platforms }) {
           "Retained validation run with physical Android identity, stable monitor hold, non-zero native sent video/audio frames, bytes written, and zero publisher drops."
       }),
       validationRunbookStep({
+        id: "android-endurance",
+        platform: "android",
+        deviceReady: androidReady,
+        title: "Android 30-minute endurance hold",
+        action:
+          "Keep one private RTMPS session live on the physical Android device for at least 30 minutes without restarting the app, capture, encoder, or publisher.",
+        requiredEvidence:
+          "At least 1800 seconds and 180 retained monitor samples from the same session, stable bitrate/FPS, zero dropped-frame increase, zero reconnect attempts, and no terminal publisher error."
+      }),
+      validationRunbookStep({
         id: "android-mediacodec-compositor",
         platform: "android",
         deviceReady: androidReady,
@@ -466,6 +476,16 @@ function createPhysicalDeviceValidationRunbook({ mode, platforms }) {
           "Run the app and ReplayKit Broadcast Upload Extension on a connected physical iPhone/iPad, start a private RTMPS stream, and record in-app validation evidence from that same run.",
         requiredEvidence:
           "Retained validation run with physical iOS identity, stable monitor hold, non-zero native sent video/audio frames, bytes written, and zero publisher drops."
+      }),
+      validationRunbookStep({
+        id: "ios-endurance",
+        platform: "ios",
+        deviceReady: iosReady,
+        title: "iOS 30-minute endurance hold",
+        action:
+          "Keep one ReplayKit private RTMPS session live on the physical iPhone/iPad for at least 30 minutes without restarting the app, extension, encoder, or publisher.",
+        requiredEvidence:
+          "At least 1800 seconds and 180 retained monitor samples from the same session, stable bitrate/FPS, zero dropped-frame increase, zero reconnect attempts, and no terminal publisher error."
       }),
       validationRunbookStep({
         id: "ios-app-group-still-image",
@@ -921,16 +941,30 @@ function validatePhysicalDeviceValidationRunbook(runbook, mode, failures) {
     mode === "all"
       ? [
           "android-private-rtmps",
+          "android-endurance",
           "android-mediacodec-compositor",
           "android-monitor-latency",
           "ios-private-rtmps",
+          "ios-endurance",
           "ios-app-group-still-image",
           "ios-monitor-latency",
           "youtube-twitch-ingest"
         ]
       : mode === "android"
-        ? ["android-private-rtmps", "android-mediacodec-compositor", "android-monitor-latency", "youtube-twitch-ingest"]
-        : ["ios-private-rtmps", "ios-app-group-still-image", "ios-monitor-latency", "youtube-twitch-ingest"];
+        ? [
+            "android-private-rtmps",
+            "android-endurance",
+            "android-mediacodec-compositor",
+            "android-monitor-latency",
+            "youtube-twitch-ingest"
+          ]
+        : [
+            "ios-private-rtmps",
+            "ios-endurance",
+            "ios-app-group-still-image",
+            "ios-monitor-latency",
+            "youtube-twitch-ingest"
+          ];
 
   for (const id of requiredStepIds) {
     if (!steps.some((step) => step?.id === id)) {

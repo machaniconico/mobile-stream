@@ -26,6 +26,7 @@ export interface PublicLaunchChecklistItem {
   label: string;
   detail: string;
   action: string;
+  sourceIssueCode?: string;
 }
 
 export interface PublicLaunchChecklist {
@@ -556,7 +557,12 @@ const createEngineItem = (
   diagnostics: PublicLaunchChecklistInput["diagnostics"],
   profile: PublicLaunchChecklistInput["profile"]
 ): PublicLaunchChecklistItem => {
-  const issue = findMostSevereIssue(preflight, ["engine", "operation"]);
+  const issue =
+    findMostSevereIssue(
+      preflight,
+      ["engine", "operation"],
+      (candidate) => !isYouTubeTransitionEngineStateIssueCode(candidate.code)
+    ) ?? findMostSevereIssue(preflight, ["engine", "operation"]);
   if (issue) {
     return issueItem("engine", "Engine state", issue);
   }
@@ -567,7 +573,8 @@ const createEngineItem = (
       status: "fail",
       label: "Engine state",
       detail: `Native streaming engine is not active; current engine platform is ${diagnostics.telemetry.enginePlatform}.`,
-      action: "Install and verify the iOS or Android native LiveCaster module before starting a public or Twitch stream."
+      action: "Install and verify the iOS or Android native LiveCaster module before starting a public or Twitch stream.",
+      sourceIssueCode: "engine-native-runtime-not-active"
     };
   }
 
@@ -581,6 +588,11 @@ const createEngineItem = (
 };
 
 const isNativeEnginePlatform = (platform: string): boolean => platform === "ios" || platform === "android";
+
+const youtubeTransitionEngineStateIssueCodes = new Set(["engine-live", "engine-reconnecting"]);
+
+export const isYouTubeTransitionEngineStateIssueCode = (code: string): boolean =>
+  youtubeTransitionEngineStateIssueCodes.has(code);
 
 const findMostSevereIssue = (
   preflight: StreamStartPreflightReport,
@@ -604,7 +616,8 @@ const issueItem = (
   status: issue.severity === "block" ? "fail" : "warn",
   label,
   detail: issue.message,
-  action: issue.recommendation
+  action: issue.recommendation,
+  sourceIssueCode: issue.code
 });
 
 const countItems = (items: PublicLaunchChecklistItem[], status: PublicLaunchChecklistItemStatus): number =>

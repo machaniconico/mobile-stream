@@ -148,10 +148,16 @@ iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
       }
     ]);
     expect(report.runbook).toMatchObject({
-      summary: "7 commercial physical-device validation step(s) are ready to execute for all mode.",
+      summary: "9 commercial physical-device validation step(s) are ready to execute for all mode.",
       steps: [
         {
           id: "android-private-rtmps",
+          platform: "android",
+          status: "ready-to-run",
+          deviceReady: true
+        },
+        {
+          id: "android-endurance",
           platform: "android",
           status: "ready-to-run",
           deviceReady: true
@@ -170,6 +176,12 @@ iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
         },
         {
           id: "ios-private-rtmps",
+          platform: "ios",
+          status: "ready-to-run",
+          deviceReady: true
+        },
+        {
+          id: "ios-endurance",
           platform: "ios",
           status: "ready-to-run",
           deviceReady: true
@@ -194,8 +206,10 @@ iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
         }
       ]
     });
-    expect(report.runbook.steps[1].requiredEvidence).toContain("android-canvas-mediacodec");
-    expect(report.runbook.steps[4].requiredEvidence).toContain("ios-replaykit-coregraphics");
+    expect(report.runbook.steps[1].requiredEvidence).toContain("1800 seconds");
+    expect(report.runbook.steps[2].requiredEvidence).toContain("android-canvas-mediacodec");
+    expect(report.runbook.steps[5].requiredEvidence).toContain("1800 seconds");
+    expect(report.runbook.steps[6].requiredEvidence).toContain("ios-replaykit-coregraphics");
   });
 
   it("blocks Android candidates when runtime qemu proof is missing or reports emulator hardware", () => {

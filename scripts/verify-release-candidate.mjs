@@ -393,6 +393,7 @@ function runExistingReleaseArtifactPathSafetyGate(report, options) {
   report.gates.push(gate);
 
   try {
+    assertWritableRegularPath(options.reportJsonPath, "Release candidate report");
     assertExistingReleaseArtifactPathsSafe(options);
     gate.status = "passed";
     gate.exitCode = 0;

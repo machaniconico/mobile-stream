@@ -2,12 +2,15 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
+import { createCommercialReleaseGate as createDomainCommercialReleaseGate } from "../src/domain/commercialReleaseGate.ts";
+import { createCommercialReleaseGate as createCliCommercialReleaseGate } from "./verify-commercial-release-bundle.mjs";
 
-const fixturePath = ".artifacts/verify-commercial-release-bundle-test/support-bundle.json";
+const fixtureRoot = `.artifacts/verify-commercial-release-bundle-test-${process.pid}`;
+const fixturePath = `${fixtureRoot}/support-bundle.json`;
 
 describe("commercial release bundle verifier CLI", () => {
   afterEach(() => {
-    rmSync(".artifacts/verify-commercial-release-bundle-test", { recursive: true, force: true });
+    rmSync(fixtureRoot, { recursive: true, force: true });
   });
 
   it("passes a redacted commercial support bundle", () => {
@@ -23,8 +26,253 @@ describe("commercial release bundle verifier CLI", () => {
 
     const result = runVerifier();
 
+    expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("Can release: yes");
+  });
+
+  it("blocks visible Live2D scenes whose retained native rows report zero sources", () => {
+    writeBundle({ scene: visibleLive2DScene() });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Validation evidence manifest");
+    expect(result.stdout).toContain("Can release: no");
+  });
+
+  it.each([
+    ["development SDK mode", { nativeRuntimeLive2dSdkMode: "development" }],
+    ["missing release trust", { nativeRuntimeLive2dSdkReleaseTrustVerified: false }]
+  ])("blocks Live2D release proof with %s", (_label, override) => {
+    writeBundle({
+      scene: visibleLive2DScene(),
+      summary: {
+        validationEvidenceRunManifest: [
+          manifestRun("ios", "svr1-ios", live2DManifestProof("ios")),
+          manifestRun("android", "svr1-android", {
+            ...live2DManifestProof("android"),
+            ...override
+          })
+        ]
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Validation evidence manifest");
+  });
+
+  it("keeps domain and CLI gate issues, summary, and primary action in exact parity", () => {
+    const generatedAt = "2026-06-23T12:00:00.000Z";
+    const options = { now: new Date(generatedAt), maxBundleAgeHours: 24 };
+    const bundle = createBundle({ generatedAt });
+    const domainGate = createDomainCommercialReleaseGate(bundle, options);
+    const cliGate = createCliCommercialReleaseGate(bundle, options);
+
+    expect(cliGate).toMatchObject({
+      canRelease: domainGate.canRelease,
+      status: domainGate.status,
+      bundleAgeHours: domainGate.bundleAgeHours,
+      issues: domainGate.issues,
+      summary: domainGate.summary,
+      primaryAction: domainGate.primaryAction
+    });
+
+    const missingSummaryBundle = createBundle({ generatedAt });
+    delete missingSummaryBundle.summary;
+    const missingDomainGate = createDomainCommercialReleaseGate(missingSummaryBundle, options);
+    const missingCliGate = createCliCommercialReleaseGate(missingSummaryBundle, options);
+    expect(missingCliGate.issues).toEqual(missingDomainGate.issues);
+    expect(missingCliGate.primaryAction).toBe(missingDomainGate.primaryAction);
+
+    const missingIdentityBundle = createBundle({ generatedAt });
+    delete missingIdentityBundle.app;
+    const missingIdentityDomainGate = createDomainCommercialReleaseGate(missingIdentityBundle, options);
+    const missingIdentityCliGate = createCliCommercialReleaseGate(missingIdentityBundle, options);
+    expect(missingIdentityCliGate.issues).toEqual(missingIdentityDomainGate.issues);
+    expect(missingIdentityCliGate.primaryAction).toBe(missingIdentityDomainGate.primaryAction);
+
+    const multipleFailureBundle = createBundle({ generatedAt });
+    multipleFailureBundle.evidencePersistence = {
+      ...readyEvidencePersistence(),
+      pendingCount: 1,
+      validationRuns: { status: "ready", pendingCount: 1, message: "" }
+    };
+    multipleFailureBundle.summary.preflightStatus = "blocked";
+    multipleFailureBundle.summary.launchBlockCount = 1;
+    const multipleFailureDomainGate = createDomainCommercialReleaseGate(multipleFailureBundle, options);
+    const multipleFailureCliGate = createCliCommercialReleaseGate(multipleFailureBundle, options);
+    expect(multipleFailureCliGate.issues).toEqual(multipleFailureDomainGate.issues);
+    expect(multipleFailureCliGate.primaryAction).toBe(multipleFailureDomainGate.primaryAction);
+
+    const manifestFailureBundle = createBundle({ generatedAt });
+    manifestFailureBundle.summary.validationEvidenceRunManifest[0].sceneFingerprint = "scene1-mismatch";
+    const manifestFailureDomainGate = createDomainCommercialReleaseGate(manifestFailureBundle, options);
+    const manifestFailureCliGate = createCliCommercialReleaseGate(manifestFailureBundle, options);
+    expect(manifestFailureCliGate.issues).toEqual(manifestFailureDomainGate.issues);
+    expect(manifestFailureCliGate.primaryAction).toBe(manifestFailureDomainGate.primaryAction);
+  });
+
+  it.each([
+    [
+      "visible text without rendered program output",
+      (summary) => {
+        summary.textOverlayStatus = "pass";
+        summary.textOverlayVisibleSourceCount = 1;
+        summary.textOverlayRenderVisibleSourceCount = 0;
+        summary.textOverlaySummary = "Visible text has no rendered program-output proof.";
+        summary.textOverlayRecommendation = "Confirm text rendering before release.";
+      }
+    ],
+    [
+      "failed chat overlay evidence",
+      (summary) => {
+        summary.chatOverlayStatus = "fail";
+        summary.chatOverlaySummary = "Chat overlay validation failed.";
+        summary.chatOverlayRecommendation = "Resolve chat overlay blockers before release.";
+      }
+    ],
+    [
+      "enabled live captions without final cue evidence",
+      (summary) => {
+        summary.liveCaptionStatus = "pass";
+        summary.liveCaptionEnabled = true;
+        summary.liveCaptionRecognitionStatus = "listening";
+        summary.liveCaptionVisibleRuntimeSourceCount = 1;
+        summary.liveCaptionActiveCueCount = 1;
+        summary.liveCaptionFinalCueCount = 0;
+        summary.liveCaptionTranscriptCount = 0;
+        summary.liveCaptionSummary = "Enabled live captions have no final cue evidence.";
+        summary.liveCaptionRecommendation = "Confirm a final caption cue before release.";
+      }
+    ]
+  ])("keeps domain and CLI issue parity for %s", (_label, mutateSummary) => {
+    const generatedAt = "2026-06-23T12:00:00.000Z";
+    const options = { now: new Date(generatedAt), maxBundleAgeHours: 24 };
+    const bundle = createBundle({ generatedAt });
+    mutateSummary(bundle.summary);
+
+    const domainGate = createDomainCommercialReleaseGate(bundle, options);
+    const cliGate = createCliCommercialReleaseGate(bundle, options);
+
+    expect(cliGate.issues).toEqual(domainGate.issues);
+    expect(cliGate.primaryAction).toBe(domainGate.primaryAction);
+  });
+
+  it("blocks support bundles without encrypted evidence persistence proof", () => {
+    writeBundle({ evidencePersistence: undefined });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Encrypted evidence persistence");
+    expect(result.stdout).toContain(
+      "The support bundle is missing complete encrypted validation-run and session-summary persistence proof."
+    );
+  });
+
+  it("blocks unavailable encrypted validation-run storage", () => {
+    writeBundle({
+      evidencePersistence: {
+        ...readyEvidencePersistence(),
+        status: "unavailable",
+        validationRuns: {
+          status: "unavailable",
+          pendingCount: 0,
+          message: "Validation-run encrypted storage could not be loaded or verified."
+        }
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Validation-run persistence");
+    expect(result.stdout).toContain("Encrypted validation-run persistence is unavailable.");
+  });
+
+  it("blocks loading encrypted session-summary storage", () => {
+    writeBundle({
+      evidencePersistence: {
+        ...readyEvidencePersistence(),
+        status: "loading",
+        sessionSummaries: { status: "loading", pendingCount: 0, message: "" }
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Session-summary persistence");
+    expect(result.stdout).toContain("Encrypted session-summary persistence is still loading.");
+  });
+
+  it("blocks pending unconfirmed validation runs and session summaries", () => {
+    writeBundle({
+      evidencePersistence: {
+        ...readyEvidencePersistence(),
+        pendingCount: 3,
+        validationRuns: { status: "ready", pendingCount: 2, message: "" },
+        sessionSummaries: { status: "ready", pendingCount: 1, message: "" }
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("2 validation runs await encrypted save and read-back confirmation.");
+    expect(result.stdout).toContain("1 session summary awaits encrypted save and read-back confirmation.");
+  });
+
+  it("blocks aggregate persistence proof that disagrees with its history states", () => {
+    writeBundle({
+      evidencePersistence: {
+        ...readyEvidencePersistence(),
+        status: "unavailable",
+        pendingCount: 1
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Encrypted evidence persistence aggregate status or pending count");
+  });
+
+  it.each([
+    ["negative aggregate pending count", { ...readyEvidencePersistence(), pendingCount: -1 }],
+    [
+      "fractional validation pending count",
+      {
+        ...readyEvidencePersistence(),
+        validationRuns: { status: "ready", pendingCount: 0.5, message: "" }
+      }
+    ],
+    [
+      "string session pending count",
+      {
+        ...readyEvidencePersistence(),
+        sessionSummaries: { status: "ready", pendingCount: "0", message: "" }
+      }
+    ],
+    [
+      "unknown history status",
+      {
+        ...readyEvidencePersistence(),
+        validationRuns: { status: "verified", pendingCount: 0, message: "" }
+      }
+    ]
+  ])("blocks malformed encrypted persistence proof with %s", (_label, evidencePersistence) => {
+    writeBundle({ evidencePersistence });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      "The support bundle is missing complete encrypted validation-run and session-summary persistence proof."
+    );
   });
 
   it("rejects warning-approved commercial support-bundle verification", () => {
@@ -56,22 +304,22 @@ describe("commercial release bundle verifier CLI", () => {
     const result = runVerifier();
 
     expect(result.status).toBe(1);
-    expect(result.stdout).toContain("Support bundle v21 is older than the required v62.");
+    expect(result.stdout).toContain("Support bundle v21 is older than the required v64.");
   });
 
-  it("blocks v61 support bundles because capture-recovery proof requires v62", () => {
+  it("blocks v63 support bundles because commercial mic-activity proof requires v64", () => {
     writeBundle({
       app: {
         name: "MobileLiveCaster",
         reportVersion: 1,
-        bundleVersion: 61
+        bundleVersion: 63
       }
     });
 
     const result = runVerifier();
 
     expect(result.status).toBe(1);
-    expect(result.stdout).toContain("Support bundle v61 is older than the required v62.");
+    expect(result.stdout).toContain("Support bundle v63 is older than the required v64.");
   });
 
   it("rejects string support bundle versions instead of coercing the schema", () => {
@@ -154,7 +402,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationAt: "2026-06-23T11:28:00.000Z",
-        publicLaunchLastConfirmationMessage: "YouTube Public launch confirmation was accepted by the operator."
+        publicLaunchLastConfirmationMessage: "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded."
       }
     });
 
@@ -172,7 +420,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationAt: "2026-06-23T11:28:00.000Z",
         publicLaunchLastConfirmationMessage:
-          "Twitch Public launch confirmation was accepted by the operator. Target: Twitch, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+          "Twitch Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -190,7 +438,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationAt: "2026-06-23T11:28:00.000Z",
         publicLaunchLastConfirmationMessage:
-          "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 8 pass / 1 warn / 0 fail, Public launch checklist still has warnings."
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 8 pass / 1 warn / 0 fail, Public launch checklist still has warnings."
       }
     });
 
@@ -207,7 +455,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationMessage:
-          "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -224,7 +472,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationMessage:
-          "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status live. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status live. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -252,7 +500,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationMessage:
-          "Twitch launch confirmation was accepted by the operator. Target: Twitch Auto. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          "Twitch launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch Auto. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
         platformPublishingFreshnessSummary: "Twitch dashboard status was checked 1 minutes ago.",
         validationEvidenceRunManifest: [twitchManifestRun("ios", "svr1-ios"), twitchManifestRun("android", "svr1-android")]
       }
@@ -282,7 +530,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationMessage:
-          "Twitch launch confirmation was accepted by the operator. Target: Twitch Auto, category Just Chatting, category ID selected, channel status live. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          "Twitch launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch Auto, category Just Chatting, category ID selected, channel status live. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
         platformPublishingFreshnessSummary: "Twitch dashboard status was checked 1 minutes ago.",
         validationEvidenceRunManifest: [twitchManifestRun("ios", "svr1-ios"), twitchManifestRun("android", "svr1-android")]
       }
@@ -312,7 +560,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationMessage:
-          "Twitch launch confirmation was accepted by the operator. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          "Twitch launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
         platformPublishingFreshnessSummary: "Twitch dashboard status was checked 1 minutes ago.",
         validationEvidenceRunManifest: [twitchManifestRun("ios", "svr1-ios"), twitchManifestRun("android", "svr1-android")]
       }
@@ -333,7 +581,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationAt: "2026-06-23T11:31:00.000Z",
         publicLaunchLastConfirmationMessage:
-          "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -353,7 +601,7 @@ describe("commercial release bundle verifier CLI", () => {
         publicLaunchLastConfirmationAt: "2026-06-23T11:28:00.000Z",
         platformPublishingFreshnessCheckedAt: "2026-06-23T11:29:00.000Z",
         publicLaunchLastConfirmationMessage:
-          "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -376,7 +624,7 @@ describe("commercial release bundle verifier CLI", () => {
           manifestRun("android", "svr1-android")
         ],
         publicLaunchLastConfirmationMessage:
-          "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -387,13 +635,29 @@ describe("commercial release bundle verifier CLI", () => {
     expect(result.stdout).toContain("The support bundle is missing valid public launch confirmation summary evidence.");
   });
 
-  it("accepts confirmed public launch events with retained target and checklist audit evidence", () => {
+  it("blocks operator confirmation evidence that predates a successful stream start", () => {
     writeBundle({
       summary: {
         publicLaunchConfirmationEventCount: 1,
         publicLaunchLastConfirmationStatus: "confirmed",
         publicLaunchLastConfirmationMessage:
           "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Public launch confirmation audit");
+  });
+
+  it("accepts confirmed public launch events with retained target and checklist audit evidence", () => {
+    writeBundle({
+      summary: {
+        publicLaunchConfirmationEventCount: 1,
+        publicLaunchLastConfirmationStatus: "confirmed",
+        publicLaunchLastConfirmationMessage:
+          "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready."
       }
     });
 
@@ -417,7 +681,7 @@ describe("commercial release bundle verifier CLI", () => {
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain("Scene fingerprint");
-    expect(result.stdout).toContain("Support bundle v62 is missing scene composition fingerprint evidence.");
+    expect(result.stdout).toContain("Support bundle v64 is missing scene composition fingerprint evidence.");
   });
 
   it("blocks current support bundles with mismatched scene fingerprints", () => {
@@ -436,6 +700,50 @@ describe("commercial release bundle verifier CLI", () => {
     expect(result.stdout).toContain("Summary and scene fingerprint values do not match.");
   });
 
+  it("blocks partially zeroed Live2D scene records that disagree with retained topology counts", () => {
+    const scene = visibleLive2DScene();
+    scene.sources = [];
+    scene.live2dSourceCount = 0;
+    writeBundle({
+      scene,
+      summary: { sourceCount: 1, visibleSourceCount: 1 }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Scene source integrity");
+    expect(result.stdout).toContain("trusted scene identity do not agree");
+  });
+
+  it("blocks consistently zeroed Live2D records that retain the validated scene identity", () => {
+    const scene = visibleLive2DScene();
+    scene.sourceTopologyFingerprint = "scene-topology1-h741638a5-n2";
+    scene.sourceCounts.live2d = 0;
+    scene.visibleSourceCount = 0;
+    scene.lockedSourceCount = 0;
+    scene.live2dSourceCount = 0;
+    scene.sources = [];
+    writeBundle({
+      scene,
+      summary: {
+        sceneFingerprint: visibleLive2DSceneFingerprint,
+        sourceCount: 0,
+        visibleSourceCount: 0,
+        validationEvidenceRunManifest: [
+          manifestRun("ios", "svr1-ios", { sceneFingerprint: visibleLive2DSceneFingerprint }),
+          manifestRun("android", "svr1-android", { sceneFingerprint: visibleLive2DSceneFingerprint })
+        ]
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("Scene source integrity");
+    expect(result.stdout).toContain("trusted scene identity do not agree");
+  });
+
   it("blocks current support bundles when retained validation runs are from another scene", () => {
     writeBundle({
       summary: {
@@ -450,7 +758,7 @@ describe("commercial release bundle verifier CLI", () => {
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain("Validation evidence manifest");
-    expect(result.stdout).toContain("do not match the current scene fingerprint scene1-ready");
+    expect(result.stdout).toContain(`do not match the current scene fingerprint ${emptySceneFingerprint}`);
   });
 
   it("blocks current support bundles without native caption overlay summary evidence", () => {
@@ -924,6 +1232,40 @@ describe("commercial release bundle verifier CLI", () => {
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain("production video/audio encoder backends");
+  });
+
+  it.each([
+    ["a current stalled status", { nativeRuntimeContinuityStatus: "video-stalled" }],
+    ["a recovered stall incident", { nativeRuntimeVideoStallCount: 1 }],
+    ["a nonzero max duration with zero incident counts", { nativeRuntimeMaxVideoStallDurationMs: 5_000 }],
+    [
+      "missing legacy continuity fields",
+      {
+        nativeRuntimeContinuityStatus: undefined,
+        nativeRuntimeVideoStallCount: undefined,
+        nativeRuntimeAudioStallCount: undefined,
+        nativeRuntimeMaxVideoStallDurationMs: undefined,
+        nativeRuntimeMaxAudioStallDurationMs: undefined
+      }
+    ]
+  ])("blocks claimed native runtime passes with %s", (_label, continuityPatch) => {
+    const bundle = createBundle({
+      summary: {
+        validationEvidenceRunManifest: [
+          manifestRun("ios", "svr1-ios", continuityPatch),
+          manifestRun("android", "svr1-android")
+        ]
+      }
+    });
+    const options = { now: new Date(bundle.generatedAt), maxBundleAgeHours: 24 };
+
+    expect(createDomainCommercialReleaseGate(bundle, options).canRelease).toBe(false);
+    expect(createCliCommercialReleaseGate(bundle, options).canRelease).toBe(false);
+
+    writeBundle({ summary: bundle.summary });
+    const result = runVerifier();
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("claimed native runtime evidence");
   });
 
   it.each([
@@ -1693,7 +2035,24 @@ describe("commercial release bundle verifier CLI", () => {
     writeBundle({
       summary: {
         validationEvidenceRunManifest: [
-          manifestRun("ios", "svr1-ios", { monitorHoldDurationSeconds: 59 }),
+          manifestRun("ios", "svr1-ios", { monitorHoldDurationSeconds: 1799 }),
+          manifestRun("android", "svr1-android")
+        ]
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("stable duration, sample count");
+    expect(result.stdout).toContain("1800s / 180 samples");
+  });
+
+  it("blocks monitor-hold claims at 179 retained samples", () => {
+    writeBundle({
+      summary: {
+        validationEvidenceRunManifest: [
+          manifestRun("ios", "svr1-ios", { monitorHoldSampleCount: 179 }),
           manifestRun("android", "svr1-android")
         ]
       }
@@ -1735,7 +2094,7 @@ describe("commercial release bundle verifier CLI", () => {
           manifestRun("ios", "svr1-ios-older", { createdAt: "2026-06-23T09:00:00.000Z" }),
           manifestRun("ios", "svr1-ios-latest", {
             createdAt: "2026-06-23T10:00:00.000Z",
-            monitorHoldDurationSeconds: 59
+            monitorHoldDurationSeconds: 1799
           }),
           manifestRun("android", "svr1-android", { createdAt: "2026-06-23T10:00:00.000Z" })
         ]
@@ -1917,6 +2276,223 @@ describe("commercial release bundle verifier CLI", () => {
     expect(result.stdout).toContain("zero dropped frames, and zero reconnects");
   });
 
+  it.each(
+    (() => {
+      const fields = [
+        "audioMicExpected",
+        "audioMicActivityStatus",
+        "audioMicActivitySource",
+        "audioMicActivityObservationCount",
+        "audioMicActivityPeakLevel",
+        "audioMicActivityActivePercent",
+        "audioMicActivitySessionId",
+        "audioMicActivityObservedAt",
+        "audioMicActivitySessionStartedAt",
+        "audioMicActivitySessionEndedAt",
+        "audioMicActivityFreshAtEnd"
+      ];
+      const cases = [
+        { label: "ready active proof", expectedReady: true, mutate: () => undefined },
+        ...fields.map((field) => ({
+          label: `missing ${field}`,
+          expectedReady: false,
+          mutate: (run) => {
+            delete run[field];
+          }
+        })),
+        {
+          label: "two observations",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityObservationCount: 2 })
+        },
+        {
+          label: "low peak",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityPeakLevel: 0.079 })
+        },
+        {
+          label: "low active percent",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityActivePercent: 14 })
+        },
+        {
+          label: "fractional observation count",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityObservationCount: 3.5 })
+        },
+        {
+          label: "unsafe observation count",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityObservationCount: Number.MAX_SAFE_INTEGER + 1 })
+        },
+        {
+          label: "fractional active percent",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityActivePercent: 15.5 })
+        },
+        {
+          label: "mismatched mic proof session",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivitySessionId: "previous-session" })
+        },
+        {
+          label: "padded mic proof session",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivitySessionId: ` ${run.nativeRuntimeSessionId}` })
+        },
+        {
+          label: "matching padded mic and native sessions",
+          expectedReady: false,
+          mutate: (run) => {
+            const paddedSessionId = ` ${run.nativeRuntimeSessionId}`;
+            Object.assign(run, {
+              audioMicActivitySessionId: paddedSessionId,
+              nativeRuntimeSessionId: paddedSessionId
+            });
+          }
+        },
+        {
+          label: "matching padded mic and native session timestamps",
+          expectedReady: false,
+          mutate: (run) => {
+            const paddedStartedAt = ` ${run.nativeRuntimeSessionStartedAt}`;
+            const paddedEndedAt = `${run.nativeRuntimeSessionEndedAt} `;
+            Object.assign(run, {
+              audioMicActivityObservedAt: paddedEndedAt,
+              audioMicActivitySessionStartedAt: paddedStartedAt,
+              audioMicActivitySessionEndedAt: paddedEndedAt,
+              nativeRuntimeSessionStartedAt: paddedStartedAt,
+              nativeRuntimeSessionEndedAt: paddedEndedAt
+            });
+          }
+        },
+        {
+          label: "stale prior-session mic proof with next-start quality evidence",
+          expectedReady: false,
+          mutate: (run) =>
+            Object.assign(run, {
+              audioMicActivityObservedAt: "2025-06-23T10:59:59.000Z",
+              audioMicActivitySessionStartedAt: "2025-06-23T10:58:00.000Z",
+              audioMicActivitySessionEndedAt: "2025-06-23T11:00:00.000Z",
+              nativeRuntimeSessionStartedAt: "2025-06-23T10:58:00.000Z",
+              nativeRuntimeSessionEndedAt: "2025-06-23T11:00:00.000Z",
+              qualityAutomationLiveUpdateCount: 0,
+              qualityAutomationNextTargetCount: 1
+            })
+        },
+        {
+          label: "string activity numbers",
+          expectedReady: false,
+          mutate: (run) =>
+            Object.assign(run, {
+              audioMicActivityObservationCount: "3",
+              audioMicActivityPeakLevel: "0.2",
+              audioMicActivityActivePercent: "100"
+            })
+        },
+        {
+          label: "non-finite peak",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityPeakLevel: Number.POSITIVE_INFINITY })
+        },
+        {
+          label: "peak above one",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityPeakLevel: 1.01 })
+        },
+        {
+          label: "active percent above one hundred",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMicActivityActivePercent: 101 })
+        },
+        {
+          label: "negative monitor latency",
+          expectedReady: false,
+          mutate: (run) => Object.assign(run, { audioMonitorLatencyMs: -1 })
+        },
+        {
+          label: "intentional mute",
+          expectedReady: true,
+          mutate: (run) =>
+            Object.assign(run, {
+              audioMicExpected: false,
+              audioMicActivityStatus: "not-required",
+              audioMicActivitySource: "none",
+              audioMicActivityObservationCount: 0,
+              audioMicActivityPeakLevel: 0,
+              audioMicActivityActivePercent: 0,
+              audioMicActivityObservedAt: null
+            })
+        },
+        {
+          label: "intentional mute with incorrect status",
+          expectedReady: false,
+          mutate: (run) =>
+            Object.assign(run, {
+              audioMicExpected: false,
+              audioMicActivityStatus: "pass",
+              audioMicActivitySource: "none",
+              audioMicActivityObservationCount: 0,
+              audioMicActivityPeakLevel: 0,
+              audioMicActivityActivePercent: 0,
+              audioMicActivityObservedAt: null
+            })
+        },
+        {
+          label: "intentional mute with missing source",
+          expectedReady: false,
+          mutate: (run) => {
+            Object.assign(run, {
+              audioMicExpected: false,
+              audioMicActivityStatus: "not-required",
+              audioMicActivityObservationCount: 0,
+              audioMicActivityPeakLevel: 0,
+              audioMicActivityActivePercent: 0,
+              audioMicActivityObservedAt: null
+            });
+            delete run.audioMicActivitySource;
+          }
+        },
+        {
+          label: "intentional mute with retained observations",
+          expectedReady: false,
+          mutate: (run) =>
+            Object.assign(run, {
+              audioMicExpected: false,
+              audioMicActivityStatus: "not-required",
+              audioMicActivitySource: "none",
+              audioMicActivityObservationCount: 1,
+              audioMicActivityPeakLevel: 0,
+              audioMicActivityActivePercent: 0,
+              audioMicActivityObservedAt: null
+            })
+        }
+      ];
+      return ["ios", "android"].flatMap((devicePlatform) =>
+        cases.map((testCase) => ({ devicePlatform, ...testCase }))
+      );
+    })()
+  )("$devicePlatform $label", ({ devicePlatform, expectedReady, mutate }) => {
+    const generatedAt = "2026-06-23T12:00:00.000Z";
+    const now = new Date(generatedAt);
+    const bundle = createBundle({ generatedAt });
+    const run = bundle.summary.validationEvidenceRunManifest.find(
+      (candidate) => candidate.devicePlatform === devicePlatform
+    );
+    expect(run).toBeDefined();
+    mutate(run);
+
+    const cliGate = createCliCommercialReleaseGate(bundle, { now, maxBundleAgeHours: 24 });
+    const domainGate = createDomainCommercialReleaseGate(bundle, { now, maxBundleAgeHours: 24 });
+    const issueCodes = cliGate.issues.map((issue) => issue.code);
+
+    expect(cliGate.issues).toEqual(domainGate.issues);
+    expect(cliGate.status).toBe(domainGate.status);
+    expect(cliGate.status).toBe(expectedReady ? "ready" : "blocked");
+    expect(issueCodes.includes("validation-evidence-manifest-audio-monitor")).toBe(!expectedReady);
+    expect(issueCodes.includes("validation-evidence-manifest-integrity")).toBe(!expectedReady);
+  });
+
   it("blocks audio claims when retained manifests lack native monitor write proof", () => {
     writeBundle({
       summary: {
@@ -1950,6 +2526,27 @@ describe("commercial release bundle verifier CLI", () => {
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain("headphone route proof");
+  });
+
+  it.each([
+    ["stopped", { audioNativeMonitorRunning: false }],
+    ["suspended", { audioMonitorSuspended: true }],
+    ["recovery failure", { audioMonitorRecoveryFailureCount: 1 }]
+  ])("blocks audio claims when the native monitor is %s", (_label, monitorPatch) => {
+    writeBundle({
+      summary: {
+        validationEvidenceRunManifest: [
+          manifestRun("ios", "svr1-ios", monitorPatch),
+          manifestRun("android", "svr1-android")
+        ]
+      }
+    });
+
+    const result = runVerifier();
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("running, unsuspended native monitor");
+    expect(result.stdout).toContain("zero monitor recovery failures");
   });
 
   it("blocks audio claims when monitor proof is not routed to headphones", () => {
@@ -2548,7 +3145,7 @@ describe("commercial release bundle verifier CLI", () => {
       },
       summary: {
         publicLaunchLastConfirmationMessage:
-          "Twitch launch confirmation was accepted by the operator. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          "Twitch launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
         platformPublishingFreshnessSummary: "Twitch dashboard status was checked 1 minutes ago.",
         validationEvidenceRunManifest: [
           twitchManifestRun("ios", "svr1-ios", {
@@ -2585,7 +3182,7 @@ describe("commercial release bundle verifier CLI", () => {
       },
       summary: {
         publicLaunchLastConfirmationMessage:
-          "Twitch launch confirmation was accepted by the operator. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          "Twitch launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
         platformPublishingFreshnessSummary: "Twitch dashboard status was checked 1 minutes ago.",
         validationEvidenceRunManifest: [
           twitchManifestRun("ios", "svr1-ios", {
@@ -2621,7 +3218,7 @@ describe("commercial release bundle verifier CLI", () => {
       },
       summary: {
         publicLaunchLastConfirmationMessage:
-          "Twitch launch confirmation was accepted by the operator. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          "Twitch launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: Twitch Auto, category Just Chatting, category ID selected, channel status offline. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
         platformPublishingFreshnessSummary: "Twitch dashboard status was checked 1 minutes ago.",
         validationEvidenceRunManifest: [
           twitchManifestRun("ios", "svr1-ios", {
@@ -2913,7 +3510,7 @@ describe("commercial release bundle verifier CLI", () => {
   });
 
   it("rejects symlinked support bundles before reading linked targets", () => {
-    const outsideBundlePath = ".artifacts/verify-commercial-release-bundle-test/outside-support-bundle.json";
+    const outsideBundlePath = `${fixtureRoot}/outside-support-bundle.json`;
     mkdirSync(dirname(fixturePath), { recursive: true });
     writeFileSync(outsideBundlePath, JSON.stringify(createBundle(), null, 2));
     symlinkSync(resolve(outsideBundlePath), fixturePath);
@@ -2926,7 +3523,7 @@ describe("commercial release bundle verifier CLI", () => {
   });
 
   it("rejects dangling symlinked support bundles", () => {
-    const missingBundlePath = ".artifacts/verify-commercial-release-bundle-test/missing-support-bundle.json";
+    const missingBundlePath = `${fixtureRoot}/missing-support-bundle.json`;
     mkdirSync(dirname(fixturePath), { recursive: true });
     symlinkSync(resolve(missingBundlePath), fixturePath);
 
@@ -2937,8 +3534,8 @@ describe("commercial release bundle verifier CLI", () => {
   });
 
   it("rejects support bundles under symlinked workspace parents", () => {
-    const realParent = ".artifacts/verify-commercial-release-bundle-test/real-parent";
-    const linkParent = ".artifacts/verify-commercial-release-bundle-test/link-parent";
+    const realParent = `${fixtureRoot}/real-parent`;
+    const linkParent = `${fixtureRoot}/link-parent`;
     const linkedBundlePath = `${linkParent}/support-bundle.json`;
     mkdirSync(realParent, { recursive: true });
     writeFileSync(`${realParent}/support-bundle.json`, JSON.stringify(createBundle(), null, 2));
@@ -3033,6 +3630,18 @@ const sessionDiagnostics = ({ historySummary = {}, lastSummary = null } = {}) =>
     : null
 });
 
+const readyEvidencePersistence = () => ({
+  status: "ready",
+  pendingCount: 0,
+  validationRuns: { status: "ready", pendingCount: 0, message: "" },
+  sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+  summary: "Validation runs and session summaries are durably retained in encrypted storage.",
+  action: "No evidence persistence action is required."
+});
+
+const emptySceneFingerprint = "scene2-h11111111-n1-scene-topology1-h741638a5-n2";
+const visibleLive2DSceneFingerprint = "scene2-h22222222-n1-scene-topology1-h58822087-n18";
+
 const createBundle = (patch = {}) => {
   const generatedAt = patch.generatedAt ?? new Date().toISOString();
   const generatedAtMs = Date.parse(String(generatedAt));
@@ -3052,8 +3661,12 @@ const createBundle = (patch = {}) => {
     publicLaunchLastConfirmationStatus: "confirmed",
     publicLaunchLastConfirmationAt: generatedAt,
     publicLaunchLastConfirmationMessage:
-      "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
-    sceneFingerprint: "scene1-ready",
+      "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+    sceneFingerprint: emptySceneFingerprint,
+    sourceCount: Array.isArray(patch.scene?.sources) ? patch.scene.sources.length : 0,
+    visibleSourceCount: Array.isArray(patch.scene?.sources)
+      ? patch.scene.sources.filter((source) => source?.visible === true).length
+      : 0,
     textOverlayStatus: "pass",
     textOverlaySourceCount: 2,
     textOverlayVisibleSourceCount: 2,
@@ -3163,9 +3776,10 @@ const createBundle = (patch = {}) => {
     app: {
       name: "MobileLiveCaster",
       reportVersion: 1,
-      bundleVersion: 62
+      bundleVersion: 64
     },
     generatedAt,
+    evidencePersistence: readyEvidencePersistence(),
     quality: {
       resolution: "1280x720",
       width: 1280,
@@ -3191,7 +3805,13 @@ const createBundle = (patch = {}) => {
       }
     },
     scene: {
-      fingerprint: "scene1-ready"
+      fingerprint: emptySceneFingerprint,
+      sourceTopologyFingerprint: "scene-topology1-h741638a5-n2",
+      sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+      visibleSourceCount: 0,
+      lockedSourceCount: 0,
+      live2dSourceCount: 0,
+      sources: []
     },
     ...patch,
     summary: {
@@ -3217,7 +3837,7 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   physicalDeviceStatus: "pass",
   appBuild: "rc-1",
   networkProfile: "controlled weak-network throttle 2mbps",
-  sceneFingerprint: "scene1-ready",
+  sceneFingerprint: emptySceneFingerprint,
   targetPlatform: "YouTube Live",
   transport: "rtmps",
   requestedVideoWidth: 1280,
@@ -3233,10 +3853,15 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   nativeRuntimePublisherPublishGeneration: 1,
   nativeRuntimeCurrentPublishVideoFrames: 120,
   nativeRuntimeCurrentPublishAudioFrames: 190,
+  nativeRuntimeContinuityStatus: "healthy",
+  nativeRuntimeVideoStallCount: 0,
+  nativeRuntimeAudioStallCount: 0,
+  nativeRuntimeMaxVideoStallDurationMs: 0,
+  nativeRuntimeMaxAudioStallDurationMs: 0,
   nativeRuntimeAvSyncStatus: "in-sync",
   nativeRuntimeAvSyncSkewMs: 8,
   nativeRuntimeAvSyncMaxAbsSkewMs: 34,
-  nativeRuntimeAvSyncSampleCount: 309,
+  nativeRuntimeAvSyncSampleCount: 3_600,
   nativeRuntimeAvSyncOutOfSyncSampleCount: 0,
   nativeRuntimeAvSyncIncidentCount: 0,
   nativeRuntimeAvSyncCriticalIncidentCount: 0,
@@ -3320,6 +3945,26 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   nativeRuntimeStillImageAssetAppGroupDecodedPixelCount: devicePlatform === "ios" ? 921_600 : 0,
   nativeRuntimeStillImageAssetAppGroupCompositedCount: devicePlatform === "ios" ? 1 : 0,
   nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: devicePlatform === "ios" ? 921_600 : 0,
+  nativeRuntimeLive2dSourceCount: 0,
+  nativeRuntimeLive2dPosePayloadCount: 0,
+  nativeRuntimeLive2dActivePoseCount: 0,
+  nativeRuntimeLive2dMissingPoseCount: 0,
+  nativeRuntimeLive2dRuntimeStatuses: [],
+  nativeRuntimeLive2dRendererStatus: "not-required",
+  nativeRuntimeLive2dRendererBackend: "none",
+  nativeRuntimeLive2dSdkAvailable: false,
+  nativeRuntimeLive2dSdkCoreVersion: 0,
+  nativeRuntimeLive2dSdkFingerprintVerified: false,
+  nativeRuntimeLive2dSdkMode: "none",
+  nativeRuntimeLive2dSdkReleaseTrustVerified: false,
+  nativeRuntimeLive2dModelLoadedCount: 0,
+  nativeRuntimeLive2dRenderedSourceCount: 0,
+  nativeRuntimeLive2dRenderMissingCount: 0,
+  nativeRuntimeLive2dRenderFailureCount: 0,
+  nativeRuntimeLive2dRenderAttemptCount: 0,
+  nativeRuntimeLive2dRenderSuccessCount: 0,
+  nativeRuntimeLive2dRenderedPixelCount: 0,
+  nativeRuntimeLive2dPoseAppliedSourceCount: 0,
   nativeRuntimeVrmSourceCount: 0,
   nativeRuntimeVrmPosePayloadCount: 0,
   nativeRuntimeVrmActivePoseCount: 0,
@@ -3358,8 +4003,8 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   nativeRuntimeVrmRenderMissingCount: 0,
   nativeRuntimeVrmRenderFailureCount: 0,
   monitorHoldStatus: "pass",
-  monitorHoldSampleCount: 3,
-  monitorHoldDurationSeconds: 65,
+  monitorHoldSampleCount: 180,
+  monitorHoldDurationSeconds: 1800,
   monitorHoldStability: "stable",
   monitorHoldAverageBitrateKbps: 4_400,
   monitorHoldMinimumBitrateKbps: 4_100,
@@ -3389,6 +4034,17 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   faceTrackingRigHighFidelityScore: 100,
   faceTrackingRigHighFidelityGrade: "ready",
   audioStatus: "pass",
+  audioMicExpected: true,
+  audioMicActivityStatus: "pass",
+  audioMicActivitySource: "native-pcm",
+  audioMicActivityObservationCount: 3,
+  audioMicActivityPeakLevel: 0.2,
+  audioMicActivityActivePercent: 100,
+  audioMicActivitySessionId: `session-${devicePlatform}`,
+  audioMicActivityObservedAt: "2026-06-23T10:59:59.000Z",
+  audioMicActivitySessionStartedAt: "2026-06-23T10:58:00.000Z",
+  audioMicActivitySessionEndedAt: "2026-06-23T11:00:00.000Z",
+  audioMicActivityFreshAtEnd: true,
   audioOutputRoute: "wired-headphones",
   audioMonitorHeadphonesOnly: true,
   audioNativeMonitorRoute: "wired-headphones",
@@ -3398,6 +4054,11 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   audioNativeMonitorDroppedFrames: 0,
   audioNativeMonitorWrittenBuffers: 48,
   audioNativeMonitorDroppedBuffers: 0,
+  audioNativeMonitorRunning: true,
+  audioMonitorRecoveryCount: 0,
+  audioMonitorRecoveryFailureCount: 0,
+  audioMonitorLastRecoveryReason: "",
+  audioMonitorSuspended: false,
   audioMonitorLatencyStatus: "pass",
   audioMonitorLatencyMs: 92,
   audioMonitorLatencyBudgetMs: 180,
@@ -3459,6 +4120,40 @@ const manifestRun = (devicePlatform, fingerprint, patch = {}) => ({
   summary: "Validation run retained.",
   recommendation: "Keep this run with release evidence.",
   ...patch
+});
+
+const visibleLive2DScene = () => ({
+  fingerprint: visibleLive2DSceneFingerprint,
+  sourceTopologyFingerprint: "scene-topology1-h58822087-n18",
+  sourceCounts: { screen: 0, pngtuber: 0, live2d: 1, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+  visibleSourceCount: 1,
+  lockedSourceCount: 0,
+  live2dSourceCount: 1,
+  sources: [{ id: "live2d-visible", kind: "live2d", visible: true, locked: false }]
+});
+
+const live2DManifestProof = (devicePlatform) => ({
+  nativeRuntimeLive2dSourceCount: 1,
+  nativeRuntimeLive2dPosePayloadCount: 1,
+  nativeRuntimeLive2dActivePoseCount: 1,
+  nativeRuntimeLive2dMissingPoseCount: 0,
+  nativeRuntimeLive2dRuntimeStatuses: ["active"],
+  nativeRuntimeLive2dRendererStatus: "ready",
+  nativeRuntimeLive2dRendererBackend:
+    devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+  nativeRuntimeLive2dSdkAvailable: true,
+  nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+  nativeRuntimeLive2dSdkFingerprintVerified: true,
+  nativeRuntimeLive2dSdkMode: "release",
+  nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+  nativeRuntimeLive2dModelLoadedCount: 1,
+  nativeRuntimeLive2dRenderedSourceCount: 1,
+  nativeRuntimeLive2dRenderMissingCount: 0,
+  nativeRuntimeLive2dRenderFailureCount: 0,
+  nativeRuntimeLive2dRenderAttemptCount: 120,
+  nativeRuntimeLive2dRenderSuccessCount: 120,
+  nativeRuntimeLive2dRenderedPixelCount: 921_600,
+  nativeRuntimeLive2dPoseAppliedSourceCount: 1
 });
 
 const twitchManifestRun = (devicePlatform, fingerprint, patch = {}) =>

@@ -1,3 +1,4 @@
+import type { EvidencePersistenceSnapshot } from "./evidencePersistence";
 import type { SupportBundle } from "./supportBundle";
 import {
   minimumValidationMonitorDurationSeconds,
@@ -5,11 +6,21 @@ import {
 } from "./streamValidationThresholds";
 import { platformPublishingDashboardMaxAgeMinutes } from "./platformPublishingFreshness";
 import {
+  broadcastMicActivityFreshnessMs,
+  minimumBroadcastMicActivityActivePercent,
+  minimumBroadcastMicActivityObservationCount,
+  minimumBroadcastMicActivityPeakLevel
+} from "./streamMicActivityProof";
+import {
   assessAndroidPlaybackCapture,
   isProductionNativeAudioEncoderBackend,
   isProductionNativeVideoEncoderBackend,
   isProductionVrmRendererBackend
 } from "./nativeRuntime";
+import {
+  createSceneSourceTopologyFingerprint,
+  sceneCompositionFingerprintBindsSourceTopology
+} from "./sceneFingerprint";
 
 export type CommercialReleaseGateStatus = "ready" | "warning" | "blocked";
 export type CommercialReleaseGateIssueSeverity = "warn" | "fail";
@@ -44,7 +55,7 @@ export interface CommercialReleaseGateOptions {
   maxBundleAgeHours?: number;
 }
 
-const minimumSupportBundleVersion = 62;
+const minimumSupportBundleVersion = 64;
 const defaultMaxBundleAgeHours = 24;
 const nativeAdaptiveBitrateEvidenceMaxAgeMs = 30 * 60 * 1_000;
 const nativeAdaptiveBitrateEvidenceFutureSkewMs = 60 * 1_000;
@@ -62,33 +73,41 @@ export const createCommercialReleaseGate = (
     maxBundleAgeHours = defaultMaxBundleAgeHours
   }: CommercialReleaseGateOptions = {}
 ): CommercialReleaseGate => {
+  const summaryIssue = createSummaryIssue(bundle);
   const issueCandidates = [
     createBundleVersionIssue(bundle),
+    ...createEvidencePersistenceIssues(bundle),
     createStreamOutputQualityIssue(bundle),
     createSupportBundleRedactionIssue(bundle),
     createBundleAgeIssue(bundle, now, maxBundleAgeHours),
-    createPreflightIssue(bundle),
-    createAndroidPublisherModeIssue(bundle),
-    createPublicLaunchIssue(bundle),
-    createPublicLaunchConfirmationEvidenceIssue(bundle),
-    createStreamSessionRecoveryEvidenceIssue(bundle),
-    createSceneFingerprintIssue(bundle),
-    createNativeCaptionOverlaySummaryIssue(bundle),
-    createTextOverlayEvidenceIssue(bundle),
-    createChatOverlayEvidenceIssue(bundle),
-    createLiveCaptionEvidenceIssue(bundle),
-    createPlatformPublishingFreshnessIssue(bundle, now),
-    createValidationIssue(bundle),
-    createValidationRunbookIssue(bundle),
-    createRehearsalIssue(bundle),
-    createValidationEvidenceIssue(bundle),
-    createValidationEvidenceCoverageIssue(bundle),
-    createValidationEvidenceManifestIssue(bundle),
-    createValidationEvidenceSceneManifestIssue(bundle),
-    createValidationEvidenceManifestIntegrityIssue(bundle, now),
-    createValidationEvidenceQualityAutomationIssue(bundle),
-    createValidationEvidenceFeatureIssue(bundle),
-    createRetainedStaleEvidenceIssue(bundle)
+    summaryIssue,
+    ...(summaryIssue
+      ? []
+      : [
+          createPreflightIssue(bundle),
+          createAndroidPublisherModeIssue(bundle),
+          createPublicLaunchIssue(bundle),
+          createPublicLaunchConfirmationEvidenceIssue(bundle),
+          createStreamSessionRecoveryEvidenceIssue(bundle),
+          createSceneFingerprintIssue(bundle),
+          createSceneSourceIntegrityIssue(bundle),
+          createNativeCaptionOverlaySummaryIssue(bundle),
+          createTextOverlayEvidenceIssue(bundle),
+          createChatOverlayEvidenceIssue(bundle),
+          createLiveCaptionEvidenceIssue(bundle),
+          createPlatformPublishingFreshnessIssue(bundle, now),
+          createValidationIssue(bundle),
+          createValidationRunbookIssue(bundle),
+          createRehearsalIssue(bundle),
+          createValidationEvidenceIssue(bundle),
+          createValidationEvidenceCoverageIssue(bundle),
+          createValidationEvidenceManifestIssue(bundle),
+          createValidationEvidenceManifestIntegrityIssue(bundle, now),
+          createValidationEvidenceSceneManifestIssue(bundle),
+          createValidationEvidenceQualityAutomationIssue(bundle),
+          createValidationEvidenceFeatureIssue(bundle),
+          createRetainedStaleEvidenceIssue(bundle)
+        ])
   ];
   const issues = issueCandidates.filter((issue): issue is CommercialReleaseGateIssue => Boolean(issue));
   const warningCount = issues.filter((issue) => issue.severity === "warn").length;
@@ -96,14 +115,15 @@ export const createCommercialReleaseGate = (
   const status: CommercialReleaseGateStatus = failureCount > 0 ? "blocked" : warningCount > 0 ? "warning" : "ready";
   const canRelease = failureCount === 0 && warningCount === 0;
 
+  const bundleSummary = (bundle as Partial<SupportBundle>).summary;
   return {
     canRelease,
     status,
     generatedAt: bundle.generatedAt,
     bundleAgeHours: ageInHours(bundle.generatedAt, now),
-    sceneFingerprint: nonEmptyText(bundle.summary.sceneFingerprint) ?? nonEmptyText(bundle.scene?.fingerprint),
-    evidenceFingerprint: nonEmptyText(bundle.summary.validationEvidenceFingerprint),
-    latestRunFingerprint: nonEmptyText(bundle.summary.validationEvidenceLatestRunFingerprint),
+    sceneFingerprint: nonEmptyText(bundleSummary?.sceneFingerprint) ?? nonEmptyText(bundle.scene?.fingerprint),
+    evidenceFingerprint: nonEmptyText(bundleSummary?.validationEvidenceFingerprint),
+    latestRunFingerprint: nonEmptyText(bundleSummary?.validationEvidenceLatestRunFingerprint),
     issueCounts: {
       warningCount,
       failureCount
@@ -130,23 +150,174 @@ export const formatCommercialReleaseGate = (gate: CommercialReleaseGate): string
   ].join("\n");
 
 const createBundleVersionIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
-  if (bundle.app.name !== "MobileLiveCaster" || bundle.app.reportVersion !== 1) {
+  const app = (bundle as Partial<SupportBundle> | null | undefined)?.app;
+  if (app?.name !== "MobileLiveCaster" || app?.reportVersion !== 1) {
     return failIssue(
       "bundle-identity",
       "Support bundle",
-      "The support bundle is not a MobileLiveCaster reportVersion 1 bundle.",
+      "The file is not a MobileLiveCaster reportVersion 1 support bundle.",
       "Export a fresh MobileLiveCaster support bundle from the release candidate build."
     );
   }
-  if (!Number.isInteger(bundle.app.bundleVersion) || bundle.app.bundleVersion < minimumSupportBundleVersion) {
+  if (!Number.isInteger(app.bundleVersion) || app.bundleVersion < minimumSupportBundleVersion) {
     return failIssue(
       "bundle-version",
       "Support bundle",
-      `Support bundle v${bundle.app.bundleVersion} is older than the required v${minimumSupportBundleVersion}.`,
-      "Export a fresh support bundle so validation fingerprints and retained-run manifest evidence are included."
+      `Support bundle v${app.bundleVersion} is older than the required v${minimumSupportBundleVersion}.`,
+      "Export a fresh support bundle so encrypted persistence, validation fingerprints, and retained-run manifest evidence are included."
     );
   }
   return null;
+};
+
+const createEvidencePersistenceIssues = (bundle: SupportBundle): CommercialReleaseGateIssue[] => {
+  const snapshot = (bundle as Partial<SupportBundle>).evidencePersistence;
+  if (!isEvidencePersistenceProof(snapshot)) {
+    return [
+      failIssue(
+        "evidence-persistence-missing",
+        "Encrypted evidence persistence",
+        "The support bundle is missing complete encrypted validation-run and session-summary persistence proof.",
+        "Wait for encrypted evidence storage to report ready, then export a fresh v64 support bundle."
+      )
+    ];
+  }
+
+  const issues: CommercialReleaseGateIssue[] = [];
+  const expectedPendingCount = snapshot.validationRuns.pendingCount + snapshot.sessionSummaries.pendingCount;
+  const expectedStatus = aggregateEvidencePersistenceStatus(
+    snapshot.validationRuns.status,
+    snapshot.sessionSummaries.status
+  );
+  if (snapshot.status !== expectedStatus || snapshot.pendingCount !== expectedPendingCount) {
+    issues.push(
+      failIssue(
+        "evidence-persistence-inconsistent",
+        "Encrypted evidence persistence",
+        "Encrypted evidence persistence aggregate status or pending count does not match its validation-run and session-summary histories.",
+        "Wait for encrypted evidence storage to settle, then export a fresh v64 support bundle."
+      )
+    );
+  }
+
+  issues.push(
+    ...createValidationRunPersistenceIssues(snapshot.validationRuns),
+    ...createSessionSummaryPersistenceIssues(snapshot.sessionSummaries)
+  );
+  return issues;
+};
+
+const createValidationRunPersistenceIssues = (
+  persistence: EvidencePersistenceSnapshot["validationRuns"]
+): CommercialReleaseGateIssue[] => {
+  const issues: CommercialReleaseGateIssue[] = [];
+  if (persistence.status === "unavailable") {
+    issues.push(
+      failIssue(
+        "validation-run-persistence-unavailable",
+        "Validation-run persistence",
+        "Encrypted validation-run persistence is unavailable.",
+        "Restore encrypted validation-run storage, wait for ready status, then export a fresh v64 support bundle."
+      )
+    );
+  } else if (persistence.status === "loading") {
+    issues.push(
+      failIssue(
+        "validation-run-persistence-loading",
+        "Validation-run persistence",
+        "Encrypted validation-run persistence is still loading.",
+        "Wait for encrypted validation-run storage to finish loading, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  if (persistence.pendingCount > 0) {
+    issues.push(
+      failIssue(
+        "validation-run-persistence-pending",
+        "Validation-run persistence",
+        `${persistence.pendingCount} validation run${persistence.pendingCount === 1 ? "" : "s"} await encrypted save and read-back confirmation.`,
+        "Keep the app open until every validation run is durably confirmed, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  return issues;
+};
+
+const createSessionSummaryPersistenceIssues = (
+  persistence: EvidencePersistenceSnapshot["sessionSummaries"]
+): CommercialReleaseGateIssue[] => {
+  const issues: CommercialReleaseGateIssue[] = [];
+  if (persistence.status === "unavailable") {
+    issues.push(
+      failIssue(
+        "session-summary-persistence-unavailable",
+        "Session-summary persistence",
+        "Encrypted session-summary persistence is unavailable.",
+        "Restore encrypted session-summary storage, wait for ready status, then export a fresh v64 support bundle."
+      )
+    );
+  } else if (persistence.status === "loading") {
+    issues.push(
+      failIssue(
+        "session-summary-persistence-loading",
+        "Session-summary persistence",
+        "Encrypted session-summary persistence is still loading.",
+        "Wait for encrypted session-summary storage to finish loading, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  if (persistence.pendingCount > 0) {
+    issues.push(
+      failIssue(
+        "session-summary-persistence-pending",
+        "Session-summary persistence",
+        `${persistence.pendingCount} session summar${persistence.pendingCount === 1 ? "y awaits" : "ies await"} encrypted save and read-back confirmation.`,
+        "Keep the app open until every session summary is durably confirmed, then export a fresh v64 support bundle."
+      )
+    );
+  }
+  return issues;
+};
+
+const isEvidencePersistenceProof = (value: unknown): value is EvidencePersistenceSnapshot => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const snapshot = value as Partial<EvidencePersistenceSnapshot>;
+  return (
+    isEvidencePersistenceStatus(snapshot.status) &&
+    isNonNegativeInteger(snapshot.pendingCount) &&
+    isEvidenceHistoryPersistenceProof(snapshot.validationRuns) &&
+    isEvidenceHistoryPersistenceProof(snapshot.sessionSummaries)
+  );
+};
+
+const isEvidenceHistoryPersistenceProof = (
+  value: unknown
+): value is EvidencePersistenceSnapshot["validationRuns"] => {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const history = value as Partial<EvidencePersistenceSnapshot["validationRuns"]>;
+  return isEvidencePersistenceStatus(history.status) && isNonNegativeInteger(history.pendingCount);
+};
+
+const isEvidencePersistenceStatus = (
+  value: unknown
+): value is EvidencePersistenceSnapshot["status"] =>
+  value === "ready" || value === "loading" || value === "unavailable";
+
+const aggregateEvidencePersistenceStatus = (
+  validationStatus: EvidencePersistenceSnapshot["validationRuns"]["status"],
+  sessionStatus: EvidencePersistenceSnapshot["sessionSummaries"]["status"]
+): EvidencePersistenceSnapshot["status"] => {
+  if (validationStatus === "unavailable" || sessionStatus === "unavailable") {
+    return "unavailable";
+  }
+  if (validationStatus === "loading" || sessionStatus === "loading") {
+    return "loading";
+  }
+  return "ready";
 };
 
 const createStreamOutputQualityIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
@@ -163,7 +334,7 @@ const createStreamOutputQualityIssue = (bundle: SupportBundle): CommercialReleas
     return failIssue(
       "stream-output-quality",
       "Stream output quality",
-      "Support bundle v62 is missing a valid current output width, height, FPS, or matching resolution label.",
+      "Support bundle v64 is missing a valid current output width, height, FPS, or matching resolution label.",
       "Select the release output quality, record fresh iOS and Android validation runs without changing it, then export a new support bundle."
     );
   }
@@ -221,12 +392,25 @@ const createSupportBundleRedactionIssue = (bundle: SupportBundle): CommercialRel
   );
 };
 
+const createSummaryIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
+  const summary = (bundle as Partial<SupportBundle>).summary;
+  if (!summary || typeof summary !== "object") {
+    return failIssue(
+      "bundle-summary-missing",
+      "Support bundle",
+      "The support bundle summary is missing.",
+      "Export a fresh support bundle from the release candidate build."
+    );
+  }
+  return null;
+};
+
 const createPreflightIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
   if (bundle.summary.preflightStatus === "blocked" || bundle.summary.launchBlockCount > 0) {
     return failIssue(
       "preflight-blocked",
       "Go Live preflight",
-      `${bundle.summary.launchBlockCount} launch blocker${bundle.summary.launchBlockCount === 1 ? "" : "s"} remain.`,
+      `${bundle.summary.launchBlockCount} launch blocker${bundle.summary.launchBlockCount === 1 ? " remains" : "s remain"}.`,
       "Resolve Go Live preflight blockers and export a new support bundle."
     );
   }
@@ -298,14 +482,16 @@ const createPublicLaunchConfirmationEvidenceIssue = (bundle: SupportBundle): Com
       createExpectedManifestScope(bundle)
     ) &&
     typeof lastMessage === "string" &&
-    hasPublicLaunchConfirmationAuditEvidence(lastMessage, expectedTargetPlatformForBundle(bundle));
+    (status === "cancelled"
+      ? hasPublicLaunchConfirmationContextEvidence(lastMessage, expectedTargetPlatformForBundle(bundle))
+      : hasPublicLaunchConfirmationAuditEvidence(lastMessage, expectedTargetPlatformForBundle(bundle)));
 
   if (!hasValidCount || !hasValidStatus || !hasConfirmation) {
     return failIssue(
       "public-launch-confirmation-evidence",
       "Public launch confirmation audit",
       "The support bundle is missing valid public launch confirmation summary evidence.",
-      "Export a v62 support bundle with retained launch, native publisher, overlay, avatar, ingest, encoder, playback-capture, A/V sync, and native output-format proof."
+      "Accept the final public launch confirmation, complete the confirmed stream start successfully, and export a fresh support bundle with the retained launch evidence."
     );
   }
 
@@ -324,11 +510,21 @@ const createPublicLaunchConfirmationEvidenceIssue = (bundle: SupportBundle): Com
 const hasPublicLaunchConfirmationAuditEvidence = (message: string, expectedTargetPlatform: string | null): boolean => {
   const normalizedMessage = message.trim();
   return (
-    hasPublicLaunchConfirmationTargetEvidence(normalizedMessage, expectedTargetPlatform) &&
-    hasPublicLaunchConfirmationSafetyEvidence(normalizedMessage, expectedTargetPlatform) &&
-    hasCleanPublicLaunchConfirmationChecklist(normalizedMessage)
+    hasSuccessfulPublicLaunchStartEvidence(normalizedMessage) &&
+    hasPublicLaunchConfirmationContextEvidence(normalizedMessage, expectedTargetPlatform)
   );
 };
+
+const hasSuccessfulPublicLaunchStartEvidence = (message: string): boolean =>
+  /\bconfirmed stream start succeeded\b/i.test(message);
+
+const hasPublicLaunchConfirmationContextEvidence = (
+  message: string,
+  expectedTargetPlatform: string | null
+): boolean =>
+  hasPublicLaunchConfirmationTargetEvidence(message, expectedTargetPlatform) &&
+  hasPublicLaunchConfirmationSafetyEvidence(message, expectedTargetPlatform) &&
+  hasCleanPublicLaunchConfirmationChecklist(message);
 
 const hasPublicLaunchConfirmationTargetEvidence = (message: string, expectedTargetPlatform: string | null): boolean => {
   const match = /\bTarget:\s*([^,\n.;]+)/i.exec(message);
@@ -410,7 +606,7 @@ const latestInScopeValidationRunCreatedAtMs = (
 };
 
 const createSceneFingerprintIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
-  if (bundle.app.bundleVersion < 53) {
+  if (finiteNumberOrZero((bundle as Partial<SupportBundle> | null | undefined)?.app?.bundleVersion) < 54) {
     return null;
   }
   const summary = bundle.summary as Partial<SupportBundle["summary"]>;
@@ -421,7 +617,7 @@ const createSceneFingerprintIssue = (bundle: SupportBundle): CommercialReleaseGa
     return failIssue(
       "scene-fingerprint-missing",
       "Scene fingerprint",
-      "Support bundle v62 is missing scene composition fingerprint evidence.",
+      "Support bundle v64 is missing scene composition fingerprint evidence.",
       "Export a fresh support bundle from the exact scene/profile intended for release."
     );
   }
@@ -446,7 +642,7 @@ const createNativeCaptionOverlaySummaryIssue = (bundle: SupportBundle): Commerci
     "native-caption-overlay-summary-missing",
     "Native caption overlay evidence",
     "The support bundle is missing native caption overlay count summary evidence.",
-    "Export a support bundle v62 or newer so subtitle and live-caption overlays are retained separately from generic text overlay proof."
+    "Export a support bundle v64 or newer so subtitle and live-caption overlays are retained separately from generic text overlay proof."
   );
 };
 
@@ -532,7 +728,7 @@ const createTextOverlayEvidenceIssue = (bundle: SupportBundle): CommercialReleas
       "text-overlay-evidence-missing",
       "Text overlay evidence",
       "The support bundle is missing text overlay launch evidence.",
-      "Export a support bundle v62 or newer so visible manual text, subtitle, ticker, live-caption, native caption overlay kind proof, and avatar-overlap overlay evidence is summarized."
+      "Export a support bundle v64 or newer so visible manual text, subtitle, ticker, live-caption, native caption overlay kind proof, and avatar-overlap overlay evidence is summarized."
     );
   }
 
@@ -598,7 +794,7 @@ const createChatOverlayEvidenceIssue = (bundle: SupportBundle): CommercialReleas
       "chat-overlay-evidence-missing",
       "Chat overlay evidence",
       "The support bundle is missing chat overlay launch evidence.",
-      "Export a support bundle v62 or newer so visible chat overlay transparency, URL redaction, layout, safe-area, and avatar-overlap evidence is summarized."
+      "Export a support bundle v64 or newer so visible chat overlay transparency, URL redaction, layout, safe-area, and avatar-overlap evidence is summarized."
     );
   }
 
@@ -652,7 +848,7 @@ const createLiveCaptionEvidenceIssue = (bundle: SupportBundle): CommercialReleas
       "live-caption-evidence-missing",
       "Live caption evidence",
       "The support bundle is missing live caption launch evidence.",
-      "Export a support bundle v62 or newer so live caption enablement, recognition state, source visibility, cue proof, and native caption overlay kind proof are summarized."
+      "Export a support bundle v64 or newer so live caption enablement, recognition state, source visibility, cue proof, and native caption overlay kind proof are summarized."
     );
   }
 
@@ -885,7 +1081,7 @@ const createValidationEvidenceManifestIssue = (bundle: SupportBundle): Commercia
       "validation-evidence-manifest-missing",
       "Validation evidence manifest",
       "The retained validation run manifest is missing.",
-      "Export a support bundle v62 or newer after retaining release-candidate validation runs."
+      "Export a support bundle v64 or newer after retaining release-candidate validation runs."
     );
   }
   const manifestScope = createExpectedManifestScope(bundle);
@@ -914,7 +1110,23 @@ const createValidationEvidenceManifestIssue = (bundle: SupportBundle): Commercia
       "validation-evidence-manifest-android-publisher-mode",
       "Validation evidence manifest",
       `The latest Android validation manifest row used ${latestRuns.get("android")?.androidPublisherMode || "missing"} publisher mode.`,
-      "Repeat Android physical validation with direct MediaCodec selected, then export a support bundle v62 or newer."
+      "Repeat Android physical validation with direct MediaCodec selected, then export a support bundle v64 or newer."
+    );
+  }
+  const eligibleAudioPlatforms = new Set(
+    [...latestRuns.values()]
+      .filter((run) => run.eligible === true && isManifestRunPass(run) && isManifestAudioPass(run))
+      .map((run) => run.devicePlatform)
+  );
+  if (
+    (bundle.summary.validationEvidenceAudioIosPass === true && !eligibleAudioPlatforms.has("ios")) ||
+    (bundle.summary.validationEvidenceAudioAndroidPass === true && !eligibleAudioPlatforms.has("android"))
+  ) {
+    return failIssue(
+      "validation-evidence-manifest-audio-monitor",
+      "Validation evidence manifest",
+      "The manifest does not back claimed mic/headphone evidence with passing retained mic-activity proof, a running, unsuspended native monitor, zero monitor recovery failures, native monitor write/drop proof, headphone route proof, measured monitor latency source/budget proof, and Bluetooth tuning notes when applicable.",
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with native PCM mic-activity proof, healthy mic FX self-monitor recovery exercised through headphones, and retained route-match latency source/budget/tuning proof."
     );
   }
   if (manifest.length !== bundle.summary.validationEvidenceRunCount) {
@@ -929,7 +1141,7 @@ const createValidationEvidenceManifestIssue = (bundle: SupportBundle): Commercia
 };
 
 const createValidationEvidenceSceneManifestIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
-  if (bundle.app.bundleVersion < 54) {
+  if (finiteNumberOrZero((bundle as Partial<SupportBundle> | null | undefined)?.app?.bundleVersion) < 54) {
     return null;
   }
   const sceneFingerprint = nonEmptyText(bundle.summary.sceneFingerprint) ?? nonEmptyText(bundle.scene?.fingerprint);
@@ -950,7 +1162,7 @@ const createValidationEvidenceSceneManifestIssue = (bundle: SupportBundle): Comm
     "validation-evidence-manifest-scene-fingerprint",
     "Validation evidence manifest",
     `${mismatchedRuns.length} fresh retained validation run(s) do not match the current scene fingerprint ${sceneFingerprint}.`,
-    "Record fresh iOS and Android validation runs from the exact scene composition intended for release, then export a v62 support bundle."
+    "Record fresh iOS and Android validation runs from the exact scene composition intended for release, then export a v64 support bundle."
   );
 };
 
@@ -1038,6 +1250,7 @@ const createValidationEvidenceManifestIntegrityIssue = (bundle: SupportBundle, n
   }
 
   const expectedNativeOverlays = nativeCompositionOverlayProofRequirements(summary);
+  const expectedLive2DSourceCount = expectedVisibleLive2DSourceCount(bundle);
   const expectedYouTubePublishing = youtubePublishingProofRequirements(bundle);
   const expectedTwitchPublishing = twitchPublishingProofRequirements(bundle);
   const claimChecks: Array<[boolean, string, boolean]> = [
@@ -1045,11 +1258,15 @@ const createValidationEvidenceManifestIntegrityIssue = (bundle: SupportBundle, n
     [summary.validationEvidenceAndroidPass, "Android validation pass", isManifestRunPass(androidRun)],
     [summary.validationEvidencePhysicalDeviceIosPass, "iOS physical-device proof", isManifestPhysicalRunPass(iosRun)],
     [summary.validationEvidencePhysicalDeviceAndroidPass, "Android physical-device proof", isManifestPhysicalRunPass(androidRun)],
-    [summary.validationEvidenceNativeRuntimeIosPass, "iOS native runtime proof", isManifestNativeRuntimePass(iosRun, expectedNativeOverlays)],
+    [
+      summary.validationEvidenceNativeRuntimeIosPass,
+      "iOS native runtime proof",
+      isManifestNativeRuntimePass(iosRun, expectedNativeOverlays, expectedLive2DSourceCount)
+    ],
     [
       summary.validationEvidenceNativeRuntimeAndroidPass,
       "Android native runtime proof",
-      isManifestNativeRuntimePass(androidRun, expectedNativeOverlays)
+      isManifestNativeRuntimePass(androidRun, expectedNativeOverlays, expectedLive2DSourceCount)
     ],
     [summary.validationEvidenceMonitorHoldIosPass, "iOS stable monitor-hold proof", isManifestMonitorHoldPass(iosRun)],
     [
@@ -1057,11 +1274,15 @@ const createValidationEvidenceManifestIntegrityIssue = (bundle: SupportBundle, n
       "Android stable monitor-hold proof",
       isManifestMonitorHoldPass(androidRun)
     ],
-    [summary.validationEvidenceFaceTrackingIosPass, "iOS avatar-motion proof", isManifestAvatarMotionPass(iosRun)],
+    [
+      summary.validationEvidenceFaceTrackingIosPass,
+      "iOS avatar-motion proof",
+      isManifestAvatarMotionPass(iosRun, expectedLive2DSourceCount)
+    ],
     [
       summary.validationEvidenceFaceTrackingAndroidPass,
       "Android avatar-motion proof",
-      isManifestAvatarMotionPass(androidRun)
+      isManifestAvatarMotionPass(androidRun, expectedLive2DSourceCount)
     ],
     [summary.validationEvidenceAudioIosPass, "iOS mic/headphone proof", isManifestAudioPass(iosRun)],
     [summary.validationEvidenceAudioAndroidPass, "Android mic/headphone proof", isManifestAudioPass(androidRun)],
@@ -1084,16 +1305,28 @@ const createValidationEvidenceManifestIntegrityIssue = (bundle: SupportBundle, n
     [
       summary.validationEvidencePlatformIngestIosPass,
       "iOS same-run platform ingest proof",
-      isManifestPlatformIngestPass(iosRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing)
+      isManifestPlatformIngestPass(
+        iosRun,
+        expectedNativeOverlays,
+        expectedYouTubePublishing,
+        expectedTwitchPublishing,
+        expectedLive2DSourceCount
+      )
     ],
     [
       summary.validationEvidencePlatformIngestAndroidPass,
       "Android same-run platform ingest proof",
-      isManifestPlatformIngestPass(androidRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing)
+      isManifestPlatformIngestPass(
+        androidRun,
+        expectedNativeOverlays,
+        expectedYouTubePublishing,
+        expectedTwitchPublishing,
+        expectedLive2DSourceCount
+      )
     ]
   ];
   for (const [claimed, label, backedByManifest] of claimChecks) {
-    if (claimed && !backedByManifest) {
+    if (claimed === true && !backedByManifest) {
       mismatches.push(`${label} is claimed by summary but not backed by the latest manifest row`);
     }
   }
@@ -1127,7 +1360,7 @@ const createValidationEvidenceFeatureIssue = (bundle: SupportBundle): Commercial
     !bundle.summary.validationEvidenceFaceTrackingIosPass || !bundle.summary.validationEvidenceFaceTrackingAndroidPass
       ? "avatar motion"
       : "",
-    !bundle.summary.validationEvidenceAudioIosPass || !bundle.summary.validationEvidenceAudioAndroidPass
+    bundle.summary.validationEvidenceAudioIosPass !== true || bundle.summary.validationEvidenceAudioAndroidPass !== true
       ? "mic FX/headphone monitor"
       : "",
     !bundle.summary.validationEvidenceChatReadoutIosPass || !bundle.summary.validationEvidenceChatReadoutAndroidPass
@@ -1181,6 +1414,7 @@ const getValidationEvidencePlatformIngestPasses = (bundle: SupportBundle): { ios
     ? latestEligibleManifestRunsByPlatform(manifest, createExpectedManifestScope(bundle))
     : new Map<string, ValidationEvidenceManifestRun>();
   const expectedNativeOverlays = nativeCompositionOverlayProofRequirements(bundle.summary);
+  const expectedLive2DSourceCount = expectedVisibleLive2DSourceCount(bundle);
   const expectedYouTubePublishing = youtubePublishingProofRequirements(bundle);
   const expectedTwitchPublishing = twitchPublishingProofRequirements(bundle);
   return {
@@ -1189,14 +1423,16 @@ const getValidationEvidencePlatformIngestPasses = (bundle: SupportBundle): { ios
       latestRuns.get("ios"),
       expectedNativeOverlays,
       expectedYouTubePublishing,
-      expectedTwitchPublishing
+      expectedTwitchPublishing,
+      expectedLive2DSourceCount
     ),
     android: resolveValidationEvidencePlatformIngestPass(
       bundle.summary.validationEvidencePlatformIngestAndroidPass,
       latestRuns.get("android"),
       expectedNativeOverlays,
       expectedYouTubePublishing,
-      expectedTwitchPublishing
+      expectedTwitchPublishing,
+      expectedLive2DSourceCount
     )
   };
 };
@@ -1206,11 +1442,18 @@ const resolveValidationEvidencePlatformIngestPass = (
   manifestRun: ValidationEvidenceManifestRun | undefined,
   expectedNativeOverlays: NativeOverlayProofRequirements = emptyNativeOverlayProofRequirements,
   expectedYouTubePublishing: YouTubePublishingProofRequirements = emptyYouTubePublishingProofRequirements,
-  expectedTwitchPublishing: TwitchPublishingProofRequirements = emptyTwitchPublishingProofRequirements
+  expectedTwitchPublishing: TwitchPublishingProofRequirements = emptyTwitchPublishingProofRequirements,
+  expectedLive2DSourceCount: number | null = null
 ): boolean =>
   typeof summaryValue === "boolean"
     ? summaryValue
-    : isManifestPlatformIngestPass(manifestRun, expectedNativeOverlays, expectedYouTubePublishing, expectedTwitchPublishing);
+    : isManifestPlatformIngestPass(
+        manifestRun,
+        expectedNativeOverlays,
+        expectedYouTubePublishing,
+        expectedTwitchPublishing,
+        expectedLive2DSourceCount
+      );
 
 const createRetainedStaleEvidenceIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
   if (bundle.summary.validationEvidenceStaleRunCount <= 0) {
@@ -1271,6 +1514,9 @@ const ageInHours = (createdAt: string, now: Date): number | null => {
 
 const nonEmptyText = (value: string | null | undefined): string | null =>
   typeof value === "string" && value.trim() ? value.trim() : null;
+
+const canonicalNonEmptyText = (value: string | null | undefined): string | null =>
+  typeof value === "string" && value.length > 0 && value.trim() === value ? value : null;
 
 const isNonNegativeInteger = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= 0;
@@ -1408,12 +1654,116 @@ const isManifestPhysicalRunPass = (run: ValidationEvidenceManifestRun | undefine
 
 const isManifestFeaturePass = (status: string | null | undefined): boolean => status === "pass";
 
+const sceneSourceKinds = ["screen", "pngtuber", "live2d", "vrm", "image", "solid", "text", "chat"] as const;
+
+interface SceneSourceIntegrityInspection {
+  valid: boolean;
+  visibleLive2DSourceCount: number;
+  detail: string;
+}
+
+const inspectSceneSourceIntegrity = (bundle: SupportBundle): SceneSourceIntegrityInspection => {
+  const scene = (bundle as Partial<SupportBundle> | null | undefined)?.scene as
+    | Partial<SupportBundle["scene"]>
+    | undefined;
+  const summary = bundle?.summary as Partial<SupportBundle["summary"]> | undefined;
+  if (!scene || !Array.isArray(scene.sources) || !scene.sourceCounts || typeof scene.sourceCounts !== "object") {
+    return { valid: false, visibleLive2DSourceCount: 0, detail: "Scene source records or sourceCounts are missing." };
+  }
+
+  const observedCounts = Object.fromEntries(sceneSourceKinds.map((kind) => [kind, 0])) as Record<
+    (typeof sceneSourceKinds)[number],
+    number
+  >;
+  const topologySources: Array<{ kind: (typeof sceneSourceKinds)[number]; visible: boolean }> = [];
+  let visibleSourceCount = 0;
+  let lockedSourceCount = 0;
+  for (const source of scene.sources as unknown[]) {
+    const sourceKind = (source as { kind?: unknown } | null)?.kind;
+    if (
+      !source ||
+      typeof source !== "object" ||
+      typeof sourceKind !== "string" ||
+      !sceneSourceKinds.some((kind) => kind === sourceKind) ||
+      typeof (source as { visible?: unknown }).visible !== "boolean" ||
+      typeof (source as { locked?: unknown }).locked !== "boolean"
+    ) {
+      return { valid: false, visibleLive2DSourceCount: 0, detail: "A scene source has invalid kind or visibility metadata." };
+    }
+    const typedSource = source as {
+      kind: (typeof sceneSourceKinds)[number];
+      visible: boolean;
+      locked: boolean;
+    };
+    observedCounts[typedSource.kind] += 1;
+    visibleSourceCount += typedSource.visible ? 1 : 0;
+    lockedSourceCount += typedSource.locked ? 1 : 0;
+    topologySources.push({ kind: typedSource.kind, visible: typedSource.visible });
+  }
+
+  const retainedCountKeys = Object.keys(scene.sourceCounts);
+  const hasExactKindCounts =
+    retainedCountKeys.length === sceneSourceKinds.length &&
+    sceneSourceKinds.every(
+      (kind) => Number.isSafeInteger(scene.sourceCounts?.[kind]) && scene.sourceCounts?.[kind] === observedCounts[kind]
+    );
+  const topologyFingerprint = createSceneSourceTopologyFingerprint(topologySources);
+  if (
+    !hasExactKindCounts ||
+    scene.live2dSourceCount !== observedCounts.live2d ||
+    scene.visibleSourceCount !== visibleSourceCount ||
+    scene.lockedSourceCount !== lockedSourceCount ||
+    summary?.sourceCount !== scene.sources.length ||
+    summary?.visibleSourceCount !== visibleSourceCount ||
+    scene.sourceTopologyFingerprint !== topologyFingerprint ||
+    !sceneCompositionFingerprintBindsSourceTopology(scene.fingerprint, topologyFingerprint)
+  ) {
+    return {
+      valid: false,
+      visibleLive2DSourceCount: 0,
+      detail: "Scene source records, kind counts, visibility totals, topology fingerprint, or trusted scene identity do not agree."
+    };
+  }
+
+  return {
+    valid: true,
+    visibleLive2DSourceCount: topologySources.filter((source) => source.kind === "live2d" && source.visible).length,
+    detail: "Scene source integrity is verified."
+  };
+};
+
+const createSceneSourceIntegrityIssue = (bundle: SupportBundle): CommercialReleaseGateIssue | null => {
+  const inspection = inspectSceneSourceIntegrity(bundle);
+  return inspection.valid
+    ? null
+    : failIssue(
+        "scene-source-integrity",
+        "Scene source integrity",
+        inspection.detail,
+        "Export a fresh support bundle from the unmodified release scene before commercial approval."
+      );
+};
+
+const expectedVisibleLive2DSourceCount = (bundle: SupportBundle): number | null => {
+  const inspection = inspectSceneSourceIntegrity(bundle);
+  return inspection.valid ? inspection.visibleLive2DSourceCount : null;
+};
+
+const hasManifestNativeRuntimeContinuityProof = (run: ValidationEvidenceManifestRun | undefined): boolean =>
+  run?.nativeRuntimeContinuityStatus === "healthy" &&
+  run.nativeRuntimeVideoStallCount === 0 &&
+  run.nativeRuntimeAudioStallCount === 0 &&
+  run.nativeRuntimeMaxVideoStallDurationMs === 0 &&
+  run.nativeRuntimeMaxAudioStallDurationMs === 0;
+
 const isManifestNativeRuntimePass = (
   run: ValidationEvidenceManifestRun | undefined,
-  expectedNativeOverlays: NativeOverlayProofRequirements = emptyNativeOverlayProofRequirements
+  expectedNativeOverlays: NativeOverlayProofRequirements = emptyNativeOverlayProofRequirements,
+  expectedLive2DSourceCount: number | null = null
 ): boolean =>
   isManifestFeaturePass(run?.nativeRuntimeStatus) &&
   run?.nativeRuntimePlatform === run?.devicePlatform &&
+  hasManifestNativeRuntimeContinuityProof(run) &&
   run?.nativeRuntimePublisherState === "published" &&
   isPositiveInteger(run?.nativeRuntimePublisherPublishGeneration) &&
   isPositiveInteger(run?.nativeRuntimeCurrentPublishVideoFrames) &&
@@ -1438,7 +1788,7 @@ const isManifestNativeRuntimePass = (
   hasManifestNativeOverlayProof(run, expectedNativeOverlays) &&
   hasManifestStillImageOverlayProof(run) &&
   hasManifestIosAppGroupStillImageProof(run) &&
-  hasManifestLive2DPoseProof(run) &&
+  hasManifestLive2DReleaseProof(run, expectedLive2DSourceCount) &&
   hasManifestVrmReleaseProof(run);
 
 const hasManifestNativeEncoderOutputProof = (run: ValidationEvidenceManifestRun | undefined): boolean =>
@@ -1865,9 +2215,22 @@ const hasManifestVrmModelStructureProof = (run: ValidationEvidenceManifestRun): 
     (isPositiveFiniteNumber(run.nativeRuntimeVrmTextureCount) &&
       isPositiveFiniteNumber(run.nativeRuntimeVrmTexcoordAccessorCount)));
 
-const hasManifestLive2DPoseProof = (run: ValidationEvidenceManifestRun | undefined): boolean => {
+const hasManifestLive2DPoseProof = (
+  run: ValidationEvidenceManifestRun | undefined,
+  expectedLive2DSourceCount: number | null
+): boolean => {
   const live2dSourceCount = run?.nativeRuntimeLive2dSourceCount;
-  if (typeof live2dSourceCount !== "number" || !Number.isFinite(live2dSourceCount) || live2dSourceCount <= 0) {
+  if (
+    typeof expectedLive2DSourceCount !== "number" ||
+    !Number.isSafeInteger(expectedLive2DSourceCount) ||
+    expectedLive2DSourceCount < 0
+  ) {
+    return false;
+  }
+  if (live2dSourceCount !== expectedLive2DSourceCount) {
+    return false;
+  }
+  if (expectedLive2DSourceCount === 0) {
     return true;
   }
 
@@ -1878,17 +2241,155 @@ const hasManifestLive2DPoseProof = (run: ValidationEvidenceManifestRun | undefin
   );
 };
 
+const hasManifestLive2DRendererProof = (
+  run: ValidationEvidenceManifestRun | undefined,
+  expectedLive2DSourceCount: number | null
+): boolean => {
+  const live2dSourceCount = run?.nativeRuntimeLive2dSourceCount;
+  if (
+    typeof expectedLive2DSourceCount !== "number" ||
+    !Number.isSafeInteger(expectedLive2DSourceCount) ||
+    expectedLive2DSourceCount < 0
+  ) {
+    return false;
+  }
+  if (live2dSourceCount !== expectedLive2DSourceCount) {
+    return false;
+  }
+  if (expectedLive2DSourceCount === 0) {
+    return true;
+  }
+
+  const expectedBackend = run?.devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles";
+  return (
+    run?.nativeRuntimeLive2dRendererStatus === "ready" &&
+    run.nativeRuntimeLive2dRendererBackend === expectedBackend &&
+    run.nativeRuntimeLive2dSdkAvailable === true &&
+    isPositiveFiniteNumber(run.nativeRuntimeLive2dSdkCoreVersion) &&
+    run.nativeRuntimeLive2dSdkFingerprintVerified === true &&
+    run.nativeRuntimeLive2dSdkMode === "release" &&
+    run.nativeRuntimeLive2dSdkReleaseTrustVerified === true &&
+    isAtLeastFiniteNumber(run.nativeRuntimeLive2dModelLoadedCount, live2dSourceCount) &&
+    isAtLeastFiniteNumber(run.nativeRuntimeLive2dRenderedSourceCount, live2dSourceCount) &&
+    isZeroFiniteNumber(run.nativeRuntimeLive2dRenderMissingCount) &&
+    isZeroFiniteNumber(run.nativeRuntimeLive2dRenderFailureCount) &&
+    isPositiveFiniteNumber(run.nativeRuntimeLive2dRenderAttemptCount) &&
+    isPositiveFiniteNumber(run.nativeRuntimeLive2dRenderSuccessCount) &&
+    isPositiveFiniteNumber(run.nativeRuntimeLive2dRenderedPixelCount) &&
+    isAtLeastFiniteNumber(run.nativeRuntimeLive2dPoseAppliedSourceCount, live2dSourceCount)
+  );
+};
+
+const hasManifestLive2DReleaseProof = (
+  run: ValidationEvidenceManifestRun | undefined,
+  expectedLive2DSourceCount: number | null
+): boolean =>
+  hasManifestLive2DPoseProof(run, expectedLive2DSourceCount) &&
+  hasManifestLive2DRendererProof(run, expectedLive2DSourceCount);
+
+const isManifestMicActivityPass = (run: ValidationEvidenceManifestRun | undefined): boolean => {
+  if (!hasManifestMicActivityProvenance(run)) {
+    return false;
+  }
+  if (run?.audioMicExpected === false) {
+    return (
+      run.audioMicActivityStatus === "not-required" &&
+      run.audioMicActivitySource === "none" &&
+      run.audioMicActivityObservationCount === 0 &&
+      run.audioMicActivityPeakLevel === 0 &&
+      run.audioMicActivityActivePercent === 0 &&
+      run.audioMicActivityObservedAt === null
+    );
+  }
+  return (
+    run?.audioMicExpected === true &&
+    run.audioMicActivityStatus === "pass" &&
+    run.audioMicActivitySource === "native-pcm" &&
+    Number.isSafeInteger(run.audioMicActivityObservationCount) &&
+    run.audioMicActivityObservationCount >= minimumBroadcastMicActivityObservationCount &&
+    typeof run.audioMicActivityPeakLevel === "number" &&
+    Number.isFinite(run.audioMicActivityPeakLevel) &&
+    run.audioMicActivityPeakLevel >= minimumBroadcastMicActivityPeakLevel &&
+    run.audioMicActivityPeakLevel <= 1 &&
+    Number.isSafeInteger(run.audioMicActivityActivePercent) &&
+    run.audioMicActivityActivePercent >= minimumBroadcastMicActivityActivePercent &&
+    run.audioMicActivityActivePercent <= 100
+  );
+};
+
+const hasManifestMicActivityProvenance = (
+  run: ValidationEvidenceManifestRun | undefined
+): boolean => {
+  if (!run) {
+    return false;
+  }
+  const sessionId = canonicalNonEmptyText(run.audioMicActivitySessionId);
+  const sessionStartedAt = canonicalNonEmptyText(run.audioMicActivitySessionStartedAt);
+  const sessionEndedAt = canonicalNonEmptyText(run.audioMicActivitySessionEndedAt);
+  const nativeSessionId = canonicalNonEmptyText(run.nativeRuntimeSessionId);
+  const nativeSessionStartedAt = canonicalNonEmptyText(run.nativeRuntimeSessionStartedAt);
+  const nativeSessionEndedAt = canonicalNonEmptyText(run.nativeRuntimeSessionEndedAt);
+  const createdAt = canonicalNonEmptyText(run.createdAt);
+  if (
+    !sessionId ||
+    !sessionStartedAt ||
+    !sessionEndedAt ||
+    !nativeSessionId ||
+    !nativeSessionStartedAt ||
+    !nativeSessionEndedAt ||
+    !createdAt ||
+    sessionId !== nativeSessionId ||
+    sessionStartedAt !== nativeSessionStartedAt ||
+    sessionEndedAt !== nativeSessionEndedAt ||
+    run.audioMicActivityFreshAtEnd !== true
+  ) {
+    return false;
+  }
+  const startedAtMs = Date.parse(sessionStartedAt);
+  const endedAtMs = Date.parse(sessionEndedAt);
+  const createdAtMs = Date.parse(createdAt);
+  const evidenceAgeMs = createdAtMs - endedAtMs;
+  if (
+    !Number.isFinite(startedAtMs) ||
+    !Number.isFinite(endedAtMs) ||
+    !Number.isFinite(createdAtMs) ||
+    endedAtMs < startedAtMs ||
+    evidenceAgeMs < -nativeAdaptiveBitrateEvidenceFutureSkewMs ||
+    evidenceAgeMs > nativeAdaptiveBitrateEvidenceMaxAgeMs
+  ) {
+    return false;
+  }
+  if (run.audioMicExpected === false) {
+    return run.audioMicActivityObservedAt === null;
+  }
+  const observedAt = canonicalNonEmptyText(run.audioMicActivityObservedAt);
+  if (!observedAt) {
+    return false;
+  }
+  const observedAtMs = Date.parse(observedAt);
+  const observationAgeMs = endedAtMs - observedAtMs;
+  return (
+    Number.isFinite(observedAtMs) &&
+    observedAtMs >= startedAtMs &&
+    observationAgeMs >= 0 &&
+    observationAgeMs <= broadcastMicActivityFreshnessMs
+  );
+};
+
 const isManifestAudioPass = (run: ValidationEvidenceManifestRun | undefined): boolean =>
   isManifestFeaturePass(run?.audioStatus) &&
+  isManifestMicActivityPass(run) &&
   isPositiveFiniteNumber(run?.audioNativeMonitorWrittenFrames) &&
   isPositiveFiniteNumber(run?.audioNativeMonitorWrittenBuffers) &&
   hasZeroManifestAudioDrops(run) &&
+  hasHealthyManifestAudioMonitorRecovery(run) &&
   Boolean(nonEmptyText(run?.audioOutputRoute)) &&
   Boolean(nonEmptyText(run?.audioNativeMonitorRoute)) &&
   run?.audioNativeMonitorRouteMatchesOutput === true &&
   run?.audioMonitorLatencyStatus === "pass" &&
   typeof run.audioMonitorLatencyMs === "number" &&
   Number.isFinite(run.audioMonitorLatencyMs) &&
+  run.audioMonitorLatencyMs >= 0 &&
   isPositiveFiniteNumber(run.audioMonitorLatencyBudgetMs) &&
   run.audioMonitorLatencyMs <= run.audioMonitorLatencyBudgetMs &&
   Boolean(nonEmptyText(run.audioMonitorLatencySource)) &&
@@ -1904,13 +2405,24 @@ const hasZeroManifestAudioDrops = (run: ValidationEvidenceManifestRun | undefine
   run.audioNativeMonitorDroppedFrames === 0 &&
   run.audioNativeMonitorDroppedBuffers === 0;
 
-const isManifestAvatarMotionPass = (run: ValidationEvidenceManifestRun | undefined): boolean =>
+const hasHealthyManifestAudioMonitorRecovery = (
+  run: ValidationEvidenceManifestRun | undefined
+): boolean =>
+  run?.audioNativeMonitorRunning === true &&
+  run.audioMonitorSuspended === false &&
+  isZeroFiniteNumber(run.audioMonitorRecoveryFailureCount);
+
+const isManifestAvatarMotionPass = (
+  run: ValidationEvidenceManifestRun | undefined,
+  expectedLive2DSourceCount: number | null
+): boolean =>
   isManifestFeaturePass(run?.faceTrackingStatus) &&
   run?.faceTrackingRuntimeFresh === true &&
   hasReadyManifestFaceLandmarks(run) &&
   hasReadyManifestMotionAttenuationProof(run) &&
   isPositiveFiniteNumber(run?.faceTrackingActiveMotionCount) &&
-  (hasReadyManifestPngTuberMotionProof(run) || hasReadyManifestVrmMotionProof(run));
+  (hasReadyManifestPngTuberMotionProof(run) ||
+    hasReadyManifestVrmMotionProof(run, expectedLive2DSourceCount));
 
 const hasReadyManifestFaceLandmarks = (run: ValidationEvidenceManifestRun | undefined): boolean =>
   run?.faceTrackingFaceLandmarkReady === true &&
@@ -1960,11 +2472,14 @@ const hasReadyManifestPngTuberMotionProof = (run: ValidationEvidenceManifestRun 
   hasReadyManifestRigQuality(run) &&
   hasReadyManifestRigHighFidelity(run);
 
-const hasReadyManifestVrmMotionProof = (run: ValidationEvidenceManifestRun | undefined): boolean =>
+const hasReadyManifestVrmMotionProof = (
+  run: ValidationEvidenceManifestRun | undefined,
+  expectedLive2DSourceCount: number | null
+): boolean =>
   isPositiveFiniteNumber(run?.faceTrackingVisibleVrmCount) &&
   run?.faceTrackingNativeVrmRendererReady === true &&
   isPositiveFiniteNumber(run?.nativeRuntimeVrmSourceCount) &&
-  hasManifestLive2DPoseProof(run) &&
+  hasManifestLive2DReleaseProof(run, expectedLive2DSourceCount) &&
   hasManifestVrmReleaseProof(run);
 
 const isManifestChatReadoutPass = (run: ValidationEvidenceManifestRun | undefined): boolean =>
@@ -2041,14 +2556,20 @@ const isManifestQualityAutomationPass = (run: ValidationEvidenceManifestRun | un
 };
 
 const hasManifestNativeRuntimeSessionProof = (run: ValidationEvidenceManifestRun | undefined): boolean => {
-  if (!nonEmptyText(run?.nativeRuntimeSessionId)) {
+  const sessionId = canonicalNonEmptyText(run?.nativeRuntimeSessionId);
+  const startedAt = canonicalNonEmptyText(run?.nativeRuntimeSessionStartedAt);
+  const endedAt = canonicalNonEmptyText(run?.nativeRuntimeSessionEndedAt);
+  const decisionAt = canonicalNonEmptyText(run?.nativeRuntimeLastDecisionAt);
+  const updateAt = canonicalNonEmptyText(run?.nativeRuntimeLastVideoBitrateUpdateAt);
+  const createdAt = canonicalNonEmptyText(run?.createdAt);
+  if (!sessionId || !startedAt || !endedAt || !decisionAt || !updateAt || !createdAt) {
     return false;
   }
-  const startedAtMs = Date.parse(String(run?.nativeRuntimeSessionStartedAt ?? ""));
-  const endedAtMs = Date.parse(String(run?.nativeRuntimeSessionEndedAt ?? ""));
-  const decisionAtMs = Date.parse(String(run?.nativeRuntimeLastDecisionAt ?? ""));
-  const updateAtMs = Date.parse(String(run?.nativeRuntimeLastVideoBitrateUpdateAt ?? ""));
-  const createdAtMs = Date.parse(String(run?.createdAt ?? ""));
+  const startedAtMs = Date.parse(startedAt);
+  const endedAtMs = Date.parse(endedAt);
+  const decisionAtMs = Date.parse(decisionAt);
+  const updateAtMs = Date.parse(updateAt);
+  const createdAtMs = Date.parse(createdAt);
   if (![startedAtMs, endedAtMs, decisionAtMs, updateAtMs, createdAtMs].every(Number.isFinite)) {
     return false;
   }
@@ -2113,7 +2634,8 @@ const isManifestPlatformIngestPass = (
   run: ValidationEvidenceManifestRun | undefined,
   expectedNativeOverlays: NativeOverlayProofRequirements = emptyNativeOverlayProofRequirements,
   expectedYouTubePublishing: YouTubePublishingProofRequirements = emptyYouTubePublishingProofRequirements,
-  expectedTwitchPublishing: TwitchPublishingProofRequirements = emptyTwitchPublishingProofRequirements
+  expectedTwitchPublishing: TwitchPublishingProofRequirements = emptyTwitchPublishingProofRequirements,
+  expectedLive2DSourceCount: number | null = null
 ): boolean => {
   if (!run) {
     return false;
@@ -2122,7 +2644,7 @@ const isManifestPlatformIngestPass = (
     return true;
   }
   return (
-    isManifestNativeRuntimePass(run, expectedNativeOverlays) &&
+    isManifestNativeRuntimePass(run, expectedNativeOverlays, expectedLive2DSourceCount) &&
     isManifestPlatformPublishingPass(run, expectedYouTubePublishing, expectedTwitchPublishing) &&
     isManifestPlatformPublishingTimestampConsistent(run)
   );

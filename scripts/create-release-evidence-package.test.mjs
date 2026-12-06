@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -13,7 +13,9 @@ import {
   sourceSecretScanArtifactPath,
   requiredReleaseGateLabels
 } from "./release-artifact-policy.mjs";
-import { distributionArtifactGroup, distributionArtifactManifestPath } from "./verify-distribution-artifacts.mjs";
+import {
+  distributionArtifactGroup, distributionArtifactManifestPath, resolveAndroidApkSignerPath
+} from "./verify-distribution-artifacts.mjs";
 import { dashboardEvidenceArtifactGroup, dashboardEvidenceManifestPath } from "./verify-platform-dashboard-evidence.mjs";
 import { storeReleaseReportArtifactGroup, storeReleaseReportType } from "./release-store-build.mjs";
 import { storeSubmissionArtifactGroup, storeSubmissionChecklistPath } from "./verify-store-submission-checklist.mjs";
@@ -29,77 +31,60 @@ import {
   validateReleaseEvidencePackage
 } from "./create-release-evidence-package.mjs";
 import { createRgbaPngFixture } from "./png-test-fixtures.mjs";
-import { acquireReleaseTestLock } from "./release-test-lock.mjs";
 import { requiredBrowserUiTextChecks } from "./browser-ui-required-text.mjs";
 import {
   nativeBuildArtifactRecords,
-  nativeBuildFixturePaths,
   writeNativeBuildFixture
 } from "./native-build-test-fixtures.mjs";
 
 const fixtureRoot = ".artifacts/release-evidence-package-test";
+const checkoutRoot = process.cwd();
 const webArtifactRoot = `${fixtureRoot}/web`;
 const webIndexPath = "dist/index.html";
 const webScriptPath = `${webArtifactRoot}/release-evidence-package-test.js`;
 const webStylePath = `${webArtifactRoot}/release-evidence-package-test.css`;
-const nativeBuildPaths = nativeBuildFixturePaths(fixtureRoot);
 const packageDir = `${fixtureRoot}/package`;
 const reportPath = `${fixtureRoot}/release-report.json`;
 const supportBundlePath = `${fixtureRoot}/support-bundle.json`;
 const storeReleaseReportPath = `${fixtureRoot}/store-release-report.json`;
 const physicalDevicePreflightPath = `${fixtureRoot}/physical-device-preflight.json`;
 const packagedArtifactPath = (sourcePath) => `${packageDir}/artifacts/${sourcePath}`;
-const generatedFiles = [
-  webIndexPath,
-  webScriptPath,
-  webStylePath,
-  ".artifacts/rn/main.ios.jsbundle",
-  ".artifacts/rn/index.android.bundle",
-  gitleaksHistoryScanArtifactPath,
-  sourceSecretScanArtifactPath,
-  ".artifacts/mobile-live-caster-desktop.png",
-  ".artifacts/mobile-live-caster-mobile.png",
-  ".artifacts/ui-verification.json",
-  ".artifacts/distribution-artifacts.json",
-  ".artifacts/release-evidence-package-test/app-release.aab",
-  ".artifacts/release-evidence-package-test/MobileLiveCaster.ipa",
-  ".artifacts/platform-dashboard-evidence.json",
-  ".artifacts/release-evidence-package-test/youtube-dashboard.png",
-  ".artifacts/release-evidence-package-test/twitch-dashboard.png",
-  ".artifacts/release-evidence-package-test/youtube-dashboard.json",
-  ".artifacts/release-evidence-package-test/twitch-dashboard.json",
-  ".artifacts/release-evidence-package-test/store-release-report.json",
-  ".artifacts/store-submission-checklist.json",
-  ".artifacts/release-evidence-package-test/submission-metadata.json",
-  ".artifacts/release-evidence-package-test/submission-review.md",
-  ".artifacts/release-evidence-package-test/ios-store.png",
-  ".artifacts/release-evidence-package-test/android-store.png",
-  ".artifacts/release-evidence-package-test/physical-device-preflight.json",
-  ...nativeBuildPaths.allPaths
-];
-const fileBackups = new Map();
-let releaseTestUnlock = () => {};
+let fixtureWorkspace;
 const pngBytes = createRgbaPngFixture(1, 1);
 const storePngBytes = pngWithDimensions(1179, 2556);
 const dashboardPngBytes = pngWithDimensions(1440, 900);
 const minimumDistributionArtifactBytes = 1_048_576;
 const capturedAt = new Date().toISOString();
+const emptySceneFingerprint = "scene2-h11111111-n1-scene-topology1-h741638a5-n2";
+const visibleLive2DSceneFingerprint = "scene2-h22222222-n1-scene-topology1-h58822087-n18";
 
 vi.setConfig({ testTimeout: 60_000 });
 
 describe("release evidence package creator", () => {
   beforeAll(() => {
-    releaseTestUnlock = acquireReleaseTestLock();
-    snapshotFiles(generatedFiles);
+    const apkSigner = resolveAndroidApkSignerPath();
+    if (apkSigner) vi.stubEnv("ANDROID_HOME", resolve(apkSigner, "../../.."));
+    mkdirSync(".artifacts", { recursive: true });
+    fixtureWorkspace = mkdtempSync(resolve(".artifacts", "release-package-workspace-"));
+    // The fork owns its cwd; a child of the checkout still resolves the same Git HEAD.
+    process.chdir(fixtureWorkspace);
+    for (const path of [...releaseConfigArtifactPaths, "android/build-tools-version.txt", "android/app/debug.keystore"]) {
+      writeFile(path, readFileSync(resolve(checkoutRoot, path)));
+    }
     writeFixtureFiles();
   });
 
   afterAll(() => {
-    try {
-      restoreFiles();
-    } finally {
-      releaseTestUnlock();
-      releaseTestUnlock = () => {};
+    vi.unstubAllEnvs();
+    if (!fixtureWorkspace) return;
+    process.chdir(checkoutRoot);
+    rmSync(fixtureWorkspace, { recursive: true, force: true });
+  });
+
+  it("resolves canonical release fixtures outside the checkout's build output paths", () => {
+    for (const path of [webIndexPath, ".artifacts/rn/main.ios.jsbundle", ".artifacts/rn/index.android.bundle"]) {
+      expect(resolve(path)).not.toBe(resolve(checkoutRoot, path));
+      expect(existsSync(path)).toBe(true);
     }
   });
 
@@ -118,6 +103,18 @@ describe("release evidence package creator", () => {
     expect(existsSync(`${packageDir}/support-bundle/support-bundle.json`)).toBe(true);
     expect(existsSync(`${packageDir}/ui-evidence/ui-evidence.json`)).toBe(true);
     expect(existsSync(packagedArtifactPath(webIndexPath))).toBe(true);
+    expect(validateReleaseEvidencePackage({ packageDir })).toEqual([]);
+  });
+
+  it("creates and verifies a release evidence package with one visible Live2D source backed by release proof", () => {
+    writeReportFixture({ includeVisibleLive2D: true });
+
+    createReleaseEvidencePackage({
+      reportPath,
+      outputDir: packageDir,
+      allowDirty: true
+    });
+
     expect(validateReleaseEvidencePackage({ packageDir })).toEqual([]);
   });
 
@@ -2316,7 +2313,7 @@ describe("release evidence package creator", () => {
   });
 });
 
-function writeFixtureFiles() {
+function writeFixtureFiles({ includeVisibleLive2D = false } = {}) {
   resetPackageDir();
   writeFile(webIndexPath, "<!doctype html><title>MobileLiveCaster</title>");
   writeFile(webScriptPath, "console.log('release-evidence-package-test');");
@@ -2328,10 +2325,11 @@ function writeFixtureFiles() {
   writeNativeBuildFixture(fixtureRoot);
   writeFile(".artifacts/mobile-live-caster-desktop.png", pngBytes);
   writeFile(".artifacts/mobile-live-caster-mobile.png", pngBytes);
-  writeFile(
-    supportBundlePath,
-    JSON.stringify(commercialSupportBundleFixture(), null, 2)
-  );
+  const supportBundle = commercialSupportBundleFixture();
+  if (includeVisibleLive2D) {
+    addVisibleLive2DReleaseProof(supportBundle);
+  }
+  writeFile(supportBundlePath, JSON.stringify(supportBundle, null, 2));
   writeDistributionFixture();
   writeStoreReleaseFixture();
   writeDashboardEvidenceFixture();
@@ -2410,9 +2408,10 @@ function commercialSupportBundleFixture() {
     app: {
       name: "MobileLiveCaster",
       reportVersion: 1,
-      bundleVersion: 62
+      bundleVersion: 64
     },
     generatedAt: capturedAt,
+    evidencePersistence: readyEvidencePersistence(),
     quality: {
       resolution: "1280x720",
       width: 1280,
@@ -2441,7 +2440,13 @@ function commercialSupportBundleFixture() {
       }
     },
     scene: {
-      fingerprint: "scene1-ready"
+      fingerprint: emptySceneFingerprint,
+      sourceTopologyFingerprint: "scene-topology1-h741638a5-n2",
+      sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+      visibleSourceCount: 0,
+      lockedSourceCount: 0,
+      live2dSourceCount: 0,
+      sources: []
     },
     summary: {
       preflightStatus: "ready",
@@ -2456,8 +2461,10 @@ function commercialSupportBundleFixture() {
       publicLaunchLastConfirmationStatus: "confirmed",
       publicLaunchLastConfirmationAt: capturedAt,
       publicLaunchLastConfirmationMessage:
-        "YouTube Public launch confirmation was accepted by the operator. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
-      sceneFingerprint: "scene1-ready",
+        "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+      sceneFingerprint: emptySceneFingerprint,
+      sourceCount: 0,
+      visibleSourceCount: 0,
       textOverlayStatus: "pass",
       textOverlaySourceCount: 2,
       textOverlayVisibleSourceCount: 2,
@@ -2562,6 +2569,67 @@ function commercialSupportBundleFixture() {
   };
 }
 
+function readyEvidencePersistence() {
+  return {
+    status: "ready",
+    pendingCount: 0,
+    validationRuns: { status: "ready", pendingCount: 0, message: "" },
+    sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+    summary: "Validation runs and session summaries are durably retained in encrypted storage.",
+    action: "No evidence persistence action is required."
+  };
+}
+
+function addVisibleLive2DReleaseProof(bundle) {
+  bundle.scene = visibleLive2DScene();
+  bundle.summary.sceneFingerprint = visibleLive2DSceneFingerprint;
+  bundle.summary.sourceCount = 1;
+  bundle.summary.visibleSourceCount = 1;
+  bundle.summary.validationEvidenceRunManifest = bundle.summary.validationEvidenceRunManifest.map((run) => ({
+    ...run,
+    sceneFingerprint: visibleLive2DSceneFingerprint,
+    ...live2DManifestProof(run.devicePlatform)
+  }));
+}
+
+function visibleLive2DScene() {
+  return {
+    fingerprint: visibleLive2DSceneFingerprint,
+    sourceTopologyFingerprint: "scene-topology1-h58822087-n18",
+    sourceCounts: { screen: 0, pngtuber: 0, live2d: 1, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+    visibleSourceCount: 1,
+    lockedSourceCount: 0,
+    live2dSourceCount: 1,
+    sources: [{ id: "live2d-visible", kind: "live2d", visible: true, locked: false }]
+  };
+}
+
+function live2DManifestProof(devicePlatform) {
+  return {
+    nativeRuntimeLive2dSourceCount: 1,
+    nativeRuntimeLive2dPosePayloadCount: 1,
+    nativeRuntimeLive2dActivePoseCount: 1,
+    nativeRuntimeLive2dMissingPoseCount: 0,
+    nativeRuntimeLive2dRuntimeStatuses: ["active"],
+    nativeRuntimeLive2dRendererStatus: "ready",
+    nativeRuntimeLive2dRendererBackend:
+      devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+    nativeRuntimeLive2dSdkAvailable: true,
+    nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+    nativeRuntimeLive2dSdkFingerprintVerified: true,
+    nativeRuntimeLive2dSdkMode: "release",
+    nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+    nativeRuntimeLive2dModelLoadedCount: 1,
+    nativeRuntimeLive2dRenderedSourceCount: 1,
+    nativeRuntimeLive2dRenderMissingCount: 0,
+    nativeRuntimeLive2dRenderFailureCount: 0,
+    nativeRuntimeLive2dRenderAttemptCount: 120,
+    nativeRuntimeLive2dRenderSuccessCount: 120,
+    nativeRuntimeLive2dRenderedPixelCount: 921_600,
+    nativeRuntimeLive2dPoseAppliedSourceCount: 1
+  };
+}
+
 function supportBundleSessionDiagnostics({ historySummary = {}, lastSummary = null } = {}) {
   return {
     events: [],
@@ -2643,7 +2711,7 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     physicalDeviceStatus: "pass",
     appBuild: "rc-1",
     networkProfile: "controlled weak-network throttle 2mbps",
-    sceneFingerprint: "scene1-ready",
+    sceneFingerprint: emptySceneFingerprint,
     targetPlatform: "YouTube Live",
     transport: "rtmps",
     requestedVideoWidth: 1280,
@@ -2659,6 +2727,11 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimePublisherPublishGeneration: 1,
     nativeRuntimeCurrentPublishVideoFrames: 120,
     nativeRuntimeCurrentPublishAudioFrames: 190,
+    nativeRuntimeContinuityStatus: "healthy",
+    nativeRuntimeVideoStallCount: 0,
+    nativeRuntimeAudioStallCount: 0,
+    nativeRuntimeMaxVideoStallDurationMs: 0,
+    nativeRuntimeMaxAudioStallDurationMs: 0,
     nativeRuntimeVideoEncoderBackend: devicePlatform === "ios" ? "videotoolbox-h264" : "mediacodec-h264",
     nativeRuntimeAudioEncoderBackend: devicePlatform === "ios" ? "audiotoolbox-aac" : "mediacodec-aac",
     nativeRuntimeEncoderProbeStatus: "pass",
@@ -2722,11 +2795,12 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimeAvSyncStatus: "in-sync",
     nativeRuntimeAvSyncSkewMs: 8,
     nativeRuntimeAvSyncMaxAbsSkewMs: 34,
-    nativeRuntimeAvSyncSampleCount: 309,
+    nativeRuntimeAvSyncSampleCount: 3_600,
     nativeRuntimeAvSyncOutOfSyncSampleCount: 0,
     nativeRuntimeAvSyncIncidentCount: 0,
     nativeRuntimeAvSyncCriticalIncidentCount: 0,
     nativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples: 0,
+    nativeRuntimeLive2dSourceCount: 0,
     nativeRuntimeStillImageAssetCount: 1,
     nativeRuntimeStillImageAssetLoadedCount: 1,
     nativeRuntimeStillImageAssetMissingCount: 0,
@@ -2747,8 +2821,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimeStillImageAssetAppGroupCompositedCount: devicePlatform === "ios" ? 1 : 0,
     nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: devicePlatform === "ios" ? 921_600 : 0,
     monitorHoldStatus: "pass",
-    monitorHoldSampleCount: 3,
-    monitorHoldDurationSeconds: 65,
+    monitorHoldSampleCount: 180,
+    monitorHoldDurationSeconds: 1800,
     monitorHoldStability: "stable",
     monitorHoldAverageBitrateKbps: 4_400,
     monitorHoldMinimumBitrateKbps: 4_100,
@@ -2778,6 +2852,17 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     faceTrackingRigHighFidelityScore: 100,
     faceTrackingRigHighFidelityGrade: "ready",
     audioStatus: "pass",
+    audioMicExpected: true,
+    audioMicActivityStatus: "pass",
+    audioMicActivitySource: "native-pcm",
+    audioMicActivityObservationCount: 3,
+    audioMicActivityPeakLevel: 0.2,
+    audioMicActivityActivePercent: 100,
+    audioMicActivitySessionId: `session-${devicePlatform}`,
+    audioMicActivityObservedAt: capturedAt,
+    audioMicActivitySessionStartedAt: new Date(Date.parse(capturedAt) - 5 * 60 * 1_000).toISOString(),
+    audioMicActivitySessionEndedAt: capturedAt,
+    audioMicActivityFreshAtEnd: true,
     audioOutputRoute: "wired-headphones",
     audioMonitorHeadphonesOnly: true,
     audioNativeMonitorRoute: "wired-headphones",
@@ -2787,6 +2872,11 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     audioNativeMonitorDroppedFrames: 0,
     audioNativeMonitorWrittenBuffers: 48,
     audioNativeMonitorDroppedBuffers: 0,
+    audioNativeMonitorRunning: true,
+    audioMonitorRecoveryCount: 0,
+    audioMonitorRecoveryFailureCount: 0,
+    audioMonitorLastRecoveryReason: "",
+    audioMonitorSuspended: false,
     audioMonitorLatencyStatus: "pass",
     audioMonitorLatencyMs: 92,
     audioMonitorLatencyBudgetMs: 180,
@@ -2844,8 +2934,12 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
   };
 }
 
-function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/release-evidence-package-test/ui-evidence.json" } = {}) {
-  writeFixtureFiles();
+function writeReportFixture({
+  skipUi = true,
+  uiEvidencePath = ".artifacts/release-evidence-package-test/ui-evidence.json",
+  includeVisibleLive2D = false
+} = {}) {
+  writeFixtureFiles({ includeVisibleLive2D });
   writeUiEvidenceFile({ path: uiEvidencePath });
   const nowMs = Date.now();
   const reportStartedAt = new Date(nowMs - 1_000).toISOString();
@@ -2920,16 +3014,16 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
                 label: "Verify browser UI evidence",
                 command: `read ${uiEvidencePath}`,
                 status: "passed",
-                startedAt: new Date(Date.now() - 1_000).toISOString(),
-                finishedAt: new Date().toISOString(),
-                durationMs: 1,
+                startedAt: reportStartedAt,
+                finishedAt: reportFinishedAt,
+                durationMs: 1_000,
                 exitCode: 0,
                 error: null,
                 evidence: {
                   path: uiEvidencePath,
                   sha256: fileSha256(uiEvidencePath),
                   target: "http://127.0.0.1:5173/",
-                  finishedAt: new Date().toISOString(),
+                  finishedAt: reportFinishedAt,
                   viewports: []
                 }
               }
@@ -2937,9 +3031,9 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
                 label: "Verify browser UI",
                 command: "npm run verify:ui",
                 status: "passed",
-                startedAt: new Date(Date.now() - 1_000).toISOString(),
-                finishedAt: new Date().toISOString(),
-                durationMs: 1,
+                startedAt: reportStartedAt,
+                finishedAt: reportFinishedAt,
+                durationMs: 1_000,
                 exitCode: 0,
                 error: null
               },
@@ -2947,9 +3041,9 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
             label: "Verify store release orchestration report",
             command: `read ${storeReleaseReportPath}`,
             status: "passed",
-            startedAt: new Date(Date.now() - 1_000).toISOString(),
-            finishedAt: new Date().toISOString(),
-            durationMs: 1,
+            startedAt: reportStartedAt,
+            finishedAt: reportFinishedAt,
+            durationMs: 1_000,
             exitCode: 0,
             error: null,
             evidence: {
@@ -3872,22 +3966,4 @@ function currentCommit() {
 
 function resetPackageDir() {
   rmSync(packageDir, { recursive: true, force: true });
-}
-
-function snapshotFiles(paths) {
-  for (const path of paths) {
-    fileBackups.set(path, existsSync(path) ? readFileSync(path) : null);
-  }
-}
-
-function restoreFiles() {
-  rmSync(fixtureRoot, { recursive: true, force: true });
-  for (const [path, content] of fileBackups.entries()) {
-    if (content === null) {
-      rmSync(path, { force: true });
-    } else {
-      mkdirSync(resolve(path, ".."), { recursive: true });
-      writeFileSync(path, content);
-    }
-  }
 }

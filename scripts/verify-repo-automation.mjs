@@ -6,6 +6,8 @@ import { pathToFileURL } from "node:url";
 const defaultCiPath = ".github/workflows/ci.yml";
 const defaultIosNativePath = ".github/workflows/ios-native.yml";
 const defaultAutoMergePath = ".github/workflows/auto-merge.yml";
+const iosSwiftBehavioralTestCommand =
+  "npm test -- scripts/native-ios-audio-pcm-queue.test.mjs scripts/native-audio-monitor-backpressure.test.mjs scripts/native-audio-monitor-recovery.test.mjs scripts/native-microphone-limiter.test.mjs scripts/native-microphone-noise-gate.test.mjs scripts/native-microphone-noise-gate-parity.test.mjs scripts/native-microphone-effects.test.mjs";
 
 if (isDirectRun()) {
   exit(run());
@@ -104,6 +106,10 @@ export function verifyRepoAutomation({
     check("iOS native workflow installs pods and builds the simulator app", () => {
       expectIncludes(files.iosNative, "bundle exec pod install --project-directory=ios");
       expectIncludes(files.iosNative, "npm run verify:ios-native");
+    }),
+    check("iOS native workflow runs Swift behavioral tests on macOS", () => {
+      expectIncludes(files.iosNative, iosSwiftBehavioralTestCommand);
+      expectBefore(files.iosNative, iosSwiftBehavioralTestCommand, "npm run verify:ios-native");
     }),
     check("iOS native workflow limits default token permissions", () => {
       expectIncludes(files.iosNative, "permissions:\n  contents: read");

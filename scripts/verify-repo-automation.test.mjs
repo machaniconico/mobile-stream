@@ -7,6 +7,8 @@ const fixtureRoot = ".artifacts/verify-repo-automation-test";
 const ciPath = `${fixtureRoot}/ci.yml`;
 const iosNativePath = `${fixtureRoot}/ios-native.yml`;
 const autoMergePath = `${fixtureRoot}/auto-merge.yml`;
+const iosSwiftBehavioralTestCommand =
+  "npm test -- scripts/native-ios-audio-pcm-queue.test.mjs scripts/native-audio-monitor-backpressure.test.mjs scripts/native-audio-monitor-recovery.test.mjs scripts/native-microphone-limiter.test.mjs scripts/native-microphone-noise-gate.test.mjs scripts/native-microphone-noise-gate-parity.test.mjs scripts/native-microphone-effects.test.mjs";
 
 describe("repository automation verifier", () => {
   afterEach(() => {
@@ -19,7 +21,7 @@ describe("repository automation verifier", () => {
     const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
 
     expect(result.failures).toEqual([]);
-    expect(result.checks).toHaveLength(17);
+    expect(result.checks).toHaveLength(18);
   });
 
   it("rejects CI fixtures that drop Android native build coverage", () => {
@@ -79,6 +81,57 @@ describe("repository automation verifier", () => {
 
     expect(result.failures).toContain(
       'iOS native workflow installs pods and builds the simulator app: missing "npm run verify:ios-native"'
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip Swift behavioral tests", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(
+        `      - run: ${iosSwiftBehavioralTestCommand}\n`,
+        "",
+      ),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip microphone gate behavior", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(" scripts/native-microphone-noise-gate.test.mjs", ""),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip monitor backpressure behavior", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(" scripts/native-audio-monitor-backpressure.test.mjs", ""),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip monitor recovery behavior", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(" scripts/native-audio-monitor-recovery.test.mjs", ""),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
     );
   });
 
@@ -191,6 +244,7 @@ function iosNativeFixture() {
     "        with:",
     "          bundler-cache: true",
     "      - run: npm ci",
+    `      - run: ${iosSwiftBehavioralTestCommand}`,
     "      - run: bundle exec pod install --project-directory=ios",
     "      - run: npm run verify:ios-native"
   ].join("\n");
