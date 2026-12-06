@@ -1,8 +1,8 @@
 import type { FaceTrackingRuntimeState } from "./faceTracking";
-import { createAvatarIllustrationRigQuality } from "./avatarIllustrationRigQuality";
+import { createAvatarIllustrationRigTuningSummary } from "./avatarIllustrationRigQuality";
 import { isProductionVrmRendererBackend, type NativeRuntimeComposition } from "./nativeRuntime";
 import type { StudioProfile } from "./profiles";
-import type { AvatarIllustrationRig, SceneDocument, SceneSource } from "./scene";
+import type { SceneDocument, SceneSource } from "./scene";
 
 export type FaceTrackingDiagnosticStatus = "pass" | "warn" | "info";
 export type FaceTrackingRigQualityGrade = "ready" | "review" | "blocked";
@@ -604,104 +604,18 @@ const createPngTuberRigAnalysis = (
   highFidelityScore: number;
 } => {
   const rig = source.illustrationRig;
-  const issues: string[] = [];
-  const tolerance = 0.01;
-  let score = 100;
-  if (!isRigLineOrderValid(rig, tolerance)) {
-    issues.push("rig lines must be ordered hair < eyes < mouth < shoulders");
-    score -= 35;
-  }
-  const faceTop = rig.faceCenterY - rig.faceRange / 2;
-  const faceBottom = rig.faceCenterY + rig.faceRange / 2;
-  if (rig.eyeLineY < faceTop - tolerance || rig.mouthLineY > faceBottom + tolerance) {
-    issues.push("face range must cover both eye and mouth lines");
-    score -= 25;
-  }
-  if (rig.sliceCount < 20) {
-    issues.push("rig should use at least 20 slices for production pseudo mesh deformation");
-    score -= Math.min(30, (20 - rig.sliceCount) * 4);
-  }
-  if (rig.faceRange < 0.22 || rig.faceRange > 0.64) {
-    issues.push("face range should stay within 22-64% of the illustration height");
-    score -= 15;
-  }
-  const eyeMouthGap = rig.mouthLineY - rig.eyeLineY;
-  const rigQuality = createAvatarIllustrationRigQuality(rig);
-  const partSeparationScore = rigQuality.partSeparationScore;
-  const depthContinuityScore = rigQuality.depthContinuityScore;
-  const semanticSegmentScore = rigQuality.semanticSegmentScore;
-  const eyeMouthSegmentScore = rigQuality.eyeMouthSegmentScore;
-  const horizontalAnchorScore = rigQuality.horizontalAnchorScore;
-  if (eyeMouthGap < 0.1 || eyeMouthGap > 0.34) {
-    issues.push("eye-to-mouth spacing should stay within 10-34% of the illustration height");
-    score -= 12;
-  }
-  if (eyeMouthGap >= 0.1 && eyeMouthGap < 0.12) {
-    issues.push("eye and mouth lines need at least 12% separation for independent blink and mouth deformation");
-    score -= 8;
-  }
-  if (rig.shoulderLineY - rig.mouthLineY < 0.12) {
-    issues.push("shoulder line should leave at least 12% body space below the mouth line");
-    score -= 10;
-  }
-  const hairEyeGap = rig.eyeLineY - rig.hairLineY;
-  if (hairEyeGap < 0.025) {
-    issues.push("hair-to-eye spacing should leave at least 2.5% headroom for blink and hair sway");
-    score -= 10;
-  }
-  if (hairEyeGap > 0.24) {
-    issues.push("hair-to-eye spacing should stay below 24% of the illustration height");
-    score -= 8;
-  }
-  const mouthShoulderGap = rig.shoulderLineY - rig.mouthLineY;
-  if (mouthShoulderGap > 0.42) {
-    issues.push("mouth-to-shoulder spacing should stay below 42% so body follow-through stays anchored");
-    score -= 8;
-  }
-  if (rig.faceCenterY <= rig.eyeLineY + 0.02 || rig.faceCenterY >= rig.mouthLineY - 0.02) {
-    issues.push("face center should stay between eye and mouth lines for stable 2.5D rotation");
-    score -= 12;
-  }
-  if (rig.eyeLineY - faceTop < 0.05 || faceBottom - rig.mouthLineY < 0.045) {
-    issues.push("face range should leave deformation margin above eyes and below mouth");
-    score -= 10;
-  }
-  if (semanticSegmentScore < 70) {
-    issues.push("semantic face, eye, mouth, and body segments need clearer vertical coverage for IRIAM-style auto-rigging");
-    score -= 10;
-  }
-  if (eyeMouthSegmentScore < 70) {
-    issues.push("eye and mouth part segments need clearer independent deformation bands for IRIAM-style blink and lip-sync");
-    score -= 10;
-  }
-  if (horizontalAnchorScore < 70) {
-    issues.push("face, eye, and mouth horizontal anchors need balanced spacing for localized IRIAM-style deformation");
-    score -= 10;
-  }
-  const normalizedScore = Math.max(0, Math.min(100, Math.round(score)));
+  const tuning = createAvatarIllustrationRigTuningSummary(rig);
   return {
-    issues,
-    score: normalizedScore,
-    partSeparationScore,
-    depthContinuityScore,
-    semanticSegmentScore,
-    eyeMouthSegmentScore,
-    horizontalAnchorScore,
-    highFidelityScore: Math.min(
-      normalizedScore,
-      partSeparationScore,
-      depthContinuityScore,
-      semanticSegmentScore,
-      eyeMouthSegmentScore,
-      horizontalAnchorScore
-    )
+    issues: tuning.issues,
+    score: tuning.highFidelityScore,
+    partSeparationScore: tuning.partSeparationScore,
+    depthContinuityScore: tuning.depthContinuityScore,
+    semanticSegmentScore: tuning.semanticSegmentScore,
+    eyeMouthSegmentScore: tuning.eyeMouthSegmentScore,
+    horizontalAnchorScore: tuning.horizontalAnchorScore,
+    highFidelityScore: tuning.highFidelityScore
   };
 };
-
-const isRigLineOrderValid = (rig: AvatarIllustrationRig, tolerance: number): boolean =>
-  rig.hairLineY + tolerance < rig.eyeLineY &&
-  rig.eyeLineY + tolerance < rig.mouthLineY &&
-  rig.mouthLineY + tolerance < rig.shoulderLineY;
 
 const createAggregatedRigScore = (
   analyses: ReturnType<typeof createPngTuberRigAnalysis>[],

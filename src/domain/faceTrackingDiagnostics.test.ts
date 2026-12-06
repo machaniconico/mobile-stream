@@ -109,7 +109,7 @@ describe("face tracking diagnostics", () => {
       browRaise: 0.2,
       confidence: 0.92,
       faceLandmarkConfidence: 0.81,
-      expression: "neutral",
+      expression: "neutral" as const,
       lastFrameAt: 1_000
     });
 
@@ -275,7 +275,7 @@ describe("face tracking diagnostics", () => {
     expect(diagnostics.rigQualityScore).toBeLessThan(90);
     expect(diagnostics.rigQualityGrade).not.toBe("ready");
     expect(diagnostics.summary).toContain("Still-image avatar rig needs review");
-    expect(diagnostics.rigIssueSummary).toContain("rig lines");
+    expect(diagnostics.rigIssueSummary).toContain("Line order must stay hair < eyes < mouth < shoulders");
     expect(diagnostics.rigHighFidelityScore).toBeLessThan(90);
     expect(diagnostics.rigSemanticSegmentScore).toBeLessThan(90);
     expect(diagnostics.rigEyeMouthSegmentScore).toBeLessThan(90);
@@ -324,7 +324,7 @@ describe("face tracking diagnostics", () => {
     });
 
     expect(diagnostics.status).toBe("warn");
-    expect(diagnostics.rigIssueSummary).toContain("independent blink and mouth deformation");
+    expect(diagnostics.rigIssueSummary).toContain("Eye and mouth lines need 12-34% vertical separation");
     expect(diagnostics.rigPartSeparationScore).toBeLessThan(90);
     expect(diagnostics.rigSemanticSegmentScore).toBeLessThan(90);
     expect(diagnostics.rigEyeMouthSegmentScore).toBeLessThan(90);
@@ -347,10 +347,12 @@ describe("face tracking diagnostics", () => {
             imageUri: "file:///shared/avatar.png",
             illustrationRig: {
               ...source.illustrationRig,
+              faceCenterY: 0.415,
+              faceRange: 0.254,
               hairLineY: 0.31,
               eyeLineY: 0.34,
               mouthLineY: 0.49,
-              shoulderLineY: 0.611,
+              shoulderLineY: 0.63,
               sliceCount: 24
             },
             motion: { ...source.motion, headYaw: 0.2, confidence: 0.92 }
@@ -427,8 +429,8 @@ describe("face tracking diagnostics", () => {
     expect(diagnostics.status).toBe("warn");
     expect(diagnostics.rigSemanticSegmentScore).toBeLessThan(70);
     expect(diagnostics.rigEyeMouthSegmentScore).toBeLessThan(70);
-    expect(diagnostics.rigIssueSummary).toContain("semantic face, eye, mouth, and body segments");
-    expect(diagnostics.rigIssueSummary).toContain("eye and mouth part segments");
+    expect(diagnostics.rigIssueSummary).toContain("Semantic face, eye, mouth, and body regions");
+    expect(diagnostics.rigIssueSummary).toContain("Eye and mouth part segments");
   });
 
   it("warns when a still-image rig lacks headroom for high-fidelity blink and hair motion", () => {
@@ -474,8 +476,8 @@ describe("face tracking diagnostics", () => {
     });
 
     expect(diagnostics.status).toBe("warn");
-    expect(diagnostics.rigQualityGrade).toBe("review");
-    expect(diagnostics.rigIssueSummary).toContain("hair-to-eye spacing");
+    expect(diagnostics.rigQualityGrade).toBe("blocked");
+    expect(diagnostics.rigIssueSummary).toContain("Hair line should leave 3-24% headroom");
   });
 
   it("warns when a still-image rig face center cannot support stable 2.5D rotation", () => {
@@ -523,10 +525,61 @@ describe("face tracking diagnostics", () => {
     });
 
     expect(diagnostics.status).toBe("warn");
-    expect(diagnostics.rigQualityScore).toBe(68);
+    expect(diagnostics.rigQualityScore).toBe(0);
     expect(diagnostics.rigSemanticSegmentScore).toBeLessThan(70);
     expect(diagnostics.rigEyeMouthSegmentScore).toBeLessThan(70);
-    expect(diagnostics.rigIssueSummary).toContain("face center");
+    expect(diagnostics.rigIssueSummary).toContain("Face center should stay between the eye and mouth lines");
+  });
+
+  it("evaluates mesh and legacy slice topology without cross-mode penalties", () => {
+    const profile = {
+      ...createDefaultStudioProfile(),
+      faceTracking: {
+        ...createDefaultStudioProfile().faceTracking,
+        enabled: true,
+        inputMode: "native-camera" as const
+      }
+    };
+    const runtime = {
+      status: "tracking" as const,
+      yaw: 0.2,
+      pitch: 0.1,
+      roll: 0,
+      mouthOpen: 0.4,
+      blink: 0,
+      smile: 0.4,
+      browRaise: 0.2,
+      confidence: 0.92,
+      faceLandmarkConfidence: 0.81,
+      expression: "neutral" as const,
+      lastFrameAt: 1_000
+    };
+    const diagnosticsFor = (overrides: Record<string, unknown>) =>
+      createFaceTrackingDiagnostics(
+        updateSource(createDefaultScene(), "source-avatar", (source) =>
+          source.kind === "pngtuber"
+            ? {
+                ...source,
+                imageUri: "file:///shared/avatar.png",
+                illustrationRig: { ...source.illustrationRig, ...overrides },
+                motion: { ...source.motion, headYaw: 0.2, confidence: 0.92 }
+              }
+            : source
+        ),
+        profile,
+        runtime
+      );
+
+    const productionMeshWithIrrelevantLegacyCount = diagnosticsFor({ sliceCount: 12 });
+    const undersizedMesh = diagnosticsFor({ meshColumns: 4, meshRows: 8, sliceCount: 24 });
+    const sparseLegacySlices = diagnosticsFor({ deformationMode: "slices-v1", sliceCount: 12 });
+
+    expect(productionMeshWithIrrelevantLegacyCount.rigQualityGrade).toBe("ready");
+    expect(productionMeshWithIrrelevantLegacyCount.rigIssueSummary).not.toContain("slices");
+    expect(undersizedMesh.rigQualityGrade).toBe("review");
+    expect(undersizedMesh.rigIssueSummary).toContain("mesh-v1 grid of at least 8 x 16 cells");
+    expect(sparseLegacySlices.rigQualityGrade).toBe("blocked");
+    expect(sparseLegacySlices.rigIssueSummary).toContain("at least 20 slices");
   });
 
   it("warns when the native camera runtime stops reporting fresh frames", () => {

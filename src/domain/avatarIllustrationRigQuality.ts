@@ -8,12 +8,14 @@ export interface AvatarIllustrationRigQuality {
   semanticSegmentScore: number;
   eyeMouthSegmentScore: number;
   horizontalAnchorScore: number;
+  meshContractScore: number;
   partSeparationFactor: number;
   depthContinuityFactor: number;
   semanticSegmentFactor: number;
   eyeMouthSegmentFactor: number;
   horizontalAnchorFactor: number;
   highFidelityFactor: number;
+  localizedMeshReady: boolean;
 }
 
 export type AvatarIllustrationRigQualityGrade = "ready" | "review" | "blocked";
@@ -32,12 +34,22 @@ export const createAvatarIllustrationRigQuality = (rig: AvatarIllustrationRig): 
   const semanticSegmentScore = scoreAvatarIllustrationRigSemanticSegments(rig, faceTop, faceBottom);
   const eyeMouthSegmentScore = scoreAvatarIllustrationRigEyeMouthSegments(rig, faceTop, faceBottom);
   const horizontalAnchorScore = scoreAvatarIllustrationRigHorizontalAnchors(rig);
+  const meshContractScore = scoreAvatarIllustrationMeshContract(rig);
   const partSeparationFactor = partSeparationScore / 100;
   const depthContinuityFactor = depthContinuityScore / 100;
   const semanticSegmentFactor = semanticSegmentScore / 100;
   const eyeMouthSegmentFactor = eyeMouthSegmentScore / 100;
   const horizontalAnchorFactor = horizontalAnchorScore / 100;
-  return {
+  const meshContractFactor = meshContractScore / 100;
+  const highFidelityFactor = Math.min(
+    partSeparationFactor,
+    depthContinuityFactor,
+    semanticSegmentFactor,
+    eyeMouthSegmentFactor,
+    horizontalAnchorFactor,
+    meshContractFactor
+  );
+  const baseQuality: AvatarIllustrationRigQuality = {
     faceTop,
     faceBottom,
     partSeparationScore,
@@ -45,18 +57,22 @@ export const createAvatarIllustrationRigQuality = (rig: AvatarIllustrationRig): 
     semanticSegmentScore,
     eyeMouthSegmentScore,
     horizontalAnchorScore,
+    meshContractScore,
     partSeparationFactor,
     depthContinuityFactor,
     semanticSegmentFactor,
     eyeMouthSegmentFactor,
     horizontalAnchorFactor,
-    highFidelityFactor: Math.min(
-      partSeparationFactor,
-      depthContinuityFactor,
-      semanticSegmentFactor,
-      eyeMouthSegmentFactor,
-      horizontalAnchorFactor
-    )
+    highFidelityFactor,
+    localizedMeshReady: false
+  };
+  return {
+    ...baseQuality,
+    localizedMeshReady:
+      rig.deformationMode === "mesh-v1" &&
+      meshContractScore === 100 &&
+      highFidelityFactor >= 0.9 &&
+      createAvatarIllustrationRigTuningIssues(rig, baseQuality).length === 0
   };
 };
 
@@ -70,7 +86,8 @@ export const createAvatarIllustrationRigTuningSummary = (
     quality.depthContinuityScore,
     quality.semanticSegmentScore,
     quality.eyeMouthSegmentScore,
-    quality.horizontalAnchorScore
+    quality.horizontalAnchorScore,
+    quality.meshContractScore
   );
   return {
     ...quality,
@@ -111,7 +128,13 @@ export const scoreAvatarIllustrationRigDepthContinuity = (
       scoreBand(rig.faceRange, 0.22, 0.3, 0.5, 0.64),
       scoreBand(rig.eyeLineY - faceTop, 0.05, 0.07, 0.18, 0.4),
       scoreBand(faceBottom - rig.mouthLineY, 0.045, 0.065, 0.18, 0.36),
-      rig.sliceCount >= 24 ? 100 : rig.sliceCount >= 20 ? 90 : Math.max(0, Math.round((rig.sliceCount / 20) * 80))
+      rig.deformationMode === "mesh-v1"
+        ? scoreAvatarIllustrationMeshContract(rig)
+        : rig.sliceCount >= 24
+          ? 100
+          : rig.sliceCount >= 20
+            ? 90
+            : Math.max(0, Math.round((rig.sliceCount / 20) * 80))
     )
   );
 };
@@ -181,6 +204,32 @@ export const scoreAvatarIllustrationRigHorizontalAnchors = (rig: AvatarIllustrat
   );
 };
 
+export const scoreAvatarIllustrationMeshContract = (rig: AvatarIllustrationRig): number => {
+  if (rig.deformationMode === "slices-v1") {
+    if (!Number.isInteger(rig.sliceCount) || rig.sliceCount < 12 || rig.sliceCount > 40) {
+      return 0;
+    }
+    if (rig.sliceCount >= 24) {
+      return 100;
+    }
+    return rig.sliceCount >= 20 ? 90 : Math.max(0, Math.round((rig.sliceCount / 20) * 80));
+  }
+  const validGrid =
+    Number.isInteger(rig.meshColumns) &&
+    rig.meshColumns >= 4 &&
+    rig.meshColumns <= 16 &&
+    Number.isInteger(rig.meshRows) &&
+    rig.meshRows >= 8 &&
+    rig.meshRows <= 32;
+  if (!validGrid) {
+    return 0;
+  }
+  if (rig.meshColumns >= 8 && rig.meshRows >= 16) {
+    return 100;
+  }
+  return rig.meshColumns >= 6 && rig.meshRows >= 12 ? 85 : 70;
+};
+
 const createAvatarIllustrationRigTuningIssues = (
   rig: AvatarIllustrationRig,
   quality: AvatarIllustrationRigQuality
@@ -207,8 +256,14 @@ const createAvatarIllustrationRigTuningIssues = (
   if (rig.faceRange < 0.22 || rig.faceRange > 0.64) {
     issues.push("Face range should stay within 22-64% of the illustration height.");
   }
-  if (rig.sliceCount < 20) {
+  if (rig.faceCenterY <= rig.eyeLineY + 0.02 || rig.faceCenterY >= rig.mouthLineY - 0.02) {
+    issues.push("Face center should stay between the eye and mouth lines for stable 2.5D rotation.");
+  }
+  if (rig.deformationMode === "slices-v1" && rig.sliceCount < 20) {
     issues.push("Rig should use at least 20 slices for production deformation.");
+  }
+  if (rig.deformationMode === "mesh-v1" && quality.meshContractScore < 100) {
+    issues.push("Localized high-fidelity deformation requires a mesh-v1 grid of at least 8 x 16 cells.");
   }
   if (quality.semanticSegmentScore < 70) {
     issues.push("Semantic face, eye, mouth, and body regions need clearer separation for single-image tracking.");

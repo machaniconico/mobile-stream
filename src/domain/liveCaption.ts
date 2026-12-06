@@ -1,4 +1,5 @@
 import type { CaptionOverlayCue } from "./scene";
+import { normalizeCaptionDisplayWhitespace, truncateDisplayText } from "./captionDisplayText";
 import { redactSensitiveText } from "./sensitiveText";
 
 export type LiveCaptionStatus = "idle" | "listening" | "unsupported" | "error";
@@ -16,6 +17,7 @@ export interface LiveCaptionState {
   settings: LiveCaptionSettings;
   status: LiveCaptionStatus;
   cues: CaptionOverlayCue[];
+  testCue: CaptionOverlayCue | null;
   errorMessage: string;
   updatedAt: number;
   transcriptCount: number;
@@ -31,6 +33,7 @@ export interface LiveCaptionCueInput {
 }
 
 const DEFAULT_LANGUAGE = "ja-JP";
+const MAX_LANGUAGE_TAG_LENGTH = 128;
 const DEFAULT_MAX_CUE_COUNT = 5;
 const DEFAULT_MAX_CUE_LENGTH = 220;
 const DEFAULT_STALE_CUE_MILLIS = 8000;
@@ -53,6 +56,7 @@ export const createDefaultLiveCaptionState = (
   settings: createDefaultLiveCaptionSettings(overrides.settings),
   status: overrides.status ?? "idle",
   cues: normalizeCaptionCues(overrides.cues ?? [], createDefaultLiveCaptionSettings(overrides.settings)),
+  testCue: overrides.testCue ?? null,
   errorMessage: formatLiveCaptionStatusMessage(overrides.status ?? "idle", overrides.errorMessage ?? ""),
   updatedAt: finiteNumber(overrides.updatedAt, 0),
   transcriptCount: Math.round(clamp(finiteNumber(overrides.transcriptCount, 0), 0, Number.MAX_SAFE_INTEGER))
@@ -64,12 +68,15 @@ export const updateLiveCaptionSettings = (
 ): LiveCaptionState => {
   const settings = normalizeLiveCaptionSettings({ ...state.settings, ...update });
   const enabledChanged = settings.enabled !== state.settings.enabled;
+  const languageChanged = settings.language.toLowerCase() !== state.settings.language.toLowerCase();
+  const keepRecognitionDisplay = settings.enabled && !languageChanged;
   return {
     ...state,
     settings,
-    status: settings.enabled ? state.status : "idle",
-    errorMessage: settings.enabled ? state.errorMessage : "",
-    cues: enabledChanged && !settings.enabled ? [] : normalizeCaptionCues(state.cues, settings)
+    status: keepRecognitionDisplay ? state.status : "idle",
+    errorMessage: keepRecognitionDisplay ? state.errorMessage : "",
+    cues: languageChanged || (enabledChanged && !settings.enabled) ? [] : normalizeCaptionCues(state.cues, settings),
+    testCue: keepRecognitionDisplay ? state.testCue : null
   };
 };
 
@@ -114,27 +121,43 @@ export const ingestLiveCaptionCue = (
   };
 };
 
-export const clearLiveCaptionCues = (state: LiveCaptionState): LiveCaptionState => ({
+export const clearLiveCaptionDisplay = (state: LiveCaptionState): LiveCaptionState => ({
   ...state,
   cues: [],
+  testCue: null
+});
+
+export const clearLiveCaptionCues = (state: LiveCaptionState): LiveCaptionState => ({
+  ...clearLiveCaptionDisplay(state),
   errorMessage: state.status === "error" ? state.errorMessage : "",
   transcriptCount: 0,
   updatedAt: 0
 });
 
+export const insertLiveCaptionTestCue = (state: LiveCaptionState, now = Date.now()): LiveCaptionState => {
+  if (!state.settings.enabled) return state;
+  const testCue = normalizeCaptionCue({ speaker: "Host", text: "ライブ字幕テスト" }, state.settings, now);
+  return { ...state, testCue };
+};
+
 export const selectLiveCaptionCues = (
   state: LiveCaptionState,
   now = Date.now()
 ): CaptionOverlayCue[] => {
-  if (!state.settings.enabled || state.status === "unsupported") {
+  if (!state.settings.enabled) {
     return [];
   }
-  return state.cues
-    .filter((cue) => {
-      const timestamp = finiteNumber(cue.timestampMs, 0);
-      return timestamp <= 0 || now - timestamp <= state.settings.staleCueMillis;
-    })
-    .slice(-state.settings.maxCueCount);
+  const isFresh = (cue: CaptionOverlayCue) => {
+    const timestamp = finiteNumber(cue.timestampMs, 0);
+    return timestamp <= 0 || now - timestamp <= state.settings.staleCueMillis;
+  };
+  const active = state.status === "unsupported" ? [] : state.cues.filter(isFresh);
+  const testCue = state.testCue;
+  if (testCue && isFresh(testCue)) {
+    const next = active.findIndex((cue) => (cue.timestampMs ?? 0) > (testCue.timestampMs ?? 0));
+    active.splice(next < 0 ? active.length : next, 0, testCue);
+  }
+  return active.slice(-state.settings.maxCueCount);
 };
 
 const normalizeLiveCaptionSettings = (settings: LiveCaptionSettings): LiveCaptionSettings => ({
@@ -154,6 +177,7 @@ const normalizeCaptionCues = (
   cues
     .map((cue) => normalizeCaptionCue(cue, settings, now))
     .filter((cue): cue is CaptionOverlayCue => cue !== null)
+    .filter((cue) => settings.interimResults || cue.isFinal !== false)
     .slice(-settings.maxCueCount);
 
 const normalizeCaptionCue = (
@@ -177,18 +201,11 @@ const normalizeCaptionCue = (
   };
 };
 
-const truncateCaptionText = (value: string, maxLength: number): string => {
-  const clean = normalizeCaptionText(value);
-  if (clean.length <= maxLength) {
-    return clean;
-  }
-  return `${clean.slice(0, Math.max(0, maxLength - 3)).trim()}...`;
-};
+const truncateCaptionText = (value: string, maxLength: number): string =>
+  truncateDisplayText(normalizeCaptionDisplayWhitespace(redactSensitiveText(value).replace(/https?:\/\/\S+/gi, "[link]")), maxLength, "...");
 
-const normalizeCaptionText = (value: string): string =>
-  normalizeWhitespace(redactSensitiveText(value).replace(/https?:\/\/\S+/gi, "[link]"));
-
-const normalizeCaptionLabel = (value: string): string => normalizeWhitespace(redactSensitiveText(value)).slice(0, 48);
+const normalizeCaptionLabel = (value: string): string =>
+  truncateDisplayText(normalizeCaptionDisplayWhitespace(redactSensitiveText(value)), 48);
 
 const formatLiveCaptionStatusMessage = (status: LiveCaptionStatus, errorMessage: string): string => {
   if (status !== "error" && status !== "unsupported") {
@@ -226,10 +243,20 @@ const safeLiveCaptionStatusMessages = new Set([
   "Requested caption language is unavailable on this device."
 ]);
 
-const normalizeLanguage = (value: string): string => {
+export const parseLiveCaptionLanguage = (value: string): string | null => {
   const clean = normalizeWhitespace(value).replace(/_/g, "-");
-  return /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/.test(clean) ? clean : DEFAULT_LANGUAGE;
+  if (!clean || clean.length > MAX_LANGUAGE_TAG_LENGTH) return null;
+  if (redactSensitiveText(clean) !== clean || (value !== clean && redactSensitiveText(value) !== value)) return null;
+  try {
+    const [canonical] = Intl.getCanonicalLocales(clean);
+    if (!canonical || canonical.length > MAX_LANGUAGE_TAG_LENGTH) return null;
+    return canonical === clean || redactSensitiveText(canonical) === canonical ? canonical : null;
+  } catch {
+    return null;
+  }
 };
+
+const normalizeLanguage = (value: string): string => parseLiveCaptionLanguage(value) ?? DEFAULT_LANGUAGE;
 
 const normalizeWhitespace = (value: string): string =>
   value

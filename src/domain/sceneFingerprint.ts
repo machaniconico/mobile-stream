@@ -13,8 +13,8 @@ export interface SceneCompositionSourceSummary {
   payload: Record<string, string | number | boolean>;
 }
 
-export const createSceneCompositionFingerprint = (scene: SceneDocument): string =>
-  createStableFingerprint("scene1", {
+export const createSceneCompositionFingerprint = (scene: SceneDocument): string => {
+  const compositionFingerprint = createStableFingerprint("scene2", {
     id: scene.id,
     name: scene.name,
     canvas: scene.canvas,
@@ -23,6 +23,26 @@ export const createSceneCompositionFingerprint = (scene: SceneDocument): string 
       ...createSceneCompositionSourceSummary(source)
     }))
   });
+  return `${compositionFingerprint}-${createSceneSourceTopologyFingerprint(scene.sources)}`;
+};
+
+export const createSceneSourceTopologyFingerprint = (
+  sources: readonly Pick<SceneCompositionSourceSummary, "kind" | "visible">[]
+): string => {
+  const canonical = JSON.stringify(
+    canonicalize(sources.map((source, order) => ({ order, kind: source.kind, visible: source.visible })))
+  );
+  return `scene-topology1-h${hashString(canonical)}-n${canonical.length.toString(36)}`;
+};
+
+export const sceneCompositionFingerprintBindsSourceTopology = (
+  sceneFingerprint: unknown,
+  sourceTopologyFingerprint: unknown
+): boolean =>
+  typeof sceneFingerprint === "string" &&
+  typeof sourceTopologyFingerprint === "string" &&
+  /^scene2-h[0-9a-f]{8}-n[0-9a-z]+-scene-topology1-h[0-9a-f]{8}-n[0-9a-z]+$/u.test(sceneFingerprint) &&
+  sceneFingerprint.endsWith(`-${sourceTopologyFingerprint}`);
 
 export const createSceneCompositionSourceSummary = (source: SceneSource): SceneCompositionSourceSummary => ({
   id: source.id,
@@ -102,7 +122,7 @@ type CanonicalJson = string | number | boolean | null | CanonicalJson[] | { [key
 
 const createStableFingerprint = (prefix: string, value: unknown): string => {
   const canonical = JSON.stringify(canonicalize(value));
-  return `${prefix}-${hashString(canonical)}-${canonical.length.toString(36)}`;
+  return `${prefix}-h${hashString(canonical)}-n${canonical.length.toString(36)}`;
 };
 
 const canonicalize = (value: unknown): CanonicalJson => {

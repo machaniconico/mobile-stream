@@ -59,6 +59,8 @@ export interface FaceTrackingRuntimeState {
   roll: number;
   mouthOpen: number;
   blink: number;
+  leftEyeSquint?: number;
+  rightEyeSquint?: number;
   smile: number;
   browRaise: number;
   confidence: number;
@@ -102,6 +104,8 @@ export const createFaceTrackingRuntimeState = (now = Date.now()): FaceTrackingRu
   roll: 0,
   mouthOpen: 0,
   blink: 0,
+  leftEyeSquint: 0,
+  rightEyeSquint: 0,
   smile: 0,
   browRaise: 0,
   confidence: 0,
@@ -170,7 +174,7 @@ export const updateFaceTrackingRuntime = (
   current: FaceTrackingRuntimeState,
   frame: FaceTrackingFrame,
   profile: FaceTrackingProfile,
-  now = frame.timestamp
+  now = Date.now()
 ): FaceTrackingRuntimeState => {
   if (!profile.enabled) {
     return {
@@ -179,20 +183,44 @@ export const updateFaceTrackingRuntime = (
     };
   }
 
-  const confidence = clamp01(frame.confidence);
-  const status: FaceTrackingRuntimeState["status"] = confidence < 0.25 || now - frame.timestamp > 600 ? "lost" : "tracking";
+  const frameAge = Number.isFinite(frame.timestamp) && Number.isFinite(now) ? now - frame.timestamp : Number.NaN;
+  const trusted =
+    Number.isFinite(frame.confidence) &&
+    frame.confidence >= 0.25 &&
+    frameAge >= 0 &&
+    frameAge <= 600 &&
+    [frame.yaw, frame.pitch, frame.roll, frame.mouthOpen, frame.leftBlink, frame.rightBlink, frame.smile, frame.browRaise]
+      .every(Number.isFinite);
+  const status: FaceTrackingRuntimeState["status"] = trusted ? "tracking" : "lost";
   const trackingFollow = clamp(1 - profile.smoothing, 0.08, 0.92);
-  const follow = trackingFollow * (status === "tracking" ? 1 : profile.lostReturnSpeed);
-  const yaw = applyDeadZone(clamp((frame.yaw - profile.neutralYaw) * profile.trackingStrength, -1, 1), profile.deadZone);
-  const pitch = applyDeadZone(clamp((frame.pitch - profile.neutralPitch) * profile.trackingStrength, -1, 1), profile.deadZone);
-  const roll = applyDeadZone(clamp((frame.roll - profile.neutralRoll) * profile.trackingStrength, -1, 1), profile.deadZone);
-  const mouthOpen = clamp01(frame.mouthOpen * profile.mouthSensitivity);
-  const blink = clamp01(((frame.leftBlink + frame.rightBlink) / 2) * profile.blinkSensitivity);
-  const smile = clamp01(frame.smile);
-  const browRaise = clamp01(frame.browRaise);
-  const faceLandmarkConfidence = clamp01(frame.faceLandmarkAnalysis?.confidence ?? 0);
+  const follow = trackingFollow * (trusted ? 1 : profile.lostReturnSpeed);
+
+  // Lost frames return toward neutral in avatar space, without camera calibration offsets.
+  const confidence = trusted ? clamp01(frame.confidence) : 0;
+  const yaw = trusted ? applyDeadZone(clamp((frame.yaw - profile.neutralYaw) * profile.trackingStrength, -1, 1), profile.deadZone) : 0;
+  const pitch = trusted ? applyDeadZone(clamp((frame.pitch - profile.neutralPitch) * profile.trackingStrength, -1, 1), profile.deadZone) : 0;
+  const roll = trusted ? applyDeadZone(clamp((frame.roll - profile.neutralRoll) * profile.trackingStrength, -1, 1), profile.deadZone) : 0;
+  const mouthOpen = trusted ? clamp01(frame.mouthOpen * profile.mouthSensitivity) : 0;
+  const leftBlinkTarget = trusted ? clamp01(frame.leftBlink * profile.blinkSensitivity) : 0;
+  const rightBlinkTarget = trusted ? clamp01(frame.rightBlink * profile.blinkSensitivity) : 0;
+  const smile = trusted ? clamp01(frame.smile) : 0;
+  const browRaise = trusted ? clamp01(frame.browRaise) : 0;
+  const rawLandmarkConfidence = frame.faceLandmarkAnalysis?.confidence ?? 0;
+  const faceLandmarkConfidence = trusted && Number.isFinite(rawLandmarkConfidence) ? clamp01(rawLandmarkConfidence) : 0;
   const poseStep = profile.maxMotionStep;
   const expressionStep = Math.max(profile.maxMotionStep, 0.42);
+  const leftEyeSquint = limitedLerp(
+    current.leftEyeSquint ?? current.blink,
+    leftBlinkTarget,
+    follow,
+    expressionStep
+  );
+  const rightEyeSquint = limitedLerp(
+    current.rightEyeSquint ?? current.blink,
+    rightBlinkTarget,
+    follow,
+    expressionStep
+  );
 
   const next: FaceTrackingRuntimeState = {
     status,
@@ -200,7 +228,9 @@ export const updateFaceTrackingRuntime = (
     pitch: limitedLerp(current.pitch, pitch, follow, poseStep),
     roll: limitedLerp(current.roll, roll, follow, poseStep),
     mouthOpen: limitedLerp(current.mouthOpen, mouthOpen, follow, expressionStep),
-    blink: limitedLerp(current.blink, blink, follow, expressionStep),
+    blink: (leftEyeSquint + rightEyeSquint) / 2,
+    leftEyeSquint,
+    rightEyeSquint,
     smile: limitedLerp(current.smile, smile, follow, expressionStep),
     browRaise: limitedLerp(current.browRaise, browRaise, follow, expressionStep),
     confidence: limitedLerp(current.confidence, confidence, follow, expressionStep),
@@ -211,7 +241,7 @@ export const updateFaceTrackingRuntime = (
 
   return {
     ...next,
-    expression: profile.autoExpression ? inferExpression(next, profile) : current.expression
+    expression: profile.autoExpression ? (trusted ? inferExpression(next, profile) : "neutral") : current.expression
   };
 };
 
@@ -283,6 +313,15 @@ const runtimeToMotion = (
   const bodyMotionScale = 0.74 + lowerBodyInfluence * 0.36;
   const hairMotionScale = 0.72 + hairInfluence * 0.46;
   const mouthMotionScale = 0.84 + mouthEyeSeparation * 0.34;
+  const [leftRuntimeEyeSquint, rightRuntimeEyeSquint] = resolveRuntimeEyeSquints(runtime);
+  const eyeMotionScale =
+    profile.eyeDeform *
+    illustrationRigMultiplier *
+    partSeparationMotionScale *
+    horizontalAnchorMotionScale *
+    landmarkMotionScale;
+  const leftEyeSquint = clamp01(leftRuntimeEyeSquint * eyeMotionScale);
+  const rightEyeSquint = clamp01(rightRuntimeEyeSquint * eyeMotionScale);
   return {
     headYaw: clamp(runtime.yaw * profile.headRange * lostMultiplier * faceMotionScale, -1, 1),
     headPitch: clamp(runtime.pitch * profile.headRange * lostMultiplier * faceMotionScale, -1, 1),
@@ -319,14 +358,9 @@ const runtimeToMotion = (
       -1,
       1
     ),
-    eyeSquint: clamp01(
-      runtime.blink *
-        profile.eyeDeform *
-        illustrationRigMultiplier *
-        partSeparationMotionScale *
-        horizontalAnchorMotionScale *
-        landmarkMotionScale
-    ),
+    eyeSquint: (leftEyeSquint + rightEyeSquint) / 2,
+    leftEyeSquint,
+    rightEyeSquint,
     mouthDeform: clamp01(
       runtime.mouthOpen *
         profile.mouthDeform *
@@ -358,6 +392,13 @@ const runtimeToMotion = (
     ),
     confidence: runtime.confidence
   };
+};
+
+const resolveRuntimeEyeSquints = (runtime: FaceTrackingRuntimeState): [number, number] => {
+  const legacyBlink = clamp01(runtime.blink);
+  const leftEyeSquint = clamp01(runtime.leftEyeSquint ?? legacyBlink);
+  const rightEyeSquint = clamp01(runtime.rightEyeSquint ?? legacyBlink);
+  return [leftEyeSquint, rightEyeSquint];
 };
 
 const runtimeFaceControlScale = (runtime: FaceTrackingRuntimeState, profile: FaceTrackingProfile): number =>
