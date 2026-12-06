@@ -1,5 +1,6 @@
 import {
   summarizeStreamHealthHistory,
+  streamHealthHistoryStartedAt,
   type StreamHealthHistorySummary,
   type StreamHealthSample
 } from "./streamHealthHistory";
@@ -13,14 +14,26 @@ import {
   normalizeNativeRuntimeAvSync,
   normalizeNativeRuntimeBitrateAdaptation,
   normalizeNativeRuntimeContinuity,
+  normalizeNativeRuntimeNetwork,
+  normalizeNativeVrmRenderFailureCode,
   type NativeRuntimeAvSyncStatus,
   type NativeRuntimeBitrateAdaptationControlOwner,
   type NativeRuntimeBitrateAdaptationStatus,
   type NativeRuntimeContinuityStatus,
-  type NativeRuntimeTelemetry
+  type NativeRuntimeNetwork,
+  type NativeRuntimeTelemetry,
+  type NativeVrmRenderFailureCode
 } from "./nativeRuntime";
 import { redactSecretsFromText } from "./persistencePrivacy";
 import type { StreamSessionEvent } from "./streamSessionLog";
+import {
+  broadcastMicActivityFreshnessMs,
+  broadcastMicActivityWindowMs,
+  createBroadcastMicActivityProof,
+  isBroadcastMicActivityProofPass,
+  type BroadcastMicActivityProof,
+  type RetainedBroadcastMicActivityProof
+} from "./streamMicActivityProof";
 
 export type StreamSessionEndReason = "stopped" | "failed";
 export type StreamSessionOutcome = "clean" | "warn" | "fail";
@@ -60,6 +73,7 @@ export interface StreamSessionAudioLevelSummary {
 
 export interface StreamSessionNativeRuntimeSummary {
   platform: NativeRuntimeTelemetry["platform"];
+  network?: NativeRuntimeNetwork;
   status: StreamSessionNativeRuntimeStatus;
   runtimeStatus: string;
   publisherState: string;
@@ -79,6 +93,9 @@ export interface StreamSessionNativeRuntimeSummary {
   encoderProbeVideoWidth: number;
   encoderProbeVideoHeight: number;
   encoderProbeVideoFps: number;
+  encoderProbeVideoMeasurementReported: boolean;
+  encoderProbeVideoMeasuredFps: number;
+  encoderProbeVideoMeasuredFrameIntervalSampleCount: number;
   encoderProbeMessage: string;
   compositionStatus: NativeRuntimeTelemetry["composition"]["status"];
   compositionAppliedCount: number;
@@ -99,6 +116,15 @@ export interface StreamSessionNativeRuntimeSummary {
   runtimeCompositionFailureCount: number;
   liveRenderGraphReloadCount: number;
   liveRenderGraphRejectedUpdateCount: number;
+  transitionStatus: NonNullable<NativeRuntimeTelemetry["composition"]["transitionStatus"]>;
+  transitionId: string;
+  transitionKind: NonNullable<NativeRuntimeTelemetry["composition"]["transitionKind"]>;
+  transitionDurationMs: number;
+  transitionProgress: number;
+  transitionCompletedCount: number;
+  transitionInterruptedCount: number;
+  transitionDowngradedCount: number;
+  transitionLastCompletedAt: number;
   stillImageAssetAppGroupCount: number;
   stillImageAssetAppGroupLoadedCount: number;
   stillImageAssetAppGroupDecodedCount: number;
@@ -110,6 +136,21 @@ export interface StreamSessionNativeRuntimeSummary {
   live2dActivePoseCount: number;
   live2dMissingPoseCount: number;
   live2dRuntimeStatuses: string[];
+  live2dRendererStatus: NonNullable<NativeRuntimeTelemetry["composition"]["live2dRendererStatus"]>;
+  live2dRendererBackend: string;
+  live2dSdkAvailable: boolean;
+  live2dSdkCoreVersion: number;
+  live2dSdkFingerprintVerified: boolean;
+  live2dSdkMode: "none" | "development" | "release";
+  live2dSdkReleaseTrustVerified: boolean;
+  live2dModelLoadedCount: number;
+  live2dRenderedSourceCount: number;
+  live2dRenderMissingCount: number;
+  live2dRenderFailureCount: number;
+  live2dRenderAttemptCount: number;
+  live2dRenderSuccessCount: number;
+  live2dRenderedPixelCount: number;
+  live2dPoseAppliedSourceCount: number;
   vrmSourceCount: number;
   vrmPosePayloadCount: number;
   vrmActivePoseCount: number;
@@ -149,6 +190,13 @@ export interface StreamSessionNativeRuntimeSummary {
   vrmRenderedSourceCount: number;
   vrmRenderMissingCount: number;
   vrmRenderFailureCount: number;
+  vrmRenderAttemptCount: number;
+  vrmRenderSuccessCount: number;
+  vrmRenderFailureAttemptCount: number;
+  vrmRenderCoalescedRequestCount: number;
+  vrmLastRenderDurationMs: number;
+  vrmMaxRenderDurationMs: number;
+  vrmLastRenderFailureCode: NativeVrmRenderFailureCode;
   stale: boolean;
   congested: boolean;
   queuedItems: number;
@@ -310,6 +358,7 @@ export interface StreamSessionSummary {
   chatSpeechFailureCount: number;
   health: StreamHealthHistorySummary;
   audioLevel: StreamSessionAudioLevelSummary;
+  micActivityProof?: RetainedBroadcastMicActivityProof | null;
   nativeRuntime: StreamSessionNativeRuntimeSummary | null;
   summary: string;
   recommendation: string;
@@ -326,6 +375,7 @@ export interface StreamSessionSummaryInput {
   endedAt?: Date;
   nativeRuntime?: NativeRuntimeTelemetry | null;
   audioLevelSamples?: StreamAudioLevelSample[];
+  micExpected?: boolean;
 }
 
 export const maxStreamSessionSummaries = 10;
@@ -412,6 +462,49 @@ export const summarizeStreamAudioLevels = (
       clippedSampleCount > 0
         ? "Lower mic gain or compression and repeat the private audio monitor check."
         : "Keep this audio-level baseline with the release-candidate validation run."
+  };
+};
+
+const createFinalSessionMicActivityProof = ({
+  samples,
+  micExpected,
+  endedAt
+}: {
+  samples: StreamAudioLevelSample[];
+  micExpected: boolean;
+  endedAt: Date;
+}): RetainedBroadcastMicActivityProof => {
+  const endedAtMs = endedAt.getTime();
+  const finalNativePcmSamples = samples.filter((sample) => {
+    const observedAtMs = Date.parse(sample.at);
+    return sample.source === "native-pcm" &&
+      Number.isFinite(observedAtMs) &&
+      observedAtMs >= endedAtMs - broadcastMicActivityWindowMs &&
+      observedAtMs <= endedAtMs;
+  });
+  const audioLevel = summarizeStreamAudioLevels(finalNativePcmSamples);
+  const latestObservedAtMs = finalNativePcmSamples.reduce<number | null>((latest, sample) => {
+    const observedAtMs = Date.parse(sample.at);
+    return latest === null || observedAtMs > latest ? observedAtMs : latest;
+  }, null);
+  const observedAt = latestObservedAtMs === null ? null : new Date(latestObservedAtMs).toISOString();
+  const freshAtEnd = !micExpected ||
+    (latestObservedAtMs !== null && endedAtMs - latestObservedAtMs <= broadcastMicActivityFreshnessMs);
+  const candidate = createBroadcastMicActivityProof({
+    micExpected,
+    status: freshAtEnd ? "pass" : "warn",
+    evidenceSource: audioLevel.evidenceSource,
+    sampleCount: audioLevel.sampleCount,
+    peakLevel: audioLevel.peakLevel,
+    activePercent: audioLevel.activePercent
+  });
+
+  return {
+    ...candidate,
+    activityStatus:
+      micExpected && !isBroadcastMicActivityProofPass(candidate) ? "warn" : candidate.activityStatus,
+    observedAt: micExpected ? observedAt : null,
+    freshAtEnd
   };
 };
 
@@ -608,13 +701,14 @@ export const createStreamSessionSummary = ({
   endReason,
   nativeRuntime: nativeRuntimeTelemetry = null,
   audioLevelSamples = [],
+  micExpected = true,
   endedAt = new Date()
 }: StreamSessionSummaryInput): StreamSessionSummary | null => {
   if (healthSamples.length === 0) {
     return null;
   }
 
-  const startedAt = healthSamples[0].at;
+  const startedAt = streamHealthHistoryStartedAt(healthSamples) ?? healthSamples[0].at;
   const endedAtIso = endedAt.toISOString();
   const health = summarizeStreamHealthHistory(healthSamples, target);
   const sessionEvents = events.filter((event) => event.at >= startedAt && event.at <= endedAtIso);
@@ -655,7 +749,21 @@ export const createStreamSessionSummary = ({
       ? currentAudioLevelSamples.filter((sample) => sample.source === "native-pcm")
       : currentAudioLevelSamples
   );
-  const outcome = createOutcome(endReason, health, warningCount, failureCount, nativeRuntime, audioLevel, chatSpeechFailureCount);
+  const micActivityProof = createFinalSessionMicActivityProof({
+    samples: currentAudioLevelSamples,
+    micExpected: micExpected === false ? false : true,
+    endedAt
+  });
+  const outcome = createOutcome(
+    endReason,
+    health,
+    warningCount,
+    failureCount,
+    nativeRuntime,
+    audioLevel,
+    chatSpeechFailureCount,
+    micActivityProof
+  );
 
   return {
     id: createSummaryId(startedAt, endedAtIso, endReason),
@@ -683,6 +791,7 @@ export const createStreamSessionSummary = ({
     chatSpeechFailureCount,
     health,
     audioLevel,
+    micActivityProof,
     nativeRuntime,
     summary: createSummaryText(
       outcome,
@@ -697,7 +806,8 @@ export const createStreamSessionSummary = ({
       qualityNextTargetCount,
       qualityUpdateFailureCount,
       platformApiEventCount,
-      platformApiFailureCount
+      platformApiFailureCount,
+      micActivityProof
     ),
     recommendation: createRecommendation(
       outcome,
@@ -712,7 +822,8 @@ export const createStreamSessionSummary = ({
       chatSpeechFailureCount,
       qualityLiveUpdateCount,
       qualityUpdateFailureCount,
-      platformApiFailureCount
+      platformApiFailureCount,
+      micActivityProof
     )
   };
 };
@@ -724,7 +835,8 @@ const createOutcome = (
   failureCount: number,
   nativeRuntime: StreamSessionNativeRuntimeSummary | null,
   audioLevel: StreamSessionAudioLevelSummary,
-  chatSpeechFailureCount: number
+  chatSpeechFailureCount: number,
+  micActivityProof: RetainedBroadcastMicActivityProof | null
 ): StreamSessionOutcome => {
   if (endReason === "failed" || failureCount > 0 || health.stability === "unstable" || nativeRuntime?.status === "fail") {
     return "fail";
@@ -735,7 +847,9 @@ const createOutcome = (
     health.stability === "watch" ||
     nativeRuntime?.status === "warn" ||
     audioLevel.clippedSampleCount > 0 ||
-    chatSpeechFailureCount > 0
+    chatSpeechFailureCount > 0 ||
+    !micActivityProof ||
+    !isBroadcastMicActivityProofPass(micActivityProof)
   ) {
     return "warn";
   }
@@ -756,7 +870,8 @@ const createSummaryText = (
   qualityNextTargetCount = 0,
   qualityUpdateFailureCount = 0,
   platformApiEventCount = 0,
-  platformApiFailureCount = 0
+  platformApiFailureCount = 0,
+  micActivityProof: RetainedBroadcastMicActivityProof | null = null
 ): string => {
   const prefix =
     outcome === "clean" ? "Clean session" : outcome === "warn" ? "Session needs review" : "Session ended with issues";
@@ -777,7 +892,14 @@ const createSummaryText = (
       ? ` Platform API: ${platformApiEventCount} event${platformApiEventCount === 1 ? "" : "s"} / ${platformApiFailureCount} failed.`
       : "";
   const audioSummary = audioLevel.sampleCount > 0 ? ` ${audioLevel.summary}` : "";
-  return `${prefix}. Ended ${endReason}. ${health.summary}${audioSummary}${nativeRuntime ? ` ${nativeRuntime.summary}` : ""}${chatSummary}${speechSummary}${qualitySummary}${platformApiSummary}`;
+  const micActivitySummary = !micActivityProof
+    ? " Mic activity proof is missing."
+    : micActivityProof.micExpected
+      ? isBroadcastMicActivityProofPass(micActivityProof)
+        ? ` Mic activity proof passed with ${micActivityProof.observationCount} native PCM observations.`
+        : " Mic activity proof did not meet the final-session thresholds."
+      : " Mic activity proof was not required because the session was intentionally muted.";
+  return `${prefix}. Ended ${endReason}. ${health.summary}${audioSummary}${micActivitySummary}${nativeRuntime ? ` ${nativeRuntime.summary}` : ""}${chatSummary}${speechSummary}${qualitySummary}${platformApiSummary}`;
 };
 
 const createRecommendation = (
@@ -793,7 +915,8 @@ const createRecommendation = (
   chatSpeechFailureCount = 0,
   qualityLiveUpdateCount = 0,
   qualityUpdateFailureCount = 0,
-  platformApiFailureCount = 0
+  platformApiFailureCount = 0,
+  micActivityProof: RetainedBroadcastMicActivityProof | null = null
 ): string => {
   if (outcome === "clean") {
     if (nativeRuntime?.controlOwner === "native" && qualityLiveUpdateCount > 0) {
@@ -826,6 +949,10 @@ const createRecommendation = (
 
   if (endReason === "failed" || failureCount > 0) {
     return "Review the failed operation and platform ingest status before the next stream.";
+  }
+
+  if (!micActivityProof || !isBroadcastMicActivityProofPass(micActivityProof)) {
+    return "Repeat a private spoken segment and stop within three seconds of the latest native PCM observation before treating this session as clean.";
   }
 
   if (recoveryEventCount > 0 || health.observedReconnectAttempts > 0) {
@@ -922,6 +1049,20 @@ export const createNativeRuntimeSessionSummary = (
   const encoderProbeVideoWidth = normalizeNonNegativeEvidenceInteger(encoderProbe?.videoWidth);
   const encoderProbeVideoHeight = normalizeNonNegativeEvidenceInteger(encoderProbe?.videoHeight);
   const encoderProbeVideoFps = normalizeNonNegativeEvidenceInteger(encoderProbe?.videoFps);
+  const encoderProbeVideoMeasurementReported = Boolean(
+    encoderProbe &&
+      (typeof encoderProbe.videoMeasurementReported === "boolean"
+        ? encoderProbe.videoMeasurementReported
+        : Object.prototype.hasOwnProperty.call(encoderProbe, "videoMeasuredFps") ||
+          Object.prototype.hasOwnProperty.call(encoderProbe, "videoMeasuredFrameIntervalSampleCount"))
+  );
+  const encoderProbeVideoMeasuredFps = normalizeEncoderProbeVideoMeasuredFps(encoderProbe?.videoMeasuredFps);
+  const encoderProbeVideoMeasuredFrameIntervalSampleCount = normalizeNonNegativeEvidenceInteger(
+    encoderProbe?.videoMeasuredFrameIntervalSampleCount
+  );
+  const encoderProbeMeasuredSummary = encoderProbeVideoMeasurementReported
+    ? ` Encoder probe measured ${encoderProbeVideoMeasuredFps}fps/${encoderProbeVideoMeasuredFrameIntervalSampleCount} samples.`
+    : " Encoder probe measured output is unavailable in legacy evidence.";
   const encoderProbeMessage = normalizeSafeSummaryString(encoderProbe?.message, "");
   const incompleteNativeEncoderProbe = !hasCompleteNativeEncoderProbe({
     platform: runtime.platform,
@@ -961,6 +1102,8 @@ export const createNativeRuntimeSessionSummary = (
   const runtimeCompositionFailureCount = normalizeNonNegativeInteger(runtime.composition.runtimeCompositionFailureCount);
   const liveRenderGraphReloadCount = normalizeNonNegativeInteger(runtime.composition.liveRenderGraphReloadCount);
   const liveRenderGraphRejectedUpdateCount = normalizeNonNegativeInteger(runtime.composition.liveRenderGraphRejectedUpdateCount);
+  const transitionDowngradedCount = normalizeNonNegativeInteger(runtime.composition.transitionDowngradedCount);
+  const transitionDowngraded = transitionDowngradedCount > 0;
   const missingAndroidMediaCodecCompositorProof =
     runtime.platform === "android" &&
     isProductionNativeVideoEncoderBackend(runtime.platform, videoEncoderBackend) &&
@@ -993,6 +1136,36 @@ export const createNativeRuntimeSessionSummary = (
   const missingLive2DPoseCount = normalizeNonNegativeInteger(runtime.composition.live2dMissingPoseCount);
   const live2dSourceCount = normalizeNonNegativeInteger(runtime.composition.live2dSourceCount);
   const missingLive2DPoses = missingLive2DPoseCount > 0 && live2dSourceCount > 0;
+  const live2dRendererStatus = normalizeLive2DRendererStatus(
+    runtime.composition.live2dRendererStatus,
+    live2dSourceCount
+  );
+  const live2dRenderedSourceCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderedSourceCount);
+  const live2dRenderMissingCount = normalizeNonNegativeInteger(
+    runtime.composition.live2dRenderMissingCount ?? Math.max(0, live2dSourceCount - live2dRenderedSourceCount)
+  );
+  const live2dRenderFailureCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderFailureCount);
+  const live2dModelLoadedCount = normalizeNonNegativeInteger(runtime.composition.live2dModelLoadedCount);
+  const live2dRenderAttemptCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderAttemptCount);
+  const live2dRenderSuccessCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderSuccessCount);
+  const live2dRenderedPixelCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderedPixelCount);
+  const live2dPoseAppliedSourceCount = normalizeNonNegativeInteger(runtime.composition.live2dPoseAppliedSourceCount);
+  const incompleteLive2DRendering =
+    live2dSourceCount > 0 &&
+    (live2dRendererStatus !== "ready" ||
+      runtime.composition.live2dSdkAvailable !== true ||
+      runtime.composition.live2dSdkFingerprintVerified !== true ||
+      runtime.composition.live2dSdkMode !== "release" ||
+      runtime.composition.live2dSdkReleaseTrustVerified !== true ||
+      normalizeNonNegativeInteger(runtime.composition.live2dSdkCoreVersion) <= 0 ||
+      live2dModelLoadedCount < live2dSourceCount ||
+      live2dRenderedSourceCount < live2dSourceCount ||
+      live2dRenderMissingCount > 0 ||
+      live2dRenderFailureCount > 0 ||
+      live2dRenderAttemptCount <= 0 ||
+      live2dRenderSuccessCount <= 0 ||
+      live2dRenderedPixelCount <= 0 ||
+      live2dPoseAppliedSourceCount < live2dSourceCount);
   const missingVrmPoseCount = normalizeNonNegativeInteger(runtime.composition.vrmMissingPoseCount);
   const vrmSourceCount = normalizeNonNegativeInteger(runtime.composition.vrmSourceCount);
   const missingVrmPoses = missingVrmPoseCount > 0 && vrmSourceCount > 0;
@@ -1005,6 +1178,17 @@ export const createNativeRuntimeSessionSummary = (
     runtime.composition.vrmRenderMissingCount ?? Math.max(0, vrmSourceCount - vrmRenderedSourceCount)
   );
   const vrmRenderFailureCount = normalizeNonNegativeInteger(runtime.composition.vrmRenderFailureCount);
+  const vrmRenderAttemptCount = normalizeNonNegativeInteger(runtime.composition.vrmRenderAttemptCount);
+  const vrmRenderSuccessCount = normalizeNonNegativeInteger(runtime.composition.vrmRenderSuccessCount);
+  const vrmRenderFailureAttemptCount = normalizeNonNegativeInteger(runtime.composition.vrmRenderFailureAttemptCount);
+  const vrmRenderCoalescedRequestCount = normalizeNonNegativeInteger(
+    runtime.composition.vrmRenderCoalescedRequestCount
+  );
+  const vrmLastRenderDurationMs = normalizeNonNegativeInteger(runtime.composition.vrmLastRenderDurationMs);
+  const vrmMaxRenderDurationMs = normalizeNonNegativeInteger(runtime.composition.vrmMaxRenderDurationMs);
+  const vrmLastRenderFailureCode = normalizeNativeVrmRenderFailureCode(
+    runtime.composition.vrmLastRenderFailureCode
+  );
   const vrmModelLoadedCount = normalizeNonNegativeInteger(runtime.composition.vrmModelLoadedCount);
   const vrmHumanoidBoneCount = normalizeNonNegativeInteger(runtime.composition.vrmHumanoidBoneCount);
   const vrmExpressionCount = normalizeNonNegativeInteger(runtime.composition.vrmExpressionCount);
@@ -1066,6 +1250,9 @@ export const createNativeRuntimeSessionSummary = (
       incompleteVrmModelMetadata ||
       incompleteVrmRenderability ||
       incompleteVrmPoseMapping);
+  const hasVrmRenderTelemetry = vrmRenderAttemptCount > 0;
+  const recoveredVrmRenderFailure = hasVrmRenderTelemetry && vrmRenderFailureAttemptCount > 0;
+  const slowVrmRendering = hasVrmRenderTelemetry && vrmMaxRenderDurationMs > 1_000;
   const mixedAudioSampleCount = normalizeNonNegativeInteger(runtime.audioProcessing?.mixedAudioSampleCount);
   const mixedAudioLevelUpdatedAt = normalizeNonNegativeInteger(runtime.audioProcessing?.mixedAudioLevelUpdatedAt);
   const micSampleCount = normalizeNonNegativeInteger(runtime.audioProcessing?.micSampleCount);
@@ -1144,7 +1331,21 @@ export const createNativeRuntimeSessionSummary = (
     avSync.maxAbsSkewMs > avSync.warningThresholdMs ||
     avSync.maxConsecutiveOutOfSyncSamples > 0;
   const avSyncIssue = avSyncMissing || avSyncCurrentIssue || avSyncIncident || avSyncTransient || avSync.critical;
-  const status: StreamSessionNativeRuntimeStatus = failed
+  const network = normalizeNativeRuntimeNetwork(runtime.device?.network);
+  const networkUnavailable = network?.status === "unavailable";
+  const networkLimited = network?.status === "limited";
+  const networkConstrained = network?.constrained === true;
+  const networkFlags = network
+    ? [
+        network.constrained ? "constrained" : null,
+        network.metered ? "metered" : null,
+        network.expensive ? "expensive" : null
+      ].filter((flag): flag is string => flag !== null)
+    : [];
+  const networkPathSummary = network
+    ? ` Network path: ${network.transport}/${network.status}${networkFlags.length > 0 ? `, ${networkFlags.join(", ")}` : ""}, ${network.changeCount} switch${network.changeCount === 1 ? "" : "es"}.`
+    : "";
+  const status: StreamSessionNativeRuntimeStatus = failed || networkUnavailable
     ? "fail"
     : stale ||
         congested ||
@@ -1155,12 +1356,16 @@ export const createNativeRuntimeSessionSummary = (
         missingCompositedStillImageAssets ||
         missingAndroidMediaCodecCompositorProof ||
         missingIosReplayKitCompositorProof ||
+        transitionDowngraded ||
         missingIosAppGroupStillImageProof ||
         invalidNativeEncoderBackends ||
         incompleteNativeEncoderProbe ||
         missingLive2DPoses ||
+        incompleteLive2DRendering ||
         missingVrmPoses ||
         incompleteVrmRendering ||
+        recoveredVrmRenderFailure ||
+        slowVrmRendering ||
         nativeAudioMeterMissing ||
         nativeAudioMeterStale ||
         nativeAndroidPlaybackCaptureMissing ||
@@ -1169,7 +1374,9 @@ export const createNativeRuntimeSessionSummary = (
         nativeAndroidAppAudioStale ||
         nativeAudioClipping ||
         continuityIssue ||
-        avSyncIssue
+        avSyncIssue ||
+        networkLimited ||
+        networkConstrained
       ? "warn"
       : "pass";
   const issueCount = [
@@ -1183,12 +1390,16 @@ export const createNativeRuntimeSessionSummary = (
     missingCompositedStillImageAssets,
     missingAndroidMediaCodecCompositorProof,
     missingIosReplayKitCompositorProof,
+    transitionDowngraded,
     missingIosAppGroupStillImageProof,
     invalidNativeEncoderBackends,
     incompleteNativeEncoderProbe,
     missingLive2DPoses,
+    incompleteLive2DRendering,
     missingVrmPoses,
     incompleteVrmRendering,
+    recoveredVrmRenderFailure,
+    slowVrmRendering,
     nativeAudioMeterMissing,
     nativeAudioMeterStale,
     nativeAndroidPlaybackCaptureMissing,
@@ -1197,12 +1408,16 @@ export const createNativeRuntimeSessionSummary = (
     nativeAndroidAppAudioStale,
     nativeAudioClipping,
     continuityIssue,
-    avSyncIssue
+    avSyncIssue,
+    networkUnavailable,
+    networkLimited,
+    networkConstrained
   ].filter(Boolean).length;
   const queue = `${runtime.publisher.itemsInCache}/${runtime.publisher.cacheSize}`;
 
   return {
     platform: runtime.platform,
+    ...(network ? { network } : {}),
     status,
     runtimeStatus: normalizeSafeSummaryString(runtime.runtimeStatus, "unknown"),
     publisherState: normalizeSafeSummaryString(runtime.publisher.state, ""),
@@ -1222,6 +1437,9 @@ export const createNativeRuntimeSessionSummary = (
     encoderProbeVideoWidth,
     encoderProbeVideoHeight,
     encoderProbeVideoFps,
+    encoderProbeVideoMeasurementReported,
+    encoderProbeVideoMeasuredFps,
+    encoderProbeVideoMeasuredFrameIntervalSampleCount,
     encoderProbeMessage,
     compositionStatus: runtime.composition.status,
     compositionAppliedCount: normalizeNonNegativeInteger(runtime.composition.appliedCount),
@@ -1242,6 +1460,15 @@ export const createNativeRuntimeSessionSummary = (
     runtimeCompositionFailureCount,
     liveRenderGraphReloadCount,
     liveRenderGraphRejectedUpdateCount,
+    transitionStatus: normalizeTransitionStatus(runtime.composition.transitionStatus),
+    transitionId: normalizeSafeSummaryString(runtime.composition.transitionId, ""),
+    transitionKind: runtime.composition.transitionKind === "fade" ? "fade" : "cut",
+    transitionDurationMs: normalizeNonNegativeInteger(runtime.composition.transitionDurationMs),
+    transitionProgress: clamp01(runtime.composition.transitionProgress ?? 0),
+    transitionCompletedCount: normalizeNonNegativeInteger(runtime.composition.transitionCompletedCount),
+    transitionInterruptedCount: normalizeNonNegativeInteger(runtime.composition.transitionInterruptedCount),
+    transitionDowngradedCount,
+    transitionLastCompletedAt: normalizeNonNegativeInteger(runtime.composition.transitionLastCompletedAt),
     stillImageAssetAppGroupCount,
     stillImageAssetAppGroupLoadedCount,
     stillImageAssetAppGroupDecodedCount,
@@ -1253,6 +1480,21 @@ export const createNativeRuntimeSessionSummary = (
     live2dActivePoseCount: normalizeNonNegativeInteger(runtime.composition.live2dActivePoseCount),
     live2dMissingPoseCount: missingLive2DPoseCount,
     live2dRuntimeStatuses: normalizeStringArray(runtime.composition.live2dRuntimeStatuses),
+    live2dRendererStatus,
+    live2dRendererBackend: normalizeSafeSummaryString(runtime.composition.live2dRendererBackend, "none"),
+    live2dSdkAvailable: runtime.composition.live2dSdkAvailable === true,
+    live2dSdkCoreVersion: normalizeNonNegativeInteger(runtime.composition.live2dSdkCoreVersion),
+    live2dSdkFingerprintVerified: runtime.composition.live2dSdkFingerprintVerified === true,
+    live2dSdkMode: normalizeLive2DSdkMode(runtime.composition.live2dSdkMode),
+    live2dSdkReleaseTrustVerified: runtime.composition.live2dSdkReleaseTrustVerified === true,
+    live2dModelLoadedCount,
+    live2dRenderedSourceCount,
+    live2dRenderMissingCount,
+    live2dRenderFailureCount,
+    live2dRenderAttemptCount,
+    live2dRenderSuccessCount,
+    live2dRenderedPixelCount,
+    live2dPoseAppliedSourceCount,
     vrmSourceCount,
     vrmPosePayloadCount: normalizeNonNegativeInteger(runtime.composition.vrmPosePayloadCount),
     vrmActivePoseCount: normalizeNonNegativeInteger(runtime.composition.vrmActivePoseCount),
@@ -1292,6 +1534,13 @@ export const createNativeRuntimeSessionSummary = (
     vrmRenderedSourceCount,
     vrmRenderMissingCount,
     vrmRenderFailureCount,
+    vrmRenderAttemptCount,
+    vrmRenderSuccessCount,
+    vrmRenderFailureAttemptCount,
+    vrmRenderCoalescedRequestCount,
+    vrmLastRenderDurationMs,
+    vrmMaxRenderDurationMs,
+    vrmLastRenderFailureCode,
     stale,
     congested,
     queuedItems: normalizeNonNegativeInteger(runtime.publisher.itemsInCache),
@@ -1451,14 +1700,22 @@ export const createNativeRuntimeSessionSummary = (
     issueCount,
     summary:
       status === "fail"
-        ? `Native runtime ended with a failure on ${runtime.platform}.${bitrateControllerSummary}`
+        ? `Native runtime ended with a failure on ${runtime.platform}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`
         : status === "warn"
-          ? `Native runtime needs review on ${runtime.platform}: queue ${queue}, live bitrate ${bitrateAdaptation.status}, composition ${runtime.composition.status}, continuity ${continuity.status}, A/V sync ${avSync.status}.${bitrateControllerSummary}`
-          : `Native runtime ended clean on ${runtime.platform}.${bitrateControllerSummary}`,
+          ? `Native runtime needs review on ${runtime.platform}: queue ${queue}, live bitrate ${bitrateAdaptation.status}, composition ${runtime.composition.status}, continuity ${continuity.status}, A/V sync ${avSync.status}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`
+          : `Native runtime ended clean on ${runtime.platform}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`,
     recommendation:
-      status === "fail"
-        ? "Review native runtime publisher/compositor status and run a private ingest test before going public."
-        : congested
+      networkUnavailable
+        ? failed
+          ? "Restore network connectivity and reconnect the native publisher, then review publisher/compositor status in a private ingest test."
+          : "Restore network connectivity and reconnect the native publisher before another private ingest test."
+        : networkLimited || networkConstrained
+          ? failed
+            ? "Use a stable, unconstrained network connection, then review native runtime publisher/compositor status before going public."
+            : "Use a stable, unconstrained network connection before a long public stream."
+          : status === "fail"
+            ? "Review native runtime publisher/compositor status and run a private ingest test before going public."
+            : congested
           ? "Lower bitrate/FPS or improve network stability before a long public stream."
           : bitrateAdaptationIssue
             ? "Repeat the private ingest run after the native encoder accepts every requested live video bitrate update."
@@ -1476,8 +1733,12 @@ export const createNativeRuntimeSessionSummary = (
                       ? "Repeat Android direct MediaCodec validation until runtime telemetry reports the android-canvas-mediacodec compositor backend, non-zero composited frames, and zero composition failures."
                       : missingIosReplayKitCompositorProof
                         ? "Repeat iOS ReplayKit validation until runtime telemetry reports the ios-replaykit-coregraphics compositor backend, non-zero composited frames, and zero composition failures."
+                        : transitionDowngraded
+                          ? "Repeat scene-transition validation with a native compositor backend that supports program-output fades; this run downgraded one or more Fade transitions to Cut."
                         : missingIosAppGroupStillImageProof
                           ? "Confirm App Group-copied PNGTuber/image assets load and render inside the iOS Broadcast Upload Extension before public streams."
+                          : incompleteLive2DRendering
+                          ? "Confirm the licensed native Cubism renderer loads every Live2D model, applies pose data, and produces non-zero composited pixels before retaining production evidence."
                           : missingLive2DPoses
                           ? "Confirm Live2D runtime pose payloads reach the native compositor before retaining production evidence."
                           : missingVrmPoses
@@ -1492,6 +1753,10 @@ export const createNativeRuntimeSessionSummary = (
                                   ? "Use a production VRM renderer backend for this platform before retaining production evidence."
                                 : incompleteVrmRendering
                                   ? "Confirm the native VRM renderer loads and renders every visible VRM source before retaining production evidence."
+                                  : slowVrmRendering
+                                    ? "Reduce VRM renderer load and repeat validation until the maximum render attempt stays at or below 1000 ms."
+                                    : recoveredVrmRenderFailure
+                                      ? `Repeat VRM validation after resolving the retained ${vrmLastRenderFailureCode} render failure.`
                                   : nativeAndroidPlaybackCaptureMissing
                                     ? "Repeat Android direct MediaCodec validation on Android 10+ until the playback capture backend reports at least two seconds of captured game/media frames."
                                     : nativeAndroidPlaybackCaptureUnstable
@@ -1608,15 +1873,21 @@ const normalizeStreamSessionSummary = (value: unknown): StreamSessionSummary | n
   }
 
   const endReason = normalizeEndReason(value.endReason);
-  const outcome = normalizeOutcome(value.outcome);
+  const storedOutcome = normalizeOutcome(value.outcome);
   const health = normalizeHealthSummary(value.health);
   const startedAt = normalizeDateString(value.startedAt);
   const endedAt = normalizeDateString(value.endedAt);
-  if (!endReason || !outcome || !health || !startedAt || !endedAt) {
+  if (!endReason || !storedOutcome || !health || !startedAt || !endedAt) {
     return null;
   }
   const fallbackId = createSummaryId(startedAt, endedAt, endReason);
   const nativeRuntime = normalizeNativeRuntimeSessionSummary(value.nativeRuntime);
+  const micActivityProof = normalizeRetainedMicActivityProof(value.micActivityProof, endedAt);
+  const audioLevel = normalizeAudioLevelSummary(value.audioLevel);
+  const micActivityOutcomeDowngraded =
+    storedOutcome === "clean" &&
+    (!micActivityProof || !isBroadcastMicActivityProofPass(micActivityProof));
+  const outcome: StreamSessionOutcome = micActivityOutcomeDowngraded ? "warn" : storedOutcome;
   const nativeAutomaticUpdateCount =
     (nativeRuntime?.automaticReductionCount ?? 0) + (nativeRuntime?.automaticRestorationCount ?? 0);
   const nativeQualityFailureCount = nativeRuntime?.liveVideoBitrateUpdateFailureCount ?? 0;
@@ -1661,17 +1932,18 @@ const normalizeStreamSessionSummary = (value: unknown): StreamSessionSummary | n
     chatSpeechSpokenCount: normalizeNonNegativeInteger(value.chatSpeechSpokenCount),
     chatSpeechFailureCount: normalizeNonNegativeInteger(value.chatSpeechFailureCount),
     health,
-    audioLevel: normalizeAudioLevelSummary(value.audioLevel),
+    audioLevel,
+    micActivityProof,
     nativeRuntime,
     summary:
-      typeof value.summary === "string"
+      typeof value.summary === "string" && !micActivityOutcomeDowngraded
         ? normalizeSafeSummaryString(value.summary, "")
         : createSummaryText(
             outcome,
             endReason,
             health,
             nativeRuntime,
-            normalizeAudioLevelSummary(value.audioLevel),
+            audioLevel,
             normalizeNonNegativeInteger(value.chatReconnectEventCount),
             normalizeNonNegativeInteger(value.chatSpeechSpokenCount),
             normalizeNonNegativeInteger(value.chatSpeechFailureCount),
@@ -1679,10 +1951,11 @@ const normalizeStreamSessionSummary = (value: unknown): StreamSessionSummary | n
             normalizeNonNegativeInteger(value.qualityNextTargetCount),
             qualityUpdateFailureCount,
             normalizeNonNegativeInteger(value.platformApiEventCount),
-            normalizeNonNegativeInteger(value.platformApiFailureCount)
+            normalizeNonNegativeInteger(value.platformApiFailureCount),
+            micActivityProof
           ),
     recommendation:
-      typeof value.recommendation === "string"
+      typeof value.recommendation === "string" && !micActivityOutcomeDowngraded
         ? normalizeSafeSummaryString(value.recommendation, "")
         : createRecommendation(
             outcome,
@@ -1693,11 +1966,12 @@ const normalizeStreamSessionSummary = (value: unknown): StreamSessionSummary | n
             nativeRuntime,
             normalizeNonNegativeInteger(value.chatReconnectEventCount),
             normalizeNonNegativeInteger(value.chatReconnectFailureCount),
-            normalizeAudioLevelSummary(value.audioLevel),
+            audioLevel,
             normalizeNonNegativeInteger(value.chatSpeechFailureCount),
             qualityLiveUpdateCount,
             qualityUpdateFailureCount,
-            normalizeNonNegativeInteger(value.platformApiFailureCount)
+            normalizeNonNegativeInteger(value.platformApiFailureCount),
+            micActivityProof
           )
   };
 };
@@ -1759,6 +2033,86 @@ const normalizeAudioLevelSummary = (value: unknown): StreamSessionAudioLevelSumm
   };
 };
 
+const normalizeRetainedMicActivityProof = (
+  value: unknown,
+  endedAt: string
+): RetainedBroadcastMicActivityProof | null => {
+  if (!isRecord(value) || typeof value.micExpected !== "boolean") {
+    return null;
+  }
+  if (
+    value.activityStatus !== "pass" &&
+    value.activityStatus !== "warn" &&
+    value.activityStatus !== "info" &&
+    value.activityStatus !== "not-required"
+  ) {
+    return null;
+  }
+  if (value.activitySource !== "native-pcm" && value.activitySource !== "none") {
+    return null;
+  }
+  if (
+    !isNonNegativeEvidenceInteger(value.observationCount) ||
+    !isUnitIntervalEvidenceNumber(value.peakLevel) ||
+    !isPercentEvidenceInteger(value.activePercent) ||
+    typeof value.freshAtEnd !== "boolean"
+  ) {
+    return null;
+  }
+
+  const observedAt = value.observedAt === null ? null : normalizeDateString(value.observedAt);
+  if (value.observedAt !== null && !observedAt) {
+    return null;
+  }
+  const hasNativeObservations = value.activitySource === "native-pcm" && value.observationCount > 0;
+  if (
+    hasNativeObservations !== Boolean(observedAt) ||
+    (value.activitySource === "none" &&
+      (value.observationCount !== 0 || value.peakLevel !== 0 || value.activePercent !== 0))
+  ) {
+    return null;
+  }
+
+  const endedAtMs = Date.parse(endedAt);
+  const observedAtMs = observedAt ? Date.parse(observedAt) : null;
+  const observationAgeMs = observedAtMs === null ? null : endedAtMs - observedAtMs;
+  if (
+    observationAgeMs !== null &&
+    (observationAgeMs < 0 || observationAgeMs > broadcastMicActivityWindowMs)
+  ) {
+    return null;
+  }
+  const freshAtEnd = !value.micExpected ||
+    (observationAgeMs !== null && observationAgeMs <= broadcastMicActivityFreshnessMs);
+  if (value.freshAtEnd !== freshAtEnd) {
+    return null;
+  }
+
+  const passCandidate: BroadcastMicActivityProof = {
+    micExpected: value.micExpected,
+    activityStatus: value.micExpected ? "pass" : "not-required",
+    activitySource: value.activitySource,
+    observationCount: value.observationCount,
+    peakLevel: value.peakLevel,
+    activePercent: value.activePercent
+  };
+  const activityStatus = value.micExpected
+    ? freshAtEnd && isBroadcastMicActivityProofPass(passCandidate)
+      ? "pass"
+      : "warn"
+    : "not-required";
+  if (value.activityStatus !== activityStatus) {
+    return null;
+  }
+
+  return {
+    ...passCandidate,
+    activityStatus,
+    observedAt,
+    freshAtEnd
+  };
+};
+
 export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSessionNativeRuntimeSummary | null => {
   if (!isRecord(value)) {
     return null;
@@ -1794,6 +2148,18 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
   const encoderProbeVideoWidth = normalizeNonNegativeEvidenceInteger(value.encoderProbeVideoWidth);
   const encoderProbeVideoHeight = normalizeNonNegativeEvidenceInteger(value.encoderProbeVideoHeight);
   const encoderProbeVideoFps = normalizeNonNegativeEvidenceInteger(value.encoderProbeVideoFps);
+  const encoderProbeVideoMeasurementReported =
+    typeof value.encoderProbeVideoMeasurementReported === "boolean"
+      ? value.encoderProbeVideoMeasurementReported
+      : Object.prototype.hasOwnProperty.call(value, "encoderProbeVideoMeasuredFps") ||
+        Object.prototype.hasOwnProperty.call(value, "encoderProbeVideoMeasuredFrameIntervalSampleCount");
+  const encoderProbeVideoMeasuredFps = normalizeEncoderProbeVideoMeasuredFps(value.encoderProbeVideoMeasuredFps);
+  const encoderProbeVideoMeasuredFrameIntervalSampleCount = normalizeNonNegativeEvidenceInteger(
+    value.encoderProbeVideoMeasuredFrameIntervalSampleCount
+  );
+  const encoderProbeMeasuredSummary = encoderProbeVideoMeasurementReported
+    ? ` Encoder probe measured ${encoderProbeVideoMeasuredFps}fps/${encoderProbeVideoMeasuredFrameIntervalSampleCount} samples.`
+    : " Encoder probe measured output is unavailable in legacy evidence.";
   const incompleteNativeEncoderProbe = !hasCompleteNativeEncoderProbe({
     platform,
     status: encoderProbeStatus,
@@ -1808,11 +2174,50 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     videoHeight: encoderProbeVideoHeight,
     videoFps: encoderProbeVideoFps
   });
+  const network = isRecord(value.network)
+    ? normalizeNativeRuntimeNetwork(value.network as Partial<NativeRuntimeNetwork>)
+    : undefined;
+  const networkUnavailable = network?.status === "unavailable";
+  const networkWarning = network?.status === "limited" || network?.constrained === true;
+  const persistedContinuityStatus = normalizePersistedContinuityStatus(value.continuityStatus);
+  const completePersistedContinuityEvidence = hasCompletePersistedContinuityEvidence(
+    value,
+    persistedContinuityStatus
+  );
+  const continuityStatus: NativeRuntimeContinuityStatus = completePersistedContinuityEvidence
+    ? persistedContinuityStatus
+    : "unknown";
+  const persistedVideoStallCount = normalizePersistedContinuityInteger(value.videoStallCount);
+  const persistedAudioStallCount = normalizePersistedContinuityInteger(value.audioStallCount);
+  const persistedMaxVideoStallDurationMs = normalizePersistedContinuityInteger(value.maxVideoStallDurationMs);
+  const persistedMaxAudioStallDurationMs = normalizePersistedContinuityInteger(value.maxAudioStallDurationMs);
+  const transitionDowngradedCount = normalizeNonNegativeInteger(value.transitionDowngradedCount);
+  const transitionDowngraded = transitionDowngradedCount > 0;
+  const persistedVrmSourceCount = normalizeNonNegativeInteger(value.vrmSourceCount);
+  const persistedVrmRenderAttemptCount = normalizeNonNegativeInteger(value.vrmRenderAttemptCount);
+  const persistedVrmRenderFailureAttemptCount = normalizeNonNegativeInteger(value.vrmRenderFailureAttemptCount);
+  const persistedVrmMaxRenderDurationMs = normalizeNonNegativeInteger(value.vrmMaxRenderDurationMs);
+  const persistedVrmTelemetryIssueCount = persistedVrmRenderAttemptCount > 0
+    ? Number(persistedVrmRenderFailureAttemptCount > 0) + Number(persistedVrmMaxRenderDurationMs > 1_000)
+    : 0;
+  const networkIssueCount = network
+    ? Number(networkUnavailable) + Number(network.status === "limited") + Number(network.constrained)
+    : 0;
   const normalizedStatus: StreamSessionNativeRuntimeStatus =
-    status === "pass" && incompleteNativeEncoderProbe ? "warn" : status;
+    status === "fail" || networkUnavailable
+      ? "fail"
+      : status === "warn" ||
+          incompleteNativeEncoderProbe ||
+          !completePersistedContinuityEvidence ||
+          networkWarning ||
+          transitionDowngraded ||
+          persistedVrmTelemetryIssueCount > 0
+        ? "warn"
+        : "pass";
 
   return {
     platform,
+    ...(network ? { network } : {}),
     status: normalizedStatus,
     runtimeStatus: normalizeSafeSummaryString(value.runtimeStatus, "unknown"),
     publisherState: normalizeSafeSummaryString(value.publisherState, ""),
@@ -1832,6 +2237,9 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     encoderProbeVideoWidth,
     encoderProbeVideoHeight,
     encoderProbeVideoFps,
+    encoderProbeVideoMeasurementReported,
+    encoderProbeVideoMeasuredFps,
+    encoderProbeVideoMeasuredFrameIntervalSampleCount,
     encoderProbeMessage: normalizeSafeSummaryString(value.encoderProbeMessage, ""),
     compositionStatus,
     compositionAppliedCount: normalizeNonNegativeInteger(value.compositionAppliedCount),
@@ -1852,6 +2260,15 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     runtimeCompositionFailureCount: normalizeNonNegativeInteger(value.runtimeCompositionFailureCount),
     liveRenderGraphReloadCount: normalizeNonNegativeInteger(value.liveRenderGraphReloadCount),
     liveRenderGraphRejectedUpdateCount: normalizeNonNegativeInteger(value.liveRenderGraphRejectedUpdateCount),
+    transitionStatus: normalizeTransitionStatus(value.transitionStatus),
+    transitionId: normalizeSafeSummaryString(value.transitionId, ""),
+    transitionKind: value.transitionKind === "fade" ? "fade" : "cut",
+    transitionDurationMs: normalizeNonNegativeInteger(value.transitionDurationMs),
+    transitionProgress: clamp01(typeof value.transitionProgress === "number" ? value.transitionProgress : 0),
+    transitionCompletedCount: normalizeNonNegativeInteger(value.transitionCompletedCount),
+    transitionInterruptedCount: normalizeNonNegativeInteger(value.transitionInterruptedCount),
+    transitionDowngradedCount,
+    transitionLastCompletedAt: normalizeNonNegativeInteger(value.transitionLastCompletedAt),
     stillImageAssetAppGroupCount: normalizeNonNegativeInteger(value.stillImageAssetAppGroupCount),
     stillImageAssetAppGroupLoadedCount: normalizeNonNegativeInteger(value.stillImageAssetAppGroupLoadedCount),
     stillImageAssetAppGroupDecodedCount: normalizeNonNegativeInteger(value.stillImageAssetAppGroupDecodedCount),
@@ -1863,7 +2280,25 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     live2dActivePoseCount: normalizeNonNegativeInteger(value.live2dActivePoseCount),
     live2dMissingPoseCount: normalizeNonNegativeInteger(value.live2dMissingPoseCount),
     live2dRuntimeStatuses: normalizeStringArray(value.live2dRuntimeStatuses),
-    vrmSourceCount: normalizeNonNegativeInteger(value.vrmSourceCount),
+    live2dRendererStatus: normalizeLive2DRendererStatus(
+      value.live2dRendererStatus,
+      normalizeNonNegativeInteger(value.live2dSourceCount)
+    ),
+    live2dRendererBackend: normalizeSafeSummaryString(value.live2dRendererBackend, "none"),
+    live2dSdkAvailable: value.live2dSdkAvailable === true,
+    live2dSdkCoreVersion: normalizeNonNegativeInteger(value.live2dSdkCoreVersion),
+    live2dSdkFingerprintVerified: value.live2dSdkFingerprintVerified === true,
+    live2dSdkMode: normalizeLive2DSdkMode(value.live2dSdkMode),
+    live2dSdkReleaseTrustVerified: value.live2dSdkReleaseTrustVerified === true,
+    live2dModelLoadedCount: normalizeNonNegativeInteger(value.live2dModelLoadedCount),
+    live2dRenderedSourceCount: normalizeNonNegativeInteger(value.live2dRenderedSourceCount),
+    live2dRenderMissingCount: normalizeNonNegativeInteger(value.live2dRenderMissingCount),
+    live2dRenderFailureCount: normalizeNonNegativeInteger(value.live2dRenderFailureCount),
+    live2dRenderAttemptCount: normalizeNonNegativeInteger(value.live2dRenderAttemptCount),
+    live2dRenderSuccessCount: normalizeNonNegativeInteger(value.live2dRenderSuccessCount),
+    live2dRenderedPixelCount: normalizeNonNegativeInteger(value.live2dRenderedPixelCount),
+    live2dPoseAppliedSourceCount: normalizeNonNegativeInteger(value.live2dPoseAppliedSourceCount),
+    vrmSourceCount: persistedVrmSourceCount,
     vrmPosePayloadCount: normalizeNonNegativeInteger(value.vrmPosePayloadCount),
     vrmActivePoseCount: normalizeNonNegativeInteger(value.vrmActivePoseCount),
     vrmMissingPoseCount: normalizeNonNegativeInteger(value.vrmMissingPoseCount),
@@ -1902,6 +2337,13 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     vrmRenderedSourceCount: normalizeNonNegativeInteger(value.vrmRenderedSourceCount),
     vrmRenderMissingCount: normalizeNonNegativeInteger(value.vrmRenderMissingCount),
     vrmRenderFailureCount: normalizeNonNegativeInteger(value.vrmRenderFailureCount),
+    vrmRenderAttemptCount: persistedVrmRenderAttemptCount,
+    vrmRenderSuccessCount: normalizeNonNegativeInteger(value.vrmRenderSuccessCount),
+    vrmRenderFailureAttemptCount: persistedVrmRenderFailureAttemptCount,
+    vrmRenderCoalescedRequestCount: normalizeNonNegativeInteger(value.vrmRenderCoalescedRequestCount),
+    vrmLastRenderDurationMs: normalizeNonNegativeInteger(value.vrmLastRenderDurationMs),
+    vrmMaxRenderDurationMs: persistedVrmMaxRenderDurationMs,
+    vrmLastRenderFailureCode: normalizeNativeVrmRenderFailureCode(value.vrmLastRenderFailureCode),
     stale: value.stale === true,
     congested: value.congested === true,
     queuedItems: normalizeNonNegativeInteger(value.queuedItems),
@@ -2014,25 +2456,17 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     playbackCaptureLastRecoveryReason: normalizeSafeSummaryString(value.playbackCaptureLastRecoveryReason, ""),
     playbackCaptureLastRecoveryAt: normalizeNonNegativeInteger(value.playbackCaptureLastRecoveryAt),
     playbackCaptureSuspended: value.playbackCaptureSuspended === true,
-    continuityStatus:
-      value.continuityStatus === "inactive" ||
-      value.continuityStatus === "warming-up" ||
-      value.continuityStatus === "healthy" ||
-      value.continuityStatus === "video-stalled" ||
-      value.continuityStatus === "audio-stalled" ||
-      value.continuityStatus === "both-stalled"
-        ? value.continuityStatus
-        : "unknown",
+    continuityStatus,
     videoStalled: value.videoStalled === true,
     audioStalled: value.audioStalled === true,
     videoLastAdvancedAt: normalizeNonNegativeInteger(value.videoLastAdvancedAt),
     audioLastAdvancedAt: normalizeNonNegativeInteger(value.audioLastAdvancedAt),
     videoStallDurationMs: normalizeNonNegativeInteger(value.videoStallDurationMs),
     audioStallDurationMs: normalizeNonNegativeInteger(value.audioStallDurationMs),
-    videoStallCount: normalizeNonNegativeInteger(value.videoStallCount),
-    audioStallCount: normalizeNonNegativeInteger(value.audioStallCount),
-    maxVideoStallDurationMs: normalizeNonNegativeInteger(value.maxVideoStallDurationMs),
-    maxAudioStallDurationMs: normalizeNonNegativeInteger(value.maxAudioStallDurationMs),
+    videoStallCount: persistedVideoStallCount,
+    audioStallCount: persistedAudioStallCount,
+    maxVideoStallDurationMs: persistedMaxVideoStallDurationMs,
+    maxAudioStallDurationMs: persistedMaxAudioStallDurationMs,
     stallThresholdMs: Math.max(1_000, normalizeNonNegativeInteger(value.stallThresholdMs) || 5_000),
     avSyncStatus:
       value.avSyncStatus === "warming-up" ||
@@ -2057,13 +2491,20 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
       normalizeNonNegativeInteger(value.avSyncCriticalThresholdMs) || 500
     ),
     avSyncCritical: value.avSyncCritical === true,
-    issueCount: Math.max(normalizeNonNegativeInteger(value.issueCount), incompleteNativeEncoderProbe ? 1 : 0),
+    issueCount: Math.max(
+      normalizeNonNegativeInteger(value.issueCount),
+      incompleteNativeEncoderProbe ? 1 : 0,
+      completePersistedContinuityEvidence ? 0 : 1,
+      networkIssueCount,
+      transitionDowngraded ? 1 : 0,
+      persistedVrmTelemetryIssueCount
+    ),
     summary:
       typeof value.summary === "string"
         ? normalizeSafeSummaryString(value.summary, "")
         : controlOwner === "native"
-          ? `Native runtime ${normalizedStatus} on ${platform}. Native-owned bitrate controller ${controllerState}: baseline ${baselineTargetKbps} kbps, effective ${effectiveTargetKbps} kbps, floor ${floorTargetKbps} kbps, pending ${pendingTargetKbps} kbps; ${automaticReductionCount} automatic reductions / ${automaticRestorationCount} restorations.${lastDecisionReason ? ` Last decision: ${lastDecisionReason}.` : ""}`
-          : `Native runtime ${normalizedStatus} on ${platform}.`,
+          ? `Native runtime ${normalizedStatus} on ${platform}. Native-owned bitrate controller ${controllerState}: baseline ${baselineTargetKbps} kbps, effective ${effectiveTargetKbps} kbps, floor ${floorTargetKbps} kbps, pending ${pendingTargetKbps} kbps; ${automaticReductionCount} automatic reductions / ${automaticRestorationCount} restorations.${lastDecisionReason ? ` Last decision: ${lastDecisionReason}.` : ""}${encoderProbeMeasuredSummary}`
+          : `Native runtime ${normalizedStatus} on ${platform}.${encoderProbeMeasuredSummary}`,
     recommendation:
       typeof value.recommendation === "string"
         ? normalizeSafeSummaryString(value.recommendation, "")
@@ -2118,6 +2559,23 @@ const normalizeCompositionStatus = (
     ? value
     : null;
 
+const normalizePersistedContinuityStatus = (value: unknown): NativeRuntimeContinuityStatus =>
+  value === "inactive" ||
+  value === "warming-up" ||
+  value === "healthy" ||
+  value === "video-stalled" ||
+  value === "audio-stalled" ||
+  value === "both-stalled"
+    ? value
+    : "unknown";
+
+const normalizeTransitionStatus = (
+  value: unknown
+): NonNullable<NativeRuntimeTelemetry["composition"]["transitionStatus"]> =>
+  value === "running" || value === "completed" || value === "cut" || value === "downgraded"
+    ? value
+    : "idle";
+
 const normalizeVrmRendererStatus = (
   value: unknown,
   sourceCount: number
@@ -2128,14 +2586,69 @@ const normalizeVrmRendererStatus = (
       ? "unavailable"
       : "not-required";
 
+const normalizeLive2DRendererStatus = (
+  value: unknown,
+  sourceCount: number
+): NonNullable<NativeRuntimeTelemetry["composition"]["live2dRendererStatus"]> =>
+  value === "not-required" ||
+  value === "unavailable" ||
+  value === "sdk-bound-renderer-missing" ||
+  value === "loading" ||
+  value === "ready" ||
+  value === "failed"
+    ? value
+    : sourceCount > 0
+      ? "unavailable"
+      : "not-required";
+
+const normalizeLive2DSdkMode = (value: unknown): "none" | "development" | "release" =>
+  value === "development" || value === "release" ? value : "none";
+
 const normalizeStability = (value: unknown): StreamHealthHistorySummary["stability"] | null =>
   value === "unknown" || value === "stable" || value === "watch" || value === "unstable" ? value : null;
 
 const normalizeNonNegativeInteger = (value: unknown): number =>
   Math.max(0, Math.round(typeof value === "number" && Number.isFinite(value) ? value : 0));
 
+const isNonNegativeEvidenceInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const isUnitIntervalEvidenceNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+
+const isPercentEvidenceInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100;
+
 const normalizeNonNegativeEvidenceInteger = (value: unknown): number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  isNonNegativeEvidenceInteger(value) ? value : 0;
+
+const isNonNegativePersistedContinuityInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const normalizePersistedContinuityInteger = (value: unknown): number =>
+  isNonNegativePersistedContinuityInteger(value) ? value : 0;
+
+const persistedContinuityCounterFields = [
+  "videoStallCount",
+  "audioStallCount",
+  "maxVideoStallDurationMs",
+  "maxAudioStallDurationMs"
+] as const;
+
+const hasCompletePersistedContinuityEvidence = (
+  value: Record<string, unknown>,
+  continuityStatus: NativeRuntimeContinuityStatus
+): boolean =>
+  continuityStatus !== "unknown" &&
+  Object.prototype.hasOwnProperty.call(value, "continuityStatus") &&
+  persistedContinuityCounterFields.every(
+    (field) =>
+      Object.prototype.hasOwnProperty.call(value, field) &&
+      isNonNegativePersistedContinuityInteger(value[field])
+  );
+
+const normalizeEncoderProbeVideoMeasuredFps = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(240, Math.max(0, value)) : 0;
 
 const normalizeNativeRuntimeEncoderProbeStatus = (value: unknown): StreamSessionNativeRuntimeEncoderProbeStatus =>
   value === "pass" || value === "warn" || value === "fail" || value === "unknown" ? value : "missing";

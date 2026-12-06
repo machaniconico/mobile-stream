@@ -6,6 +6,10 @@ import {
   type BroadcastAudioSilenceGuardInput
 } from "./streamAudioSilenceGuard";
 import type { StreamHealthSample } from "./streamHealthHistory";
+import {
+  createBroadcastMicActivityProof,
+  isBroadcastMicActivityProofPass
+} from "./streamMicActivityProof";
 
 const baseProfile = createDefaultStudioProfile();
 
@@ -55,6 +59,23 @@ describe("stream audio silence guard", () => {
 
     expect(diagnostics.status).toBe("info");
     expect(diagnostics.micExpected).toBe(false);
+  });
+
+  it("keeps mic activity required after a late session mute", () => {
+    const diagnostics = diagnose({
+      broadcastMixer: {
+        ...baseProfile.broadcastMixer,
+        mic: {
+          muted: true,
+          volume: 0
+        }
+      },
+      sessionMicExpected: true
+    });
+
+    expect(diagnostics.status).toBe("warn");
+    expect(diagnostics.micExpected).toBe(true);
+    expect(diagnostics.summary).toContain("only 0 current audio activity samples");
   });
 
   it("warms up during the first live seconds", () => {
@@ -218,5 +239,35 @@ describe("stream audio silence guard", () => {
 
     expect(diagnostics.status).toBe("warn");
     expect(diagnostics.summary).toContain("not updating");
+  });
+
+  it("defines retained commercial proof from the canonical guard result", () => {
+    const active = createBroadcastMicActivityProof({
+      status: "pass",
+      evidenceSource: "native-pcm",
+      sampleCount: 3,
+      peakLevel: 0.08,
+      activePercent: 15,
+      micExpected: true
+    });
+    const muted = createBroadcastMicActivityProof({
+      status: "info",
+      evidenceSource: "none",
+      sampleCount: 0,
+      peakLevel: 0,
+      activePercent: 0,
+      micExpected: false
+    });
+
+    expect(isBroadcastMicActivityProofPass(active)).toBe(true);
+    expect(muted.activityStatus).toBe("not-required");
+    expect(isBroadcastMicActivityProofPass(muted)).toBe(true);
+    expect(isBroadcastMicActivityProofPass({ ...muted, activityStatus: "info" })).toBe(false);
+    expect(isBroadcastMicActivityProofPass({ ...active, activitySource: "simulated" })).toBe(false);
+    expect(isBroadcastMicActivityProofPass({ ...active, observationCount: 2 })).toBe(false);
+    expect(isBroadcastMicActivityProofPass({ ...active, observationCount: Number.MAX_SAFE_INTEGER + 1 })).toBe(false);
+    expect(isBroadcastMicActivityProofPass({ ...active, activePercent: 15.5 })).toBe(false);
+    expect(isBroadcastMicActivityProofPass({ ...muted, activitySource: "native-pcm", observationCount: 3 })).toBe(false);
+    expect(isBroadcastMicActivityProofPass({ ...muted, peakLevel: 0.2 })).toBe(false);
   });
 });

@@ -5,6 +5,13 @@ import {
   summarizeStreamAudioLevels,
   type StreamAudioLevelSample
 } from "./streamSessionSummary";
+import {
+  broadcastMicActivityFreshnessMs,
+  broadcastMicActivityWindowMs,
+  minimumBroadcastMicActivityActivePercent,
+  minimumBroadcastMicActivityObservationCount,
+  minimumBroadcastMicActivityPeakLevel
+} from "./streamMicActivityProof";
 import type { NativeRuntimeTelemetry } from "./nativeRuntime";
 import type { StreamStatus } from "./streamState";
 
@@ -25,6 +32,7 @@ export interface BroadcastAudioSilenceGuardInput {
   samples: StreamAudioLevelSample[];
   healthSamples: StreamHealthSample[];
   broadcastMixer: BroadcastMixerProfile;
+  sessionMicExpected?: boolean;
   streamStatus: StreamStatus;
   elapsedSeconds: number;
   nativeRuntime?: Pick<NativeRuntimeTelemetry, "platform" | "stale" | "audioProcessing"> | null;
@@ -33,21 +41,22 @@ export interface BroadcastAudioSilenceGuardInput {
 
 const liveStatuses = new Set<StreamStatus>(["live", "reconnecting"]);
 const minLiveElapsedSeconds = 15;
-const minCurrentSamples = 3;
 const silentPeakLevel = 0.03;
-const lowPeakLevel = 0.08;
-const lowActivePercent = 15;
 
 export const createBroadcastAudioSilenceGuardDiagnostics = ({
   samples,
   healthSamples,
   broadcastMixer,
+  sessionMicExpected,
   streamStatus,
   elapsedSeconds,
   nativeRuntime,
   now
 }: BroadcastAudioSilenceGuardInput): BroadcastAudioSilenceGuardDiagnostics => {
-  const micExpected = !broadcastMixer.mic.muted && broadcastMixer.mic.volume > 0;
+  const micExpected =
+    typeof sessionMicExpected === "boolean"
+      ? sessionMicExpected
+      : !broadcastMixer.mic.muted && broadcastMixer.mic.volume > 0;
   const nowMs = resolveAudioGuardNow(now, healthSamples, elapsedSeconds, nativeRuntime);
   const currentSamples = selectCurrentStreamAudioSamples(
     appendCurrentNativeRuntimeSample(samples, nativeRuntime),
@@ -105,8 +114,8 @@ export const createBroadcastAudioSilenceGuardDiagnostics = ({
     nativePcmRequired &&
     (!Number.isFinite(micLevelUpdatedAt) ||
       micLevelUpdatedAt <= 0 ||
-      micLevelUpdatedAt > nowMs + nativePcmFreshnessMs ||
-      nowMs - micLevelUpdatedAt > nativePcmFreshnessMs);
+      micLevelUpdatedAt > nowMs + broadcastMicActivityFreshnessMs ||
+      nowMs - micLevelUpdatedAt > broadcastMicActivityFreshnessMs);
   if (nativePcmRequired && (nativeRuntime?.stale || nativePcmMeterStale)) {
     return {
       ...base,
@@ -116,7 +125,7 @@ export const createBroadcastAudioSilenceGuardDiagnostics = ({
     };
   }
 
-  if (summary.sampleCount < minCurrentSamples) {
+  if (summary.sampleCount < minimumBroadcastMicActivityObservationCount) {
     return {
       ...base,
       status: "warn",
@@ -136,7 +145,10 @@ export const createBroadcastAudioSilenceGuardDiagnostics = ({
     };
   }
 
-  if (summary.peakLevel < lowPeakLevel || summary.activePercent < lowActivePercent) {
+  if (
+    summary.peakLevel < minimumBroadcastMicActivityPeakLevel ||
+    summary.activePercent < minimumBroadcastMicActivityActivePercent
+  ) {
     return {
       ...base,
       status: "warn",
@@ -191,17 +203,16 @@ const selectCurrentStreamAudioSamples = (
   const startedAtMs = startedAt ? Date.parse(startedAt) : Number.NaN;
   const recentCutoffMs = Math.max(
     Number.isFinite(startedAtMs) ? startedAtMs : 0,
-    nowMs - currentAudioWindowMs
+    nowMs - broadcastMicActivityWindowMs
   );
 
   return samples.filter((sample) => {
     const sampleAtMs = Date.parse(sample.at);
-    return Number.isFinite(sampleAtMs) && sampleAtMs >= recentCutoffMs && sampleAtMs <= nowMs + nativePcmFreshnessMs;
+    return Number.isFinite(sampleAtMs) &&
+      sampleAtMs >= recentCutoffMs &&
+      sampleAtMs <= nowMs + broadcastMicActivityFreshnessMs;
   });
 };
-
-const currentAudioWindowMs = 5_000;
-const nativePcmFreshnessMs = 3_000;
 
 const resolveAudioGuardNow = (
   now: BroadcastAudioSilenceGuardInput["now"],

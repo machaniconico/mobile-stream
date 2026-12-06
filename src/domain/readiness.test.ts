@@ -81,7 +81,7 @@ describe("stream readiness", () => {
     expect(report.errorCount).toBe(0);
   });
 
-  it("accepts the Twitch preset while warning about RTMP transport", () => {
+  it("accepts the Twitch preset over encrypted RTMPS transport", () => {
     const profile = {
       ...applyDestinationPreset(createDefaultStudioProfile(), "twitch-auto"),
       destination: {
@@ -94,7 +94,7 @@ describe("stream readiness", () => {
 
     expect(report.canStart).toBe(true);
     expect(report.errorCount).toBe(0);
-    expect(report.issues.map((issue) => issue.code)).toContain("rtmp-not-encrypted");
+    expect(report.issues.map((issue) => issue.code)).not.toContain("rtmp-not-encrypted");
   });
 
   it.each([
@@ -144,6 +144,29 @@ describe("stream readiness", () => {
       message: expect.stringContaining("app-tested mobile H.264 range")
     });
     expect(report.canStart).toBe(true);
+  });
+
+  it.each([50, 60] as const)("warns when a %i fps target is under-provisioned", (fps) => {
+    const report = createReadinessReport(
+      createDefaultScene(),
+      createReadyPlatformProfile("youtube-live-rtmps", { fps, videoBitrateKbps: 4400 })
+    );
+
+    expect(report.issues).toContainEqual({
+      code: "quality-high-frame-rate-bitrate",
+      severity: "warning",
+      field: "quality",
+      message: expect.stringContaining("50/60 fps")
+    });
+  });
+
+  it.each([24, 25, 30] as const)("does not apply the high-frame-rate warning to %i fps", (fps) => {
+    const report = createReadinessReport(
+      createDefaultScene(),
+      createReadyPlatformProfile("youtube-live-rtmps", { fps, videoBitrateKbps: 4400 })
+    );
+
+    expect(report.issues.map((issue) => issue.code)).not.toContain("quality-high-frame-rate-bitrate");
   });
 
   it("warns that a Twitch portrait stream is a single classic RTMP track", () => {

@@ -9,6 +9,7 @@ import {
   createStreamQualityAutomationEvent,
   createStreamRecoveryEvent,
   createStreamSafetyEvent,
+  createStreamSceneUpdateFailureEvent,
   createStreamStatusEvent,
   maxStreamSessionEvents,
   type StreamSessionEvent,
@@ -220,6 +221,21 @@ describe("stream session log", () => {
       severity: "fail",
       title: "Privacy shield failed"
     });
+  });
+
+  it("creates sanitized native scene update failure events", () => {
+    const event = createStreamSceneUpdateFailureEvent(
+      "Update failed Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
+      new Date("2026-06-23T00:00:02.000Z")
+    );
+
+    expect(event).toMatchObject({
+      kind: "operation",
+      severity: "warn",
+      title: "Scene update failed"
+    });
+    expect(event.message).toContain("Bearer [redacted]");
+    expect(event.message).not.toContain("abcdefghijklmnopqrstuvwxyz");
   });
 
   it("creates public launch safety confirmation events", () => {

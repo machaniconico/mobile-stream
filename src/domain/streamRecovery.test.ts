@@ -8,6 +8,7 @@ import {
   formatDelay,
   formatRecoveryBackoff,
   getReconnectDelayMs,
+  isScheduledRecoveryStillRequired,
   type StreamRecoveryAutomationState,
   type StreamRecoverySnapshot
 } from "./streamRecovery";
@@ -26,6 +27,27 @@ const snapshot = (status: StreamRecoverySnapshot["state"]["status"], update: Par
 });
 
 describe("stream recovery policy", () => {
+  it.each(["android", "ios"] as const)("leaves %s recovery and retry exhaustion to the native publisher", (platform) => {
+    const waiting = { ...snapshot("reconnecting", { reconnectAttempts: 5 }), platform };
+    const failing = { ...snapshot("failed", { reconnectAttempts: 2 }), platform };
+    const degraded = { ...snapshot("live", { bitrateKbps: 100, fps: 4, elapsedSeconds: 30 }), platform };
+    const policyState = { scheduledKey: "previous-action", criticalSince: 1_000 };
+
+    expect(createStreamRecoveryStatus(waiting, quality).recommendedAction).toBe("monitor");
+    expect(createStreamRecoveryStatus(failing, quality).recommendedAction).toBe("none");
+    for (const currentSnapshot of [waiting, failing, degraded]) {
+      const decision = createStreamRecoveryAutomationDecision({
+        snapshot: currentSnapshot,
+        quality,
+        canStart: true,
+        operationInFlight: false,
+        now: 10_000,
+        state: policyState
+      });
+      expect(decision.command).toBe("cancel");
+      expect(decision.state.scheduledKey).toBeNull();
+    }
+  });
   it("allows active stream recovery even when public launch checks are currently blocking start", () => {
     expect(
       canAutomateStreamRecovery({
@@ -265,6 +287,36 @@ describe("stream recovery policy", () => {
 
     expect(decision.command).toBe("none");
     expect(decision.key).toBe(existingState.scheduledKey);
+  });
+
+  it("rechecks the scheduled action against live telemetry even before the UI observes a recovery", () => {
+    const failing = snapshot("live", {
+      bitrateKbps: Math.round(quality.videoBitrateKbps * 0.2),
+      fps: quality.fps,
+      elapsedSeconds: 30
+    });
+    const input = {
+      snapshot: failing,
+      quality,
+      canStart: true,
+      operationInFlight: false,
+      now: 7000,
+      state: { scheduledKey: null, criticalSince: 1000 }
+    };
+    const scheduled = createStreamRecoveryAutomationDecision(input);
+    expect(scheduled.command).toBe("schedule-reconnect");
+    const key = scheduled.key!;
+    expect(isScheduledRecoveryStillRequired(key, { ...input, state: scheduled.state })).toBe(true);
+    expect(isScheduledRecoveryStillRequired(key, {
+      ...input,
+      state: scheduled.state,
+      snapshot: { ...failing, health: { ...failing.health, bitrateKbps: quality.videoBitrateKbps } }
+    })).toBe(false);
+    expect(isScheduledRecoveryStillRequired(key, {
+      ...input,
+      state: scheduled.state,
+      operationInFlight: true
+    })).toBe(false);
   });
 
   it("cancels a scheduled recovery action after telemetry becomes healthy", () => {

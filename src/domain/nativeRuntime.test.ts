@@ -1,12 +1,65 @@
 import { describe, expect, it } from "vitest";
 import {
   assessAndroidPlaybackCapture,
+  isProductionVrmRendererBackend,
   normalizeNativeRuntimeAudioProcessing,
   normalizeNativeRuntimeAvSync,
   normalizeNativeRuntimeBitrateAdaptation,
   normalizeNativeRuntimeContinuity,
-  normalizeNativeRuntimeDevice
+  normalizeNativeRuntimeDevice,
+  normalizeNativeRuntimeEncoderFailurePolicy,
+  normalizeNativeRuntimeEncoderProbe,
+  normalizeNativeRuntimeNetwork,
+  normalizeNativeRuntimePublishSessionId,
+  normalizeNativeVrmRenderFailureCode
 } from "./nativeRuntime";
+
+describe("native VRM renderer backend classification", () => {
+  it("accepts the Filament backend only on its production platform", () => {
+    expect(isProductionVrmRendererBackend("ios", " FILAMENT-METAL ")).toBe(true);
+    expect(isProductionVrmRendererBackend("android", "filament-opengl-es")).toBe(true);
+    expect(isProductionVrmRendererBackend("ios", "filament-opengl-es")).toBe(false);
+    expect(isProductionVrmRendererBackend("android", "filament-metal")).toBe(false);
+  });
+
+  it("keeps existing iOS production backend aliases accepted", () => {
+    expect(isProductionVrmRendererBackend("ios", "metal")).toBe(true);
+    expect(isProductionVrmRendererBackend("ios", "metal-scene-kit")).toBe(true);
+    expect(isProductionVrmRendererBackend("ios", "scene-kit")).toBe(true);
+  });
+
+  it("normalizes VRM failures to privacy-safe operational codes", () => {
+    expect(normalizeNativeVrmRenderFailureCode(" MODEL-IO ")).toBe("model-io");
+    expect(normalizeNativeVrmRenderFailureCode("/private/avatar.vrm failed: secret-token")).toBe("render-failure");
+    expect(normalizeNativeVrmRenderFailureCode(undefined)).toBe("none");
+  });
+});
+
+describe("native publisher session ID normalization", () => {
+  it("preserves safe opaque ASCII IDs up to 64 characters", () => {
+    expect(normalizeNativeRuntimePublishSessionId("pub-42_A.z-9")).toBe("pub-42_A.z-9");
+    expect(normalizeNativeRuntimePublishSessionId("p".repeat(64))).toBe("p".repeat(64));
+  });
+
+  it.each([
+    undefined,
+    null,
+    42,
+    "",
+    " publish-session ",
+    "publish session",
+    "publish\nsession",
+    "publish-セッション",
+    ".publish-session",
+    "publish:session",
+    "publish\"session",
+    "publish\\session",
+    "publish?session=1",
+    "p".repeat(65)
+  ])("rejects an empty or invalid ID: %j", (value) => {
+    expect(normalizeNativeRuntimePublishSessionId(value)).toBe("");
+  });
+});
 
 describe("native live video bitrate telemetry", () => {
   it("normalizes applied targets and retained update evidence", () => {
@@ -144,7 +197,165 @@ describe("native live video bitrate telemetry", () => {
   });
 });
 
+describe("native encoder fail-closed telemetry", () => {
+  it("normalizes independent media failures and redacts the retained reason", () => {
+    const normalized = normalizeNativeRuntimeEncoderFailurePolicy({
+      videoConsecutiveFailureCount: 2.4,
+      audioConsecutiveFailureCount: -3,
+      terminalFailureCount: 1.6,
+      terminalFailureIssued: true,
+      lastFailureMedia: " video\n ",
+      lastFailureReason: `Authorization: Bearer encoder-secret-token\n${"x".repeat(240)}`
+    });
+
+    expect(normalized).toMatchObject({
+      videoConsecutiveFailureCount: 2,
+      audioConsecutiveFailureCount: 0,
+      terminalFailureCount: 2,
+      terminalFailureIssued: true,
+      lastFailureMedia: "video"
+    });
+    expect(normalized?.lastFailureReason).toContain("Bearer [redacted]");
+    expect(normalized?.lastFailureReason).not.toContain("encoder-secret-token");
+    expect(normalized?.lastFailureReason).not.toContain("\n");
+    expect(normalized?.lastFailureReason.length).toBeLessThanOrEqual(160);
+  });
+
+  it("keeps older native payloads distinguishable from a reported clean policy", () => {
+    expect(normalizeNativeRuntimeEncoderFailurePolicy(undefined)).toBeUndefined();
+  });
+});
+
+describe("native encoder probe normalization", () => {
+  it("normalizes native bridge values and redacts messages", () => {
+    expect(
+      normalizeNativeRuntimeEncoderProbe({
+        status: "pass",
+        checkedAt: 1_720_000_000_000.4,
+        videoBackend: "  MediaCodec-H264  ",
+        audioBackend: "MediaCodec-AAC",
+        videoConfigured: true,
+        audioConfigured: true,
+        videoWidth: 1_280.4,
+        videoHeight: 720.4,
+        videoFps: 30.4,
+        videoMeasuredFps: 29.97,
+        videoMeasuredFrameIntervalSampleCount: 60.4,
+        message: "Authorization: Bearer abcdefghijklmnopqrstuvwxyz"
+      })
+    ).toMatchObject({
+      status: "pass",
+      checkedAt: 1_720_000_000_000,
+      videoBackend: "MediaCodec-H264",
+      audioBackend: "MediaCodec-AAC",
+      videoConfigured: true,
+      audioConfigured: true,
+      videoWidth: 1_280,
+      videoHeight: 720,
+      videoFps: 30,
+      videoMeasurementReported: true,
+      videoMeasuredFps: 29.97,
+      videoMeasuredFrameIntervalSampleCount: 60,
+      message: "Authorization: Bearer [redacted]"
+    });
+  });
+
+  it("fails malformed bridge evidence closed", () => {
+    expect(
+      normalizeNativeRuntimeEncoderProbe({
+        status: "excellent" as "pass",
+        checkedAt: -10,
+        videoConfigured: 1 as unknown as boolean,
+        audioConfigured: false
+      })
+    ).toMatchObject({
+      status: "unknown",
+      checkedAt: 0,
+      videoConfigured: false,
+      audioConfigured: false,
+      videoWidth: 0,
+      videoHeight: 0,
+      videoFps: 0,
+      videoMeasurementReported: false,
+      videoMeasuredFps: 0,
+      videoMeasuredFrameIntervalSampleCount: 0
+    });
+    expect(normalizeNativeRuntimeEncoderProbe(undefined)).toBeNull();
+  });
+});
+
 describe("native runtime device telemetry", () => {
+  it("normalizes native network path telemetry", () => {
+    expect(
+      normalizeNativeRuntimeNetwork({
+        status: "limited",
+        transport: "cellular",
+        constrained: true,
+        metered: true,
+        expensive: true,
+        downstreamKbps: 12_345.6,
+        upstreamKbps: 987.4,
+        changeCount: 3.6,
+        changedAt: 1_784_000_000_000.4,
+        sampledAt: 1_784_000_001_000.4
+      })
+    ).toEqual({
+      status: "limited",
+      transport: "cellular",
+      constrained: true,
+      metered: true,
+      expensive: true,
+      downstreamKbps: 12_346,
+      upstreamKbps: 987,
+      changeCount: 4,
+      changedAt: 1_784_000_000_000,
+      sampledAt: 1_784_000_001_000
+    });
+  });
+
+  it("fails malformed network path values closed", () => {
+    expect(
+      normalizeNativeRuntimeNetwork({
+        status: "online" as "available",
+        transport: "satellite" as "other",
+        constrained: 1 as unknown as boolean,
+        metered: false,
+        expensive: false,
+        downstreamKbps: Number.NaN,
+        upstreamKbps: -20,
+        changeCount: -4,
+        changedAt: -10,
+        sampledAt: Number.POSITIVE_INFINITY
+      })
+    ).toEqual({
+      status: "unknown",
+      transport: "unknown",
+      constrained: false,
+      metered: false,
+      expensive: false,
+      downstreamKbps: -1,
+      upstreamKbps: -1,
+      changeCount: 0,
+      changedAt: 0,
+      sampledAt: 0
+    });
+    expect(normalizeNativeRuntimeNetwork(undefined)).toBeUndefined();
+  });
+
+  it("does not retain a path change timestamp newer than its sample", () => {
+    expect(
+      normalizeNativeRuntimeNetwork({
+        status: "available",
+        transport: "wifi",
+        changedAt: 1_784_000_002_000,
+        sampledAt: 1_784_000_001_000
+      })
+    ).toMatchObject({
+      changedAt: 1_784_000_001_000,
+      sampledAt: 1_784_000_001_000
+    });
+  });
+
   it("normalizes valid device resource telemetry", () => {
     expect(
       normalizeNativeRuntimeDevice({
@@ -203,8 +414,7 @@ describe("native runtime device telemetry", () => {
   });
 
   it("keeps unavailable battery capacity as -1", () => {
-    expect(
-      normalizeNativeRuntimeDevice({
+    const normalized = normalizeNativeRuntimeDevice({
         thermalState: "unknown",
         thermalStatusCode: -1,
         batteryLevelPercent: -1,
@@ -212,8 +422,10 @@ describe("native runtime device telemetry", () => {
         lowPowerMode: false,
         powerSource: "unknown",
         sampledAt: 0
-      })?.batteryLevelPercent
-    ).toBe(-1);
+      });
+
+    expect(normalized?.batteryLevelPercent).toBe(-1);
+    expect(normalized).not.toHaveProperty("network");
   });
 });
 
@@ -282,6 +494,43 @@ describe("native runtime A/V sync telemetry", () => {
 describe("native runtime audio telemetry", () => {
   it("normalizes PCM levels, counters, and timestamps", () => {
     const audio = normalizeNativeRuntimeAudioProcessing({
+      micEffectsEnabled: true,
+      micEffectsPresetId: "broadcast",
+      micEffectsSettingsReported: true,
+      micEffectsInputGainDb: 20,
+      micEffectsNoiseGateDb: -90,
+      micEffectsCompression: 1.5,
+      micEffectsCompressorAdvancedEnabled: true,
+      micEffectsCompressorThresholdDb: -90,
+      micEffectsCompressorRatio: 30,
+      micEffectsCompressorKneeDb: 24,
+      micEffectsCompressorAttackMs: 0,
+      micEffectsCompressorReleaseMs: 2_000,
+      micEffectsCompressorMakeupGainDb: 20,
+      micEffectsCompressedSamples: 2_048.6,
+      micEffectsMaximumCompressorGainReductionDb: 180,
+      micEffectsEqLowDb: 20,
+      micEffectsEqMidDb: -20,
+      micEffectsEqHighDb: 2.5,
+      micEffectsVoicePitchSemitones: -30,
+      micEffectsReverbMix: 0.9,
+      micEffectsDuckingEnabled: true,
+      micEffectsDuckingThresholdDb: -90,
+      micEffectsDuckingAttenuationDb: 50,
+      micEffectsDuckingAttackMs: 0,
+      micEffectsDuckingHoldMs: 2_000,
+      micEffectsDuckingReleaseMs: 10,
+      micEffectsDuckingSupported: true,
+      micEffectsDuckingActive: true,
+      micEffectsDuckedFrames: 1_234.6,
+      micEffectsDuckingCurrentGain: -0.5,
+      micEffectsMaximumDuckingReductionDb: 180,
+      micEffectsDuckingBackend: "ios-replaykit-mixer",
+      micEffectsAlgorithmicLatencyFrames: 1_411.6,
+      micEffectsAlgorithmicLatencyMs: 32.4,
+      micEffectsAlignmentWarmupFrames: -5,
+      micEffectsAppAudioAligned: true,
+      micEffectsTimestampAdjusted: true,
       micRmsLevel: 0.24,
       micPeakLevel: 1.4,
       micSampleCount: 2_048.4,
@@ -313,7 +562,7 @@ describe("native runtime audio telemetry", () => {
       monitorInterruptionCount: 1.4,
       monitorRecoveryCount: 2.4,
       monitorRecoveryFailureCount: -1,
-      monitorLastRecoveryReason: "route-device-removed",
+      monitorLastRecoveryReason: "audio-track-playback-head-stall",
       monitorLastRecoveryAt: 1_784_000_000_125.6,
       monitorSuspended: true,
       micCaptureStatus: "capturing",
@@ -341,6 +590,41 @@ describe("native runtime audio telemetry", () => {
     });
 
     expect(audio).toMatchObject({
+      micEffectsSettingsReported: true,
+      micEffectsInputGainDb: 12,
+      micEffectsNoiseGateDb: -70,
+      micEffectsCompression: 1,
+      micEffectsCompressorAdvancedEnabled: true,
+      micEffectsCompressorThresholdDb: -40,
+      micEffectsCompressorRatio: 20,
+      micEffectsCompressorKneeDb: 12,
+      micEffectsCompressorAttackMs: 1,
+      micEffectsCompressorReleaseMs: 1_000,
+      micEffectsCompressorMakeupGainDb: 12,
+      micEffectsCompressedSamples: 2_049,
+      micEffectsMaximumCompressorGainReductionDb: 120,
+      micEffectsEqLowDb: 12,
+      micEffectsEqMidDb: -12,
+      micEffectsEqHighDb: 2.5,
+      micEffectsVoicePitchSemitones: -12,
+      micEffectsReverbMix: 0.5,
+      micEffectsDuckingEnabled: true,
+      micEffectsDuckingThresholdDb: -60,
+      micEffectsDuckingAttenuationDb: 24,
+      micEffectsDuckingAttackMs: 5,
+      micEffectsDuckingHoldMs: 1_000,
+      micEffectsDuckingReleaseMs: 50,
+      micEffectsDuckingSupported: true,
+      micEffectsDuckingActive: true,
+      micEffectsDuckedFrames: 1_235,
+      micEffectsDuckingCurrentGain: 0,
+      micEffectsMaximumDuckingReductionDb: 120,
+      micEffectsDuckingBackend: "ios-replaykit-mixer",
+      micEffectsAlgorithmicLatencyFrames: 1_412,
+      micEffectsAlgorithmicLatencyMs: 32,
+      micEffectsAlignmentWarmupFrames: 0,
+      micEffectsAppAudioAligned: true,
+      micEffectsTimestampAdjusted: true,
       micRmsLevel: 0.24,
       micPeakLevel: 1,
       micSampleCount: 2_048,
@@ -371,7 +655,7 @@ describe("native runtime audio telemetry", () => {
       monitorInterruptionCount: 1,
       monitorRecoveryCount: 2,
       monitorRecoveryFailureCount: 0,
-      monitorLastRecoveryReason: "route-device-removed",
+      monitorLastRecoveryReason: "audio-track-playback-head-stall",
       monitorLastRecoveryAt: 1_784_000_000_126,
       monitorSuspended: true,
       micCaptureStatus: "capturing",
@@ -401,6 +685,41 @@ describe("native runtime audio telemetry", () => {
 
   it("provides conservative defaults for native versions without PCM metering", () => {
     expect(normalizeNativeRuntimeAudioProcessing(undefined)).toMatchObject({
+      micEffectsSettingsReported: false,
+      micEffectsInputGainDb: 0,
+      micEffectsNoiseGateDb: -60,
+      micEffectsCompression: 0,
+      micEffectsCompressorAdvancedEnabled: false,
+      micEffectsCompressorThresholdDb: -12,
+      micEffectsCompressorRatio: 4,
+      micEffectsCompressorKneeDb: 6,
+      micEffectsCompressorAttackMs: 8,
+      micEffectsCompressorReleaseMs: 120,
+      micEffectsCompressorMakeupGainDb: 0,
+      micEffectsCompressedSamples: 0,
+      micEffectsMaximumCompressorGainReductionDb: 0,
+      micEffectsEqLowDb: 0,
+      micEffectsEqMidDb: 0,
+      micEffectsEqHighDb: 0,
+      micEffectsVoicePitchSemitones: 0,
+      micEffectsReverbMix: 0,
+      micEffectsDuckingEnabled: false,
+      micEffectsDuckingThresholdDb: -32,
+      micEffectsDuckingAttenuationDb: 12,
+      micEffectsDuckingAttackMs: 20,
+      micEffectsDuckingHoldMs: 180,
+      micEffectsDuckingReleaseMs: 350,
+      micEffectsDuckingSupported: false,
+      micEffectsDuckingActive: false,
+      micEffectsDuckedFrames: 0,
+      micEffectsDuckingCurrentGain: 1,
+      micEffectsMaximumDuckingReductionDb: 0,
+      micEffectsDuckingBackend: "none",
+      micEffectsAlgorithmicLatencyFrames: 0,
+      micEffectsAlgorithmicLatencyMs: 0,
+      micEffectsAlignmentWarmupFrames: 0,
+      micEffectsAppAudioAligned: false,
+      micEffectsTimestampAdjusted: false,
       micEffectsEnabled: false,
       monitorHeadphonesOnly: true,
       broadcastMicVolume: 1,
@@ -461,6 +780,21 @@ describe("native runtime audio telemetry", () => {
     expect(
       normalizeNativeRuntimeAudioProcessing({ micCaptureFallbackFrames: -480 }).micCaptureFallbackFrames
     ).toBe(0);
+  });
+
+  it("rejects a partial native mic settings proof marker", () => {
+    expect(
+      normalizeNativeRuntimeAudioProcessing({
+        micEffectsEnabled: true,
+        micEffectsPresetId: "broadcast",
+        micEffectsSettingsReported: true,
+        micEffectsInputGainDb: 3
+      })
+    ).toMatchObject({
+      micEffectsSettingsReported: false,
+      micEffectsInputGainDb: 3,
+      micEffectsCompressorThresholdDb: -12
+    });
   });
 
   it("requires sustained low-loss Android playback capture proof", () => {

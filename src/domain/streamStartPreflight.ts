@@ -12,6 +12,8 @@ import {
   type PlatformChatConnectionState
 } from "./platformChatConnection";
 import type { LiveCaptionDiagnostics } from "./liveCaptionDiagnostics";
+import type { EncoderCompatibilityState } from "./encoderCompatibility";
+import type { EvidencePersistenceSnapshot } from "./evidencePersistence";
 import {
   assessPlatformChatOAuthCredentialHealth,
   TWITCH_CHANNEL_MANAGE_SCOPE,
@@ -95,6 +97,8 @@ export interface StreamStartPreflightInput {
     StreamValidationEvidenceSummary,
     "nativeRuntimeIosPass" | "nativeRuntimeAndroidPass" | "runManifest"
   > | null;
+  evidencePersistence?: Pick<EvidencePersistenceSnapshot, "status" | "pendingCount" | "summary" | "action"> | null;
+  encoderCompatibility?: EncoderCompatibilityState | null;
   now?: Date;
 }
 
@@ -117,6 +121,8 @@ export const createStreamStartPreflightReport = ({
   faceTracking = null,
   liveCaption = null,
   validationEvidence = null,
+  evidencePersistence = null,
+  encoderCompatibility = null,
   now = new Date()
 }: StreamStartPreflightInput): StreamStartPreflightReport => {
   const issues = [
@@ -126,9 +132,12 @@ export const createStreamStartPreflightReport = ({
       .map((issue) => toPreflightIssue(issue, profile)),
     ...createFaceTrackingIssues(faceTracking),
     ...createBroadcastMixerIssues(profile),
+    ...createDuckingIssues(profile, enginePlatform),
     ...createAudioMonitorRouteIssues(profile, audioRoute),
     ...createChatReadoutIssues(profile, chatReader, platformChatAuth, platformChatOAuthCredentials, platformChatOAuthCredential, platformChatConnection, now),
     ...createLiveCaptionIssues(profile, liveCaption),
+    ...createEncoderCompatibilityIssues(encoderCompatibility),
+    ...createEvidencePersistenceIssues(profile, evidencePersistence),
     ...createCommercialValidationIssues(profile, validation),
     ...createPlatformPublishingIssues(profile, validation, now, platformChatOAuthCredentials, platformChatOAuthCredential),
     ...createAndroidPublisherModeIssues(profile, enginePlatform),
@@ -149,6 +158,51 @@ export const createStreamStartPreflightReport = ({
     warnings,
     issues
   };
+};
+
+const createEncoderCompatibilityIssues = (
+  state: EncoderCompatibilityState | null
+): StreamStartPreflightIssue[] => {
+  if (!state || state.status === "unchecked" || state.status === "checking" || state.status === "supported") {
+    return [];
+  }
+
+  if (state.status === "unsupported") {
+    return [
+      {
+        code: "quality-device-encoder-unsupported",
+        severity: "block",
+        area: "quality",
+        label: "Device encoder",
+        message: state.message,
+        recommendation: "Select a lower resolution, frame rate, or bitrate, then run the device encoder check again."
+      }
+    ];
+  }
+
+  if (state.status === "warning") {
+    return [
+      {
+        code: "quality-device-encoder-warning",
+        severity: "warning",
+        area: "quality",
+        label: "Device encoder",
+        message: state.message,
+        recommendation: "Use a hardware encoder or lower the quality target before a public broadcast."
+      }
+    ];
+  }
+
+  return [
+    {
+      code: "quality-device-encoder-check-failed",
+      severity: "warning",
+      area: "quality",
+      label: "Device encoder",
+      message: state.message,
+      recommendation: "Run the device encoder check again before a public broadcast."
+    }
+  ];
 };
 
 export const formatStreamStartPreflightBlockMessage = (report: StreamStartPreflightReport): string => {
@@ -522,11 +576,14 @@ const createOperationIssues = (operationStatus: StreamOperationStatus | null): S
   return [
     {
       code: `operation-${operationStatus.action}-failed`,
-      severity: "warning",
+      severity: operationStatus.action === "stop" ? "block" : "warning",
       area: "operation",
       label: "Last operation",
       message: operationStatus.message,
-      recommendation: "Review the failure message and retry when the setup looks correct."
+      recommendation:
+        operationStatus.action === "stop"
+          ? "Retry Stop until native shutdown is confirmed before starting another stream."
+          : "Review the failure message and retry when the setup looks correct."
     }
   ];
 };
@@ -602,6 +659,77 @@ const createCommercialValidationIssues = (
 
   return [];
 };
+
+const createEvidencePersistenceIssues = (
+  profile: StreamStartPreflightInput["profile"],
+  persistence: StreamStartPreflightInput["evidencePersistence"]
+): StreamStartPreflightIssue[] => {
+  if (!profile || !requiresDurablePublicLaunchEvidence(profile)) {
+    return [];
+  }
+
+  if (!persistence) {
+    return [createUnavailableEvidencePersistenceIssue("Encrypted evidence storage status is unavailable.")];
+  }
+
+  if (
+    !isEvidencePersistenceStatus(persistence.status) ||
+    !Number.isSafeInteger(persistence.pendingCount) ||
+    persistence.pendingCount < 0
+  ) {
+    return [createUnavailableEvidencePersistenceIssue("Encrypted evidence storage status is invalid.")];
+  }
+
+  const pendingCount = persistence.pendingCount;
+  if (persistence.status === "ready" && pendingCount === 0) {
+    return [];
+  }
+
+  const condition =
+    persistence.status === "unavailable"
+      ? "unavailable"
+      : persistence.status === "loading"
+        ? "loading"
+        : "pending";
+  const fallbackMessage =
+    condition === "pending"
+      ? `${pendingCount} validation or session evidence item${pendingCount === 1 ? "" : "s"} still await encrypted save and read-back verification.`
+      : `Encrypted evidence storage is ${condition}.`;
+
+  const summary = typeof persistence.summary === "string" ? persistence.summary.trim() : "";
+  const action = typeof persistence.action === "string" ? persistence.action.trim() : "";
+  return [
+    {
+      code: `validation-evidence-persistence-${condition}`,
+      severity: "block",
+      area: "validation",
+      label: "Encrypted validation evidence",
+      message: summary || fallbackMessage,
+      recommendation:
+        action ||
+        "Wait for encrypted evidence storage and read-back verification before starting a platform-visible stream."
+    }
+  ];
+};
+
+const createUnavailableEvidencePersistenceIssue = (message: string): StreamStartPreflightIssue => ({
+  code: "validation-evidence-persistence-unavailable",
+  severity: "block",
+  area: "validation",
+  label: "Encrypted validation evidence",
+  message,
+  recommendation:
+    "Reload encrypted evidence storage and complete read-back verification before starting a platform-visible stream."
+});
+
+const isEvidencePersistenceStatus = (status: unknown): status is EvidencePersistenceSnapshot["status"] =>
+  status === "loading" || status === "ready" || status === "unavailable";
+
+const requiresDurablePublicLaunchEvidence = (
+  profile: NonNullable<StreamStartPreflightInput["profile"]>
+): boolean =>
+  profile.destination.platform === "twitch" ||
+  (profile.destination.platform === "youtube-live" && profile.platformPublishing.privacyStatus === "public");
 
 const createPlatformPublishingIssues = (
   profile: StreamStartPreflightInput["profile"],
@@ -1019,6 +1147,41 @@ const formatBroadcastMixerSummary = (mixer: StudioProfile["broadcastMixer"]): st
       return `${channel.shortLabel} ${level}`;
     })
     .join(" / ");
+
+const createDuckingIssues = (
+  profile: StreamStartPreflightInput["profile"],
+  enginePlatform: StreamStartPreflightInput["enginePlatform"]
+): StreamStartPreflightIssue[] => {
+  if (!profile?.micEffects.duckingEnabled) {
+    return [];
+  }
+
+  const issues: StreamStartPreflightIssue[] = [];
+  const micLive = !profile.broadcastMixer.mic.muted && profile.broadcastMixer.mic.volume > 0;
+  if (!micLive) {
+    issues.push({
+      code: "audio-ducking-mic-silent",
+      severity: "warning",
+      area: "audio",
+      label: "Auto duck",
+      message: "Auto duck is enabled, but the broadcast mic channel is muted or set to zero.",
+      recommendation: "Unmute the broadcast mic channel or turn Auto duck off."
+    });
+  }
+
+  if (enginePlatform === "android" && profile.androidPublisherMode !== "mediacodec") {
+    issues.push({
+      code: "audio-ducking-backend-unsupported",
+      severity: "warning",
+      area: "audio",
+      label: "Auto duck",
+      message: "Android RootEncoder compatibility mode cannot sidechain the captured app-audio mix.",
+      recommendation: "Switch Android publisher mode to direct MediaCodec before relying on Auto duck."
+    });
+  }
+
+  return issues;
+};
 
 const createChatReadoutIssues = (
   profile: StreamStartPreflightInput["profile"],

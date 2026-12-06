@@ -13,9 +13,10 @@ import {
 export type StreamProtocol = "rtmp" | "rtmps";
 export type StreamPlatform = "custom" | "youtube-live" | "twitch";
 export type AndroidPublisherMode = "rootencoder" | "mediacodec";
-export type MicEffectPresetId = "clean" | "broadcast" | "bright" | "robot";
+export type MicEffectPresetId = "clean" | "broadcast" | "bright" | "robot" | "deep" | "cute" | "room";
 export type BroadcastMixerChannelId = "mic" | "appAudio" | "chatReadout";
 export type YouTubePrivacyStatus = "private" | "unlisted" | "public";
+export type QualityFps = 24 | 25 | 30 | 50 | 60;
 export type DestinationPresetId =
   | "youtube-live-rtmps"
   | "twitch-auto"
@@ -47,7 +48,7 @@ export interface QualityProfile {
   name: string;
   width: number;
   height: number;
-  fps: 30 | 60;
+  fps: QualityFps;
   videoBitrateKbps: number;
   audioBitrateKbps: number;
 }
@@ -87,6 +88,24 @@ export interface MicEffectsProfile {
   inputGainDb: number;
   noiseGateDb: number;
   compression: number;
+  compressorAdvancedEnabled: boolean;
+  compressorThresholdDb: number;
+  compressorRatio: number;
+  compressorKneeDb: number;
+  compressorAttackMs: number;
+  compressorReleaseMs: number;
+  compressorMakeupGainDb: number;
+  eqLowDb: number;
+  eqMidDb: number;
+  eqHighDb: number;
+  voicePitchSemitones: number;
+  reverbMix: number;
+  duckingEnabled: boolean;
+  duckingThresholdDb: number;
+  duckingAttenuationDb: number;
+  duckingAttackMs: number;
+  duckingHoldMs: number;
+  duckingReleaseMs: number;
   monitorEnabled: boolean;
   monitorVolume: number;
   monitorHeadphonesOnly: boolean;
@@ -105,6 +124,11 @@ export interface MicEffectPreset {
   inputGainDb: number;
   noiseGateDb: number;
   compression: number;
+  eqLowDb: number;
+  eqMidDb: number;
+  eqHighDb: number;
+  voicePitchSemitones: number;
+  reverbMix: number;
 }
 
 export interface PlatformPublishingSettings {
@@ -164,16 +188,16 @@ export const destinationPresets: DestinationPreset[] = [
     id: "twitch-auto",
     name: "Twitch Auto",
     platform: "twitch",
-    protocol: "rtmp",
-    serverUrl: "rtmp://ingest.global-contribute.live-video.net/app",
+    protocol: "rtmps",
+    serverUrl: "rtmps://ingest.global-contribute.live-video.net/app",
     streamKeyLabel: "Stream key"
   },
   {
     id: "twitch-tokyo",
     name: "Twitch Tokyo",
     platform: "twitch",
-    protocol: "rtmp",
-    serverUrl: "rtmp://apn10.contribute.live-video.net/app",
+    protocol: "rtmps",
+    serverUrl: "rtmps://apn10.contribute.live-video.net/app",
     streamKeyLabel: "Stream key"
   },
   {
@@ -193,6 +217,19 @@ export const destinationPresets: DestinationPreset[] = [
     streamKeyLabel: "Stream key"
   }
 ];
+
+const legacyBuiltInDestinationRoutes: Partial<
+  Record<DestinationPresetId, Pick<DestinationPreset, "protocol" | "serverUrl">>
+> = {
+  "twitch-auto": {
+    protocol: "rtmp",
+    serverUrl: "rtmp://ingest.global-contribute.live-video.net/app"
+  },
+  "twitch-tokyo": {
+    protocol: "rtmp",
+    serverUrl: "rtmp://apn10.contribute.live-video.net/app"
+  }
+};
 
 export const defaultDestinationPreset = destinationPresets[0];
 
@@ -295,11 +332,39 @@ export const normalizeDestinationProfile = (destination: DestinationProfile): De
     }
   }
 
+  const migratedRoute = migrateLegacyBuiltInDestinationRoute(destination, protocol, serverUrl);
+  protocol = migratedRoute.protocol;
+  serverUrl = migratedRoute.serverUrl;
+
   return {
     ...destination,
     protocol,
     serverUrl,
     streamKey
+  };
+};
+
+const migrateLegacyBuiltInDestinationRoute = (
+  destination: DestinationProfile,
+  protocol: StreamProtocol,
+  serverUrl: string
+): Pick<DestinationProfile, "protocol" | "serverUrl"> => {
+  const legacyRoute = legacyBuiltInDestinationRoutes[destination.presetId];
+  const currentPreset = getDestinationPreset(destination.presetId);
+  const normalizedServerUrl = serverUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (
+    !legacyRoute ||
+    !currentPreset ||
+    destination.platform !== currentPreset.platform ||
+    protocol !== legacyRoute.protocol ||
+    normalizedServerUrl !== legacyRoute.serverUrl.toLowerCase()
+  ) {
+    return { protocol, serverUrl };
+  }
+
+  return {
+    protocol: currentPreset.protocol,
+    serverUrl: currentPreset.serverUrl
   };
 };
 
@@ -448,6 +513,8 @@ export const qualityResolutionOptions: QualityResolutionOption[] = [
   { id: "1080p", label: "1080p", width: 1920, height: 1080 }
 ];
 
+export const qualityFrameRateOptions: readonly QualityFps[] = [24, 25, 30, 50, 60];
+
 export function getQualityOrientation(
   quality: Pick<QualityProfile, "width" | "height">
 ): QualityOrientation {
@@ -550,6 +617,41 @@ const createCustomQualityProfile = (
   };
 };
 
+export const selectQualityPresetPreservingOrientation = (
+  currentQuality: Pick<QualityProfile, "width" | "height">,
+  preset: QualityProfile
+): QualityProfile => {
+  if (getQualityOrientation(currentQuality) === getQualityOrientation(preset)) {
+    return preset;
+  }
+
+  return createCustomQualityProfile(
+    {
+      width: preset.height,
+      height: preset.width,
+      fps: preset.fps,
+      videoBitrateKbps: preset.videoBitrateKbps,
+      audioBitrateKbps: preset.audioBitrateKbps
+    },
+    preset
+  );
+};
+
+export const matchesQualityPreset = (
+  quality: QualityProfile,
+  preset: QualityProfile
+): boolean => {
+  const appliedPreset = selectQualityPresetPreservingOrientation(quality, preset);
+
+  return (
+    quality.width === appliedPreset.width &&
+    quality.height === appliedPreset.height &&
+    quality.fps === appliedPreset.fps &&
+    quality.videoBitrateKbps === appliedPreset.videoBitrateKbps &&
+    quality.audioBitrateKbps === appliedPreset.audioBitrateKbps
+  );
+};
+
 const hasCustomQualitySettings = (quality: Partial<QualityProfile>): boolean =>
   typeof quality.id === "string" ||
   quality.width !== undefined ||
@@ -566,8 +668,11 @@ const normalizeEvenDimension = (value: unknown, fallback: number, min: number, m
   return Math.round(Math.max(min, Math.min(max, finiteValue)) / 2) * 2;
 };
 
-const normalizeQualityFps = (value: unknown, fallback: 30 | 60): 30 | 60 =>
-  value === 30 || value === 60 ? value : fallback;
+const normalizeQualityFps = (value: unknown, fallback: QualityFps): QualityFps =>
+  isQualityFps(value) ? value : fallback;
+
+const isQualityFps = (value: unknown): value is QualityFps =>
+  typeof value === "number" && qualityFrameRateOptions.includes(value as QualityFps);
 
 const normalizeIntegerSetting = (
   value: unknown,
@@ -593,28 +698,84 @@ export const micEffectPresets: MicEffectPreset[] = [
     name: "Clean",
     inputGainDb: 0,
     noiseGateDb: -60,
-    compression: 0.15
+    compression: 0.15,
+    eqLowDb: 0,
+    eqMidDb: 0,
+    eqHighDb: 0,
+    voicePitchSemitones: 0,
+    reverbMix: 0
   },
   {
     id: "broadcast",
     name: "Broadcast",
     inputGainDb: 3,
     noiseGateDb: -46,
-    compression: 0.62
+    compression: 0.62,
+    eqLowDb: 1.5,
+    eqMidDb: 1,
+    eqHighDb: 2,
+    voicePitchSemitones: 0,
+    reverbMix: 0.04
   },
   {
     id: "bright",
     name: "Bright",
     inputGainDb: 2,
     noiseGateDb: -50,
-    compression: 0.36
+    compression: 0.36,
+    eqLowDb: -1,
+    eqMidDb: 0.5,
+    eqHighDb: 3,
+    voicePitchSemitones: 0,
+    reverbMix: 0.02
   },
   {
     id: "robot",
     name: "Robot",
     inputGainDb: 0,
     noiseGateDb: -54,
-    compression: 0.5
+    compression: 0.5,
+    eqLowDb: -2,
+    eqMidDb: 2,
+    eqHighDb: 0,
+    voicePitchSemitones: -2,
+    reverbMix: 0.12
+  },
+  {
+    id: "deep",
+    name: "Deep",
+    inputGainDb: 1,
+    noiseGateDb: -50,
+    compression: 0.55,
+    eqLowDb: 3,
+    eqMidDb: 1,
+    eqHighDb: -2,
+    voicePitchSemitones: -4,
+    reverbMix: 0.06
+  },
+  {
+    id: "cute",
+    name: "Cute",
+    inputGainDb: 1,
+    noiseGateDb: -50,
+    compression: 0.45,
+    eqLowDb: -2,
+    eqMidDb: 1,
+    eqHighDb: 3,
+    voicePitchSemitones: 4,
+    reverbMix: 0.05
+  },
+  {
+    id: "room",
+    name: "Room",
+    inputGainDb: 0,
+    noiseGateDb: -55,
+    compression: 0.3,
+    eqLowDb: 0,
+    eqMidDb: 0,
+    eqHighDb: 1,
+    voicePitchSemitones: 0,
+    reverbMix: 0.28
   }
 ];
 
@@ -624,6 +785,24 @@ export const defaultMicEffectsProfile: MicEffectsProfile = {
   inputGainDb: 0,
   noiseGateDb: -60,
   compression: 0.15,
+  compressorAdvancedEnabled: false,
+  compressorThresholdDb: -12,
+  compressorRatio: 4,
+  compressorKneeDb: 6,
+  compressorAttackMs: 8,
+  compressorReleaseMs: 120,
+  compressorMakeupGainDb: 0,
+  eqLowDb: 0,
+  eqMidDb: 0,
+  eqHighDb: 0,
+  voicePitchSemitones: 0,
+  reverbMix: 0,
+  duckingEnabled: false,
+  duckingThresholdDb: -32,
+  duckingAttenuationDb: 12,
+  duckingAttackMs: 20,
+  duckingHoldMs: 180,
+  duckingReleaseMs: 350,
   monitorEnabled: false,
   monitorVolume: 0.45,
   monitorHeadphonesOnly: true
@@ -689,7 +868,19 @@ export const applyMicEffectPreset = (profile: StudioProfile, presetId: MicEffect
       presetId: preset.id,
       inputGainDb: preset.inputGainDb,
       noiseGateDb: preset.noiseGateDb,
-      compression: preset.compression
+      compression: preset.compression,
+      compressorAdvancedEnabled: false,
+      compressorThresholdDb: defaultMicEffectsProfile.compressorThresholdDb,
+      compressorRatio: defaultMicEffectsProfile.compressorRatio,
+      compressorKneeDb: defaultMicEffectsProfile.compressorKneeDb,
+      compressorAttackMs: defaultMicEffectsProfile.compressorAttackMs,
+      compressorReleaseMs: defaultMicEffectsProfile.compressorReleaseMs,
+      compressorMakeupGainDb: defaultMicEffectsProfile.compressorMakeupGainDb,
+      eqLowDb: preset.eqLowDb,
+      eqMidDb: preset.eqMidDb,
+      eqHighDb: preset.eqHighDb,
+      voicePitchSemitones: preset.voicePitchSemitones,
+      reverbMix: preset.reverbMix
     }
   };
 };
@@ -839,9 +1030,87 @@ const normalizeMicEffectsProfile = (micEffects: Partial<MicEffectsProfile> | nul
   return {
     enabled: micEffects?.enabled ?? defaultMicEffectsProfile.enabled,
     presetId: preset.id,
-    inputGainDb: clampNumber(micEffects?.inputGainDb ?? preset.inputGainDb, -12, 12),
-    noiseGateDb: clampNumber(micEffects?.noiseGateDb ?? preset.noiseGateDb, -70, -25),
-    compression: clampNumber(micEffects?.compression ?? preset.compression, 0, 1),
+    inputGainDb: normalizeMicEffectNumber(micEffects?.inputGainDb, preset.inputGainDb, -12, 12),
+    noiseGateDb: normalizeMicEffectNumber(micEffects?.noiseGateDb, preset.noiseGateDb, -70, -25),
+    compression: normalizeMicEffectNumber(micEffects?.compression, preset.compression, 0, 1),
+    compressorAdvancedEnabled: micEffects?.compressorAdvancedEnabled === true,
+    compressorThresholdDb: normalizeMicEffectNumber(
+      micEffects?.compressorThresholdDb,
+      defaultMicEffectsProfile.compressorThresholdDb,
+      -40,
+      -3
+    ),
+    compressorRatio: normalizeMicEffectNumber(
+      micEffects?.compressorRatio,
+      defaultMicEffectsProfile.compressorRatio,
+      1,
+      20
+    ),
+    compressorKneeDb: normalizeMicEffectNumber(
+      micEffects?.compressorKneeDb,
+      defaultMicEffectsProfile.compressorKneeDb,
+      0,
+      12
+    ),
+    compressorAttackMs: normalizeMicEffectNumber(
+      micEffects?.compressorAttackMs,
+      defaultMicEffectsProfile.compressorAttackMs,
+      1,
+      100
+    ),
+    compressorReleaseMs: normalizeMicEffectNumber(
+      micEffects?.compressorReleaseMs,
+      defaultMicEffectsProfile.compressorReleaseMs,
+      20,
+      1_000
+    ),
+    compressorMakeupGainDb: normalizeMicEffectNumber(
+      micEffects?.compressorMakeupGainDb,
+      defaultMicEffectsProfile.compressorMakeupGainDb,
+      0,
+      12
+    ),
+    eqLowDb: normalizeMicEffectNumber(micEffects?.eqLowDb, defaultMicEffectsProfile.eqLowDb, -12, 12),
+    eqMidDb: normalizeMicEffectNumber(micEffects?.eqMidDb, defaultMicEffectsProfile.eqMidDb, -12, 12),
+    eqHighDb: normalizeMicEffectNumber(micEffects?.eqHighDb, defaultMicEffectsProfile.eqHighDb, -12, 12),
+    voicePitchSemitones: normalizeMicEffectNumber(
+      micEffects?.voicePitchSemitones,
+      defaultMicEffectsProfile.voicePitchSemitones,
+      -12,
+      12
+    ),
+    reverbMix: normalizeMicEffectNumber(micEffects?.reverbMix, defaultMicEffectsProfile.reverbMix, 0, 0.5),
+    duckingEnabled: micEffects?.duckingEnabled === true,
+    duckingThresholdDb: normalizeMicEffectNumber(
+      micEffects?.duckingThresholdDb,
+      defaultMicEffectsProfile.duckingThresholdDb,
+      -60,
+      -10
+    ),
+    duckingAttenuationDb: normalizeMicEffectNumber(
+      micEffects?.duckingAttenuationDb,
+      defaultMicEffectsProfile.duckingAttenuationDb,
+      0,
+      24
+    ),
+    duckingAttackMs: normalizeMicEffectNumber(
+      micEffects?.duckingAttackMs,
+      defaultMicEffectsProfile.duckingAttackMs,
+      5,
+      250
+    ),
+    duckingHoldMs: normalizeMicEffectNumber(
+      micEffects?.duckingHoldMs,
+      defaultMicEffectsProfile.duckingHoldMs,
+      0,
+      1_000
+    ),
+    duckingReleaseMs: normalizeMicEffectNumber(
+      micEffects?.duckingReleaseMs,
+      defaultMicEffectsProfile.duckingReleaseMs,
+      50,
+      2_000
+    ),
     monitorEnabled: micEffects?.monitorEnabled ?? defaultMicEffectsProfile.monitorEnabled,
     monitorVolume: clampNumber(micEffects?.monitorVolume ?? defaultMicEffectsProfile.monitorVolume, 0, 1),
     monitorHeadphonesOnly: micEffects?.monitorHeadphonesOnly ?? defaultMicEffectsProfile.monitorHeadphonesOnly
@@ -868,6 +1137,9 @@ const clampNumber = (value: number, min: number, max: number): number => {
   }
   return Math.max(min, Math.min(max, value));
 };
+
+const normalizeMicEffectNumber = (value: unknown, fallback: number, min: number, max: number): number =>
+  clampNumber(typeof value === "number" && Number.isFinite(value) ? value : fallback, min, max);
 
 const normalizeSingleLine = (value: unknown): string => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
 

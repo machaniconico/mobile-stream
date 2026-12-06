@@ -30,6 +30,7 @@ export interface StreamRecoveryStatus {
 }
 
 export interface StreamRecoverySnapshot {
+  platform?: string;
   state: {
     status: StreamStatus;
   };
@@ -84,6 +85,7 @@ export const createStreamRecoveryStatus = (
   policy: StreamRecoveryPolicy = defaultStreamRecoveryPolicy
 ): StreamRecoveryStatus => {
   const attemptsUsed = clampAttempts(snapshot.health.reconnectAttempts, policy.maxAttempts);
+  const nativeOwnsRecovery = snapshot.platform === "ios" || snapshot.platform === "android";
   const attemptsRemaining = Math.max(0, policy.maxAttempts - attemptsUsed);
   const base = {
     attemptsUsed,
@@ -112,6 +114,30 @@ export const createStreamRecoveryStatus = (
       nextRetryDelayMs: null,
       message: `Recovery policy is standing by while the engine is ${snapshot.state.status}.`,
       triggers: []
+    };
+  }
+
+  if (nativeOwnsRecovery && snapshot.state.status === "reconnecting") {
+    return {
+      ...base,
+      mode: "reconnecting",
+      severity: "warn",
+      recommendedAction: "monitor",
+      nextRetryDelayMs: null,
+      message: "The native publisher is managing reconnection.",
+      triggers: ["engine-reconnecting"]
+    };
+  }
+
+  if (nativeOwnsRecovery && snapshot.state.status === "failed") {
+    return {
+      ...base,
+      mode: "failed",
+      severity: "fail",
+      recommendedAction: "none",
+      nextRetryDelayMs: null,
+      message: "The native publisher failed. Review the stream error before starting again.",
+      triggers: ["engine-failed"]
     };
   }
 
@@ -246,6 +272,12 @@ export const createStreamRecoveryAutomationDecision = ({
   policy?: StreamRecoveryPolicy;
 }): StreamRecoveryAutomationDecision => {
   const recovery = createStreamRecoveryStatus(snapshot, quality, policy);
+  if (snapshot.platform === "ios" || snapshot.platform === "android") {
+    return createAutomationDecision(
+      "cancel", null, null, "The native publisher owns automatic recovery.", recovery,
+      createInitialStreamRecoveryAutomationState()
+    );
+  }
   const criticalSince =
     snapshot.state.status === "live" && recovery.recommendedAction === "reconnect"
       ? state.criticalSince ?? now
@@ -306,6 +338,18 @@ export const createStreamRecoveryAutomationDecision = ({
     ...nextState,
     scheduledKey: key
   });
+};
+
+export const isScheduledRecoveryStillRequired = (
+  key: string,
+  input: Parameters<typeof createStreamRecoveryAutomationDecision>[0]
+): boolean => {
+  const decision = createStreamRecoveryAutomationDecision({
+    ...input,
+    state: input.state ? { ...input.state, scheduledKey: null } : undefined
+  });
+  return decision.key === key &&
+    (decision.command === "schedule-reconnect" || decision.command === "stop");
 };
 
 export const formatDelay = (delayMs: number): string => {

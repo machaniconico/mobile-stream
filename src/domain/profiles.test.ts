@@ -11,12 +11,15 @@ import {
   getQualityOrientation,
   getQualityResolutionOptions,
   markDestinationCustom,
+  matchesQualityPreset,
   normalizeDestinationProfile,
   normalizeQualityProfile,
   normalizeStudioProfile,
+  qualityFrameRateOptions,
   qualityProfiles,
   qualityResolutionOptions,
   qualitySettingsLimits,
+  selectQualityPresetPreservingOrientation,
   serverUrlWithProtocol,
   stripSensitiveProfileData
 } from "./profiles";
@@ -38,6 +41,24 @@ describe("studio profiles", () => {
     expect(profile.androidPublisherMode).toBe("rootencoder");
     expect(profile.avatar.id).toBe("avatar-default");
     expect(profile.micEffects.presetId).toBe("clean");
+    expect(profile.micEffects.compressorAdvancedEnabled).toBe(false);
+    expect(profile.micEffects.compressorThresholdDb).toBe(-12);
+    expect(profile.micEffects.compressorRatio).toBe(4);
+    expect(profile.micEffects.compressorKneeDb).toBe(6);
+    expect(profile.micEffects.compressorAttackMs).toBe(8);
+    expect(profile.micEffects.compressorReleaseMs).toBe(120);
+    expect(profile.micEffects.compressorMakeupGainDb).toBe(0);
+    expect(profile.micEffects.eqLowDb).toBe(0);
+    expect(profile.micEffects.eqMidDb).toBe(0);
+    expect(profile.micEffects.eqHighDb).toBe(0);
+    expect(profile.micEffects.voicePitchSemitones).toBe(0);
+    expect(profile.micEffects.reverbMix).toBe(0);
+    expect(profile.micEffects.duckingEnabled).toBe(false);
+    expect(profile.micEffects.duckingThresholdDb).toBe(-32);
+    expect(profile.micEffects.duckingAttenuationDb).toBe(12);
+    expect(profile.micEffects.duckingAttackMs).toBe(20);
+    expect(profile.micEffects.duckingHoldMs).toBe(180);
+    expect(profile.micEffects.duckingReleaseMs).toBe(350);
     expect(profile.micEffects.monitorHeadphonesOnly).toBe(true);
     expect(profile.broadcastMixer.mic).toEqual({ volume: 1, muted: false });
     expect(profile.broadcastMixer.appAudio).toEqual({ volume: 0.85, muted: false });
@@ -56,12 +77,13 @@ describe("studio profiles", () => {
     expect(normalizeStudioProfile({ androidPublisherMode: "invalid" as never }).androidPublisherMode).toBe("rootencoder");
   });
 
-  it("exposes the supported custom quality resolutions and bitrate limits", () => {
+  it("exposes the supported custom quality resolutions, frame rates, and bitrate limits", () => {
     expect(qualityResolutionOptions).toEqual([
       { id: "540p", label: "540p", width: 960, height: 540 },
       { id: "720p", label: "720p", width: 1280, height: 720 },
       { id: "1080p", label: "1080p", width: 1920, height: 1080 }
     ]);
+    expect(qualityFrameRateOptions).toEqual([24, 25, 30, 50, 60]);
     expect(qualitySettingsLimits).toEqual({
       videoBitrateKbps: { min: 900, max: 12000, step: 100 },
       audioBitrateKbps: { min: 64, max: 320, step: 32 }
@@ -166,11 +188,85 @@ describe("studio profiles", () => {
     expect(profile.quality).toEqual(originalQuality);
   });
 
+  it("keeps a manually selected landscape preset portrait across persistence normalization", () => {
+    const profile = applyQualityOrientation(createDefaultStudioProfile(), "portrait");
+    const selectedQuality = selectQualityPresetPreservingOrientation(profile.quality, qualityProfiles[2]);
+    const normalized = normalizeStudioProfile({ ...profile, quality: selectedQuality });
+
+    expect(selectedQuality).toEqual({
+      id: "quality-custom",
+      name: "Custom 720p60 Portrait",
+      width: 720,
+      height: 1280,
+      fps: 60,
+      videoBitrateKbps: 5500,
+      audioBitrateKbps: 160
+    });
+    expect(normalized.quality).toEqual(selectedQuality);
+  });
+
+  it("matches a portrait custom quality to its landscape source preset without using its ID", () => {
+    const portraitQuality = selectQualityPresetPreservingOrientation(
+      applyQualityOrientation(createDefaultStudioProfile(), "portrait").quality,
+      qualityProfiles[2]
+    );
+
+    expect(portraitQuality.id).toBe("quality-custom");
+    expect(matchesQualityPreset(portraitQuality, qualityProfiles[2])).toBe(true);
+  });
+
+  it("does not match an oriented preset when one applied setting differs", () => {
+    const portraitQuality = selectQualityPresetPreservingOrientation(
+      applyQualityOrientation(createDefaultStudioProfile(), "portrait").quality,
+      qualityProfiles[2]
+    );
+
+    expect(
+      matchesQualityPreset(
+        { ...portraitQuality, audioBitrateKbps: portraitQuality.audioBitrateKbps + 1 },
+        qualityProfiles[2]
+      )
+    ).toBe(false);
+  });
+
+  it("keeps landscape preset selection on the existing preset object and ID", () => {
+    const preset = qualityProfiles[1];
+    const selectedQuality = selectQualityPresetPreservingOrientation(
+      createDefaultStudioProfile().quality,
+      preset
+    );
+
+    expect(selectedQuality).toBe(preset);
+    expect(selectedQuality.id).toBe("quality-sharp");
+    expect(matchesQualityPreset(selectedQuality, preset)).toBe(true);
+  });
+
+  it.each([24, 25, 50] as const)(
+    "normalizes a persisted %i fps custom profile and includes its frame rate in the name",
+    (fps) => {
+      const normalized = normalizeQualityProfile({
+        id: `persisted-custom-${fps}`,
+        name: "Persisted custom quality",
+        width: 1280,
+        height: 720,
+        fps,
+        videoBitrateKbps: 3500,
+        audioBitrateKbps: 128
+      });
+
+      expect(normalized).toMatchObject({
+        id: "quality-custom",
+        name: `Custom 720p${fps}`,
+        fps
+      });
+    }
+  );
+
   it("clamps custom quality settings and retains the current fps for unsupported updates", () => {
     const updated = applyCustomQualitySettings(createDefaultStudioProfile(), {
       width: 99999,
       height: -20,
-      fps: 24 as 30,
+      fps: 29 as never,
       videoBitrateKbps: 50000.9,
       audioBitrateKbps: -10.5
     });
@@ -204,7 +300,7 @@ describe("studio profiles", () => {
       name: "Unsafe custom quality",
       width: Number.NaN,
       height: 721,
-      fps: 48 as 30,
+      fps: 48 as never,
       videoBitrateKbps: Number.POSITIVE_INFINITY,
       audioBitrateKbps: -1.2
     };
@@ -323,9 +419,78 @@ describe("studio profiles", () => {
     const updated = applyDestinationPreset(profile, "twitch-tokyo");
 
     expect(updated.destination.name).toBe("Twitch Tokyo");
-    expect(updated.destination.protocol).toBe("rtmp");
-    expect(updated.destination.serverUrl).toBe("rtmp://apn10.contribute.live-video.net/app");
+    expect(updated.destination.protocol).toBe("rtmps");
+    expect(updated.destination.serverUrl).toBe("rtmps://apn10.contribute.live-video.net/app");
     expect(updated.destination.streamKey).toBe("live_user_123456");
+  });
+
+  it.each([
+    {
+      presetId: "twitch-auto" as const,
+      secureServerUrl: "rtmps://ingest.global-contribute.live-video.net/app"
+    },
+    {
+      presetId: "twitch-tokyo" as const,
+      secureServerUrl: "rtmps://apn10.contribute.live-video.net/app"
+    }
+  ])("builds a secure publish URL for $presetId", ({ presetId, secureServerUrl }) => {
+    const profile = applyDestinationPreset(createDefaultStudioProfile(), presetId);
+    const destination = {
+      ...profile.destination,
+      streamKey: "live_user_123456"
+    };
+
+    expect(destination.protocol).toBe("rtmps");
+    expect(destination.serverUrl).toBe(secureServerUrl);
+    expect(buildPublishUrl(destination)).toBe(`${secureServerUrl}/live_user_123456`);
+  });
+
+  it.each([
+    {
+      presetId: "twitch-auto" as const,
+      legacyServerUrl: "rtmp://ingest.global-contribute.live-video.net/app",
+      secureServerUrl: "rtmps://ingest.global-contribute.live-video.net/app"
+    },
+    {
+      presetId: "twitch-tokyo" as const,
+      legacyServerUrl: "rtmp://apn10.contribute.live-video.net/app",
+      secureServerUrl: "rtmps://apn10.contribute.live-video.net/app"
+    }
+  ])(
+    "migrates the exact legacy $presetId route without dropping its stream key",
+    ({ presetId, legacyServerUrl, secureServerUrl }) => {
+      const presetProfile = applyDestinationPreset(createDefaultStudioProfile(), presetId);
+      const normalized = normalizeStudioProfile({
+        destination: {
+          ...presetProfile.destination,
+          protocol: "rtmp",
+          serverUrl: legacyServerUrl,
+          streamKey: "live_user_123456"
+        }
+      });
+
+      expect(normalized.destination.presetId).toBe(presetId);
+      expect(normalized.destination.protocol).toBe("rtmps");
+      expect(normalized.destination.serverUrl).toBe(secureServerUrl);
+      expect(normalized.destination.streamKey).toBe("live_user_123456");
+    }
+  );
+
+  it("preserves a custom plaintext RTMP destination even when it uses a legacy Twitch host", () => {
+    const customProfile = applyDestinationPreset(createDefaultStudioProfile(), "custom-rtmp");
+    const normalized = normalizeStudioProfile({
+      destination: {
+        ...customProfile.destination,
+        serverUrl: "rtmp://ingest.global-contribute.live-video.net/app",
+        streamKey: "custom_stream_value"
+      }
+    });
+
+    expect(normalized.destination.presetId).toBe("custom-rtmp");
+    expect(normalized.destination.platform).toBe("custom");
+    expect(normalized.destination.protocol).toBe("rtmp");
+    expect(normalized.destination.serverUrl).toBe("rtmp://ingest.global-contribute.live-video.net/app");
+    expect(normalized.destination.streamKey).toBe("custom_stream_value");
   });
 
   it("clears stream keys without changing destination routing", () => {
@@ -403,9 +568,10 @@ describe("studio profiles", () => {
       streamKey: "rtmp://ingest.global-contribute.live-video.net/app/live_user_123456"
     });
 
-    expect(destination.serverUrl).toBe("rtmp://ingest.global-contribute.live-video.net/app");
+    expect(destination.protocol).toBe("rtmps");
+    expect(destination.serverUrl).toBe("rtmps://ingest.global-contribute.live-video.net/app");
     expect(destination.streamKey).toBe("live_user_123456");
-    expect(buildPublishUrl(destination)).toBe("rtmp://ingest.global-contribute.live-video.net/app/live_user_123456");
+    expect(buildPublishUrl(destination)).toBe("rtmps://ingest.global-contribute.live-video.net/app/live_user_123456");
   });
 
   it("extracts a missing key from known platform server URLs", () => {
@@ -432,6 +598,13 @@ describe("studio profiles", () => {
       ...createDefaultStudioProfile(),
       micEffects: {
         ...createDefaultStudioProfile().micEffects,
+        compressorAdvancedEnabled: true,
+        compressorThresholdDb: -24,
+        compressorRatio: 10,
+        compressorKneeDb: 2,
+        compressorAttackMs: 24,
+        compressorReleaseMs: 320,
+        compressorMakeupGainDb: 5,
         monitorEnabled: true,
         monitorVolume: 0.4
       }
@@ -442,6 +615,18 @@ describe("studio profiles", () => {
     expect(updated.micEffects.presetId).toBe("broadcast");
     expect(updated.micEffects.inputGainDb).toBe(3);
     expect(updated.micEffects.compression).toBe(0.62);
+    expect(updated.micEffects.compressorAdvancedEnabled).toBe(false);
+    expect(updated.micEffects.compressorThresholdDb).toBe(-12);
+    expect(updated.micEffects.compressorRatio).toBe(4);
+    expect(updated.micEffects.compressorKneeDb).toBe(6);
+    expect(updated.micEffects.compressorAttackMs).toBe(8);
+    expect(updated.micEffects.compressorReleaseMs).toBe(120);
+    expect(updated.micEffects.compressorMakeupGainDb).toBe(0);
+    expect(updated.micEffects.eqLowDb).toBe(1.5);
+    expect(updated.micEffects.eqMidDb).toBe(1);
+    expect(updated.micEffects.eqHighDb).toBe(2);
+    expect(updated.micEffects.voicePitchSemitones).toBe(0);
+    expect(updated.micEffects.reverbMix).toBe(0.04);
     expect(updated.micEffects.monitorEnabled).toBe(true);
     expect(updated.micEffects.monitorVolume).toBe(0.4);
   });
@@ -453,6 +638,18 @@ describe("studio profiles", () => {
         inputGainDb: 80,
         noiseGateDb: -100,
         compression: 2,
+        compressorAdvancedEnabled: true,
+        compressorThresholdDb: -100,
+        compressorRatio: 100,
+        compressorKneeDb: 20,
+        compressorAttackMs: 0,
+        compressorReleaseMs: 5_000,
+        compressorMakeupGainDb: 20,
+        eqLowDb: 40,
+        eqMidDb: -40,
+        eqHighDb: Number.POSITIVE_INFINITY,
+        voicePitchSemitones: -30,
+        reverbMix: 3,
         monitorVolume: 5
       }
     });
@@ -460,7 +657,85 @@ describe("studio profiles", () => {
     expect(profile.micEffects.inputGainDb).toBe(12);
     expect(profile.micEffects.noiseGateDb).toBe(-70);
     expect(profile.micEffects.compression).toBe(1);
+    expect(profile.micEffects.compressorAdvancedEnabled).toBe(true);
+    expect(profile.micEffects.compressorThresholdDb).toBe(-40);
+    expect(profile.micEffects.compressorRatio).toBe(20);
+    expect(profile.micEffects.compressorKneeDb).toBe(12);
+    expect(profile.micEffects.compressorAttackMs).toBe(1);
+    expect(profile.micEffects.compressorReleaseMs).toBe(1_000);
+    expect(profile.micEffects.compressorMakeupGainDb).toBe(12);
+    expect(profile.micEffects.eqLowDb).toBe(12);
+    expect(profile.micEffects.eqMidDb).toBe(-12);
+    expect(profile.micEffects.eqHighDb).toBe(0);
+    expect(profile.micEffects.voicePitchSemitones).toBe(-12);
+    expect(profile.micEffects.reverbMix).toBe(0.5);
     expect(profile.micEffects.monitorVolume).toBe(1);
+  });
+
+  it("keeps newly introduced DSP controls neutral for legacy non-clean profiles", () => {
+    const legacyBrightMicEffects = {
+      enabled: true,
+      presetId: "bright",
+      inputGainDb: 1,
+      noiseGateDb: -48,
+      compression: 0.3,
+      monitorEnabled: true,
+      monitorVolume: 0.4,
+      monitorHeadphonesOnly: true
+    } as unknown as ReturnType<typeof createDefaultStudioProfile>["micEffects"];
+
+    const profile = normalizeStudioProfile({ micEffects: legacyBrightMicEffects });
+
+    expect(profile.micEffects.presetId).toBe("bright");
+    expect(profile.micEffects.inputGainDb).toBe(1);
+    expect(profile.micEffects.compressorAdvancedEnabled).toBe(false);
+    expect(profile.micEffects.compressorThresholdDb).toBe(-12);
+    expect(profile.micEffects.compressorRatio).toBe(4);
+    expect(profile.micEffects.compressorKneeDb).toBe(6);
+    expect(profile.micEffects.compressorAttackMs).toBe(8);
+    expect(profile.micEffects.compressorReleaseMs).toBe(120);
+    expect(profile.micEffects.compressorMakeupGainDb).toBe(0);
+    expect(profile.micEffects.eqLowDb).toBe(0);
+    expect(profile.micEffects.eqMidDb).toBe(0);
+    expect(profile.micEffects.eqHighDb).toBe(0);
+    expect(profile.micEffects.voicePitchSemitones).toBe(0);
+    expect(profile.micEffects.reverbMix).toBe(0);
+  });
+
+  it("exposes voice-change and room presets with bounded DSP settings", () => {
+    const deep = applyMicEffectPreset(createDefaultStudioProfile(), "deep").micEffects;
+    const cute = applyMicEffectPreset(createDefaultStudioProfile(), "cute").micEffects;
+    const room = applyMicEffectPreset(createDefaultStudioProfile(), "room").micEffects;
+
+    expect(deep.voicePitchSemitones).toBeLessThan(0);
+    expect(deep.eqLowDb).toBeGreaterThan(0);
+    expect(cute.voicePitchSemitones).toBeGreaterThan(0);
+    expect(cute.eqHighDb).toBeGreaterThan(0);
+    expect(room.voicePitchSemitones).toBe(0);
+    expect(room.reverbMix).toBeGreaterThan(0.2);
+  });
+
+  it("normalizes sidechain ducking controls into safe DSP ranges", () => {
+    const profile = normalizeStudioProfile({
+      micEffects: {
+        ...createDefaultStudioProfile().micEffects,
+        duckingEnabled: true,
+        duckingThresholdDb: -90,
+        duckingAttenuationDb: 50,
+        duckingAttackMs: 0,
+        duckingHoldMs: 5_000,
+        duckingReleaseMs: Number.NaN
+      }
+    });
+
+    expect(profile.micEffects).toMatchObject({
+      duckingEnabled: true,
+      duckingThresholdDb: -60,
+      duckingAttenuationDb: 24,
+      duckingAttackMs: 5,
+      duckingHoldMs: 1_000,
+      duckingReleaseMs: 350
+    });
   });
 
   it("normalizes broadcast mixer channels into safe ranges", () => {

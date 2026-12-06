@@ -1,5 +1,6 @@
 import {
   getQualityOrientation,
+  type QualityFps,
   type QualityOrientation,
   type QualityProfile,
   type StreamPlatform,
@@ -27,13 +28,14 @@ export interface PlatformQualitySafetyIssue {
 
 type GuidedPlatform = Exclude<StreamPlatform, "custom">;
 type ResolutionTier = "up-to-720" | "1080";
+type QualityFpsTier = "standard" | "high";
 
 interface PlatformGuidance {
   platformLabel: string;
   sourceLabel: string;
   targetId: string;
   audioBitrateKbps: number;
-  videoBitrateKbps: Record<ResolutionTier, Record<QualityProfile["fps"], number>>;
+  videoBitrateKbps: Record<ResolutionTier, Record<QualityFpsTier, number>>;
 }
 
 interface ResolutionTarget {
@@ -51,8 +53,8 @@ const guidanceByPlatform: Record<GuidedPlatform, PlatformGuidance> = {
     targetId: "quality-platform-youtube-live",
     audioBitrateKbps: 128,
     videoBitrateKbps: {
-      "up-to-720": { 30: 4000, 60: 6000 },
-      "1080": { 30: 10000, 60: 12000 }
+      "up-to-720": { standard: 4000, high: 6000 },
+      "1080": { standard: 10000, high: 12000 }
     }
   },
   twitch: {
@@ -61,8 +63,8 @@ const guidanceByPlatform: Record<GuidedPlatform, PlatformGuidance> = {
     targetId: "quality-platform-twitch",
     audioBitrateKbps: 96,
     videoBitrateKbps: {
-      "up-to-720": { 30: 3000, 60: 4500 },
-      "1080": { 30: 4500, 60: 6000 }
+      "up-to-720": { standard: 3000, high: 4500 },
+      "1080": { standard: 4500, high: 6000 }
     }
   }
 };
@@ -87,15 +89,17 @@ export const createPlatformQualityRecommendation = (
 
   const guidance = guidanceByPlatform[platform];
   const resolution = resolutionTargetForQuality(profile.quality);
+  const fpsTier = qualityFpsTierFor(profile.quality.fps);
+  const requiresTwitch24Validation = platform === "twitch" && profile.quality.fps === 24;
   const target: QualityProfile = {
     id: guidance.targetId,
     name: `${guidance.platformLabel} ${resolution.shortEdge}p${profile.quality.fps}${
       resolution.orientation === "portrait" ? " Portrait" : ""
-    }`,
+    }${requiresTwitch24Validation ? " Custom" : ""}`,
     width: resolution.width,
     height: resolution.height,
     fps: profile.quality.fps,
-    videoBitrateKbps: guidance.videoBitrateKbps[resolution.tier][profile.quality.fps],
+    videoBitrateKbps: guidance.videoBitrateKbps[resolution.tier][fpsTier],
     audioBitrateKbps: guidance.audioBitrateKbps
   };
   const changes = describeQualityChanges(profile.quality, target);
@@ -105,9 +109,14 @@ export const createPlatformQualityRecommendation = (
     platform,
     platformLabel: guidance.platformLabel,
     status,
-    sourceLabel: guidance.sourceLabel,
-    summary:
-      status === "matched"
+    sourceLabel: requiresTwitch24Validation
+      ? "MobileLiveCaster custom-ingest target"
+      : guidance.sourceLabel,
+    summary: requiresTwitch24Validation
+      ? status === "matched"
+        ? "Current quality matches the 24 fps custom-ingest target; private Twitch ingest validation is required."
+        : `Adjust quality to ${target.name}; private Twitch ingest validation is required.`
+      : status === "matched"
         ? `Current quality matches ${guidance.platformLabel} guidance.`
         : `Adjust quality to ${target.name}.`,
     target,
@@ -115,6 +124,9 @@ export const createPlatformQualityRecommendation = (
     estimatedUploadKbps: Math.round((target.videoBitrateKbps + target.audioBitrateKbps) * 1.25)
   };
 };
+
+const qualityFpsTierFor = (fps: QualityFps): QualityFpsTier =>
+  fps <= 30 ? "standard" : "high";
 
 export const applyPlatformQualityRecommendation = (profile: StudioProfile): StudioProfile => {
   const recommendation = createPlatformQualityRecommendation(profile);
@@ -139,6 +151,15 @@ export const createPlatformQualitySafetyIssues = (profile: StudioProfile): Platf
 
   if (platform === "twitch") {
     const issues: PlatformQualitySafetyIssue[] = [];
+
+    if (quality.fps === 24) {
+      issues.push({
+        code: "quality-twitch-24fps-validation",
+        severity: "warning",
+        message:
+          "24 fps is an app custom-ingest mode, not a Twitch classic published preset; run a private ingest validation."
+      });
+    }
 
     if (quality.videoBitrateKbps > 6000) {
       issues.push({

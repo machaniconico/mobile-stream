@@ -5,6 +5,38 @@ export type NativeRuntimePlatform = "ios" | "android";
 export type NativeRuntimeThermalState = "unknown" | "nominal" | "fair" | "serious" | "critical";
 export type NativeRuntimePowerSource = "unknown" | "battery" | "wired" | "wireless";
 export type NativeRuntimeMemoryPressureState = "unknown" | "normal" | "warning" | "critical";
+export type NativeRuntimeNetworkStatus = "unknown" | "available" | "limited" | "unavailable";
+export type NativeVrmRenderFailureCode =
+  | "none"
+  | "memory-pressure"
+  | "asset-access"
+  | "model-not-found"
+  | "model-io"
+  | "invalid-input"
+  | "invalid-model"
+  | "renderer-state"
+  | "render-failure";
+export type NativeRuntimeNetworkTransport =
+  | "unknown"
+  | "wifi"
+  | "cellular"
+  | "ethernet"
+  | "vpn"
+  | "bluetooth"
+  | "other";
+
+export interface NativeRuntimeNetwork {
+  status: NativeRuntimeNetworkStatus;
+  transport: NativeRuntimeNetworkTransport;
+  constrained: boolean;
+  metered: boolean;
+  expensive: boolean;
+  downstreamKbps: number;
+  upstreamKbps: number;
+  changeCount: number;
+  changedAt: number;
+  sampledAt: number;
+}
 
 export interface NativeRuntimeDevice {
   thermalState: NativeRuntimeThermalState;
@@ -16,6 +48,7 @@ export interface NativeRuntimeDevice {
   memoryPressureState: NativeRuntimeMemoryPressureState;
   availableMemoryBytes: number;
   memoryThresholdBytes: number;
+  network?: NativeRuntimeNetwork;
   sampledAt: number;
 }
 
@@ -33,6 +66,70 @@ const nativeMemoryPressureStates = new Set<NativeRuntimeMemoryPressureState>([
   "warning",
   "critical"
 ]);
+const nativeNetworkStatuses = new Set<NativeRuntimeNetworkStatus>([
+  "unknown",
+  "available",
+  "limited",
+  "unavailable"
+]);
+const nativeNetworkTransports = new Set<NativeRuntimeNetworkTransport>([
+  "unknown",
+  "wifi",
+  "cellular",
+  "ethernet",
+  "vpn",
+  "bluetooth",
+  "other"
+]);
+const nativeVrmRenderFailureCodes = new Set<NativeVrmRenderFailureCode>([
+  "none",
+  "memory-pressure",
+  "asset-access",
+  "model-not-found",
+  "model-io",
+  "invalid-input",
+  "invalid-model",
+  "renderer-state",
+  "render-failure"
+]);
+
+export const normalizeNativeVrmRenderFailureCode = (value: unknown): NativeVrmRenderFailureCode => {
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!normalized) {
+    return "none";
+  }
+  return nativeVrmRenderFailureCodes.has(normalized as NativeVrmRenderFailureCode)
+    ? (normalized as NativeVrmRenderFailureCode)
+    : "render-failure";
+};
+
+export const normalizeNativeRuntimeNetwork = (
+  network: Partial<NativeRuntimeNetwork> | null | undefined
+): NativeRuntimeNetwork | undefined => {
+  if (!network) {
+    return undefined;
+  }
+
+  const sampledAt = normalizeNonnegativeInteger(network.sampledAt);
+  const changedAt = Math.min(normalizeNonnegativeInteger(network.changedAt), sampledAt);
+
+  return {
+    status: nativeNetworkStatuses.has(network.status as NativeRuntimeNetworkStatus)
+      ? (network.status as NativeRuntimeNetworkStatus)
+      : "unknown",
+    transport: nativeNetworkTransports.has(network.transport as NativeRuntimeNetworkTransport)
+      ? (network.transport as NativeRuntimeNetworkTransport)
+      : "unknown",
+    constrained: network.constrained === true,
+    metered: network.metered === true,
+    expensive: network.expensive === true,
+    downstreamKbps: normalizeUnknownNonnegativeInteger(network.downstreamKbps),
+    upstreamKbps: normalizeUnknownNonnegativeInteger(network.upstreamKbps),
+    changeCount: normalizeNonnegativeInteger(network.changeCount),
+    changedAt,
+    sampledAt
+  };
+};
 
 export const normalizeNativeRuntimeDevice = (
   device: Partial<NativeRuntimeDevice> | null | undefined
@@ -42,6 +139,7 @@ export const normalizeNativeRuntimeDevice = (
   }
 
   const batteryLevelPercent = normalizeFiniteNumber(device.batteryLevelPercent, -1);
+  const network = normalizeNativeRuntimeNetwork(device.network);
   return {
     thermalState: nativeThermalStates.has(device.thermalState as NativeRuntimeThermalState)
       ? (device.thermalState as NativeRuntimeThermalState)
@@ -61,6 +159,7 @@ export const normalizeNativeRuntimeDevice = (
       : "unknown",
     availableMemoryBytes: normalizeByteCount(device.availableMemoryBytes),
     memoryThresholdBytes: normalizeByteCount(device.memoryThresholdBytes),
+    ...(network ? { network } : {}),
     sampledAt: Math.max(0, Math.round(normalizeFiniteNumber(device.sampledAt, 0)))
   };
 };
@@ -73,8 +172,16 @@ const normalizeByteCount = (value: unknown): number => {
   return normalized < 0 ? -1 : Math.round(Math.min(Number.MAX_SAFE_INTEGER, normalized));
 };
 
+const normalizeUnknownNonnegativeInteger = (value: unknown): number => {
+  const normalized = normalizeFiniteNumber(value, -1);
+  return normalized < 0 ? -1 : Math.round(Math.min(Number.MAX_SAFE_INTEGER, normalized));
+};
+
+const normalizeNonnegativeInteger = (value: unknown): number =>
+  Math.max(0, Math.round(Math.min(Number.MAX_SAFE_INTEGER, normalizeFiniteNumber(value, 0))));
+
 const productionVrmRendererBackendsByPlatform: Record<NativeRuntimePlatform, Set<string>> = {
-  ios: new Set(["metal", "metal-scene-kit", "scene-kit"]),
+  ios: new Set(["metal", "metal-scene-kit", "scene-kit", "filament-metal"]),
   android: new Set(["opengl-es", "opengl-es-3", "filament-opengl-es"])
 };
 
@@ -144,6 +251,18 @@ export interface NativeRuntimeComposition {
   runtimeCompositionFailureCount?: number;
   liveRenderGraphReloadCount?: number;
   liveRenderGraphRejectedUpdateCount?: number;
+  activeRenderGraphUpdatedAt?: number;
+  rejectedRenderGraphUpdatedAt?: number;
+  liveRenderGraphUpdateFailure?: string;
+  transitionStatus?: "idle" | "running" | "completed" | "cut" | "downgraded";
+  transitionId?: string;
+  transitionKind?: "cut" | "fade";
+  transitionDurationMs?: number;
+  transitionProgress?: number;
+  transitionCompletedCount?: number;
+  transitionInterruptedCount?: number;
+  transitionDowngradedCount?: number;
+  transitionLastCompletedAt?: number;
   stillImageAssetAppGroupCount?: number;
   stillImageAssetAppGroupLoadedCount?: number;
   stillImageAssetAppGroupDecodedCount?: number;
@@ -155,6 +274,21 @@ export interface NativeRuntimeComposition {
   live2dActivePoseCount?: number;
   live2dMissingPoseCount?: number;
   live2dRuntimeStatuses?: string[];
+  live2dRendererStatus?: "not-required" | "unavailable" | "sdk-bound-renderer-missing" | "loading" | "ready" | "failed";
+  live2dRendererBackend?: string;
+  live2dSdkAvailable?: boolean;
+  live2dSdkCoreVersion?: number;
+  live2dSdkFingerprintVerified?: boolean;
+  live2dSdkMode?: "none" | "development" | "release";
+  live2dSdkReleaseTrustVerified?: boolean;
+  live2dModelLoadedCount?: number;
+  live2dRenderedSourceCount?: number;
+  live2dRenderMissingCount?: number;
+  live2dRenderFailureCount?: number;
+  live2dRenderAttemptCount?: number;
+  live2dRenderSuccessCount?: number;
+  live2dRenderedPixelCount?: number;
+  live2dPoseAppliedSourceCount?: number;
   vrmSourceCount?: number;
   vrmPosePayloadCount?: number;
   vrmActivePoseCount?: number;
@@ -194,6 +328,13 @@ export interface NativeRuntimeComposition {
   vrmRenderedSourceCount?: number;
   vrmRenderMissingCount?: number;
   vrmRenderFailureCount?: number;
+  vrmRenderAttemptCount?: number;
+  vrmRenderSuccessCount?: number;
+  vrmRenderFailureAttemptCount?: number;
+  vrmRenderCoalescedRequestCount?: number;
+  vrmLastRenderDurationMs?: number;
+  vrmMaxRenderDurationMs?: number;
+  vrmLastRenderFailureCode?: NativeVrmRenderFailureCode;
   message: string;
 }
 
@@ -311,8 +452,14 @@ const normalizeNativeRuntimeBitrateText = (
   return redactSensitiveText(normalized.slice(0, maxLength * 4)).slice(0, maxLength).trim() || fallback;
 };
 
+const nativeRuntimePublishSessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export const normalizeNativeRuntimePublishSessionId = (value: unknown): string =>
+  typeof value === "string" && nativeRuntimePublishSessionIdPattern.test(value) ? value : "";
+
 export interface NativeRuntimePublisher {
   state: string;
+  publishSessionId?: string;
   publishGeneration?: number;
   currentPublishVideoFrames?: number;
   currentPublishAudioFrames?: number;
@@ -328,12 +475,46 @@ export interface NativeRuntimePublisher {
   videoFrameIntervalAverageMs?: number;
   videoFrameIntervalMaxMs?: number;
   videoFrameIntervalJitterMs?: number;
+  ingressDroppedVideoSamples?: number;
+  ingressDroppedAudioSamples?: number;
+  ingressCopyFailureCount?: number;
+  ingressPendingVideoSamples?: number;
+  ingressPendingAudioSamples?: number;
+  ingressMaxPendingAudioSamples?: number;
   cacheSize: number;
   itemsInCache: number;
   congested: boolean;
   bitrateAdaptation?: NativeRuntimeBitrateAdaptation;
+  encoderFailurePolicy?: NativeRuntimeEncoderFailurePolicy;
   lastError: string;
 }
+
+export interface NativeRuntimeEncoderFailurePolicy {
+  videoConsecutiveFailureCount: number;
+  audioConsecutiveFailureCount: number;
+  terminalFailureCount: number;
+  terminalFailureIssued: boolean;
+  lastFailureMedia: string;
+  lastFailureReason: string;
+}
+
+export const normalizeNativeRuntimeEncoderFailurePolicy = (
+  value: Partial<NativeRuntimeEncoderFailurePolicy> | null | undefined
+): NativeRuntimeEncoderFailurePolicy | undefined =>
+  value
+    ? {
+        videoConsecutiveFailureCount: normalizeNativeRuntimeNonnegativeInteger(
+          value.videoConsecutiveFailureCount
+        ),
+        audioConsecutiveFailureCount: normalizeNativeRuntimeNonnegativeInteger(
+          value.audioConsecutiveFailureCount
+        ),
+        terminalFailureCount: normalizeNativeRuntimeNonnegativeInteger(value.terminalFailureCount),
+        terminalFailureIssued: value.terminalFailureIssued === true,
+        lastFailureMedia: normalizeNativeRuntimeBitrateText(value.lastFailureMedia, "", 16),
+        lastFailureReason: normalizeNativeRuntimeBitrateText(value.lastFailureReason, "", 160)
+      }
+    : undefined;
 
 export type NativeRuntimeEncoderProbeStatus = "unknown" | "pass" | "warn" | "fail";
 
@@ -356,18 +537,108 @@ export interface NativeRuntimeEncoderProbe {
   videoWidth: number;
   videoHeight: number;
   videoFps: number;
+  videoMeasurementReported?: boolean;
+  videoMeasuredFps?: number;
+  videoMeasuredFrameIntervalSampleCount?: number;
   audioSampleRate: number;
   audioChannelCount: number;
   message: string;
 }
 
+const nativeRuntimeEncoderProbeStatuses = new Set<NativeRuntimeEncoderProbeStatus>([
+  "unknown",
+  "pass",
+  "warn",
+  "fail"
+]);
+
+export const normalizeNativeRuntimeEncoderProbe = (
+  value: Partial<NativeRuntimeEncoderProbe> | null | undefined
+): NativeRuntimeEncoderProbe | null =>
+  value
+    ? {
+        status: nativeRuntimeEncoderProbeStatuses.has(value.status as NativeRuntimeEncoderProbeStatus)
+          ? (value.status as NativeRuntimeEncoderProbeStatus)
+          : "unknown",
+        checkedAt: normalizeNativeRuntimeNonnegativeInteger(value.checkedAt),
+        activeEncoderInstancesVerified: value.activeEncoderInstancesVerified === true,
+        videoEncodedOutputCount: normalizeNativeRuntimeNonnegativeInteger(value.videoEncodedOutputCount),
+        audioEncodedOutputCount: normalizeNativeRuntimeNonnegativeInteger(value.audioEncodedOutputCount),
+        videoBackend: normalizeNativeRuntimeBitrateText(value.videoBackend, "none", 96),
+        audioBackend: normalizeNativeRuntimeBitrateText(value.audioBackend, "none", 96),
+        videoCodecName: normalizeNativeRuntimeBitrateText(value.videoCodecName, "", 160),
+        audioCodecName: normalizeNativeRuntimeBitrateText(value.audioCodecName, "", 160),
+        videoMime: normalizeNativeRuntimeBitrateText(value.videoMime, "", 96),
+        audioMime: normalizeNativeRuntimeBitrateText(value.audioMime, "", 96),
+        videoConfigured: value.videoConfigured === true,
+        audioConfigured: value.audioConfigured === true,
+        videoColorFormat: normalizeNativeRuntimeBitrateText(value.videoColorFormat, "", 96),
+        videoBitrateMode: normalizeNativeRuntimeBitrateText(value.videoBitrateMode, "", 96),
+        videoWidth: normalizeNativeRuntimeNonnegativeInteger(value.videoWidth),
+        videoHeight: normalizeNativeRuntimeNonnegativeInteger(value.videoHeight),
+        videoFps: normalizeNativeRuntimeNonnegativeInteger(value.videoFps),
+        videoMeasurementReported:
+          typeof value.videoMeasurementReported === "boolean"
+            ? value.videoMeasurementReported
+            : Object.prototype.hasOwnProperty.call(value, "videoMeasuredFps") ||
+              Object.prototype.hasOwnProperty.call(value, "videoMeasuredFrameIntervalSampleCount"),
+        videoMeasuredFps: normalizeNativeRuntimeMeasuredFps(value.videoMeasuredFps),
+        videoMeasuredFrameIntervalSampleCount: normalizeNativeRuntimeNonnegativeInteger(
+          value.videoMeasuredFrameIntervalSampleCount
+        ),
+        audioSampleRate: normalizeNativeRuntimeNonnegativeInteger(value.audioSampleRate),
+        audioChannelCount: normalizeNativeRuntimeNonnegativeInteger(value.audioChannelCount),
+        message: redactSensitiveText(normalizeNativeRuntimeBitrateText(value.message, "", 320))
+      }
+    : null;
+
+const normalizeNativeRuntimeMeasuredFps = (value: unknown): number => {
+  const normalized = normalizeFiniteNumber(value, 0);
+  return normalized > 0 && normalized <= 240 ? normalized : 0;
+};
+
 export interface NativeRuntimeAudioProcessing {
   micEffectsEnabled: boolean;
   micEffectsPresetId: string;
+  micEffectsSettingsReported?: boolean;
   micEffectsProcessedFrames: number;
   micEffectsProcessedSamples: number;
   micEffectsGatedSamples: number;
+  micEffectsCompressedSamples: number;
   micEffectsLimitedSamples: number;
+  micEffectsInputGainDb?: number;
+  micEffectsNoiseGateDb?: number;
+  micEffectsCompression?: number;
+  micEffectsCompressorAdvancedEnabled?: boolean;
+  micEffectsCompressorThresholdDb?: number;
+  micEffectsCompressorRatio?: number;
+  micEffectsCompressorKneeDb?: number;
+  micEffectsCompressorAttackMs?: number;
+  micEffectsCompressorReleaseMs?: number;
+  micEffectsCompressorMakeupGainDb?: number;
+  micEffectsMaximumCompressorGainReductionDb?: number;
+  micEffectsEqLowDb?: number;
+  micEffectsEqMidDb?: number;
+  micEffectsEqHighDb?: number;
+  micEffectsVoicePitchSemitones?: number;
+  micEffectsReverbMix?: number;
+  micEffectsDuckingEnabled?: boolean;
+  micEffectsDuckingThresholdDb?: number;
+  micEffectsDuckingAttenuationDb?: number;
+  micEffectsDuckingAttackMs?: number;
+  micEffectsDuckingHoldMs?: number;
+  micEffectsDuckingReleaseMs?: number;
+  micEffectsDuckingSupported?: boolean;
+  micEffectsDuckingActive?: boolean;
+  micEffectsDuckedFrames?: number;
+  micEffectsDuckingCurrentGain?: number;
+  micEffectsMaximumDuckingReductionDb?: number;
+  micEffectsDuckingBackend?: string;
+  micEffectsAlgorithmicLatencyFrames?: number;
+  micEffectsAlgorithmicLatencyMs?: number;
+  micEffectsAlignmentWarmupFrames?: number;
+  micEffectsAppAudioAligned?: boolean;
+  micEffectsTimestampAdjusted?: boolean;
   monitorEnabled: boolean;
   monitorRunning: boolean;
   monitorVolume: number;
@@ -454,6 +725,37 @@ export interface NativeRuntimeAudioProcessing {
   playbackCaptureLastRecoveryAt?: number;
   playbackCaptureSuspended?: boolean;
 }
+
+const hasCompleteNativeMicEffectsSettings = (
+  audioProcessing: Partial<NativeRuntimeAudioProcessing> | null | undefined
+): boolean =>
+  audioProcessing?.micEffectsSettingsReported === true &&
+  typeof audioProcessing.micEffectsEnabled === "boolean" &&
+  typeof audioProcessing.micEffectsPresetId === "string" &&
+  audioProcessing.micEffectsPresetId.trim().length > 0 &&
+  typeof audioProcessing.micEffectsCompressorAdvancedEnabled === "boolean" &&
+  typeof audioProcessing.micEffectsDuckingEnabled === "boolean" &&
+  [
+    audioProcessing.micEffectsInputGainDb,
+    audioProcessing.micEffectsNoiseGateDb,
+    audioProcessing.micEffectsCompression,
+    audioProcessing.micEffectsCompressorThresholdDb,
+    audioProcessing.micEffectsCompressorRatio,
+    audioProcessing.micEffectsCompressorKneeDb,
+    audioProcessing.micEffectsCompressorAttackMs,
+    audioProcessing.micEffectsCompressorReleaseMs,
+    audioProcessing.micEffectsCompressorMakeupGainDb,
+    audioProcessing.micEffectsEqLowDb,
+    audioProcessing.micEffectsEqMidDb,
+    audioProcessing.micEffectsEqHighDb,
+    audioProcessing.micEffectsVoicePitchSemitones,
+    audioProcessing.micEffectsReverbMix,
+    audioProcessing.micEffectsDuckingThresholdDb,
+    audioProcessing.micEffectsDuckingAttenuationDb,
+    audioProcessing.micEffectsDuckingAttackMs,
+    audioProcessing.micEffectsDuckingHoldMs,
+    audioProcessing.micEffectsDuckingReleaseMs
+  ].every((value) => typeof value === "number" && Number.isFinite(value));
 
 export const androidPlaybackCaptureBackend = "android-audio-playback-capture";
 export const androidPlaybackCaptureMinimumDurationSeconds = 2;
@@ -673,10 +975,109 @@ export const normalizeNativeRuntimeAudioProcessing = (
 ): NativeRuntimeAudioProcessing => ({
   micEffectsEnabled: audioProcessing?.micEffectsEnabled ?? false,
   micEffectsPresetId: audioProcessing?.micEffectsPresetId ?? "clean",
+  micEffectsSettingsReported: hasCompleteNativeMicEffectsSettings(audioProcessing),
   micEffectsProcessedFrames: normalizeNativeAudioCount(audioProcessing?.micEffectsProcessedFrames),
   micEffectsProcessedSamples: normalizeNativeAudioCount(audioProcessing?.micEffectsProcessedSamples),
   micEffectsGatedSamples: normalizeNativeAudioCount(audioProcessing?.micEffectsGatedSamples),
+  micEffectsCompressedSamples: normalizeNativeAudioCount(audioProcessing?.micEffectsCompressedSamples),
   micEffectsLimitedSamples: normalizeNativeAudioCount(audioProcessing?.micEffectsLimitedSamples),
+  micEffectsInputGainDb: normalizeNativeAudioRange(audioProcessing?.micEffectsInputGainDb, -12, 12),
+  micEffectsNoiseGateDb: normalizeNativeAudioRange(audioProcessing?.micEffectsNoiseGateDb, -70, -25, -60),
+  micEffectsCompression: normalizeNativeAudioRange(audioProcessing?.micEffectsCompression, 0, 1),
+  micEffectsCompressorAdvancedEnabled: audioProcessing?.micEffectsCompressorAdvancedEnabled === true,
+  micEffectsCompressorThresholdDb: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsCompressorThresholdDb,
+    -40,
+    -3,
+    -12
+  ),
+  micEffectsCompressorRatio: normalizeNativeAudioRange(audioProcessing?.micEffectsCompressorRatio, 1, 20, 4),
+  micEffectsCompressorKneeDb: normalizeNativeAudioRange(audioProcessing?.micEffectsCompressorKneeDb, 0, 12, 6),
+  micEffectsCompressorAttackMs: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsCompressorAttackMs,
+    1,
+    100,
+    8
+  ),
+  micEffectsCompressorReleaseMs: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsCompressorReleaseMs,
+    20,
+    1_000,
+    120
+  ),
+  micEffectsCompressorMakeupGainDb: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsCompressorMakeupGainDb,
+    0,
+    12
+  ),
+  micEffectsMaximumCompressorGainReductionDb: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsMaximumCompressorGainReductionDb,
+    0,
+    120
+  ),
+  micEffectsEqLowDb: normalizeNativeAudioRange(audioProcessing?.micEffectsEqLowDb, -12, 12),
+  micEffectsEqMidDb: normalizeNativeAudioRange(audioProcessing?.micEffectsEqMidDb, -12, 12),
+  micEffectsEqHighDb: normalizeNativeAudioRange(audioProcessing?.micEffectsEqHighDb, -12, 12),
+  micEffectsVoicePitchSemitones: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsVoicePitchSemitones,
+    -12,
+    12
+  ),
+  micEffectsReverbMix: normalizeNativeAudioRange(audioProcessing?.micEffectsReverbMix, 0, 0.5),
+  micEffectsDuckingEnabled: audioProcessing?.micEffectsDuckingEnabled === true,
+  micEffectsDuckingThresholdDb: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsDuckingThresholdDb,
+    -60,
+    -10,
+    -32
+  ),
+  micEffectsDuckingAttenuationDb: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsDuckingAttenuationDb,
+    0,
+    24,
+    12
+  ),
+  micEffectsDuckingAttackMs: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsDuckingAttackMs,
+    5,
+    250,
+    20
+  ),
+  micEffectsDuckingHoldMs: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsDuckingHoldMs,
+    0,
+    1_000,
+    180
+  ),
+  micEffectsDuckingReleaseMs: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsDuckingReleaseMs,
+    50,
+    2_000,
+    350
+  ),
+  micEffectsDuckingSupported: audioProcessing?.micEffectsDuckingSupported === true,
+  micEffectsDuckingActive: audioProcessing?.micEffectsDuckingActive === true,
+  micEffectsDuckedFrames: normalizeNativeAudioCount(audioProcessing?.micEffectsDuckedFrames),
+  micEffectsDuckingCurrentGain: normalizeNativeAudioLevel(audioProcessing?.micEffectsDuckingCurrentGain, 1),
+  micEffectsMaximumDuckingReductionDb: normalizeNativeAudioRange(
+    audioProcessing?.micEffectsMaximumDuckingReductionDb,
+    0,
+    120
+  ),
+  micEffectsDuckingBackend: normalizeNativeRuntimeBitrateText(
+    audioProcessing?.micEffectsDuckingBackend,
+    "none",
+    80
+  ),
+  micEffectsAlgorithmicLatencyFrames: normalizeNativeAudioCount(
+    audioProcessing?.micEffectsAlgorithmicLatencyFrames
+  ),
+  micEffectsAlgorithmicLatencyMs: normalizeNativeAudioCount(audioProcessing?.micEffectsAlgorithmicLatencyMs),
+  micEffectsAlignmentWarmupFrames: normalizeNativeAudioCount(
+    audioProcessing?.micEffectsAlignmentWarmupFrames
+  ),
+  micEffectsAppAudioAligned: audioProcessing?.micEffectsAppAudioAligned ?? false,
+  micEffectsTimestampAdjusted: audioProcessing?.micEffectsTimestampAdjusted ?? false,
   monitorEnabled: audioProcessing?.monitorEnabled ?? false,
   monitorRunning: audioProcessing?.monitorRunning ?? false,
   monitorVolume: normalizeNativeAudioLevel(audioProcessing?.monitorVolume),
@@ -791,6 +1192,9 @@ export const normalizeNativeRuntimeAudioProcessing = (
 
 const normalizeNativeAudioLevel = (value: unknown, fallback = 0): number =>
   Math.min(1, Math.max(0, normalizeFiniteNumber(value, fallback)));
+
+const normalizeNativeAudioRange = (value: unknown, minimum: number, maximum: number, fallback = 0): number =>
+  Math.min(maximum, Math.max(minimum, normalizeFiniteNumber(value, fallback)));
 
 const normalizeNativeAudioCount = (value: unknown): number =>
   Math.max(0, Math.round(normalizeFiniteNumber(value, 0)));

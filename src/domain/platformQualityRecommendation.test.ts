@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { createDefaultStudioProfile, type QualityProfile, type StreamPlatform, type StudioProfile } from "./profiles";
+import {
+  createDefaultStudioProfile,
+  qualityFrameRateOptions,
+  type QualityFps,
+  type QualityProfile,
+  type StreamPlatform,
+  type StudioProfile
+} from "./profiles";
 import {
   applyPlatformQualityRecommendation,
   createPlatformQualityRecommendation,
@@ -36,7 +43,7 @@ const matrixCases: Array<{
   targetId: string;
   height: 720 | 1080;
   width: 1280 | 1920;
-  fps: 30 | 60;
+  fps: QualityFps;
   videoBitrateKbps: number;
   audioBitrateKbps: number;
 }> = [
@@ -136,7 +143,7 @@ const portraitPlatforms: Array<{
   sourceLabel: string;
   targetId: string;
   audioBitrateKbps: number;
-  videoBitrateKbps: Record<"up-to-720" | "1080", Record<30 | 60, number>>;
+  videoBitrateKbps: Record<"up-to-720" | "1080", Record<"standard" | "high", number>>;
 }> = [
   {
     platform: "youtube-live",
@@ -145,8 +152,8 @@ const portraitPlatforms: Array<{
     targetId: "quality-platform-youtube-live",
     audioBitrateKbps: 128,
     videoBitrateKbps: {
-      "up-to-720": { 30: 4000, 60: 6000 },
-      "1080": { 30: 10000, 60: 12000 }
+      "up-to-720": { standard: 4000, high: 6000 },
+      "1080": { standard: 10000, high: 12000 }
     }
   },
   {
@@ -156,8 +163,8 @@ const portraitPlatforms: Array<{
     targetId: "quality-platform-twitch",
     audioBitrateKbps: 96,
     videoBitrateKbps: {
-      "up-to-720": { 30: 3000, 60: 4500 },
-      "1080": { 30: 4500, 60: 6000 }
+      "up-to-720": { standard: 3000, high: 4500 },
+      "1080": { standard: 4500, high: 6000 }
     }
   }
 ];
@@ -170,11 +177,11 @@ const portraitResolutions = [
 
 const portraitMatrixCases = portraitPlatforms.flatMap((platformCase) =>
   portraitResolutions.flatMap((resolution) =>
-    ([30, 60] as const).map((fps) => ({
+    qualityFrameRateOptions.map((fps) => ({
       ...platformCase,
       ...resolution,
       fps,
-      videoBitrateKbps: platformCase.videoBitrateKbps[resolution.tier][fps]
+      videoBitrateKbps: platformCase.videoBitrateKbps[resolution.tier][fps <= 30 ? "standard" : "high"]
     }))
   )
 );
@@ -193,6 +200,7 @@ describe("platform quality recommendation", () => {
       videoBitrateKbps,
       audioBitrateKbps
     }) => {
+      const requiresTwitch24Validation = platform === "twitch" && fps === 24;
       const recommendation = createPlatformQualityRecommendation(
         createProfile(platform, {
           width,
@@ -206,11 +214,13 @@ describe("platform quality recommendation", () => {
       expect(recommendation).toMatchObject({
         platform,
         platformLabel,
-        sourceLabel,
+        sourceLabel: requiresTwitch24Validation
+          ? "MobileLiveCaster custom-ingest target"
+          : sourceLabel,
         status: "adjust",
         target: {
           id: targetId,
-          name: `${platformLabel} ${height}p${fps}`,
+          name: `${platformLabel} ${height}p${fps}${requiresTwitch24Validation ? " Custom" : ""}`,
           width,
           height,
           fps,
@@ -236,6 +246,7 @@ describe("platform quality recommendation", () => {
       videoBitrateKbps,
       audioBitrateKbps
     }) => {
+      const requiresTwitch24Validation = platform === "twitch" && fps === 24;
       const recommendation = createPlatformQualityRecommendation(
         createProfile(platform, {
           width,
@@ -249,11 +260,15 @@ describe("platform quality recommendation", () => {
       expect(recommendation).toMatchObject({
         platform,
         platformLabel,
-        sourceLabel,
+        sourceLabel: requiresTwitch24Validation
+          ? "MobileLiveCaster custom-ingest target"
+          : sourceLabel,
         status: "adjust",
         target: {
           id: targetId,
-          name: `${platformLabel} ${shortEdge}p${fps} Portrait`,
+          name: `${platformLabel} ${shortEdge}p${fps} Portrait${
+            requiresTwitch24Validation ? " Custom" : ""
+          }`,
           width,
           height,
           fps,
@@ -321,6 +336,71 @@ describe("platform quality recommendation", () => {
       fps,
       videoBitrateKbps
     });
+  });
+
+  it.each(
+    [
+      { platform: "youtube-live" as const, fps: 24 as const, videoBitrateKbps: 4000 },
+      { platform: "youtube-live" as const, fps: 25 as const, videoBitrateKbps: 4000 },
+      { platform: "youtube-live" as const, fps: 50 as const, videoBitrateKbps: 6000 },
+      { platform: "twitch" as const, fps: 24 as const, videoBitrateKbps: 3000 },
+      { platform: "twitch" as const, fps: 25 as const, videoBitrateKbps: 3000 },
+      { platform: "twitch" as const, fps: 50 as const, videoBitrateKbps: 4500 }
+    ] satisfies Array<{
+      platform: GuidedPlatform;
+      fps: QualityFps;
+      videoBitrateKbps: number;
+    }>
+  )(
+    "maps $platform $fps fps to the correct frame-rate bitrate tier",
+    ({ platform, fps, videoBitrateKbps }) => {
+      const recommendation = createPlatformQualityRecommendation(
+        createProfile(platform, {
+          width: 1280,
+          height: 720,
+          fps,
+          videoBitrateKbps: 900,
+          audioBitrateKbps: 64
+        })
+      );
+
+      expect(recommendation.target).toMatchObject({
+        width: 1280,
+        height: 720,
+        fps,
+        videoBitrateKbps
+      });
+    }
+  );
+
+  it("labels Twitch 24 fps as a custom-ingest target that requires validation", () => {
+    const profile = createProfile("twitch", {
+      width: 1280,
+      height: 720,
+      fps: 24,
+      videoBitrateKbps: 3000,
+      audioBitrateKbps: 96
+    });
+    const recommendation = createPlatformQualityRecommendation(profile);
+
+    expect(recommendation).toMatchObject({
+      status: "matched",
+      sourceLabel: "MobileLiveCaster custom-ingest target",
+      summary:
+        "Current quality matches the 24 fps custom-ingest target; private Twitch ingest validation is required.",
+      target: {
+        name: "Twitch 720p24 Custom",
+        fps: 24
+      }
+    });
+    expect(createPlatformQualitySafetyIssues(profile)).toEqual([
+      {
+        code: "quality-twitch-24fps-validation",
+        severity: "warning",
+        message:
+          "24 fps is an app custom-ingest mode, not a Twitch classic published preset; run a private ingest validation."
+      }
+    ]);
   });
 
   it("returns a not-applicable custom recommendation and does not apply it", () => {

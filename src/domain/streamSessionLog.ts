@@ -265,6 +265,18 @@ export const createStreamSafetyEvent = (
   message: sanitizeEventText(message)
 });
 
+export const createStreamSceneUpdateFailureEvent = (
+  message: string,
+  now: Date = new Date()
+): StreamSessionEvent => ({
+  id: createEventId(now, "operation", "scene-update", "failed"),
+  at: now.toISOString(),
+  kind: "operation",
+  severity: "warn",
+  title: "Scene update failed",
+  message: sanitizeEventText(message)
+});
+
 const sanitizeStreamSessionEvent = (event: StreamSessionEvent, redactionSecrets: string[] = []): StreamSessionEvent => ({
   ...event,
   id: sanitizeEventText(event.id, redactionSecrets),

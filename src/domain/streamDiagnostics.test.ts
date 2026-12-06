@@ -8,6 +8,7 @@ import { createDefaultScene, createLiveCaptionTextSource, setVisibility, updateS
 import {
   createStreamDiagnosticReport,
   createStreamDiagnostics,
+  formatBroadcastPcmMeter,
   formatStreamDiagnosticReport,
   serializeStreamDiagnosticReport
 } from "./streamDiagnostics";
@@ -129,12 +130,46 @@ const nativeRuntimeWithAudioProcessing = (
   message: "Native runtime live"
 });
 
+const nativeRuntimeWithHealthyVrm = (
+  overrides: Partial<NativeRuntimeTelemetry["composition"]> = {}
+): NativeRuntimeTelemetry => {
+  const runtime = nativeRuntimeWithAudioProcessing(nativeAudioProcessing());
+  return {
+    ...runtime,
+    composition: {
+      ...runtime.composition,
+      vrmSourceCount: 1,
+      vrmPosePayloadCount: 1,
+      vrmActivePoseCount: 1,
+      vrmMissingPoseCount: 0,
+      vrmModelUriCount: 1,
+      vrmRuntimeStatuses: ["active"],
+      vrmRendererStatus: "ready",
+      vrmRendererBackend: "filament-metal",
+      vrmModelLoadedCount: 0,
+      vrmRenderedSourceCount: 1,
+      vrmRenderMissingCount: 0,
+      vrmRenderFailureCount: 0,
+      vrmRenderAttemptCount: 3,
+      vrmRenderSuccessCount: 3,
+      vrmRenderFailureAttemptCount: 0,
+      vrmRenderCoalescedRequestCount: 8,
+      vrmLastRenderDurationMs: 180,
+      vrmMaxRenderDurationMs: 260,
+      vrmLastRenderFailureCode: "none",
+      ...overrides
+    }
+  };
+};
+
 const nativeAudioProcessing = (overrides: Partial<NonNullable<NativeRuntimeTelemetry["audioProcessing"]>> = {}) => ({
   micEffectsEnabled: true,
   micEffectsPresetId: "broadcast",
   micEffectsProcessedFrames: 48,
   micEffectsProcessedSamples: 24_576,
   micEffectsGatedSamples: 0,
+  micEffectsCompressedSamples: 6_144,
+  micEffectsMaximumCompressorGainReductionDb: 5.5,
   micEffectsLimitedSamples: 2,
   monitorEnabled: true,
   monitorRunning: true,
@@ -336,14 +371,72 @@ describe("stream diagnostics", () => {
       nativeRuntime: nativeRuntimeWithAudioProcessing(
         nativeAudioProcessing({
           micEffectsProcessedSamples: 10_000,
+          micEffectsCompressedSamples: 2_500,
+          micEffectsMaximumCompressorGainReductionDb: 7.25,
           micEffectsLimitedSamples: 620
         })
       )
     });
 
     expect(diagnostics.audio.audioGuard.status).toBe("fail");
+    expect(diagnostics.audio.audioGuard.nativeCompressedSamplePercent).toBe(25);
+    expect(diagnostics.audio.audioGuard.nativeMaximumCompressorGainReductionDb).toBe(7.3);
     expect(diagnostics.audio.audioGuard.nativeLimitedSamplePercent).toBe(6.2);
     expect(diagnostics.checks.find((check) => check.code === "broadcast-audio-guard-fail")?.status).toBe("fail");
+  });
+
+  it("retains configured and native-applied advanced compressor settings", () => {
+    const scene = createDefaultScene();
+    const profile = {
+      ...createDefaultStudioProfile(),
+      micEffects: {
+        ...createDefaultStudioProfile().micEffects,
+        enabled: true,
+        compressorAdvancedEnabled: true,
+        compressorThresholdDb: -20,
+        compressorRatio: 8,
+        compressorKneeDb: 3,
+        compressorAttackMs: 5,
+        compressorReleaseMs: 240,
+        compressorMakeupGainDb: 2.5
+      }
+    };
+    const readiness = createReadinessReport(scene, profile);
+
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3500, fps: 30 }),
+      nativeRuntime: nativeRuntimeWithAudioProcessing(
+        nativeAudioProcessing({
+          micEffectsCompressorAdvancedEnabled: true,
+          micEffectsCompressorThresholdDb: -20,
+          micEffectsCompressorRatio: 8,
+          micEffectsCompressorKneeDb: 3,
+          micEffectsCompressorAttackMs: 5,
+          micEffectsCompressorReleaseMs: 240,
+          micEffectsCompressorMakeupGainDb: 2.5
+        })
+      )
+    });
+
+    expect(diagnostics.audio).toMatchObject({
+      compressorAdvancedEnabled: true,
+      compressorThresholdDb: -20,
+      compressorRatio: 8,
+      compressorKneeDb: 3,
+      compressorAttackMs: 5,
+      compressorReleaseMs: 240,
+      compressorMakeupGainDb: 2.5
+    });
+    expect(diagnostics.nativeRuntime?.audioProcessing).toMatchObject({
+      micEffectsCompressorAdvancedEnabled: true,
+      micEffectsCompressorThresholdDb: -20,
+      micEffectsCompressorRatio: 8,
+      micEffectsCompressorKneeDb: 3,
+      micEffectsCompressorAttackMs: 5,
+      micEffectsCompressorReleaseMs: 240,
+      micEffectsCompressorMakeupGainDb: 2.5
+    });
   });
 
   it("fails diagnostics when measured broadcast PCM is clipping", () => {
@@ -370,6 +463,33 @@ describe("stream diagnostics", () => {
     expect(formatStreamDiagnosticReport(createStreamDiagnosticReport(diagnostics))).toContain(
       "Native PCM mix: RMS 0% / peak 100% / samples 10000 / clipped 120"
     );
+  });
+
+  it.each([
+    { clipped: 199, limited: 0, status: "warn", summary: "recorded 199 clipped" },
+    { clipped: 200, limited: 0, status: "fail", summary: "PCM is clipping at 1%" },
+    { clipped: 0, limited: 199, status: "pass", summary: "below threshold at <1%" },
+    { clipped: 0, limited: 200, status: "warn", summary: "limiter is catching 1%" },
+    { clipped: 10, limited: 1000, status: "fail", summary: "limiter is catching 5%" },
+    { clipped: 0, limited: 999, status: "warn", summary: "limiter is catching <5%" },
+    { clipped: 200, limited: 1000, status: "fail", summary: "PCM is clipping at 1%" }
+  ])("classifies $clipped clipped and $limited limited out of 20000 samples as $status", ({ clipped, limited, status, summary }) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const diagnostics = createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3500, fps: 30 }),
+      nativeRuntime: nativeRuntimeWithAudioProcessing(nativeAudioProcessing({
+        micEffectsProcessedSamples: 20_000,
+        micEffectsLimitedSamples: limited,
+        mixedAudioSampleCount: 20_000,
+        mixedAudioClippedSampleCount: clipped,
+        mixedAudioLevelUpdatedAt: Date.parse("2026-06-23T00:00:10.000Z")
+      }))
+    });
+
+    expect(diagnostics.audio.audioGuard.status).toBe(status);
+    expect(diagnostics.audio.audioGuard.summary).toContain(summary);
   });
 
   it("prints sustained Android playback capture quality metrics", () => {
@@ -433,9 +553,33 @@ describe("stream diagnostics", () => {
     expect(diagnostics.audio.audioGuard.status).toBe("warn");
     expect(diagnostics.audio.audioGuard.nativeMeterStale).toBe(true);
     expect(diagnostics.audio.audioGuard.summary).toContain("stale");
+    expect(formatBroadcastPcmMeter(diagnostics.audio.audioGuard)).toBe("stale / clip n/a");
   });
 
-  it("warns when the last retained audio meter summary clipped", () => {
+  it.each([
+    { processed: 10_000, limited: 0, mixed: 0, status: "info", summary: "No current native PCM peak measurement" },
+    { processed: 0, limited: 0, mixed: 20_000, status: "pass", summary: "Current broadcast PCM has no measured clipping" },
+    { processed: 10_000, limited: 300, mixed: 20_000, status: "warn", summary: "Native mic limiter is catching 3%" }
+  ])("distinguishes $mixed PCM samples and $limited/$processed limited samples", ({ processed, limited, mixed, status, summary }) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const diagnostics = createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "live" },
+      health: health(),
+      nativeRuntime: nativeRuntimeWithAudioProcessing(nativeAudioProcessing({
+        micEffectsProcessedSamples: processed,
+        micEffectsLimitedSamples: limited,
+        mixedAudioSampleCount: mixed,
+        mixedAudioLevelUpdatedAt: Date.parse("2026-06-23T00:00:10.000Z")
+      }))
+    });
+
+    expect(diagnostics.audio.audioGuard.status).toBe(status);
+    expect(diagnostics.audio.audioGuard.summary).toContain(summary);
+    expect(formatBroadcastPcmMeter(diagnostics.audio.audioGuard)).toBe(mixed > 0 ? "fresh / clip 0%" : "unmeasured / clip n/a");
+  });
+
+  it("distinguishes retained clipping warnings and clean history from current peak evidence", () => {
     const scene = createDefaultScene();
     const profile = createDefaultStudioProfile();
     const readiness = createReadinessReport(scene, profile);
@@ -470,7 +614,7 @@ describe("stream diagnostics", () => {
       ]
     });
 
-    expect(summary).not.toBeNull();
+    if (!summary) throw new Error("Expected a session summary");
     const diagnostics = createStreamDiagnostics(
       scene,
       profile,
@@ -481,12 +625,18 @@ describe("stream diagnostics", () => {
       },
       [],
       [],
-      summary ? [summary] : []
+      [summary]
     );
 
     expect(diagnostics.audio.audioGuard.status).toBe("warn");
     expect(diagnostics.audio.audioGuard.lastSessionClippedSampleCount).toBe(1);
     expect(diagnostics.checks.find((check) => check.code === "broadcast-audio-guard-warn")?.status).toBe("warn");
+
+    const cleanRetained = { ...summary, audioLevel: { ...summary.audioLevel, clippedSampleCount: 0 } };
+    const clean = createStreamDiagnostics(scene, profile, readiness, { state: { status: "idle" }, health: health() }, [], [], [cleanRetained]);
+    expect(clean.audio.audioGuard.status).toBe("info");
+    expect(clean.audio.audioGuard.summary).toContain("Last session peak");
+    expect(formatBroadcastPcmMeter(clean.audio.audioGuard)).toBe("unmeasured / clip n/a");
   });
 
   it("warns when the live mic has no current audio activity samples", () => {
@@ -894,11 +1044,18 @@ describe("stream diagnostics", () => {
       destination: {
         ...createDefaultStudioProfile().destination,
         streamKey: demoStreamKey
+      },
+      broadcastMixer: {
+        ...createDefaultStudioProfile().broadcastMixer,
+        mic: {
+          ...createDefaultStudioProfile().broadcastMixer.mic,
+          muted: true
+        }
       }
     };
     const readiness = createReadinessReport(scene, profile);
     const baseDiagnostics = createStreamDiagnostics(scene, profile, readiness, {
-      state: { status: "idle" },
+      state: { status: "live" },
       health: health(),
       nativeRuntime: {
         ...nativeRuntimeWithAudioProcessing(undefined),
@@ -1129,6 +1286,14 @@ describe("stream diagnostics", () => {
           cacheSize: 100,
           itemsInCache: 0,
           congested: false,
+          encoderFailurePolicy: {
+            videoConsecutiveFailureCount: 0,
+            audioConsecutiveFailureCount: 0,
+            terminalFailureCount: 0,
+            terminalFailureIssued: false,
+            lastFailureMedia: "",
+            lastFailureReason: ""
+          },
           lastError: ""
         },
         composition: {
@@ -1216,6 +1381,74 @@ describe("stream diagnostics", () => {
     );
     expect(report).toContain("Composition VRM: 1/1 active / payloads 1 / missing 0");
     expect(report).toContain("Media continuity: healthy");
+    expect(report).toContain("Encoder fail-closed: terminal 0 / issued no / consecutive 0 video 0 audio");
+  });
+
+  it("surfaces consecutive native encoder failures before the continuity watchdog fires", () => {
+    const scene = nativeReadyScene();
+    const profile = createDefaultStudioProfile();
+    const runtime = nativeRuntimeWithAudioProcessing(nativeAudioProcessing());
+    const diagnostics = createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 4_500, fps: 30, elapsedSeconds: 20 }),
+      nativeRuntime: {
+        ...runtime,
+        publisher: {
+          ...runtime.publisher,
+          encoderFailurePolicy: {
+            videoConsecutiveFailureCount: 2,
+            audioConsecutiveFailureCount: 0,
+            terminalFailureCount: 0,
+            terminalFailureIssued: false,
+            lastFailureMedia: "video",
+            lastFailureReason: "VideoToolbox output callback failed (-12911)."
+          }
+        }
+      }
+    });
+
+    expect(diagnostics.checks).toContainEqual(
+      expect.objectContaining({
+        code: "native-runtime-encoder-transient-failure",
+        status: "warn",
+        message: expect.stringContaining("2 consecutive failure")
+      })
+    );
+  });
+
+  it("classifies a terminal encoder decision before the generic publisher failure", () => {
+    const scene = nativeReadyScene();
+    const profile = createDefaultStudioProfile();
+    const runtime = nativeRuntimeWithAudioProcessing(nativeAudioProcessing());
+    const diagnostics = createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "failed" },
+      health: health({ message: "Native publisher failed" }),
+      nativeRuntime: {
+        ...runtime,
+        runtimeStatus: "failed",
+        publisher: {
+          ...runtime.publisher,
+          state: "failed",
+          lastError: "Encoder output was lost.",
+          encoderFailurePolicy: {
+            videoConsecutiveFailureCount: 3,
+            audioConsecutiveFailureCount: 0,
+            terminalFailureCount: 1,
+            terminalFailureIssued: true,
+            lastFailureMedia: "video",
+            lastFailureReason: "VideoToolbox frame encode failed (-12911)."
+          }
+        }
+      }
+    });
+
+    expect(diagnostics.checks).toContainEqual(
+      expect.objectContaining({
+        code: "native-runtime-encoder-fail-closed",
+        status: "fail",
+        message: expect.stringContaining("VideoToolbox frame encode failed")
+      })
+    );
   });
 
   it("warns when native video stops advancing and retains the incident duration", () => {
@@ -1303,6 +1536,18 @@ describe("stream diagnostics", () => {
           memoryPressureState: "warning",
           availableMemoryBytes: 96 * 1024 * 1024,
           memoryThresholdBytes: 128 * 1024 * 1024,
+          network: {
+            status: "available",
+            transport: "wifi",
+            constrained: false,
+            metered: false,
+            expensive: false,
+            downstreamKbps: 48_000,
+            upstreamKbps: 12_000,
+            changeCount: 2,
+            changedAt: Date.parse("2026-07-12T23:59:30.000Z"),
+            sampledAt: Date.parse("2026-07-13T00:00:00.000Z")
+          },
           sampledAt: Date.parse("2026-07-13T00:00:00.000Z")
         }
       }
@@ -1311,7 +1556,8 @@ describe("stream diagnostics", () => {
     expect(diagnostics.nativeRuntime?.device).toMatchObject({
       thermalState: "serious",
       batteryLevelPercent: 42,
-      powerSource: "battery"
+      powerSource: "battery",
+      network: expect.objectContaining({ transport: "wifi", status: "available", changeCount: 2 })
     });
     expect(diagnostics.qualityIncidents.incidents).toContainEqual(
       expect.objectContaining({ code: "thermal-serious", severity: "fail" })
@@ -1322,7 +1568,7 @@ describe("stream diagnostics", () => {
     expect(diagnostics.qualityAdvisor.action).toBe("lower-quality");
     expect(diagnostics.qualityAdvisor.suggestedTarget?.profileId).toBe("quality-balanced");
     expect(formatStreamDiagnosticReport(createStreamDiagnosticReport(diagnostics))).toContain(
-      "Device resources: thermal serious (3) / memory warning (96 MiB available, 128 MiB threshold) / battery 42% / charging no / source battery / low power no / sampled 2026-07-13T00:00:00.000Z"
+      "Device resources: thermal serious (3) / memory warning (96 MiB available, 128 MiB threshold) / battery 42% / charging no / source battery / low power no / network wifi available / constrained no / metered no / expensive no / down 48000 kbps / up 12000 kbps / switches 2 / changed 2026-07-12T23:59:30.000Z / network sampled 2026-07-13T00:00:00.000Z / sampled 2026-07-13T00:00:00.000Z"
     );
   });
 
@@ -1586,6 +1832,54 @@ describe("stream diagnostics", () => {
     expect(nativeCheck?.message).toContain("Native VRM renderer is unavailable");
     expect(formatStreamDiagnosticReport(createStreamDiagnosticReport(diagnostics))).toContain(
       "Composition VRM renderer: unavailable / none / rendered 0/1 / models 0/1 / versions - / bones 0 / expressions 0 / primitives 0 / triangles 0 / unsupported modes 0 / skinned 0 / joints 0 / position accessors 0 / normals 0 / uvs 0 / vertices 0 / indices 0 / bounds 0 / skin attrs 0 / morphs 0 / materials 0 / transparent materials 0 / textures 0 / images 0 / unsupported image mimes 0 / pose bones 0/0 / pose expressions 0/0 / missing 1 / failed 0"
+    );
+  });
+
+  it("warns when an otherwise healthy VRM renderer exceeds the render latency budget", () => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const diagnostics = createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime: nativeRuntimeWithHealthyVrm({
+        vrmLastRenderDurationMs: 1_140,
+        vrmMaxRenderDurationMs: 1_240
+      })
+    });
+
+    expect(diagnostics.checks.find((check) => check.code === "native-runtime-vrm-render-latency")).toMatchObject({
+      status: "warn",
+      message: expect.stringContaining("1240 ms")
+    });
+  });
+
+  it("warns on recovered VRM failures but does not treat normal coalescing as an issue", () => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const recovered = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime: nativeRuntimeWithHealthyVrm({
+        vrmRenderAttemptCount: 5,
+        vrmRenderSuccessCount: 4,
+        vrmRenderFailureAttemptCount: 1,
+        vrmRenderCoalescedRequestCount: 18,
+        vrmLastRenderFailureCode: "model-io"
+      })
+    });
+    const coalescedOnly = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime: nativeRuntimeWithHealthyVrm({ vrmRenderCoalescedRequestCount: 120 })
+    });
+
+    expect(
+      recovered.checks.find((check) => check.code === "native-runtime-vrm-render-recovered-failures")
+    ).toMatchObject({ status: "warn", message: expect.stringContaining("last failure model-io") });
+    expect(coalescedOnly.checks.find((check) => check.code === "native-runtime-ios")?.status).toBe("pass");
+    expect(formatStreamDiagnosticReport(createStreamDiagnosticReport(recovered))).toContain(
+      "attempts 5 success 4 failed 1 coalesced 18 / last-max 180-260ms / last failure model-io"
     );
   });
 
@@ -2463,7 +2757,8 @@ describe("stream diagnostics", () => {
       healthSamples,
       target: { bitrateKbps: 3500, fps: 30 },
       endReason: "stopped",
-      endedAt: new Date("2026-06-22T00:00:06.000Z")
+      endedAt: new Date("2026-06-22T00:00:06.000Z"),
+      micExpected: false
     });
     const diagnostics = createStreamDiagnostics(
       scene,

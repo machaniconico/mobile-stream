@@ -103,6 +103,36 @@ describe("stream quality automation", () => {
     expect(decision.suggestedTarget?.profileId).toBe("quality-balanced");
   });
 
+  it.each(["live", "reconnecting", "idle", "failed"] as const)(
+    "keeps advice without claiming it armed or applied while %s cannot authorize a deferred target",
+    (streamStatus) => {
+      const advisor = advisorFor(quality("quality-sharp"), { bitrateKbps: 1200, fps: 18, droppedFrames: 2 });
+      expect(advisor.suggestedTarget).not.toBeNull();
+      const actual = createStreamQualityAutomationDecision({
+        advisor, streamStatus, elapsedSeconds: 20, allowDeferredTarget: false
+      });
+      expect(actual).toMatchObject({ command: "alert", suggestedTarget: null, action: advisor.recommendation });
+      expect(`${actual.title} ${actual.summary}`).not.toMatch(/armed|target lowered/);
+    }
+  );
+
+  it.each(["live", "reconnecting"] as const)("does not claim to arm an absent fallback while %s", (streamStatus) => {
+    const target: QualityProfile = {
+      ...quality("quality-balanced"),
+      id: "quality-floor-24",
+      width: 960,
+      height: 540,
+      fps: 24,
+      videoBitrateKbps: 900,
+      audioBitrateKbps: 64
+    };
+    const advisor = advisorFor(target, { bitrateKbps: 200, fps: 8, droppedFrames: 2 });
+    const decision = createStreamQualityAutomationDecision({ advisor, streamStatus, elapsedSeconds: 20 });
+    expect(decision).toMatchObject({ command: "alert", title: "Quality alert", suggestedTarget: null });
+    expect(decision.summary).not.toContain("armed");
+    expect(decision.action).toContain("reduce scene load");
+  });
+
   it("applies a live target when the safer target keeps the same resolution", () => {
     const advisor = advisorFor(quality("quality-motion"), {
       bitrateKbps: 1200,
