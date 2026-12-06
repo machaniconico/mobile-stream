@@ -18,6 +18,10 @@
     "verify:source-secrets": "node scripts/verify-source-secrets.mjs --report-json=.artifacts/source-secret-scan.json",
     "verify:web-bundle-size": "node scripts/verify-web-bundle-size.mjs",
     "verify:release-config": "node scripts/verify-release-config.mjs",
+    "verify:live2d-native-sdk": "node scripts/verify-live2d-native-sdk.mjs",
+    "verify:live2d-native-sdk:release": "node scripts/verify-live2d-native-sdk.mjs --release",
+    "configure:live2d-native-sdk": "node scripts/configure-live2d-native-sdk.mjs",
+    "configure:live2d-native-sdk:release": "node scripts/configure-live2d-native-sdk.mjs --release",
     "verify:physical-devices": "node scripts/verify-physical-devices.mjs",
     "verify:store-release-env": "node scripts/verify-store-release-env.mjs",
     "verify:distribution-artifacts": "node scripts/verify-distribution-artifacts.mjs --verify",
@@ -60,7 +64,8 @@
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "react-native": "0.85.3",
-    "react-native-safe-area-context": "^5.5.2"
+    "react-native-safe-area-context": "^5.5.2",
+    "unicode-segmenter": "0.17.1"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",

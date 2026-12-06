@@ -14,3 +14,8 @@
 -keepclassmembers class com.pedro.rtmp.rtmp.RtmpClient {
     private java.lang.Object disconnect(boolean, kotlin.coroutines.Continuation);
 }
+
+# JNI entry points use this Kotlin object's binary class and method names.
+-keep class com.mobilelivecaster.streaming.Live2DPackageNativeStore {
+    native <methods>;
+}

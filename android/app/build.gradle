@@ -17,18 +17,24 @@ def releaseStorePassword = releaseSigningValue("MLC_RELEASE_STORE_PASSWORD")
 def releaseKeyAlias = releaseSigningValue("MLC_RELEASE_KEY_ALIAS")
 def releaseKeyPassword = releaseSigningValue("MLC_RELEASE_KEY_PASSWORD")
 def releaseSigningConfigured = releaseStoreFilePath && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
-def releaseTaskRequested = gradle.startParameter.taskNames.any { taskName -> taskName.toLowerCase().contains("release") }
-
-if (releaseTaskRequested && !releaseSigningConfigured) {
-    throw new GradleException(
-        "Android release signing is not configured. Set MLC_RELEASE_STORE_FILE, " +
-        "MLC_RELEASE_STORE_PASSWORD, MLC_RELEASE_KEY_ALIAS, and MLC_RELEASE_KEY_PASSWORD " +
-        "as Gradle properties or environment variables before building release artifacts."
-    )
+def live2dNativeRequired = releaseSigningValue("MLC_LIVE2D_NATIVE_REQUIRED") == "1"
+def releaseTaskInGraph = { graph ->
+    graph.allTasks.any { task ->
+        task.project == project && task.name.toLowerCase().contains("release")
+    }
 }
 
-if (releaseTaskRequested && releaseSigningConfigured && !file(releaseStoreFilePath).exists()) {
-    throw new GradleException("Android release keystore does not exist at MLC_RELEASE_STORE_FILE=${releaseStoreFilePath}.")
+gradle.taskGraph.whenReady { graph ->
+    if (releaseTaskInGraph(graph) && !releaseSigningConfigured) {
+        throw new GradleException(
+            "Android release signing is not configured. Set MLC_RELEASE_STORE_FILE, " +
+            "MLC_RELEASE_STORE_PASSWORD, MLC_RELEASE_KEY_ALIAS, and MLC_RELEASE_KEY_PASSWORD " +
+            "as Gradle properties or environment variables before building release artifacts."
+        )
+    }
+    if (releaseTaskInGraph(graph) && releaseSigningConfigured && !file(releaseStoreFilePath).exists()) {
+        throw new GradleException("Android release keystore does not exist at MLC_RELEASE_STORE_FILE=${releaseStoreFilePath}.")
+    }
 }
 
 /**
@@ -113,6 +119,11 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        externalNativeBuild {
+            cmake {
+                arguments "-DMLC_LIVE2D_NATIVE_REQUIRED=${live2dNativeRequired ? 'ON' : 'OFF'}"
+            }
+        }
     }
     signingConfigs {
         debug {
@@ -134,6 +145,11 @@ android {
         debug {
             signingConfig signingConfigs.debug
             manifestPlaceholders = [usesCleartextTraffic: "true"]
+            externalNativeBuild {
+                cmake {
+                    arguments "-DMLC_LIVE2D_NATIVE_RELEASE_REQUIRED=OFF"
+                }
+            }
         }
         contractMinified {
             initWith debug
@@ -142,34 +158,78 @@ android {
             signingConfig signingConfigs.debug
             manifestPlaceholders = [usesCleartextTraffic: "false"]
             minifyEnabled true
-            matchingFallbacks = ["debug"]
+            // Match release dependencies for this non-debuggable validation APK.
+            matchingFallbacks = ["release"]
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            externalNativeBuild {
+                cmake {
+                    arguments "-DMLC_LIVE2D_NATIVE_RELEASE_REQUIRED=OFF"
+                }
+            }
         }
         release {
             signingConfig signingConfigs.release
             manifestPlaceholders = [usesCleartextTraffic: "false"]
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            externalNativeBuild {
+                cmake {
+                    arguments "-DMLC_LIVE2D_NATIVE_RELEASE_REQUIRED=${live2dNativeRequired ? 'ON' : 'OFF'}"
+                }
+            }
+        }
+    }
+    testOptions {
+        unitTests.includeAndroidResources = true
+    }
+    externalNativeBuild {
+        cmake {
+            path file("src/main/jni/CMakeLists.txt")
+            version "3.22.1"
         }
     }
 }
 
 dependencies {
-    def filamentVersion = "1.71.5"
+    def filamentVersion = "1.71.6"
 
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
     implementation("androidx.core:core:1.17.0")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("com.github.pedroSG94.RootEncoder:library:2.5.4-1.8.22")
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("com.google.android.filament:filament-android:${filamentVersion}")
     implementation("com.google.android.filament:gltfio-android:${filamentVersion}")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
+    testImplementation("org.robolectric:robolectric:4.16.1")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
     } else {
         implementation jscFlavor
+    }
+}
+
+if (live2dNativeRequired) {
+    def configureLive2dNativeSdk = tasks.register("configureVerifiedLive2dNativeSdk", Exec) {
+        group = "verification"
+        description = "Verifies the external Cubism SDK and regenerates the ignored native build configuration."
+        workingDir rootProject.projectDir.parentFile
+        doFirst {
+            def command = ["node", rootProject.file("../scripts/configure-live2d-native-sdk.mjs").absolutePath]
+            if (releaseTaskInGraph(gradle.taskGraph)) {
+                command.add("--release")
+            }
+            commandLine command
+        }
+        outputs.upToDateWhen { false }
+    }
+
+    tasks.configureEach { task ->
+        if (task.name.startsWith("configureCMake")) {
+            task.dependsOn(configureLive2dNativeSdk)
+        }
     }
 }

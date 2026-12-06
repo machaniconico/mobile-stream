@@ -1,5 +1,28 @@
 PODS:
   - FBLazyVector (0.85.3)
+  - Filament/filamat (1.71.6):
+    - Filament/math
+    - Filament/utils
+  - Filament/filament (1.71.6):
+    - Filament/math
+    - Filament/utils
+  - Filament/gltfio_core (1.71.6):
+    - Filament/filament
+    - Filament/ktxreader
+    - Filament/uberz
+  - Filament/image (1.71.6):
+    - Filament/filament
+  - Filament/ktxreader (1.71.6):
+    - Filament/filament
+    - Filament/image
+  - Filament/math (1.71.6)
+  - Filament/tsl (1.71.6)
+  - Filament/uberz (1.71.6):
+    - Filament/filamat
+    - Filament/tsl
+    - Filament/utils
+  - Filament/utils (1.71.6):
+    - Filament/tsl
   - hermes-engine (250829098.0.10):
     - hermes-engine/Pre-built (= 250829098.0.10)
   - hermes-engine/Pre-built (250829098.0.10)
@@ -1860,6 +1883,7 @@ PODS:
 
 DEPENDENCIES:
   - FBLazyVector (from `../node_modules/react-native/Libraries/FBLazyVector`)
+  - Filament/gltfio_core (= 1.71.6)
   - hermes-engine (from `../node_modules/react-native/sdks/hermes-engine/hermes-engine.podspec`)
   - RCTDeprecation (from `../node_modules/react-native/ReactApple/Libraries/RCTFoundation/RCTDeprecation`)
   - RCTRequired (from `../node_modules/react-native/Libraries/Required`)
@@ -1935,6 +1959,10 @@ DEPENDENCIES:
   - ReactCommon/turbomodule/core (from `../node_modules/react-native/ReactCommon`)
   - ReactNativeDependencies (from `../node_modules/react-native/third-party-podspecs/ReactNativeDependencies.podspec`)
   - Yoga (from `../node_modules/react-native/ReactCommon/yoga`)
+
+SPEC REPOS:
+  trunk:
+    - Filament
 
 EXTERNAL SOURCES:
   FBLazyVector:
@@ -2091,6 +2119,7 @@ EXTERNAL SOURCES:
 
 SPEC CHECKSUMS:
   FBLazyVector: 24e62c765683b8d89006a88a2c8f5cf019f0074d
+  Filament: a8adff24b675135b7b4019a384573b7b670ec6b2
   hermes-engine: d04e57b508822ef9ecfd59daeabdb44dc912f658
   RCTDeprecation: a4c521821fab57cbb125b36effe84d897d0dfa12
   RCTRequired: 9f3a7e5645d4bc3f551593de7550bb66ab6e42bc
@@ -2166,6 +2195,6 @@ SPEC CHECKSUMS:
   ReactNativeDependencies: d975065334ef32f95f5c31ef23a9bac648ef947a
   Yoga: 77dfa8673de2874e1855002ae59c68b8be9b007b
 
-PODFILE CHECKSUM: 5bde8215b36be9270a4a79975d2e40b67b8d1672
+PODFILE CHECKSUM: 50904aca10d9fdd9eb200218bf78869aeddc4e35
 
 COCOAPODS: 1.16.2
