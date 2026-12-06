@@ -51,6 +51,8 @@ jobs:
       # ubuntu-latest no longer ships the Android SDK on PATH; install cmdline-tools first.
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android SDK packages
         run: |
