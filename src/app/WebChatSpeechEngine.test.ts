@@ -78,4 +78,23 @@ describe("WebChatSpeechEngine", () => {
 
     await expect(new WebChatSpeechEngine().stop()).resolves.toBeUndefined();
   });
+
+  it("does not let a stopped utterance's timer cancel newer playback", async () => {
+    vi.useFakeTimers();
+    const speechSynthesis = { cancel: vi.fn(), speak: vi.fn<(utterance: FakeSpeechSynthesisUtterance) => void>() };
+    vi.stubGlobal("window", { speechSynthesis });
+    vi.stubGlobal("SpeechSynthesisUtterance", FakeSpeechSynthesisUtterance);
+
+    const engine = new WebChatSpeechEngine();
+    void engine.speak(request).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await engine.stop();
+    const next = engine.speak(request);
+
+    await vi.advanceTimersByTimeAsync(getChatSpeechPlaybackTimeoutMs(request.text) - 1_000);
+
+    expect(speechSynthesis.cancel).toHaveBeenCalledTimes(3);
+    speechSynthesis.speak.mock.calls[1][0].onend?.();
+    await expect(next).resolves.toBeUndefined();
+  });
 });

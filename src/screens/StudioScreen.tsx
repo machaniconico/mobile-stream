@@ -28,7 +28,8 @@ import {
   Wand2,
   Wifi
 } from "lucide-react";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCaptionLanguageEditor } from "../app/useCaptionLanguageEditor";
 import type { AvatarExpression, AvatarRuntimeState } from "../domain/avatar";
 import { createAvatarIllustrationRigTuningSummary } from "../domain/avatarIllustrationRigQuality";
 import {
@@ -74,13 +75,13 @@ import {
   analyzeAvatarIllustrationAlphaMask,
   activateTimedTextSource,
   applyQuickTextOverlayDeckCue,
-  applyInferredAvatarIllustrationRig,
   applyTextOverlayPresetStyle,
   createAvatarIllustrationLandmarkAnalysisFromPixelFeatures,
   createAvatarIllustrationLandmarkAnalysisFromDetector,
   createQuickTextOverlayDeck,
   createSource,
   createTextOverlayPresetSource,
+  placeLiveCaptionPreset,
   createTextOverlayRuntimeStatus,
   defaultQuickTextOverlayDeckInput,
   defaultAvatarIllustrationRig,
@@ -94,6 +95,7 @@ import {
   reorderSource,
   setLocked,
   setVisibility,
+  selectAvatarIllustrationLandmarkAnalysis,
   hideTextOverlays,
   showPersistentTextOverlay,
   showTimedTextOverlay,
@@ -105,7 +107,6 @@ import {
   type CaptionOverlayCue,
   type SceneDocument,
   type AvatarIllustrationRig,
-  type AvatarIllustrationRigInferenceInput,
   type RenderNode,
   type SceneSource,
   type SceneTemplateId,
@@ -125,6 +126,7 @@ import {
   type SourceKind
 } from "../domain/scene";
 import type { StreamOperationStatus } from "../domain/streamOperation";
+import { formatNativeSceneTransitionMetric } from "../domain/nativeSceneTransition";
 import type { StreamHealthSample } from "../domain/streamHealthHistory";
 import {
   createStreamStartPreflightReport,
@@ -133,6 +135,7 @@ import {
 import {
   createStreamDiagnosticReport,
   createStreamDiagnostics,
+  formatBroadcastPcmMeter,
   serializeStreamDiagnosticReport,
   type StreamDiagnostics
 } from "../domain/streamDiagnostics";
@@ -145,6 +148,8 @@ import {
   createStreamValidationAudioMonitorPreview,
   createStreamValidationNativeRuntimePreview,
   createStreamValidationRun,
+  invalidMonitorLatencyMessage,
+  parseMonitorLatencyInput,
   formatStreamValidationRunAudioLabel,
   type StreamValidationDevicePlatform,
   type StreamValidationFeatureStatus,
@@ -152,12 +157,14 @@ import {
   type StreamValidationRunResult
 } from "../domain/streamValidationEvidence";
 import type { NativeEngineSnapshot } from "../native/LiveCasterNative";
+import { getChatSpeechStopMessage, useChatSpeechStopAnnouncement, type ChatSpeechStopStatus } from "../native/ChatSpeechEngine";
 import {
   createSupportBundle,
   serializeSupportBundle
 } from "../domain/supportBundle";
 import { LiveSetupScreen } from "./LiveSetupScreen";
 import { PanelTitle } from "./ui";
+import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
 interface StudioScreenProps {
   scene: SceneDocument;
@@ -171,6 +178,8 @@ interface StudioScreenProps {
   streamSessionEvents: StreamSessionEvent[];
   streamHealthSamples: StreamHealthSample[];
   streamSessionSummaries: StreamSessionSummary[];
+  streamSessionSummaryPending: boolean;
+  streamSessionMicExpected: boolean;
   audioLevelSamples: StreamAudioLevelSample[];
   streamValidationRuns: StreamValidationRun[];
   qualityAutomationDecision: StreamQualityAutomationDecision;
@@ -182,6 +191,7 @@ interface StudioScreenProps {
   liveCaption: LiveCaptionState;
   liveCaptionCues: CaptionOverlayCue[];
   chatReader: ChatReaderState;
+  chatReadoutStopStatus: ChatSpeechStopStatus;
   platformChat: PlatformChatSettings;
   platformChatAuth: PlatformChatAuthSession;
   platformChatOAuth: PlatformChatOAuthSettings;
@@ -196,6 +206,7 @@ interface StudioScreenProps {
   avatarRuntime: AvatarRuntimeState;
   faceTrackingRuntime: FaceTrackingRuntimeState;
   onSceneChange(scene: SceneDocument): void;
+  onAvatarAutoRig(target: Omit<WebAvatarAutoRigRequest, "ticket">, analyze: () => Promise<WebAvatarAutoRigInput>): void;
   onSceneSwitch(sceneId: string): void;
   onSceneCreate(templateId: SceneTemplateId): void;
   onSceneDuplicate(): void;
@@ -370,6 +381,19 @@ type VrmRenderabilityLabelMetrics = {
 const vrmRenderabilityMetricLabel = (metrics: VrmRenderabilityLabelMetrics): string =>
   `primitives ${metrics.vrmMeshPrimitiveCount ?? 0} triangles ${metrics.vrmTrianglePrimitiveCount ?? 0} unsupported modes ${metrics.vrmUnsupportedPrimitiveModeCount ?? 0} skinned ${metrics.vrmSkinnedMeshPrimitiveCount ?? 0} joints ${metrics.vrmSkinJointCount ?? 0} position ${metrics.vrmPositionAccessorCount ?? 0} normals ${metrics.vrmNormalAccessorCount ?? 0} uvs ${metrics.vrmTexcoordAccessorCount ?? 0} vertices ${metrics.vrmVertexCount ?? 0} indices ${metrics.vrmIndexCount ?? 0} bounds ${metrics.vrmBoundsAccessorCount ?? 0} skin attrs ${metrics.vrmSkinningAttributePrimitiveCount ?? 0} morphs ${metrics.vrmMorphTargetCount ?? 0} materials ${metrics.vrmMaterialCount ?? 0} transparent materials ${metrics.vrmTransparentMaterialCount ?? 0} textures ${metrics.vrmTextureCount ?? 0} images ${metrics.vrmImageCount ?? 0} unsupported image mimes ${metrics.vrmUnsupportedImageMimeCount ?? 0}`;
 
+type VrmRenderTelemetryLabelMetrics = {
+  vrmRenderAttemptCount?: number;
+  vrmRenderSuccessCount?: number;
+  vrmRenderFailureAttemptCount?: number;
+  vrmRenderCoalescedRequestCount?: number;
+  vrmLastRenderDurationMs?: number;
+  vrmMaxRenderDurationMs?: number;
+  vrmLastRenderFailureCode?: string;
+};
+
+const vrmRenderTelemetryMetricLabel = (metrics: VrmRenderTelemetryLabelMetrics): string =>
+  `render attempts ${metrics.vrmRenderAttemptCount ?? 0} success ${metrics.vrmRenderSuccessCount ?? 0} failed ${metrics.vrmRenderFailureAttemptCount ?? 0} coalesced ${metrics.vrmRenderCoalescedRequestCount ?? 0} last ${metrics.vrmLastRenderDurationMs ?? 0}ms max ${metrics.vrmMaxRenderDurationMs ?? 0}ms last failure ${metrics.vrmLastRenderFailureCode || "none"}`;
+
 type Live2DPoseLabelMetrics = {
   live2dSourceCount?: number;
   live2dPosePayloadCount?: number;
@@ -432,11 +456,15 @@ const encoderOutputMetricLabel = (diagnostics: StreamDiagnostics): string => {
     (probe.videoEncodedOutputCount ?? 0) > 0 && (probe.audioEncodedOutputCount ?? 0) > 0;
   const formatReady = probe.videoWidth > 0 && probe.videoHeight > 0 && probe.videoFps > 0;
   const output = formatReady ? `${probe.videoWidth}x${probe.videoHeight}@${probe.videoFps}` : "unproven";
-  const matchesTarget =
+  const measuredOutput =
+    (probe.videoMeasuredFps ?? 0) > 0 && (probe.videoMeasuredFrameIntervalSampleCount ?? 0) > 0
+      ? `${probe.videoMeasuredFps?.toFixed(2)}fps/${probe.videoMeasuredFrameIntervalSampleCount} samples`
+      : "measuring";
+  const formatMatchesTarget =
     configured && activeInstancesReady && encodedOutputReady &&
     `${probe.videoWidth}x${probe.videoHeight}` === diagnostics.quality.resolution &&
     probe.videoFps === diagnostics.quality.fps;
-  return `${probe.status} / ${output} / instances ${activeInstancesReady ? "verified" : "unverified"} / encoded ${probe.videoEncodedOutputCount ?? 0}/${probe.audioEncodedOutputCount ?? 0} / ${matchesTarget ? "matched" : "mismatch"}`;
+  return `${probe.status} / format ${output} ${formatMatchesTarget ? "matched" : "mismatch"} / measured ${measuredOutput} / instances ${activeInstancesReady ? "verified" : "unverified"} / encoded ${probe.videoEncodedOutputCount ?? 0}/${probe.audioEncodedOutputCount ?? 0}`;
 };
 
 const sessionNativeRuntimeLabel = (summary: StreamSessionSummary): string =>
@@ -445,7 +473,7 @@ const sessionNativeRuntimeLabel = (summary: StreamSessionSummary): string =>
         appliedCount: summary.nativeRuntime.compositionAppliedCount,
         skippedCount: summary.nativeRuntime.compositionSkippedCount,
         skippedKinds: summary.nativeRuntime.compositionSkippedKinds
-      })} / ${liveRenderGraphMetricLabel(summary.nativeRuntime)} / ${live2dPoseMetricLabel(summary.nativeRuntime)} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${vrmRenderabilityMetricLabel(summary.nativeRuntime)} pose ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} bones ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} expressions / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio / continuity ${summary.nativeRuntime.continuityStatus} incidents ${summary.nativeRuntime.videoStallCount} video ${summary.nativeRuntime.audioStallCount} audio max ${summary.nativeRuntime.maxVideoStallDurationMs}ms/${summary.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${summary.nativeRuntime.avSyncStatus} ${summary.nativeRuntime.avSyncSkewMs}ms max ${summary.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${summary.nativeRuntime.avSyncIncidentCount} critical ${summary.nativeRuntime.avSyncCriticalIncidentCount}`
+      })} / ${liveRenderGraphMetricLabel(summary.nativeRuntime)} / ${live2dPoseMetricLabel(summary.nativeRuntime)} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${vrmRenderabilityMetricLabel(summary.nativeRuntime)} pose ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} bones ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} expressions / ${vrmRenderTelemetryMetricLabel(summary.nativeRuntime)} / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio / continuity ${summary.nativeRuntime.continuityStatus} incidents ${summary.nativeRuntime.videoStallCount} video ${summary.nativeRuntime.audioStallCount} audio max ${summary.nativeRuntime.maxVideoStallDurationMs}ms/${summary.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${summary.nativeRuntime.avSyncStatus} ${summary.nativeRuntime.avSyncSkewMs}ms max ${summary.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${summary.nativeRuntime.avSyncIncidentCount} critical ${summary.nativeRuntime.avSyncCriticalIncidentCount}`
     : "No native runtime evidence stored.";
 
 const sessionHistoryMetricLabel = (diagnostics: StreamDiagnostics): string =>
@@ -509,7 +537,7 @@ const nativeRuntimeMetricLabel = (diagnostics: StreamDiagnostics): string =>
         appliedCount: diagnostics.nativeRuntime.composition.appliedCount,
         skippedCount: diagnostics.nativeRuntime.composition.skippedCount,
         skippedKinds: diagnostics.nativeRuntime.composition.skippedKinds
-      })} / ${liveRenderGraphMetricLabel(diagnostics.nativeRuntime.composition)} / assets ${diagnostics.nativeRuntime.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetCount ?? 0} decoded ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedPixelCount ?? 0} composited ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedPixelCount ?? 0} / app-group ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCount ?? 0} loaded ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0} / ${live2dPoseMetricLabel(diagnostics.nativeRuntime.composition)} / vrm ${diagnostics.nativeRuntime.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} active payloads ${diagnostics.nativeRuntime.composition.vrmPosePayloadCount ?? 0} renderer ${diagnostics.nativeRuntime.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "not-required")} ${diagnostics.nativeRuntime.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} models ${diagnostics.nativeRuntime.composition.vrmModelLoadedCount ?? 0} bones ${diagnostics.nativeRuntime.composition.vrmHumanoidBoneCount ?? 0} expressions ${diagnostics.nativeRuntime.composition.vrmExpressionCount ?? 0} ${vrmRenderabilityMetricLabel(diagnostics.nativeRuntime.composition)} pose ${(diagnostics.nativeRuntime.composition.vrmPoseBoneAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseBoneCount ?? 0} bones ${(diagnostics.nativeRuntime.composition.vrmPoseExpressionAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseExpressionCount ?? 0} expressions${diagnostics.nativeRuntime.audioProcessing?.micEffectsEnabled ? ` / mic fx ${diagnostics.nativeRuntime.audioProcessing.micEffectsPresetId} ${diagnostics.nativeRuntime.audioProcessing.micEffectsProcessedFrames}` : ""}${nativeRuntimeBitrateMetricLabel(diagnostics)}${nativeRuntimeMonitorMetricLabel(diagnostics)}${nativeRuntimeContinuityMetricLabel(diagnostics)}${nativeRuntimeAvSyncMetricLabel(diagnostics)}${diagnostics.nativeRuntime.stale ? " / stale" : ""}${diagnostics.nativeRuntime.publisher.congested ? " / congested" : ""}`
+      })} / ${liveRenderGraphMetricLabel(diagnostics.nativeRuntime.composition)} / ${formatNativeSceneTransitionMetric(diagnostics.nativeRuntime.composition)} / assets ${diagnostics.nativeRuntime.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetCount ?? 0} decoded ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedPixelCount ?? 0} composited ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedPixelCount ?? 0} / app-group ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCount ?? 0} loaded ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0} / ${live2dPoseMetricLabel(diagnostics.nativeRuntime.composition)} / vrm ${diagnostics.nativeRuntime.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} active payloads ${diagnostics.nativeRuntime.composition.vrmPosePayloadCount ?? 0} renderer ${diagnostics.nativeRuntime.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "not-required")} ${diagnostics.nativeRuntime.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} models ${diagnostics.nativeRuntime.composition.vrmModelLoadedCount ?? 0} bones ${diagnostics.nativeRuntime.composition.vrmHumanoidBoneCount ?? 0} expressions ${diagnostics.nativeRuntime.composition.vrmExpressionCount ?? 0} ${vrmRenderabilityMetricLabel(diagnostics.nativeRuntime.composition)} pose ${(diagnostics.nativeRuntime.composition.vrmPoseBoneAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseBoneCount ?? 0} bones ${(diagnostics.nativeRuntime.composition.vrmPoseExpressionAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseExpressionCount ?? 0} expressions / ${vrmRenderTelemetryMetricLabel(diagnostics.nativeRuntime.composition)}${diagnostics.nativeRuntime.audioProcessing?.micEffectsEnabled ? ` / mic fx ${diagnostics.nativeRuntime.audioProcessing.micEffectsPresetId} ${diagnostics.nativeRuntime.audioProcessing.micEffectsProcessedFrames}` : ""}${nativeRuntimeBitrateMetricLabel(diagnostics)}${nativeRuntimeMonitorMetricLabel(diagnostics)}${nativeRuntimeContinuityMetricLabel(diagnostics)}${nativeRuntimeAvSyncMetricLabel(diagnostics)}${diagnostics.nativeRuntime.stale ? " / stale" : ""}${diagnostics.nativeRuntime.publisher.congested ? " / congested" : ""}`
     : "Not linked";
 
 const deviceResourceMetricLabel = (diagnostics: StreamDiagnostics): string => {
@@ -519,11 +547,14 @@ const deviceResourceMetricLabel = (diagnostics: StreamDiagnostics): string => {
   }
   const battery = device.batteryLevelPercent >= 0 ? `${device.batteryLevelPercent}%` : "unknown";
   const power = device.charging ? `charging ${device.powerSource}` : device.powerSource;
-  return `${device.thermalState} / battery ${battery} / ${power} / ${device.lowPowerMode ? "low power" : "normal power"}`;
+  const network = device.network
+    ? ` / network ${device.network.transport} ${device.network.status}${device.network.constrained ? " / constrained" : ""}${device.network.metered ? " / metered" : ""} / switches ${device.network.changeCount}`
+    : "";
+  return `${device.thermalState} / battery ${battery} / ${power} / ${device.lowPowerMode ? "low power" : "normal power"}${network}`;
 };
 
 const audioGuardMetricLabel = (diagnostics: StreamDiagnostics): string =>
-  `${diagnostics.audio.audioGuard.status} / ${diagnostics.audio.audioGuard.nativeMeterStale ? "stale" : "fresh"} / clip ${diagnostics.audio.audioGuard.nativeClippedSamplePercent}% / limiter ${diagnostics.audio.audioGuard.nativeLimitedSamplePercent}% / peak ${Math.round(diagnostics.audio.audioGuard.lastSessionPeakLevel * 100)}%`;
+  `${diagnostics.audio.audioGuard.status} / ${formatBroadcastPcmMeter(diagnostics.audio.audioGuard)} / compressor ${diagnostics.audio.audioGuard.nativeCompressedSamplePercent}% max GR ${diagnostics.audio.audioGuard.nativeMaximumCompressorGainReductionDb} dB / limiter ${diagnostics.audio.audioGuard.nativeLimitedSamplePercent}% / duck ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingSupported === true ? `${diagnostics.nativeRuntime.audioProcessing.micEffectsDuckingActive ? "active" : "ready"} ${diagnostics.nativeRuntime.audioProcessing.micEffectsDuckedFrames ?? 0}f` : "unavailable"} / peak ${Math.round(diagnostics.audio.audioGuard.lastSessionPeakLevel * 100)}%`;
 
 const audioSilenceGuardMetricLabel = (diagnostics: StreamDiagnostics): string =>
   `${diagnostics.audio.audioSilenceGuard.status} / ${diagnostics.audio.audioSilenceGuard.evidenceSource} / samples ${diagnostics.audio.audioSilenceGuard.sampleCount} / active ${diagnostics.audio.audioSilenceGuard.activePercent}% / peak ${Math.round(diagnostics.audio.audioSilenceGuard.peakLevel * 100)}%`;
@@ -576,6 +607,8 @@ export const StudioScreen = ({
   streamSessionEvents,
   streamHealthSamples,
   streamSessionSummaries,
+  streamSessionSummaryPending,
+  streamSessionMicExpected,
   audioLevelSamples,
   streamValidationRuns,
   qualityAutomationDecision,
@@ -587,6 +620,7 @@ export const StudioScreen = ({
   liveCaption,
   liveCaptionCues,
   chatReader,
+  chatReadoutStopStatus,
   platformChat,
   platformChatAuth,
   platformChatOAuth,
@@ -601,6 +635,7 @@ export const StudioScreen = ({
   avatarRuntime,
   faceTrackingRuntime,
   onSceneChange,
+  onAvatarAutoRig,
   onSceneSwitch,
   onSceneCreate,
   onSceneDuplicate,
@@ -647,6 +682,7 @@ export const StudioScreen = ({
   const isBusy = snapshot.state.status === "preparing" || snapshot.state.status === "stopping";
   const canStop = isLive || snapshot.state.status === "failed";
   const operationBusy = operationStatus?.kind === "pending";
+  const canInterruptReconnect = operationStatus?.kind === "pending" && operationStatus.action === "reconnect";
   const platformApiBusy = Boolean(platformApiOperationLabel);
   const setupLocked = isLive || isBusy || operationBusy || platformApiBusy;
   const sceneSwitchLocked = isBusy || operationBusy || platformApiBusy;
@@ -798,7 +834,9 @@ export const StudioScreen = ({
     {
       chatReader: chatReader.settings,
       platformChatConnection,
-      audioLevelSamples
+      audioLevelSamples,
+      sessionSummaryPending: streamSessionSummaryPending,
+      sessionMicExpected: streamSessionMicExpected
     }
   );
   const startPreflight = createStreamStartPreflightReport({
@@ -930,7 +968,7 @@ export const StudioScreen = ({
     if (setupLocked) {
       return;
     }
-    const source = createTextOverlayPresetSource(presetId);
+    const source = placeLiveCaptionPreset(scene, createTextOverlayPresetSource(presetId), profile.quality);
     onSceneChange(addSource(scene, source));
     onSelectSource(source.id);
   };
@@ -943,7 +981,10 @@ export const StudioScreen = ({
     onSceneChange(updateSource(scene, selectedSource.id, (source) => ({ ...source, name })));
   };
 
-  const updateSelectedIllustrationRig = (key: keyof AvatarIllustrationRig, value: number) => {
+  const updateSelectedIllustrationRig = <Key extends keyof AvatarIllustrationRig,>(
+    key: Key,
+    value: AvatarIllustrationRig[Key]
+  ) => {
     onSceneChange(
       updateSource(scene, selectedSource.id, (source) =>
         source.kind === "pngtuber"
@@ -959,12 +1000,17 @@ export const StudioScreen = ({
     );
   };
 
-  const autoRigSelectedAvatar = async () => {
-    if (setupLocked || selectedSource.kind !== "pngtuber") {
+  const autoRigSelectedAvatar = () => {
+    if (setupLocked || selectedSource.kind !== "pngtuber" || selectedSource.locked) {
       return;
     }
-    const rigInput = await resolveBrowserAvatarRigInferenceInput(selectedSource.imageUri);
-    onSceneChange(applyInferredAvatarIllustrationRig(scene, selectedSource.id, {}, rigInput));
+    const uri = selectedSource.imageUri;
+    onAvatarAutoRig({
+      sceneId: scene.id,
+      sourceId: selectedSource.id,
+      uri,
+      expectedRig: selectedSource.illustrationRig
+    }, () => resolveBrowserAvatarRigInferenceInput(uri));
   };
 
   return (
@@ -1156,7 +1202,7 @@ export const StudioScreen = ({
               <Play size={18} />
               <span>Go Live</span>
             </button>
-            <button className="danger-action" type="button" disabled={operationBusy || isBusy || !canStop} onClick={onStop}>
+            <button className="danger-action" type="button" disabled={(operationBusy && !canInterruptReconnect) || isBusy || !canStop} onClick={onStop}>
               <Square size={18} />
               <span>Stop</span>
             </button>
@@ -1304,7 +1350,6 @@ export const StudioScreen = ({
               <textarea
                 value={quickTextDeckInput}
                 disabled={quickSubtitleLocked}
-                maxLength={1200}
                 rows={4}
                 placeholder={"[subtitle] こんにちは\n[notice] 少しお待ちください"}
                 onChange={(event) => updateQuickTextDeckInput(event.target.value)}
@@ -1466,7 +1511,9 @@ export const StudioScreen = ({
                       }
                       onSceneChange(
                         updateSource(scene, selectedSource.id, (source) =>
-                          source.kind === "text" ? applyTextOverlayPresetStyle(source, presetId) : source
+                          source.kind === "text"
+                            ? placeLiveCaptionPreset(scene, applyTextOverlayPresetStyle(source, presetId), profile.quality)
+                            : source
                         )
                       );
                       event.currentTarget.value = "";
@@ -1818,6 +1865,26 @@ export const StudioScreen = ({
                   <span>Auto rig</span>
                 </button>
                 <AvatarRigQualityPanel rig={selectedSource.illustrationRig} />
+                <div className="segmented avatar-deformation-mode" role="group" aria-label="Avatar deformation mode">
+                  <button
+                    className={`segmented-button ${selectedSource.illustrationRig.deformationMode === "mesh-v1" ? "active" : ""}`}
+                    type="button"
+                    disabled={setupLocked}
+                    aria-pressed={selectedSource.illustrationRig.deformationMode === "mesh-v1"}
+                    onClick={() => updateSelectedIllustrationRig("deformationMode", "mesh-v1")}
+                  >
+                    Mesh
+                  </button>
+                  <button
+                    className={`segmented-button ${selectedSource.illustrationRig.deformationMode === "slices-v1" ? "active" : ""}`}
+                    type="button"
+                    disabled={setupLocked}
+                    aria-pressed={selectedSource.illustrationRig.deformationMode === "slices-v1"}
+                    onClick={() => updateSelectedIllustrationRig("deformationMode", "slices-v1")}
+                  >
+                    Legacy
+                  </button>
+                </div>
                 <SpeechSlider
                   label="Face X"
                   value={selectedSource.illustrationRig.faceCenterX}
@@ -1908,15 +1975,38 @@ export const StudioScreen = ({
                   disabled={setupLocked}
                   onChange={(mouthLineY) => updateSelectedIllustrationRig("mouthLineY", mouthLineY)}
                 />
-                <SpeechSlider
-                  label="Rig slices"
-                  value={selectedSource.illustrationRig.sliceCount}
-                  min={12}
-                  max={40}
-                  step={1}
-                  disabled={setupLocked}
-                  onChange={(sliceCount) => updateSelectedIllustrationRig("sliceCount", Math.round(sliceCount))}
-                />
+                {selectedSource.illustrationRig.deformationMode === "mesh-v1" ? (
+                  <>
+                    <SpeechSlider
+                      label="Mesh columns"
+                      value={selectedSource.illustrationRig.meshColumns}
+                      min={4}
+                      max={16}
+                      step={1}
+                      disabled={setupLocked}
+                      onChange={(meshColumns) => updateSelectedIllustrationRig("meshColumns", Math.round(meshColumns))}
+                    />
+                    <SpeechSlider
+                      label="Mesh rows"
+                      value={selectedSource.illustrationRig.meshRows}
+                      min={8}
+                      max={32}
+                      step={1}
+                      disabled={setupLocked}
+                      onChange={(meshRows) => updateSelectedIllustrationRig("meshRows", Math.round(meshRows))}
+                    />
+                  </>
+                ) : (
+                  <SpeechSlider
+                    label="Rig slices"
+                    value={selectedSource.illustrationRig.sliceCount}
+                    min={12}
+                    max={40}
+                    step={1}
+                    disabled={setupLocked}
+                    onChange={(sliceCount) => updateSelectedIllustrationRig("sliceCount", Math.round(sliceCount))}
+                  />
+                )}
               </>
             ) : null}
             {selectedSource.kind === "chat" ? (
@@ -2112,15 +2202,208 @@ export const StudioScreen = ({
                 disabled={setupLocked}
                 onChange={(noiseGateDb) => updateMicEffects({ noiseGateDb })}
               />
+              <div className="section-kicker">Compressor mode</div>
+              <div className="protocol-row" role="group" aria-label="compressor mode">
+                <button
+                  className={`segmented-button ${!profile.micEffects.compressorAdvancedEnabled ? "active" : ""}`}
+                  type="button"
+                  disabled={setupLocked}
+                  onClick={() => updateMicEffects({ compressorAdvancedEnabled: false })}
+                >
+                  Simple
+                </button>
+                <button
+                  className={`segmented-button ${profile.micEffects.compressorAdvancedEnabled ? "active" : ""}`}
+                  type="button"
+                  disabled={setupLocked}
+                  onClick={() => updateMicEffects({ compressorAdvancedEnabled: true })}
+                >
+                  Advanced
+                </button>
+              </div>
+              {!profile.micEffects.compressorAdvancedEnabled ? (
+                <SpeechSlider
+                  label="Compression"
+                  value={profile.micEffects.compression}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  disabled={setupLocked}
+                  onChange={(compression) => updateMicEffects({ compression })}
+                />
+              ) : (
+                <>
+                  <SpeechSlider
+                    label="Threshold dB"
+                    value={profile.micEffects.compressorThresholdDb}
+                    min={-40}
+                    max={-3}
+                    step={0.5}
+                    disabled={setupLocked}
+                    onChange={(compressorThresholdDb) => updateMicEffects({ compressorThresholdDb })}
+                  />
+                  <SpeechSlider
+                    label="Ratio :1"
+                    value={profile.micEffects.compressorRatio}
+                    min={1}
+                    max={20}
+                    step={0.25}
+                    disabled={setupLocked}
+                    onChange={(compressorRatio) => updateMicEffects({ compressorRatio })}
+                  />
+                  <SpeechSlider
+                    label="Knee dB"
+                    value={profile.micEffects.compressorKneeDb}
+                    min={0}
+                    max={12}
+                    step={0.5}
+                    disabled={setupLocked}
+                    onChange={(compressorKneeDb) => updateMicEffects({ compressorKneeDb })}
+                  />
+                  <SpeechSlider
+                    label="Attack ms"
+                    value={profile.micEffects.compressorAttackMs}
+                    min={1}
+                    max={100}
+                    step={1}
+                    disabled={setupLocked}
+                    onChange={(compressorAttackMs) => updateMicEffects({ compressorAttackMs })}
+                  />
+                  <SpeechSlider
+                    label="Release ms"
+                    value={profile.micEffects.compressorReleaseMs}
+                    min={20}
+                    max={1_000}
+                    step={10}
+                    disabled={setupLocked}
+                    onChange={(compressorReleaseMs) => updateMicEffects({ compressorReleaseMs })}
+                  />
+                  <SpeechSlider
+                    label="Makeup dB"
+                    value={profile.micEffects.compressorMakeupGainDb}
+                    min={0}
+                    max={12}
+                    step={0.5}
+                    disabled={setupLocked}
+                    onChange={(compressorMakeupGainDb) => updateMicEffects({ compressorMakeupGainDb })}
+                  />
+                </>
+              )}
+              <div className="section-kicker">3-band EQ</div>
               <SpeechSlider
-                label="Compression"
-                value={profile.micEffects.compression}
+                label="Low dB"
+                value={profile.micEffects.eqLowDb}
+                min={-12}
+                max={12}
+                step={0.5}
+                disabled={setupLocked}
+                onChange={(eqLowDb) => updateMicEffects({ eqLowDb })}
+              />
+              <SpeechSlider
+                label="Mid dB"
+                value={profile.micEffects.eqMidDb}
+                min={-12}
+                max={12}
+                step={0.5}
+                disabled={setupLocked}
+                onChange={(eqMidDb) => updateMicEffects({ eqMidDb })}
+              />
+              <SpeechSlider
+                label="High dB"
+                value={profile.micEffects.eqHighDb}
+                min={-12}
+                max={12}
+                step={0.5}
+                disabled={setupLocked}
+                onChange={(eqHighDb) => updateMicEffects({ eqHighDb })}
+              />
+              <SpeechSlider
+                label="Voice pitch"
+                value={profile.micEffects.voicePitchSemitones}
+                min={-12}
+                max={12}
+                step={1}
+                disabled={setupLocked}
+                onChange={(voicePitchSemitones) => updateMicEffects({ voicePitchSemitones })}
+              />
+              <SpeechSlider
+                label="Reverb"
+                value={profile.micEffects.reverbMix}
                 min={0}
-                max={1}
+                max={0.5}
                 step={0.01}
                 disabled={setupLocked}
-                onChange={(compression) => updateMicEffects({ compression })}
+                onChange={(reverbMix) => updateMicEffects({ reverbMix })}
               />
+              <div className="section-kicker">Auto duck</div>
+              <div className="protocol-row" role="group" aria-label="sidechain ducking">
+                <button
+                  className={`segmented-button ${!profile.micEffects.duckingEnabled ? "active" : ""}`}
+                  type="button"
+                  disabled={setupLocked}
+                  onClick={() => updateMicEffects({ duckingEnabled: false })}
+                >
+                  Off
+                </button>
+                <button
+                  className={`segmented-button ${profile.micEffects.duckingEnabled ? "active" : ""}`}
+                  type="button"
+                  disabled={setupLocked}
+                  onClick={() => updateMicEffects({ duckingEnabled: true })}
+                >
+                  <Volume2 size={16} />
+                  Duck
+                </button>
+              </div>
+              {profile.micEffects.duckingEnabled ? (
+                <>
+                  <SpeechSlider
+                    label="Duck threshold dB"
+                    value={profile.micEffects.duckingThresholdDb}
+                    min={-60}
+                    max={-10}
+                    step={1}
+                    disabled={setupLocked}
+                    onChange={(duckingThresholdDb) => updateMicEffects({ duckingThresholdDb })}
+                  />
+                  <SpeechSlider
+                    label="Duck amount dB"
+                    value={profile.micEffects.duckingAttenuationDb}
+                    min={0}
+                    max={24}
+                    step={1}
+                    disabled={setupLocked}
+                    onChange={(duckingAttenuationDb) => updateMicEffects({ duckingAttenuationDb })}
+                  />
+                  <SpeechSlider
+                    label="Duck attack ms"
+                    value={profile.micEffects.duckingAttackMs}
+                    min={5}
+                    max={250}
+                    step={5}
+                    disabled={setupLocked}
+                    onChange={(duckingAttackMs) => updateMicEffects({ duckingAttackMs })}
+                  />
+                  <SpeechSlider
+                    label="Duck hold ms"
+                    value={profile.micEffects.duckingHoldMs}
+                    min={0}
+                    max={1_000}
+                    step={10}
+                    disabled={setupLocked}
+                    onChange={(duckingHoldMs) => updateMicEffects({ duckingHoldMs })}
+                  />
+                  <SpeechSlider
+                    label="Duck release ms"
+                    value={profile.micEffects.duckingReleaseMs}
+                    min={50}
+                    max={2_000}
+                    step={10}
+                    disabled={setupLocked}
+                    onChange={(duckingReleaseMs) => updateMicEffects({ duckingReleaseMs })}
+                  />
+                </>
+              ) : null}
               <div className="monitor-row">
                 <button
                   className={`segmented-button ${profile.micEffects.monitorEnabled ? "active" : ""}`}
@@ -2375,6 +2658,7 @@ export const StudioScreen = ({
 
           <ChatReaderPanel
             chatReader={chatReader}
+            chatReadoutStopStatus={chatReadoutStopStatus}
             platformChat={platformChat}
             streamKeyOperationPlatform={resolvePlatformStreamKeyOperationPlatform(profile)}
             platformChatAuth={platformChatAuth}
@@ -2754,15 +3038,17 @@ const StreamValidationRecorder = ({
   const [appBuild, setAppBuild] = useState("debug");
   const [networkProfile, setNetworkProfile] = useState("private RTMPS");
   const [monitorLatencyMs, setMonitorLatencyMs] = useState("");
+  const monitorLatencyErrorId = useId();
   const [monitorTuningNote, setMonitorTuningNote] = useState("");
   const [result, setResult] = useState<StreamValidationRunResult>(() => validationRunResultFromDiagnostics(diagnostics));
   const latestRun = diagnostics.validationEvidence.latestRun;
   const latestRunAudioLabel = latestRun ? formatStreamValidationRunAudioLabel(latestRun) : null;
   const nativeRuntimePreview = createStreamValidationNativeRuntimePreview(diagnostics, devicePlatform);
-  const audioMonitorPreview = createStreamValidationAudioMonitorPreview(
+  const manualLatency = parseMonitorLatencyInput(monitorLatencyMs);
+  const audioMonitorPreview = manualLatency.invalid ? null : createStreamValidationAudioMonitorPreview(
     diagnostics,
     {
-      measuredLatencyMs: parseOptionalLatencyMs(monitorLatencyMs),
+      measuredLatencyMs: manualLatency.value,
       note: monitorTuningNote
     },
     secrets
@@ -2778,6 +3064,7 @@ const StreamValidationRecorder = ({
   }, [diagnostics.validation.status]);
 
   const record = () => {
+    if (manualLatency.invalid) return;
     onRecordStreamValidationRun(
       createStreamValidationRun({
         diagnostics,
@@ -2787,7 +3074,7 @@ const StreamValidationRecorder = ({
         appBuild,
         networkProfile,
         audioMonitorTuning: {
-          measuredLatencyMs: parseOptionalLatencyMs(monitorLatencyMs),
+          measuredLatencyMs: manualLatency.value,
           note: monitorTuningNote
         },
         result,
@@ -2852,10 +3139,10 @@ const StreamValidationRecorder = ({
           <em>{latestDashboardFreshness.recommendation}</em>
         </div>
       ) : null}
-      <div className={`diagnostic-incident ${validationItemTone(audioMonitorPreview.monitorLatencyStatus)}`}>
+      <div className={`diagnostic-incident ${validationItemTone(audioMonitorPreview?.monitorLatencyStatus ?? "warn")}`}>
         <strong>Monitor latency preview</strong>
-        <span>{audioMonitorPreview.summary}</span>
-        <em>{audioMonitorPreview.recommendation}</em>
+        <span>{audioMonitorPreview?.summary ?? "Manual monitor latency is invalid."}</span>
+        {audioMonitorPreview ? <em>{audioMonitorPreview.recommendation}</em> : null}
       </div>
       <div className={`diagnostic-incident ${validationItemTone(nativeRuntimePreview.status)}`}>
         <strong>Native runtime preview</strong>
@@ -2913,23 +3200,30 @@ const StreamValidationRecorder = ({
           <span>Network</span>
           <input value={networkProfile} onChange={(event) => setNetworkProfile(event.target.value)} />
         </label>
-        <label className="field">
-          <span>Monitor latency ms</span>
-          <input
-            inputMode="numeric"
-            value={monitorLatencyMs}
-            onChange={(event) => setMonitorLatencyMs(event.target.value)}
-            placeholder="120"
-          />
-        </label>
-        <label className="field">
-          <span>Monitor route note</span>
-          <input
-            value={monitorTuningNote}
-            onChange={(event) => setMonitorTuningNote(event.target.value)}
-            placeholder="wired baseline / Bluetooth reviewed"
-          />
-        </label>
+        <div>
+          <label className="field">
+            <span>Monitor latency ms</span>
+            <input
+              inputMode="numeric"
+              value={monitorLatencyMs}
+              onChange={(event) => setMonitorLatencyMs(event.target.value)}
+              placeholder="120"
+              aria-invalid={manualLatency.invalid}
+              aria-describedby={manualLatency.invalid ? monitorLatencyErrorId : undefined}
+            />
+          </label>
+          {manualLatency.invalid ? <p className="field-note" id={monitorLatencyErrorId} role="alert">{invalidMonitorLatencyMessage}</p> : null}
+        </div>
+        <div>
+          <label className="field">
+            <span>Monitor route note</span>
+            <input
+              value={monitorTuningNote}
+              onChange={(event) => setMonitorTuningNote(event.target.value)}
+              placeholder="wired baseline / Bluetooth reviewed"
+            />
+          </label>
+        </div>
         <div className="protocol-row" role="group" aria-label="validation result">
           {(["pass", "warn", "fail"] as StreamValidationRunResult[]).map((item) => (
             <button
@@ -2942,7 +3236,7 @@ const StreamValidationRecorder = ({
             </button>
           ))}
         </div>
-        <button className="secondary-action compact-action diagnostic-export" type="button" onClick={record}>
+        <button className="secondary-action compact-action diagnostic-export" type="button" disabled={manualLatency.invalid} onClick={record}>
           <ShieldCheck size={15} />
           Record Evidence
         </button>
@@ -2966,11 +3260,6 @@ const StreamValidationRecorder = ({
 
 const validationRunResultFromDiagnostics = (diagnostics: StreamDiagnostics): StreamValidationRunResult =>
   diagnostics.validation.status === "ready" ? "pass" : diagnostics.validation.status === "blocked" ? "fail" : "warn";
-
-const parseOptionalLatencyMs = (value: string): number | null => {
-  const normalized = Number.parseInt(value.trim(), 10);
-  return Number.isFinite(normalized) ? Math.max(0, normalized) : null;
-};
 
 const validationEvidenceTone = (diagnostics: StreamDiagnostics): "pass" | "warn" | "fail" =>
   diagnostics.validationEvidence.status === "ready"
@@ -3003,7 +3292,7 @@ const validationRunNativeRuntimeLabel = (run: StreamValidationRun): string | nul
         appliedCount: run.nativeRuntime.compositionAppliedCount,
         skippedCount: run.nativeRuntime.compositionSkippedCount,
         skippedKinds: run.nativeRuntime.compositionSkippedKinds
-      })} / ${liveRenderGraphMetricLabel(run.nativeRuntime)} / ${live2dPoseMetricLabel(run.nativeRuntime)} / vrm ${run.nativeRuntime.vrmActivePoseCount}/${run.nativeRuntime.vrmSourceCount} active payloads ${run.nativeRuntime.vrmPosePayloadCount} renderer ${run.nativeRuntime.vrmRendererStatus} ${run.nativeRuntime.vrmRenderedSourceCount}/${run.nativeRuntime.vrmSourceCount} models ${run.nativeRuntime.vrmModelLoadedCount} bones ${run.nativeRuntime.vrmHumanoidBoneCount} expressions ${run.nativeRuntime.vrmExpressionCount} ${vrmRenderabilityMetricLabel(run.nativeRuntime)} pose ${run.nativeRuntime.vrmPoseBoneAppliedCount}/${run.nativeRuntime.vrmPoseBoneCount} bones ${run.nativeRuntime.vrmPoseExpressionAppliedCount}/${run.nativeRuntime.vrmPoseExpressionCount} expressions / continuity ${run.nativeRuntime.continuityStatus} incidents ${run.nativeRuntime.videoStallCount} video ${run.nativeRuntime.audioStallCount} audio max ${run.nativeRuntime.maxVideoStallDurationMs}ms/${run.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${run.nativeRuntime.avSyncStatus} ${run.nativeRuntime.avSyncSkewMs}ms max ${run.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${run.nativeRuntime.avSyncIncidentCount} critical ${run.nativeRuntime.avSyncCriticalIncidentCount}`
+      })} / ${liveRenderGraphMetricLabel(run.nativeRuntime)} / ${live2dPoseMetricLabel(run.nativeRuntime)} / vrm ${run.nativeRuntime.vrmActivePoseCount}/${run.nativeRuntime.vrmSourceCount} active payloads ${run.nativeRuntime.vrmPosePayloadCount} renderer ${run.nativeRuntime.vrmRendererStatus} ${run.nativeRuntime.vrmRenderedSourceCount}/${run.nativeRuntime.vrmSourceCount} models ${run.nativeRuntime.vrmModelLoadedCount} bones ${run.nativeRuntime.vrmHumanoidBoneCount} expressions ${run.nativeRuntime.vrmExpressionCount} ${vrmRenderabilityMetricLabel(run.nativeRuntime)} pose ${run.nativeRuntime.vrmPoseBoneAppliedCount}/${run.nativeRuntime.vrmPoseBoneCount} bones ${run.nativeRuntime.vrmPoseExpressionAppliedCount}/${run.nativeRuntime.vrmPoseExpressionCount} expressions / ${vrmRenderTelemetryMetricLabel(run.nativeRuntime)} / continuity ${run.nativeRuntime.continuityStatus} incidents ${run.nativeRuntime.videoStallCount} video ${run.nativeRuntime.audioStallCount} audio max ${run.nativeRuntime.maxVideoStallDurationMs}ms/${run.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${run.nativeRuntime.avSyncStatus} ${run.nativeRuntime.avSyncSkewMs}ms max ${run.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${run.nativeRuntime.avSyncIncidentCount} critical ${run.nativeRuntime.avSyncCriticalIncidentCount}`
     : null;
 
 const validationRunMonitorHoldLabel = (run: StreamValidationRun): string | null =>
@@ -3051,6 +3340,8 @@ const LiveCaptionPanel = ({
   onTestCue(): void;
 }) => {
   const latestCue = cues.at(-1);
+  const languageId = useId();
+  const language = useCaptionLanguageEditor(liveCaption.settings.language, (value) => onSettingsChange({ language: value }));
   return (
     <section className="panel">
       <PanelTitle icon={<Mic size={18} />} title="Live Captions" />
@@ -3064,10 +3355,23 @@ const LiveCaptionPanel = ({
         </button>
         <span className={`chat-source-status ${liveCaption.status}`}>{liveCaption.status}</span>
       </div>
-      <label className="field">
-        <span>Language</span>
-        <input value={liveCaption.settings.language} onChange={(event) => onSettingsChange({ language: event.target.value })} />
-      </label>
+      <form className="field" onSubmit={(event) => {
+        event.preventDefault();
+        language.apply();
+      }}>
+        <label htmlFor={languageId}>Language</label>
+        <input
+          id={languageId}
+          value={language.value}
+          onChange={(event) => language.edit(event.target.value)}
+          aria-invalid={language.invalid}
+          aria-describedby={language.invalid ? `${languageId}-error` : undefined}
+          autoCapitalize="none"
+          spellCheck={false}
+        />
+        <button className="secondary-action" type="submit" disabled={!language.changed}>Apply Language</button>
+        {language.invalid ? <span id={`${languageId}-error`} role="alert">Invalid language tag.</span> : null}
+      </form>
       <SpeechSlider
         label="Caption Length"
         value={liveCaption.settings.maxCueLength}
@@ -3095,7 +3399,7 @@ const LiveCaptionPanel = ({
         <button className="segmented-button" type="button" disabled={!liveCaption.settings.enabled} onClick={onTestCue}>
           <span>Test Caption</span>
         </button>
-        <button className="segmented-button" type="button" disabled={liveCaption.cues.length === 0} onClick={onClear}>
+        <button className="segmented-button" type="button" disabled={liveCaption.cues.length === 0 && !liveCaption.testCue} onClick={onClear}>
           <span>Clear</span>
         </button>
       </div>
@@ -3116,6 +3420,7 @@ const LiveCaptionPanel = ({
 
 const ChatReaderPanel = ({
   chatReader,
+  chatReadoutStopStatus,
   platformChat,
   streamKeyOperationPlatform,
   platformChatAuth,
@@ -3144,6 +3449,7 @@ const ChatReaderPanel = ({
   onPlatformChatSampleIngest
 }: {
   chatReader: ChatReaderState;
+  chatReadoutStopStatus: ChatSpeechStopStatus;
   platformChat: PlatformChatSettings;
   streamKeyOperationPlatform: ReturnType<typeof resolvePlatformStreamKeyOperationPlatform>;
   platformChatAuth: PlatformChatAuthSession;
@@ -3174,6 +3480,20 @@ const ChatReaderPanel = ({
   const [author, setAuthor] = useState("viewer");
   const [body, setBody] = useState("Nice stream!");
   const [mutedWords, setMutedWords] = useState(chatReader.settings.mutedWords.join(", "));
+  const readToggleRef = useRef<HTMLButtonElement>(null);
+  const retryHadFocus = useRef(false);
+  const readoutStopMessage = getChatSpeechStopMessage(chatReadoutStopStatus);
+  const readoutStopAnnouncement = useChatSpeechStopAnnouncement(chatReadoutStopStatus);
+  const readoutStopAnnouncementId = useId();
+  const canRetryReadoutStop = chatReadoutStopStatus === "unconfirmed";
+
+  useLayoutEffect(() => {
+    if (chatReadoutStopStatus !== "idle") return;
+    if (retryHadFocus.current && document.activeElement === document.body && document.hasFocus()) {
+      readToggleRef.current?.focus({ preventScroll: true });
+    }
+    retryHadFocus.current = false;
+  }, [chatReadoutStopStatus]);
   const platformStatus = getPlatformChatConnectionStatus(platformChat);
   const isNetworkConnected = platformChatConnection.phase === "connected" || platformChatConnection.phase === "connecting";
   const oauthClientId = platformChat.platform === "youtube" ? platformChatOAuth.youtubeClientId : platformChatOAuth.twitchClientId;
@@ -3199,10 +3519,12 @@ const ChatReaderPanel = ({
   return (
     <section className="control-panel">
       <PanelTitle icon={<MessageCircle size={18} />} title="Chat Reader" />
+      <span className="chat-readout-live-status" id={readoutStopAnnouncementId} role="status">{readoutStopAnnouncement}</span>
       <div className="chat-reader-status">
         <button
           className={`segmented-button ${chatReader.settings.enabled ? "active" : ""}`}
           type="button"
+          ref={readToggleRef}
           onClick={() => onSettingsChange({ enabled: !chatReader.settings.enabled })}
         >
           <Volume2 size={16} />
@@ -3223,6 +3545,27 @@ const ChatReaderPanel = ({
           Clear
         </button>
       </div>
+      {chatReadoutStopStatus !== "idle" ? (
+        <div className="chat-readout-recovery">
+          <span aria-hidden="true">{readoutStopMessage}</span>
+          <button
+            className="secondary-action compact-action"
+            type="button"
+            aria-disabled={!canRetryReadoutStop}
+            aria-describedby={chatReadoutStopStatus === "stalled" ? readoutStopAnnouncementId : undefined}
+            onClick={() => {
+              if (canRetryReadoutStop) onSettingsChange({ enabled: false });
+            }}
+            onFocus={() => { retryHadFocus.current = true; }}
+            onBlur={(event) => {
+              if (event.relatedTarget) retryHadFocus.current = false;
+            }}
+          >
+            <RotateCcw size={15} aria-hidden="true" />
+            Retry Stop
+          </button>
+        </div>
+      ) : null}
 
       <label className="field">
         <span>Author</span>
@@ -3494,10 +3837,7 @@ const ChatReaderPanel = ({
   );
 };
 
-type BrowserAvatarRigInferenceInput = Pick<
-  AvatarIllustrationRigInferenceInput,
-  "imageAspectRatio" | "imageAnalysis" | "landmarkAnalysis"
->;
+type BrowserAvatarRigInferenceInput = WebAvatarAutoRigInput;
 
 const resolveBrowserAvatarRigInferenceInput = (uri: string): Promise<BrowserAvatarRigInferenceInput> => {
   const trimmedUri = uri.trim();
@@ -3569,7 +3909,7 @@ const loadBrowserAvatarRigInferenceInput = (
                 input: createBrowserAvatarRigInferenceInput(
                   imageAspectRatio,
                   imageAnalysis,
-                  selectBrowserAvatarRigLandmarkAnalysis(landmarkAnalysis, pixelLandmarkAnalysis)
+                  selectAvatarIllustrationLandmarkAnalysis(landmarkAnalysis, pixelLandmarkAnalysis)
                 ),
                 analysisReadable: true
               });
@@ -3619,19 +3959,6 @@ const createBrowserAvatarRigInferenceInput = (
   ...(imageAnalysis ? { imageAnalysis } : {}),
   ...(landmarkAnalysis ? { landmarkAnalysis } : {})
 });
-
-const selectBrowserAvatarRigLandmarkAnalysis = (
-  detectorAnalysis: BrowserAvatarRigInferenceInput["landmarkAnalysis"],
-  pixelAnalysis: BrowserAvatarRigInferenceInput["landmarkAnalysis"]
-): BrowserAvatarRigInferenceInput["landmarkAnalysis"] => {
-  if (!detectorAnalysis) {
-    return pixelAnalysis;
-  }
-  if (!pixelAnalysis || detectorAnalysis.confidence >= 0.82) {
-    return detectorAnalysis;
-  }
-  return pixelAnalysis.confidence > detectorAnalysis.confidence ? pixelAnalysis : detectorAnalysis;
-};
 
 interface BrowserFaceDetector {
   detect(image: HTMLCanvasElement): Promise<BrowserDetectedFace[]>;
@@ -4036,14 +4363,14 @@ const AvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) => {
       <div className="rig-quality-body">
         <div className="rig-map" aria-hidden="true">
           <span className="rig-face-band" style={faceBandStyle} />
-          <RigMapAnchor label="Face" x={rig.faceCenterX} y={rig.faceCenterY} />
+          <RigMapAnchor label="F" title="Face center" x={rig.faceCenterX} y={rig.faceCenterY} />
           <RigMapAnchor label="L" x={rig.leftEyeX} y={rig.eyeLineY} />
           <RigMapAnchor label="R" x={rig.rightEyeX} y={rig.eyeLineY} />
           <RigMapAnchor label="M" x={rig.mouthCenterX} y={rig.mouthLineY} />
-          <RigMapLine label="Hair" value={rig.hairLineY} />
-          <RigMapLine label="Eye" value={rig.eyeLineY} />
-          <RigMapLine label="Mouth" value={rig.mouthLineY} />
-          <RigMapLine label="Shoulder" value={rig.shoulderLineY} />
+          <RigMapLine label="H" title="Hair line" value={rig.hairLineY} side="left" />
+          <RigMapLine label="E" title="Eye line" value={rig.eyeLineY} />
+          <RigMapLine label="M" title="Mouth line" value={rig.mouthLineY} side="left" />
+          <RigMapLine label="S" title="Shoulder line" value={rig.shoulderLineY} />
         </div>
         <div className="rig-score-list">
           <RigScoreBar label="Parts" score={summary.partSeparationScore} />
@@ -4051,7 +4378,7 @@ const AvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) => {
           <RigScoreBar label="Semantic" score={summary.semanticSegmentScore} />
           <RigScoreBar label="Eye/Mouth" score={summary.eyeMouthSegmentScore} />
           <RigScoreBar label="Anchors" score={summary.horizontalAnchorScore} />
-          <RigScoreBar label="Slices" score={rig.sliceCount >= 24 ? 100 : rig.sliceCount >= 20 ? 90 : 0} />
+          <RigScoreBar label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"} score={summary.meshContractScore} />
         </div>
       </div>
       <p className="rig-quality-message">{issue}</p>
@@ -4059,15 +4386,30 @@ const AvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) => {
   );
 };
 
-const RigMapLine = ({ label, value }: { label: string; value: number }) => (
-  <span className="rig-map-line" style={{ top: `${clampRigPercent(value)}%` }}>
+const RigMapLine = ({
+  label,
+  title,
+  value,
+  side = "right"
+}: {
+  label: string;
+  title: string;
+  value: number;
+  side?: "left" | "right";
+}) => (
+  <span className={`rig-map-line ${side}`} title={title} style={{ top: `${clampRigPercent(value)}%` }}>
+    {side === "left" ? <b>{label}</b> : null}
     <i />
-    <b>{label}</b>
+    {side === "right" ? <b>{label}</b> : null}
   </span>
 );
 
-const RigMapAnchor = ({ label, x, y }: { label: string; x: number; y: number }) => (
-  <span className="rig-map-anchor" style={{ left: `${clampRigPercent(x)}%`, top: `${clampRigPercent(y)}%` }}>
+const RigMapAnchor = ({ label, title, x, y }: { label: string; title?: string; x: number; y: number }) => (
+  <span
+    className="rig-map-anchor"
+    title={title}
+    style={{ left: `${clampRigPercent(x)}%`, top: `${clampRigPercent(y)}%` }}
+  >
     {label}
   </span>
 );

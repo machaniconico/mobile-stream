@@ -1,6 +1,8 @@
 import { getChatSpeechPlaybackTimeoutMs, type ChatSpeechEngine, type ChatSpeechRequest } from "../native/ChatSpeechEngine";
 
 export class WebChatSpeechEngine implements ChatSpeechEngine {
+  private cancelPlayback: (() => void) | null = null;
+
   async speak(request: ChatSpeechRequest): Promise<void> {
     if (
       typeof window === "undefined" ||
@@ -10,7 +12,9 @@ export class WebChatSpeechEngine implements ChatSpeechEngine {
       throw new Error("Web speech synthesis is unavailable.");
     }
 
-    window.speechSynthesis.cancel();
+    this.cancelPlayback?.();
+    const synthesis = window.speechSynthesis;
+    synthesis.cancel();
 
     await new Promise<void>((resolve, reject) => {
       const utterance = new SpeechSynthesisUtterance(request.text);
@@ -18,32 +22,39 @@ export class WebChatSpeechEngine implements ChatSpeechEngine {
       let timeout: ReturnType<typeof setTimeout> | null = null;
       const settle = (result: "resolved" | "failed" | "timed-out") => {
         if (settled) {
-          return;
+          return false;
         }
         settled = true;
+        this.cancelPlayback = null;
         if (timeout) {
           clearTimeout(timeout);
         }
         if (result === "resolved") {
           resolve();
-          return;
+        } else {
+          reject(new Error(result === "timed-out" ? "Web speech synthesis timed out." : "Web speech synthesis failed."));
         }
-        reject(new Error(result === "timed-out" ? "Web speech synthesis timed out." : "Web speech synthesis failed."));
+        return true;
       };
+      this.cancelPlayback = () => { settle("failed"); };
       timeout = setTimeout(() => {
-        window.speechSynthesis.cancel();
-        settle("timed-out");
+        if (settle("timed-out")) synthesis.cancel();
       }, getChatSpeechPlaybackTimeoutMs(request.text));
       utterance.rate = request.rate;
       utterance.pitch = request.pitch;
       utterance.volume = request.volume;
       utterance.onend = () => settle("resolved");
       utterance.onerror = () => settle("failed");
-      window.speechSynthesis.speak(utterance);
+      try {
+        synthesis.speak(utterance);
+      } catch {
+        settle("failed");
+      }
     });
   }
 
   async stop(): Promise<void> {
+    this.cancelPlayback?.();
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }

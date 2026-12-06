@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Alert, Linking } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { createAvatarRuntimeStateFromScene, setExpression, tickAutoBlink, type AvatarExpression } from "../domain/avatar";
@@ -24,13 +24,29 @@ import {
 } from "../domain/faceTracking";
 import {
   clearLiveCaptionCues,
+  clearLiveCaptionDisplay,
   createDefaultLiveCaptionState,
   ingestLiveCaptionCue,
+  insertLiveCaptionTestCue,
   selectLiveCaptionCues,
   setLiveCaptionStatus,
   updateLiveCaptionSettings as updateLiveCaptionSettingsDomain,
   type LiveCaptionSettings
 } from "../domain/liveCaption";
+import {
+  createCheckingEncoderCompatibility,
+  createCompletedEncoderCompatibility,
+  createFailedEncoderCompatibility,
+  createUncheckedEncoderCompatibility,
+  encoderPreparationCancellationTimeoutMs,
+  encoderPreparationTimeoutMs,
+  formatEncoderCompatibilityBlockMessage,
+  maxEncoderCompatibilityAgeMs,
+  selectCurrentEncoderCompatibility,
+  withEncoderCompatibilityTimeout,
+  withEncoderPreparationCancellation,
+  type EncoderCompatibilityState
+} from "../domain/encoderCompatibility";
 import {
   createPlatformChatSample,
   normalizePlatformChatSettings,
@@ -83,6 +99,7 @@ import {
   formatPublicLaunchChecklistBlockMessage
 } from "../domain/publicLaunchChecklist";
 import {
+  completePublicLaunchStart,
   createPublicLaunchConfirmation,
   formatPublicLaunchConfirmationCancelMessage,
   formatPublicLaunchConfirmationEventMessage,
@@ -98,6 +115,10 @@ import {
 } from "../domain/platformStreamKeys";
 import { applyEmergencyBroadcastMute, clearStreamKey, createDefaultStudioProfile, type StudioProfile } from "../domain/profiles";
 import { createReadinessReport } from "../domain/readiness";
+import {
+  createNativeSceneTransitionRequest,
+  type NativeSceneTransitionRequest
+} from "../domain/nativeSceneTransition";
 import {
   addSceneToCollection,
   activatePrivacyShieldScene,
@@ -128,6 +149,10 @@ import {
   type StreamControlAction,
   type StreamOperationStatus
 } from "../domain/streamOperation";
+import {
+  throwIfStreamStartCancelled,
+  withStreamStartCancellation
+} from "../domain/streamStartCancellation";
 import { canAutomateStreamRecovery } from "../domain/streamRecovery";
 import {
   createStreamStartPreflightReport,
@@ -135,6 +160,14 @@ import {
 } from "../domain/streamStartPreflight";
 import { createStreamDiagnostics } from "../domain/streamDiagnostics";
 import { createDiagnosticRedactionSecrets } from "../domain/diagnosticSecrets";
+import {
+  canPersistEvidenceHistory,
+  countUnretainedEvidenceRecords,
+  createEvidenceHistoryPersistence,
+  createEvidencePersistenceSnapshot,
+  transitionEvidencePersistenceClear,
+  type EvidencePersistenceStatus
+} from "../domain/evidencePersistence";
 import { createPlatformApiRetrySchedule } from "../domain/platformApiRetry";
 import { createPlatformApiOperationGate, PlatformApiOperationInFlightError } from "../domain/platformApiOperationGate";
 import { errorToSafeMessage } from "../domain/sensitiveText";
@@ -154,11 +187,13 @@ import {
   createStreamPlatformApiOperationEvent,
   createStreamQualityAutomationEvent,
   createStreamRecoveryEvent,
-  createStreamSafetyEvent
+  createStreamSafetyEvent,
+  createStreamSceneUpdateFailureEvent
 } from "../domain/streamSessionLog";
 import {
   applyStreamQualityAdvisorTarget,
-  canApplyStreamQualityAdvisorTargetLive
+  canApplyStreamQualityAdvisorTargetLive,
+  commitAppliedLiveQuality
 } from "../domain/streamQualityAdvisor";
 import {
   createStreamQualityAutomationDecision,
@@ -178,12 +213,28 @@ import {
   type StreamValidationRun
 } from "../domain/streamValidationEvidence";
 import { MockLiveCaster } from "../native/MockLiveCaster";
-import type { NativeEngineSnapshot } from "../native/LiveCasterNative";
+import {
+  createNativePreparationId,
+  type LiveCasterNative,
+  type NativeEngineSnapshot
+} from "../native/LiveCasterNative";
+import {
+  NativePublishStartCancelledError,
+  startNativeStreamWithPublishConfirmation
+} from "../native/NativePublishStartConfirmation";
+import { withNativeControlDeadline } from "../native/NativeControlOperation";
+import { reconnectNativeStreamFailClosed } from "../native/NativeReconnectConfirmation";
+import { NativeSceneUpdateQueue } from "../native/NativeSceneUpdateQueue";
+import {
+  NativeStreamStopConfirmationError,
+  stopNativeStreamWithConfirmation
+} from "../native/NativeStreamStopConfirmation";
 import { useChatSpeechQueue, type ChatSpeechQueueEvent } from "../native/ChatSpeechEngine";
 import { usePlatformChatConnection } from "../native/usePlatformChatConnection";
 import { useStreamAutoRecovery } from "../native/useStreamAutoRecovery";
 import { useStreamHealthHistory } from "../native/useStreamHealthHistory";
 import { useStreamQualityAutomation } from "../native/useStreamQualityAutomation";
+import { useQualityProfileOwner } from "../native/useQualityProfileOwner";
 import { useStreamSessionLog } from "../native/useStreamSessionLog";
 import { useStreamSessionSummaries } from "../native/useStreamSessionSummaries";
 import { AndroidLiveCaster, canUseAndroidLiveCaster } from "./AndroidLiveCaster";
@@ -215,24 +266,33 @@ import { useAudioRouteMonitor } from "./useAudioRouteMonitor";
 const isAvatarSource = (source: SceneDocument["sources"][number]): source is PNGTuberSource | Live2DSource | VRMSource =>
   source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm";
 
-export const MobileApp = () => {
-  const engine = useMemo(
-    () => (canUseIOSLiveCaster() ? new IOSLiveCaster() : canUseAndroidLiveCaster() ? new AndroidLiveCaster() : new MockLiveCaster()),
-    []
-  );
+export const createMobileLiveCaster = (): LiveCasterNative =>
+  canUseIOSLiveCaster() ? new IOSLiveCaster() : canUseAndroidLiveCaster() ? new AndroidLiveCaster() : new MockLiveCaster();
+
+export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNative } = {}) => {
+  const ownedEngine = useMemo(() => suppliedEngine ?? createMobileLiveCaster(), [suppliedEngine]);
+  const engine = suppliedEngine ?? ownedEngine;
   const platformApiOperationGate = useMemo(() => createPlatformApiOperationGate(), []);
   const chatSpeechEngine = useMemo(() => new NativeChatSpeechEngine(), []);
   const liveCaptionEngine = useMemo(() => new NativeLiveCaptionEngine(), []);
   const faceTrackingInput = useMemo(() => new NativeFaceTrackingInput(), []);
   const [sceneCollection, setSceneCollection] = useState<SceneCollection>(() => createDefaultSceneCollection());
   const scene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
-  const [profile, setProfile] = useState<StudioProfile>(() => createDefaultStudioProfile());
+  const {
+    profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
+    beginQualitySession, commitLiveQuality, commitDeferredQuality
+  } = useQualityProfileOwner(createDefaultStudioProfile);
   const [sceneLoaded, setSceneLoaded] = useState(false);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [persistedStreamSessionSummaries, setPersistedStreamSessionSummaries] = useState<StreamSessionSummary[]>([]);
   const [streamSessionSummariesLoaded, setStreamSessionSummariesLoaded] = useState(false);
+  const [streamSessionSummaryPersistenceStatus, setStreamSessionSummaryPersistenceStatus] =
+    useState<EvidencePersistenceStatus>("loading");
   const [streamValidationRuns, setStreamValidationRuns] = useState<StreamValidationRun[]>([]);
+  const [persistedStreamValidationRuns, setPersistedStreamValidationRuns] = useState<StreamValidationRun[]>([]);
   const [streamValidationRunsLoaded, setStreamValidationRunsLoaded] = useState(false);
+  const [streamValidationRunPersistenceStatus, setStreamValidationRunPersistenceStatus] =
+    useState<EvidencePersistenceStatus>("loading");
   const [chatReader, setChatReader] = useState(() => createDefaultChatReaderState());
   const [liveCaption, setLiveCaption] = useState(() => createDefaultLiveCaptionState());
   const [liveCaptionClock, setLiveCaptionClock] = useState(() => Date.now());
@@ -253,11 +313,22 @@ export const MobileApp = () => {
   const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(scene, Date.now()));
   const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
+  const [encoderCompatibilityState, setEncoderCompatibilityState] = useState<EncoderCompatibilityState>(() =>
+    createUncheckedEncoderCompatibility()
+  );
   const [platformApiOperationLabel, setPlatformApiOperationLabel] = useState<string | null>(null);
   const [streamAnnouncementPromptNonce, setStreamAnnouncementPromptNonce] = useState(0);
   const [streamAnnouncementAutoPostStatus, setStreamAnnouncementAutoPostStatus] = useState("");
   const audioRoute = useAudioRouteMonitor();
   const operationInFlight = useRef(false);
+  const activeStreamStartAbortController = useRef<AbortController | null>(null);
+  const activeReconnectAbortController = useRef<AbortController | null>(null);
+  const privacyShieldInFlight = useRef(false);
+  const activeReconnectOperationPromise = useRef<Promise<void> | null>(null);
+  const sceneUpdateTimeoutStopRef = useRef<() => void>(() => undefined);
+  const pendingSceneTransitionRef = useRef<NativeSceneTransitionRequest | null>(null);
+  const suppressNextScenePushRef = useRef<string | null>(null);
+  const encoderCompatibilityRequest = useRef(0);
   const streamAnnouncementAutoPostedSessionKeys = useRef(new Set<string>());
   const streamAnnouncementAutoPostPendingSessionKeys = useRef(new Set<string>());
   const platformChatOAuthCredentialsRef = useRef(platformChatOAuthCredentials);
@@ -267,7 +338,41 @@ export const MobileApp = () => {
   const platformChatOAuthSyncRequest = useRef<(() => void) | null>(null);
   const audioLevelSamplesRef = useRef<StreamAudioLevelSample[]>([]);
   const nativeAudioLevelTimestampRef = useRef(0);
+  const sessionSummaryPersistenceRequest = useRef(0);
+  const validationRunPersistenceRequest = useRef(0);
   const readiness = useMemo(() => createReadinessReport(scene, profile), [scene, profile]);
+  const encoderCompatibility = useMemo(
+    () => selectCurrentEncoderCompatibility(encoderCompatibilityState, profile),
+    [encoderCompatibilityState, profile.quality]
+  );
+  useEffect(() => {
+    if (
+      encoderCompatibilityState.status === "unchecked" ||
+      encoderCompatibilityState.status === "checking" ||
+      encoderCompatibilityState.checkedAt <= 0
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const current = selectCurrentEncoderCompatibility(encoderCompatibilityState, profile, now);
+    if (current.status === "unchecked") {
+      setEncoderCompatibilityState(current);
+      return;
+    }
+    const delay = Math.max(1, encoderCompatibilityState.checkedAt + maxEncoderCompatibilityAgeMs - now + 1);
+    const timer = setTimeout(() => {
+      setEncoderCompatibilityState((state) => selectCurrentEncoderCompatibility(state, profile, Date.now()));
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [
+    encoderCompatibilityState.checkedAt,
+    encoderCompatibilityState.status,
+    profile.quality.audioBitrateKbps,
+    profile.quality.fps,
+    profile.quality.height,
+    profile.quality.videoBitrateKbps,
+    profile.quality.width
+  ]);
   const persistedDiagnosticSecrets = useMemo(
     () =>
       createDiagnosticRedactionSecrets({
@@ -285,6 +390,15 @@ export const MobileApp = () => {
       twitchDeviceOAuthFlow
     ]
   );
+  const [persistedDiagnosticSecretsRevision, setPersistedDiagnosticSecretsRevision] = useState(0);
+  const previousPersistedDiagnosticSecrets = useRef(persistedDiagnosticSecrets);
+  useEffect(() => {
+    if (previousPersistedDiagnosticSecrets.current === persistedDiagnosticSecrets) {
+      return;
+    }
+    previousPersistedDiagnosticSecrets.current = persistedDiagnosticSecrets;
+    setPersistedDiagnosticSecretsRevision((current) => current + 1);
+  }, [persistedDiagnosticSecrets]);
   const persistableSceneCollectionJson = useMemo(
     () => JSON.stringify(stripTransientSceneCollectionRuntime(sceneCollection)),
     [sceneCollection]
@@ -317,6 +431,7 @@ export const MobileApp = () => {
         chatMessages: chatOverlayMessages,
         captions: liveCaptionCues,
         captionsEnabled: liveCaption.settings.enabled,
+        captionHoldMillis: liveCaption.settings.staleCueMillis,
         nowMs,
         streamStartedAtMs:
           snapshot.state.status === "live" || snapshot.state.status === "reconnecting"
@@ -327,6 +442,7 @@ export const MobileApp = () => {
     [
       chatOverlayMessages,
       liveCaption.settings.enabled,
+      liveCaption.settings.staleCueMillis,
       liveCaptionClock,
       liveCaptionCues,
       snapshot.health.elapsedSeconds,
@@ -343,6 +459,22 @@ export const MobileApp = () => {
     snapshot,
     streamSessionRedactionSecrets
   );
+  const sceneUpdateQueue = useMemo(
+    () => new NativeSceneUpdateQueue(engine, {
+      onSuccess: (request) => {
+        const transitionId = request.transition?.transitionId;
+        if (transitionId && pendingSceneTransitionRef.current?.transitionId === transitionId) {
+          pendingSceneTransitionRef.current = null;
+        }
+      },
+      onError: (error) => recordStreamSessionEvent(
+        createStreamSceneUpdateFailureEvent(errorToSafeMessage(error, "Native scene update failed."))
+      ),
+      onTimeout: () => sceneUpdateTimeoutStopRef.current()
+    }),
+    [engine, recordStreamSessionEvent]
+  );
+  useEffect(() => () => sceneUpdateQueue.dispose(), [sceneUpdateQueue]);
   const recordAudioLevelSample = useCallback((
     level: number,
     source: StreamAudioLevelSource,
@@ -430,26 +562,147 @@ export const MobileApp = () => {
   });
   const streamHealthSamples = useStreamHealthHistory(snapshot);
   const persistStreamSessionSummaries = useCallback((summaries: StreamSessionSummary[]) => {
-    if (!streamSessionSummariesLoaded) {
+    if (!canPersistEvidenceHistory(streamSessionSummariesLoaded, streamSessionSummaryPersistenceStatus)) {
       return;
     }
-    void saveMobileStreamSessionSummaries(summaries, persistedDiagnosticSecrets).catch(() => undefined);
-  }, [persistedDiagnosticSecrets, streamSessionSummariesLoaded]);
+    const request = sessionSummaryPersistenceRequest.current + 1;
+    sessionSummaryPersistenceRequest.current = request;
+    void saveMobileStreamSessionSummaries(summaries, persistedDiagnosticSecrets)
+      .then((verifiedSummaries) => {
+        if (sessionSummaryPersistenceRequest.current !== request) {
+          return;
+        }
+        setPersistedStreamSessionSummaries(verifiedSummaries);
+        setStreamSessionSummaryPersistenceStatus("ready");
+      })
+      .catch(() => {
+        if (sessionSummaryPersistenceRequest.current === request) {
+          setStreamSessionSummaryPersistenceStatus("unavailable");
+        }
+      });
+  }, [persistedDiagnosticSecrets, streamSessionSummariesLoaded, streamSessionSummaryPersistenceStatus]);
   const clearPersistedStreamSessionSummaries = useCallback(() => {
-    setPersistedStreamSessionSummaries([]);
-    void clearMobileStreamSessionSummaries().catch(() => undefined);
-  }, []);
+    const request = sessionSummaryPersistenceRequest.current + 1;
+    sessionSummaryPersistenceRequest.current = request;
+    const clearing = transitionEvidencePersistenceClear(
+      {
+        loaded: streamSessionSummariesLoaded,
+        status: streamSessionSummaryPersistenceStatus
+      },
+      "started"
+    );
+    setStreamSessionSummariesLoaded(clearing.loaded);
+    setStreamSessionSummaryPersistenceStatus(clearing.status);
+    void clearMobileStreamSessionSummaries()
+      .then(() => {
+        if (sessionSummaryPersistenceRequest.current !== request) {
+          return;
+        }
+        const settled = transitionEvidencePersistenceClear(clearing, "verified");
+        setPersistedStreamSessionSummaries([]);
+        setStreamSessionSummariesLoaded(settled.loaded);
+        setStreamSessionSummaryPersistenceStatus(settled.status);
+      })
+      .catch(() => {
+        if (sessionSummaryPersistenceRequest.current === request) {
+          const settled = transitionEvidencePersistenceClear(clearing, "failed");
+          setStreamSessionSummariesLoaded(settled.loaded);
+          setStreamSessionSummaryPersistenceStatus(settled.status);
+        }
+      });
+  }, [streamSessionSummariesLoaded, streamSessionSummaryPersistenceStatus]);
   const streamSessionSummaries = useStreamSessionSummaries({
     snapshot,
     events: streamSessionEvents,
     healthSamples: streamHealthSamples,
     quality: readiness.sanitizedProfile.quality,
+    micExpected:
+      !readiness.sanitizedProfile.broadcastMixer.mic.muted &&
+      readiness.sanitizedProfile.broadcastMixer.mic.volume > 0,
     initialSummaries: persistedStreamSessionSummaries,
-    initialSummariesReady: streamSessionSummariesLoaded,
+    initialSummariesReady:
+      streamSessionSummariesLoaded && streamSessionSummaryPersistenceStatus === "ready",
+    persistenceRevision: persistedDiagnosticSecretsRevision,
     onSummariesChange: streamSessionSummariesLoaded ? persistStreamSessionSummaries : undefined,
     onSummariesClear: clearPersistedStreamSessionSummaries,
     getAudioLevelSamples
   });
+  const evidencePersistence = useMemo(
+    () =>
+      createEvidencePersistenceSnapshot({
+        validationRuns: createEvidenceHistoryPersistence({
+          status: streamValidationRunPersistenceStatus,
+          pendingCount: countUnretainedEvidenceRecords(streamValidationRuns, persistedStreamValidationRuns),
+          message:
+            streamValidationRunPersistenceStatus === "unavailable"
+              ? "Validation-run encrypted storage could not be loaded or verified."
+              : ""
+        }),
+        sessionSummaries: createEvidenceHistoryPersistence({
+          status: streamSessionSummaryPersistenceStatus,
+          pendingCount: countUnretainedEvidenceRecords(
+            streamSessionSummaries.summaries,
+            persistedStreamSessionSummaries
+          ),
+          message:
+            streamSessionSummaryPersistenceStatus === "unavailable"
+              ? "Session-summary encrypted storage could not be loaded or verified."
+              : ""
+        })
+      }),
+    [
+      persistedStreamSessionSummaries,
+      persistedStreamValidationRuns,
+      streamSessionSummaries.summaries,
+      streamSessionSummaryPersistenceStatus,
+      streamValidationRunPersistenceStatus,
+      streamValidationRuns
+    ]
+  );
+  const streamStartContextRef = useRef({
+    scene,
+    profile,
+    operatorRevision,
+    readiness,
+    renderGraphRuntime,
+    streamSessionEvents,
+    streamHealthSamples,
+    streamSessionSummaries: streamSessionSummaries.summaries,
+    streamSessionSummaryPending: streamSessionSummaries.summaryPending,
+    streamSessionMicExpected: streamSessionSummaries.sessionMicExpected,
+    streamValidationRuns,
+    evidencePersistence,
+    faceTrackingRuntime,
+    chatReader,
+    platformChatConnection,
+    platformChatAuth,
+    platformChatOAuthCredentials,
+    audioRoute,
+    liveCaption,
+    encoderCompatibility
+  });
+  streamStartContextRef.current = {
+    scene,
+    profile,
+    operatorRevision,
+    readiness,
+    renderGraphRuntime,
+    streamSessionEvents,
+    streamHealthSamples,
+    streamSessionSummaries: streamSessionSummaries.summaries,
+    streamSessionSummaryPending: streamSessionSummaries.summaryPending,
+    streamSessionMicExpected: streamSessionSummaries.sessionMicExpected,
+    streamValidationRuns,
+    evidencePersistence,
+    faceTrackingRuntime,
+    chatReader,
+    platformChatConnection,
+    platformChatAuth,
+    platformChatOAuthCredentials,
+    audioRoute,
+    liveCaption,
+    encoderCompatibility
+  };
   const captureOAuthCallbackUrl = useCallback((url: string | null) => {
     if (!url || !isPlatformChatOAuthCallbackUrl(url)) {
       return;
@@ -760,7 +1013,9 @@ export const MobileApp = () => {
   }, [syncStoredPlatformChatOAuthCredential]);
 
   useEffect(() => engine.subscribe(setSnapshot), [engine]);
-  useChatSpeechQueue(chatReader, setChatReader, chatSpeechEngine, { onSpeechEvent: recordChatSpeechEvent });
+  useEffect(() => () => activeStreamStartAbortController.current?.abort(), [engine]);
+  useEffect(() => () => activeReconnectAbortController.current?.abort(), [engine]);
+  const { cancelSpeech, stopStatus: chatReadoutStopStatus } = useChatSpeechQueue(chatReader, setChatReader, chatSpeechEngine, { onSpeechEvent: recordChatSpeechEvent });
 
   useEffect(() => () => faceTrackingInput.stop(), [faceTrackingInput]);
 
@@ -801,7 +1056,7 @@ export const MobileApp = () => {
       };
     }
 
-    setLiveCaption((current) => setLiveCaptionStatus(current, "listening"));
+    setLiveCaption((current) => setLiveCaptionStatus(current, "idle"));
     void liveCaptionEngine
       .start({
         language: liveCaption.settings.language,
@@ -906,6 +1161,10 @@ export const MobileApp = () => {
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = setActiveScene(sceneCollection, sceneId);
     if (nextCollection.activeSceneId !== sceneCollection.activeSceneId) {
+      pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
+        fromScene,
+        sceneCollection.transition
+      );
       startSceneTransitionPreview(fromScene, sceneCollection.transition);
       setSceneCollection(nextCollection);
     }
@@ -914,6 +1173,10 @@ export const MobileApp = () => {
   const createScene = useCallback((templateId: SceneTemplateId) => {
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = addSceneToCollection(sceneCollection, createSceneFromTemplate(templateId));
+    pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
+      fromScene,
+      sceneCollection.transition
+    );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
   }, [sceneCollection, startSceneTransitionPreview]);
@@ -921,6 +1184,10 @@ export const MobileApp = () => {
   const duplicateScene = useCallback(() => {
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = duplicateActiveScene(sceneCollection);
+    pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
+      fromScene,
+      sceneCollection.transition
+    );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
   }, [sceneCollection, startSceneTransitionPreview]);
@@ -961,15 +1228,22 @@ export const MobileApp = () => {
 
   useEffect(() => {
     let cancelled = false;
+    const request = sessionSummaryPersistenceRequest.current + 1;
+    sessionSummaryPersistenceRequest.current = request;
     void loadMobileStreamSessionSummaries()
-      .catch(() => [])
       .then((storedSummaries) => {
-        if (!cancelled) {
+        if (!cancelled && sessionSummaryPersistenceRequest.current === request) {
           setPersistedStreamSessionSummaries(storedSummaries);
+          setStreamSessionSummaryPersistenceStatus("ready");
+        }
+      })
+      .catch(() => {
+        if (!cancelled && sessionSummaryPersistenceRequest.current === request) {
+          setStreamSessionSummaryPersistenceStatus("unavailable");
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && sessionSummaryPersistenceRequest.current === request) {
           setStreamSessionSummariesLoaded(true);
         }
       });
@@ -980,15 +1254,23 @@ export const MobileApp = () => {
 
   useEffect(() => {
     let cancelled = false;
+    const request = validationRunPersistenceRequest.current + 1;
+    validationRunPersistenceRequest.current = request;
     void loadMobileStreamValidationRuns()
-      .catch(() => [])
       .then((storedRuns) => {
-        if (!cancelled) {
+        if (!cancelled && validationRunPersistenceRequest.current === request) {
           setStreamValidationRuns((current) => mergeStreamValidationRuns(current, storedRuns));
+          setPersistedStreamValidationRuns(storedRuns);
+          setStreamValidationRunPersistenceStatus("ready");
+        }
+      })
+      .catch(() => {
+        if (!cancelled && validationRunPersistenceRequest.current === request) {
+          setStreamValidationRunPersistenceStatus("unavailable");
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && validationRunPersistenceRequest.current === request) {
           setStreamValidationRunsLoaded(true);
         }
       });
@@ -998,11 +1280,30 @@ export const MobileApp = () => {
   }, []);
 
   useEffect(() => {
-    if (!streamValidationRunsLoaded) {
+    if (!canPersistEvidenceHistory(streamValidationRunsLoaded, streamValidationRunPersistenceStatus)) {
       return;
     }
-    void saveMobileStreamValidationRuns(streamValidationRuns, persistedDiagnosticSecrets).catch(() => undefined);
-  }, [persistedDiagnosticSecrets, streamValidationRuns, streamValidationRunsLoaded]);
+    const request = validationRunPersistenceRequest.current + 1;
+    validationRunPersistenceRequest.current = request;
+    void saveMobileStreamValidationRuns(streamValidationRuns, persistedDiagnosticSecrets)
+      .then((verifiedRuns) => {
+        if (validationRunPersistenceRequest.current !== request) {
+          return;
+        }
+        setPersistedStreamValidationRuns(verifiedRuns);
+        setStreamValidationRunPersistenceStatus("ready");
+      })
+      .catch(() => {
+        if (validationRunPersistenceRequest.current === request) {
+          setStreamValidationRunPersistenceStatus("unavailable");
+        }
+      });
+  }, [
+    persistedDiagnosticSecrets,
+    streamValidationRunPersistenceStatus,
+    streamValidationRuns,
+    streamValidationRunsLoaded
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1040,10 +1341,23 @@ export const MobileApp = () => {
 
   useEffect(() => {
     if (!shouldPushSceneToEngine(snapshot.state.status)) {
+      pendingSceneTransitionRef.current = null;
+      sceneUpdateQueue.clear();
       return;
     }
-    void engine.updateScene(scene, renderGraphRuntime);
-  }, [engine, renderGraphRuntime, scene, snapshot.state.status]);
+    if (suppressNextScenePushRef.current === scene.id) {
+      suppressNextScenePushRef.current = null;
+      sceneUpdateQueue.clear();
+      return;
+    }
+    const transition = shouldAnimateSceneTransition(snapshot.state.status)
+      ? pendingSceneTransitionRef.current
+      : null;
+    if (!shouldAnimateSceneTransition(snapshot.state.status)) {
+      pendingSceneTransitionRef.current = null;
+    }
+    sceneUpdateQueue.enqueue({ scene, runtime: renderGraphRuntime, transition });
+  }, [renderGraphRuntime, scene, sceneUpdateQueue, snapshot.state.status]);
 
   useEffect(() => {
     if (!profileLoaded) {
@@ -1059,19 +1373,22 @@ export const MobileApp = () => {
     void saveMobileSceneCollection(JSON.parse(persistableSceneCollectionJson) as SceneCollection).catch(() => undefined);
   }, [persistableSceneCollectionJson, sceneLoaded]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const trackingProfile = profile.faceTracking;
+    const needsCamera = trackingProfile.enabled && trackingProfile.inputMode === "native-camera";
+    if (!needsCamera) faceTrackingInput.stop();
+
     const timer = setInterval(() => {
       const now = Date.now();
-      const trackingProfile = profile.faceTracking;
+      if (needsCamera) {
+        faceTrackingInput.refresh(trackingProfile, now);
+      }
+      const frame =
+        trackingProfile.inputMode === "native-camera"
+          ? faceTrackingInput.readFrame(now) ?? createLostFaceTrackingFrame(now)
+          : createSimulatedFaceTrackingFrame(now, trackingProfile);
 
       setFaceTrackingRuntime((currentTracking) => {
-        faceTrackingInput.refresh(trackingProfile, now);
-        const nativeFrame =
-          trackingProfile.inputMode === "native-camera" ? faceTrackingInput.readFrame(now) : null;
-        const frame =
-          trackingProfile.inputMode === "native-camera"
-            ? nativeFrame ?? createLostFaceTrackingFrame(now)
-            : createSimulatedFaceTrackingFrame(now, trackingProfile);
         const nextTracking = trackingProfile.enabled
           ? updateFaceTrackingRuntime(
               currentTracking,
@@ -1130,117 +1447,257 @@ export const MobileApp = () => {
     }));
   };
 
-  const clearChatReadout = useCallback(() => {
-    void chatSpeechEngine.stop().catch(() => undefined);
+  const clearChatReadout = useCallback(({ retryUnconfirmed = true } = {}) => {
+    void cancelSpeech({ retryUnconfirmed });
     setChatReader(clearChatReaderSession);
-  }, [chatSpeechEngine]);
+  }, [cancelSpeech]);
 
   const clearLiveCaptions = useCallback(() => {
     void liveCaptionEngine.stop().catch(() => undefined);
     setLiveCaption((current) => setLiveCaptionStatus(clearLiveCaptionCues(current), "idle"));
   }, [liveCaptionEngine]);
 
-  const startStream = async () => {
-    await runStreamOperation("start", async () => {
-      const engineSnapshot = engine.getSnapshot();
-      const diagnostics = createStreamDiagnostics(
-        scene,
-        profile,
-        readiness,
-        engineSnapshot,
-        streamSessionEvents,
-        streamHealthSamples,
-        streamSessionSummaries.summaries,
-        streamValidationRuns,
-        faceTrackingRuntime,
-        {
-          chatReader: chatReader.settings,
-          platformChatConnection: platformChatConnection.connection,
-          audioRoute,
-          audioLevelSamples: getAudioLevelSamples(),
-          liveCaption
-        }
-      );
-      const preflight = createStreamStartPreflightReport({
-        readiness,
-        streamStatus: engineSnapshot.state.status,
-        enginePlatform: engineSnapshot.platform,
-        profile,
-        validation: diagnostics.validation,
-        validationEvidence: diagnostics.validationEvidence,
-        chatReader: chatReader.settings,
-        platformChatAuth,
-        platformChatOAuthCredentials,
-        platformChatConnection: platformChatConnection.connection,
-        audioRoute,
-        faceTracking: diagnostics.faceTracking,
-        liveCaption: diagnostics.liveCaption
-      });
-      if (!preflight.canStart) {
-        throw new Error(formatStreamStartPreflightBlockMessage(preflight));
-      }
-      const publicLaunchChecklist = createPublicLaunchChecklist({
-        preflight,
-        diagnostics,
-        platformPublishingFreshness: assessPlatformPublishingFreshness(diagnostics.platformPublishing),
-        profile
-      });
-      if (!publicLaunchChecklist.canStart) {
-        throw new Error(formatPublicLaunchChecklistBlockMessage(publicLaunchChecklist));
-      }
-      const publicLaunchConfirmation = createPublicLaunchConfirmation(profile, publicLaunchChecklist);
-      if (publicLaunchConfirmation) {
-        const confirmed = await confirmPublicLaunchStart(publicLaunchConfirmation);
-        if (!confirmed) {
-          const message = formatPublicLaunchConfirmationCancelMessage(publicLaunchConfirmation);
-          recordStreamSessionEvent(createStreamSafetyEvent("public-launch-cancelled", message));
-          throw new StreamOperationCancelledError(message);
-        }
-        recordStreamSessionEvent(
-          createStreamSafetyEvent("public-launch-confirmed", formatPublicLaunchConfirmationEventMessage(publicLaunchConfirmation))
-        );
-      }
-      await engine.prepare(scene, readiness.sanitizedProfile, renderGraphRuntime);
-      await engine.start();
-      if (profile.streamAnnouncement.promptAfterGoLive) {
-        setStreamAnnouncementPromptNonce((current) => current + 1);
-      }
-      const chatPlan = platformChatConnection.ensureConnected(chatReader.settings.enabled);
-      if (chatPlan.reason !== "platform-chat-disabled") {
-        recordStreamSessionEvent(
-          createStreamChatEvent(
-            chatPlan.action === "connect" ? "auto-connect-started" : "auto-connect-skipped",
-            chatPlan.message,
-            chatPlan.severity
-          )
-        );
-      }
-    });
-  };
+  const checkEncoderCompatibility = useCallback(
+    async (nextProfile: StudioProfile, signal?: AbortSignal | null): Promise<EncoderCompatibilityState> => {
+      const request = encoderCompatibilityRequest.current + 1;
+      encoderCompatibilityRequest.current = request;
+      setEncoderCompatibilityState(createCheckingEncoderCompatibility(nextProfile));
 
-  const stopStream = async () => {
-    await runStreamOperation("stop", async () => {
-      const shouldDisconnectChat = shouldDisconnectPlatformChatOnStreamStop(platformChatConnection.connection.phase);
       try {
-        await engine.stop();
-      } finally {
-        if (shouldDisconnectChat) {
-          platformChatConnection.disconnect();
+        throwIfStreamStartCancelled(signal);
+        const report = await withStreamStartCancellation(
+          withEncoderCompatibilityTimeout(engine.inspectEncoder(nextProfile)),
+          signal
+        );
+        const completed = selectCurrentEncoderCompatibility(
+          createCompletedEncoderCompatibility(nextProfile, report),
+          nextProfile,
+          Date.now()
+        );
+        if (encoderCompatibilityRequest.current === request) {
+          setEncoderCompatibilityState(completed);
+        }
+        return completed;
+      } catch (error) {
+        if (isStreamOperationCancelledError(error)) {
+          if (encoderCompatibilityRequest.current === request) {
+            setEncoderCompatibilityState(
+              createUncheckedEncoderCompatibility(nextProfile, "Device encoder check cancelled before stream start.")
+            );
+          }
+          throw error;
+        }
+        const failed = createFailedEncoderCompatibility(
+          nextProfile,
+          errorToSafeMessage(error, "The native encoder compatibility check failed.")
+        );
+        if (encoderCompatibilityRequest.current === request) {
+          setEncoderCompatibilityState(failed);
+        }
+        return failed;
+      }
+    },
+    [engine]
+  );
+
+  const startStream = async () => {
+    if (operationInFlight.current || privacyShieldInFlight.current) {
+      return;
+    }
+    const streamStartAbortController = new AbortController();
+    const streamStartSignal = streamStartAbortController.signal;
+    activeStreamStartAbortController.current = streamStartAbortController;
+    try {
+      await runStreamOperation("start", async () => {
+        throwIfStreamStartCancelled(streamStartSignal);
+        const assessCurrentStart = (compatibility: EncoderCompatibilityState) => {
+          const context = streamStartContextRef.current;
+          const engineSnapshot = engine.getSnapshot();
+          const currentEncoderCompatibility = selectCurrentEncoderCompatibility(
+            compatibility,
+            context.readiness.sanitizedProfile,
+            Date.now()
+          );
+          const diagnostics = createStreamDiagnostics(
+            context.scene,
+            context.profile,
+            context.readiness,
+            engineSnapshot,
+            context.streamSessionEvents,
+            context.streamHealthSamples,
+            context.streamSessionSummaries,
+            context.streamValidationRuns,
+            context.faceTrackingRuntime,
+            {
+              chatReader: context.chatReader.settings,
+              platformChatConnection: context.platformChatConnection.connection,
+              audioRoute: context.audioRoute,
+              audioLevelSamples: getAudioLevelSamples(),
+              sessionSummaryPending: context.streamSessionSummaryPending,
+              sessionMicExpected: context.streamSessionMicExpected,
+              liveCaption: context.liveCaption
+            }
+          );
+          const preflight = createStreamStartPreflightReport({
+            readiness: context.readiness,
+            streamStatus: engineSnapshot.state.status,
+            enginePlatform: engineSnapshot.platform,
+            profile: context.profile,
+            validation: diagnostics.validation,
+            validationEvidence: diagnostics.validationEvidence,
+            chatReader: context.chatReader.settings,
+            platformChatAuth: context.platformChatAuth,
+            platformChatOAuthCredentials: context.platformChatOAuthCredentials,
+            platformChatConnection: context.platformChatConnection.connection,
+            audioRoute: context.audioRoute,
+            faceTracking: diagnostics.faceTracking,
+            liveCaption: diagnostics.liveCaption,
+            evidencePersistence: context.evidencePersistence,
+            encoderCompatibility: currentEncoderCompatibility
+          });
+          const publicLaunchChecklist = createPublicLaunchChecklist({
+            preflight,
+            diagnostics,
+            platformPublishingFreshness: assessPlatformPublishingFreshness(diagnostics.platformPublishing),
+            profile: context.profile
+          });
+          return {
+            context,
+            diagnostics,
+            preflight,
+            publicLaunchChecklist,
+            encoderCompatibility: currentEncoderCompatibility
+          };
+        };
+        const requireStartAssessment = (
+          assessment: ReturnType<typeof assessCurrentStart>,
+          requireEncoderEvidence: boolean
+        ) => {
+          if (!assessment.preflight.canStart) {
+            throw new Error(formatStreamStartPreflightBlockMessage(assessment.preflight));
+          }
+          if (!assessment.publicLaunchChecklist.canStart) {
+            throw new Error(formatPublicLaunchChecklistBlockMessage(assessment.publicLaunchChecklist));
+          }
+          if (
+            requireEncoderEvidence &&
+            assessment.encoderCompatibility.status !== "supported" &&
+            assessment.encoderCompatibility.status !== "warning"
+          ) {
+            throw new Error(formatEncoderCompatibilityBlockMessage(assessment.encoderCompatibility));
+          }
+        };
+
+        const initialContext = streamStartContextRef.current;
+        const initialAssessment = assessCurrentStart(
+          createUncheckedEncoderCompatibility(initialContext.readiness.sanitizedProfile)
+        );
+        requireStartAssessment(initialAssessment, false);
+
+        const encoderCheck = await checkEncoderCompatibility(
+          initialAssessment.context.readiness.sanitizedProfile,
+          streamStartSignal
+        );
+        throwIfStreamStartCancelled(streamStartSignal);
+        const verifiedAssessment = assessCurrentStart(encoderCheck);
+        requireStartAssessment(verifiedAssessment, true);
+
+        const confirmedContext = verifiedAssessment.context;
+        const publicLaunchConfirmation = createPublicLaunchConfirmation(
+          confirmedContext.profile,
+          verifiedAssessment.publicLaunchChecklist
+        );
+        if (publicLaunchConfirmation) {
+          const confirmed = await withStreamStartCancellation(
+            confirmPublicLaunchStart(publicLaunchConfirmation),
+            streamStartSignal
+          );
+          if (!confirmed) {
+            const message = formatPublicLaunchConfirmationCancelMessage(publicLaunchConfirmation);
+            recordStreamSessionEvent(createStreamSafetyEvent("public-launch-cancelled", message));
+            throw new StreamOperationCancelledError(message);
+          }
+        }
+
+        throwIfStreamStartCancelled(streamStartSignal);
+        const finalAssessment = assessCurrentStart(encoderCheck);
+        if (finalAssessment.context.profile !== confirmedContext.profile) {
+          throw new Error("Stream settings changed during the final launch check. Review them and start again.");
+        }
+        requireStartAssessment(finalAssessment, true);
+        const preparationId = createNativePreparationId();
+        await completePublicLaunchStart({
+          confirmation: publicLaunchConfirmation,
+          prepare: () => {
+            throwIfStreamStartCancelled(streamStartSignal);
+            beginQualitySession(finalAssessment.context.operatorRevision);
+            return withEncoderPreparationCancellation(
+              engine.prepare(
+                finalAssessment.context.scene,
+                finalAssessment.context.readiness.sanitizedProfile,
+                preparationId,
+                finalAssessment.context.renderGraphRuntime
+              ),
+              async () => {
+                await engine.cancelPrepare(preparationId);
+                sceneUpdateQueue.resetAfterNativeIdleConfirmation();
+              },
+              encoderPreparationTimeoutMs,
+              streamStartSignal,
+              encoderPreparationCancellationTimeoutMs,
+              async () => {
+                await stopNativeStreamWithConfirmation(engine, { forceCommand: true });
+                sceneUpdateQueue.resetAfterNativeIdleConfirmation();
+              }
+            );
+          },
+          start: async () => {
+            throwIfStreamStartCancelled(streamStartSignal);
+            try {
+              await startNativeStreamWithPublishConfirmation(engine, {
+                signal: streamStartSignal,
+                onCleanupConfirmed: () => sceneUpdateQueue.resetAfterNativeIdleConfirmation(),
+                onLateCleanupFailure: (error) => {
+                  const failed = createFailedStreamOperation("stop", error);
+                  setOperationStatus(failed);
+                  recordStreamSessionEvent(createStreamOperationEvent("stop", "failed", failed.message));
+                }
+              });
+            } catch (error) {
+              if (error instanceof NativePublishStartCancelledError) {
+                throw new StreamOperationCancelledError(error.message);
+              }
+              throw error;
+            }
+          },
+          onConfirmedStart: (confirmation) => {
+            recordStreamSessionEvent(
+              createStreamSafetyEvent("public-launch-confirmed", formatPublicLaunchConfirmationEventMessage(confirmation))
+            );
+          }
+        });
+        throwIfStreamStartCancelled(streamStartSignal);
+        if (finalAssessment.context.profile.streamAnnouncement.promptAfterGoLive) {
+          setStreamAnnouncementPromptNonce((current) => current + 1);
+        }
+        const chatPlan = finalAssessment.context.platformChatConnection.ensureConnected(
+          finalAssessment.context.chatReader.settings.enabled
+        );
+        if (chatPlan.reason !== "platform-chat-disabled") {
           recordStreamSessionEvent(
             createStreamChatEvent(
-              "auto-disconnect-stopped",
-              "Stopping stream disconnected platform chat readout.",
-              "info"
+              chatPlan.action === "connect" ? "auto-connect-started" : "auto-connect-skipped",
+              chatPlan.message,
+              chatPlan.severity
             )
           );
         }
-        clearChatReadout();
+      });
+    } finally {
+      if (activeStreamStartAbortController.current === streamStartAbortController) {
+        activeStreamStartAbortController.current = null;
       }
-    });
-  };
-
-  const reconnectStream = async () => {
-    await runStreamOperation("reconnect", () => engine.reconnect());
+    }
   };
 
   const runStreamOperation = useCallback(async (action: StreamControlAction, operation: () => Promise<void>) => {
@@ -1261,13 +1718,81 @@ export const MobileApp = () => {
         recordStreamSessionEvent(createStreamOperationEvent(action, "cancelled", error.message));
         return;
       }
-      const failed = createFailedStreamOperation(action, error);
+      const failedAction = error instanceof NativeStreamStopConfirmationError ? "stop" : action;
+      const failed = createFailedStreamOperation(failedAction, error);
       setOperationStatus(failed);
-      recordStreamSessionEvent(createStreamOperationEvent(action, "failed", failed.message));
+      recordStreamSessionEvent(createStreamOperationEvent(failedAction, "failed", failed.message));
     } finally {
       operationInFlight.current = false;
     }
   }, [recordStreamSessionEvent]);
+
+  const reconnectStream = useCallback(async () => {
+    if (operationInFlight.current || privacyShieldInFlight.current) {
+      return;
+    }
+    const controller = new AbortController();
+    activeReconnectAbortController.current = controller;
+    const operationPromise = runStreamOperation("reconnect", async () => {
+      await reconnectNativeStreamFailClosed(engine, {
+        signal: controller.signal,
+        onCleanupConfirmed: () => sceneUpdateQueue.resetAfterNativeIdleConfirmation()
+      });
+    });
+    activeReconnectOperationPromise.current = operationPromise;
+    try {
+      await operationPromise;
+    } finally {
+      if (activeReconnectAbortController.current === controller) {
+        activeReconnectAbortController.current = null;
+      }
+      if (activeReconnectOperationPromise.current === operationPromise) {
+        activeReconnectOperationPromise.current = null;
+      }
+    }
+  }, [engine, runStreamOperation, sceneUpdateQueue]);
+
+  const stopStream = async () => {
+    const pendingStart = activeStreamStartAbortController.current;
+    if (pendingStart) {
+      pendingStart.abort();
+      return;
+    }
+    const pendingReconnect = activeReconnectAbortController.current;
+    const reconnectOperation = activeReconnectOperationPromise.current;
+    if (pendingReconnect) {
+      pendingReconnect.abort();
+      try {
+        await reconnectOperation;
+      } catch {
+        // Emergency Stop must proceed even if reconnect operation bookkeeping fails.
+      }
+    }
+    await runStreamOperation("stop", async () => {
+      const shouldDisconnectChat = shouldDisconnectPlatformChatOnStreamStop(platformChatConnection.connection.phase);
+      const forceStopCommand = Boolean(pendingReconnect) ||
+        (operationStatus?.kind === "error" && operationStatus.action === "stop");
+      try {
+        await stopNativeStreamWithConfirmation(engine, { forceCommand: forceStopCommand });
+        sceneUpdateQueue.resetAfterNativeIdleConfirmation();
+      } finally {
+        if (shouldDisconnectChat) {
+          platformChatConnection.disconnect();
+          recordStreamSessionEvent(
+            createStreamChatEvent(
+              "auto-disconnect-stopped",
+              "Stopping stream disconnected platform chat readout.",
+              "info"
+            )
+          );
+        }
+        clearChatReadout({ retryUnconfirmed: false });
+      }
+    });
+  };
+  sceneUpdateTimeoutStopRef.current = () => {
+    void stopStream();
+  };
   const recordRecoveryDecision = useCallback(
     (decision: Parameters<typeof createStreamRecoveryEvent>[0]) => {
       recordStreamSessionEvent(createStreamRecoveryEvent(decision));
@@ -1300,6 +1825,8 @@ export const MobileApp = () => {
         platformChatConnection: platformChatConnection.connection,
         audioRoute,
         audioLevelSamples: getAudioLevelSamples(),
+        sessionSummaryPending: streamSessionSummaries.summaryPending,
+        sessionMicExpected: streamSessionSummaries.sessionMicExpected,
         liveCaption
       }
     );
@@ -1316,7 +1843,8 @@ export const MobileApp = () => {
       platformChatConnection: platformChatConnection.connection,
       audioRoute,
       faceTracking: diagnostics.faceTracking,
-      liveCaption: diagnostics.liveCaption
+      liveCaption: diagnostics.liveCaption,
+      evidencePersistence
     });
     const publicLaunchChecklist = createPublicLaunchChecklist({
       preflight,
@@ -1346,7 +1874,10 @@ export const MobileApp = () => {
     streamHealthSamples,
     streamSessionEvents,
     streamSessionSummaries.summaries,
-    streamValidationRuns
+    streamSessionSummaries.summaryPending,
+    streamSessionSummaries.sessionMicExpected,
+    streamValidationRuns,
+    evidencePersistence
   ]);
   const qualityAutomationDiagnostics = useMemo(
     () =>
@@ -1358,13 +1889,15 @@ export const MobileApp = () => {
         streamSessionEvents,
         streamHealthSamples,
         streamSessionSummaries.summaries,
-        streamValidationRuns,
+        persistedStreamValidationRuns,
         faceTrackingRuntime,
         {
           chatReader: chatReader.settings,
           platformChatConnection: platformChatConnection.connection,
           audioRoute,
           audioLevelSamples: getAudioLevelSamples(),
+          sessionSummaryPending: streamSessionSummaries.summaryPending,
+          sessionMicExpected: streamSessionSummaries.sessionMicExpected,
           liveCaption
         }
       ),
@@ -1382,15 +1915,19 @@ export const MobileApp = () => {
       streamHealthSamples,
       streamSessionEvents,
       streamSessionSummaries.summaries,
-      streamValidationRuns
+      streamSessionSummaries.summaryPending,
+      streamSessionSummaries.sessionMicExpected,
+      persistedStreamValidationRuns
     ]
   );
-  const qualityAutomationDecision = useMemo(
+  const { decision: qualityAutomationDecision, owner: qualityDecisionOwner } = useMemo(
     () => {
       const decision = createStreamQualityAutomationDecision({
         advisor: qualityAutomationDiagnostics.qualityAdvisor,
         streamStatus: snapshot.state.status,
         elapsedSeconds: snapshot.health.elapsedSeconds,
+        allowDeferredTarget: qualitySessionOwner?.operatorRevision === operatorRevision &&
+          (snapshot.state.status === "live" || snapshot.state.status === "reconnecting"),
         canApplyLiveTarget: canApplyStreamQualityAdvisorTargetLive(
           profile,
           qualityAutomationDiagnostics.qualityAdvisor.suggestedTarget,
@@ -1398,18 +1935,23 @@ export const MobileApp = () => {
             ? {
                 videoBitrate: true,
                 audioBitrate: false,
-                fps: profile.androidPublisherMode === "rootencoder"
+                fps: false
               }
             : { videoBitrate: true, audioBitrate: false, fps: false }
         )
       });
-      return deferNativeOwnedBitrateDecision(
-        decision,
-        snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner === "native"
-      );
+      return {
+        decision: deferNativeOwnedBitrateDecision(
+          decision,
+          snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner === "native"
+        ),
+        owner: qualitySessionOwner && { session: qualitySessionOwner.session, operatorRevision }
+      };
     },
     [
       profile,
+      operatorRevision,
+      qualitySessionOwner,
       qualityAutomationDiagnostics.qualityAdvisor,
       snapshot.health.elapsedSeconds,
       snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner,
@@ -1424,16 +1966,24 @@ export const MobileApp = () => {
     canStart: autoRecoveryCanStart,
     operationInFlight,
     runStreamOperation,
+    reconnectStream,
     onRecoveryDecision: recordRecoveryDecision
   });
-  useStreamQualityAutomation({
+  const qualityAutomationPresentation = useStreamQualityAutomation({
     decision: qualityAutomationDecision,
+    decisionOwner: qualityDecisionOwner,
+    owner: qualitySessionOwner,
+    operatorRevision,
+    receipt: qualityWriteReceipt,
     streamStatus: snapshot.state.status,
     onDecision: (decision) => recordStreamSessionEvent(createStreamQualityAutomationEvent(decision)),
     onApplyLiveTarget: (target) => {
       const nextProfile = applyStreamQualityAdvisorTarget(profile, target);
-      void engine.updateQuality(nextProfile)
-        .then(() => setProfile(nextProfile))
+      void withNativeControlDeadline(
+        () => engine.updateQuality(nextProfile),
+        { kind: "quality-update" }
+      )
+        .then(() => commitLiveQuality((current) => commitAppliedLiveQuality(current, profile, nextProfile.quality)))
         .catch((error) => {
           const safeMessage = errorToSafeMessage(error, "Live quality update failed.");
           recordStreamSessionEvent(
@@ -1450,9 +2000,7 @@ export const MobileApp = () => {
           );
         });
     },
-    onApplyNextTarget: (target) => {
-      setProfile((current) => applyStreamQualityAdvisorTarget(current, target));
-    }
+    onApplyNextTarget: commitDeferredQuality
   });
 
   const submitChatComment = (author: string, body: string) => {
@@ -1468,6 +2016,7 @@ export const MobileApp = () => {
   };
 
   const updateChatSettings = (settings: Partial<ChatReaderSettings>) => {
+    if (settings.enabled === false) void cancelSpeech();
     setChatReader((current) => updateChatReaderSettings(current, settings));
   };
 
@@ -1477,55 +2026,98 @@ export const MobileApp = () => {
 
   const updateLiveCaptionSettings = (settings: Partial<LiveCaptionSettings>) => {
     setSceneCollection((currentCollection) =>
-      updateActiveScene(currentCollection, syncLiveCaptionTextSourceForSettings(selectActiveScene(currentCollection), settings))
+      updateActiveScene(currentCollection, syncLiveCaptionTextSourceForSettings(selectActiveScene(currentCollection), settings, profile.quality))
     );
     setLiveCaption((current) => updateLiveCaptionSettingsDomain(current, settings));
   };
 
   const submitTestLiveCaptionCue = () => {
-    setLiveCaption((current) =>
-      ingestLiveCaptionCue(current, {
-        speaker: "Host",
-        text: "ライブ字幕テスト",
-        language: current.settings.language,
-        confidence: 1,
-        isFinal: true,
-        timestampMs: Date.now()
-      })
-    );
+    setLiveCaption((current) => insertLiveCaptionTestCue(current));
   };
 
   const activatePrivacyShield = useCallback(async () => {
+    clearChatReadout();
+    if (privacyShieldInFlight.current) {
+      return;
+    }
+    const pendingStart = activeStreamStartAbortController.current;
+    pendingStart?.abort();
+    const pendingReconnect = activeReconnectAbortController.current;
+    pendingReconnect?.abort();
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = activatePrivacyShieldScene(sceneCollection);
     const nextScene = selectActiveScene(nextCollection);
     const nextProfile = applyEmergencyBroadcastMute(profile);
 
-    if (nextCollection.activeSceneId !== sceneCollection.activeSceneId) {
-      startSceneTransitionPreview(fromScene, sceneCollection.transition);
-    }
+    const sceneChanged = nextCollection.activeSceneId !== sceneCollection.activeSceneId;
+    setSceneTransitionPreview(null);
+    pendingSceneTransitionRef.current = null;
+    sceneUpdateQueue.clear();
+    suppressNextScenePushRef.current = sceneChanged ? nextScene.id : null;
     setSceneCollection(nextCollection);
     setProfile(nextProfile);
     void saveSecureProfile(nextProfile).catch(() => undefined);
-    clearChatReadout();
     clearLiveCaptions();
     recordStreamSessionEvent(
       createStreamSafetyEvent(
         "privacy-shield-armed",
-        "Privacy Shield switched to a blackout scene, muted all broadcast audio channels, and stopped chat readout."
+        "Privacy Shield requested a blackout scene, muted audio, and stopped chat readout."
       )
     );
 
-    if (!shouldPushSceneToEngine(snapshot.state.status)) {
+    if (pendingStart) {
       return;
     }
 
+    const nativeStatus = engine.getSnapshot().state.status;
+    if (!pendingReconnect && !shouldPushSceneToEngine(nativeStatus)) {
+      return;
+    }
+    privacyShieldInFlight.current = true;
+    const stopPendingBroadcast = Boolean(pendingReconnect) ||
+      nativeStatus === "preparing" || nativeStatus === "reconnecting";
     try {
-      await engine.updateScene(nextScene, { chatMessages: [], captions: [], captionsEnabled: false });
-      await engine.updateQuality(nextProfile);
+      if (stopPendingBroadcast) {
+        await stopNativeStreamWithConfirmation(engine, { forceCommand: true });
+        sceneUpdateQueue.resetAfterNativeIdleConfirmation();
+        return;
+      }
+
+      await Promise.all([
+        withNativeControlDeadline(
+          () => engine.updateScene(
+            nextScene,
+            { chatMessages: [], captions: [], captionsEnabled: false },
+            sceneChanged
+              ? createNativeSceneTransitionRequest(fromScene, sceneCollection.transition, { forceCut: true })
+              : null
+          ),
+          { kind: "privacy-shield-scene" }
+        ),
+        withNativeControlDeadline(
+          () => engine.updateQuality(nextProfile),
+          { kind: "privacy-shield-quality" }
+        )
+      ]);
     } catch (error) {
-      const safeMessage = errorToSafeMessage(error, "Privacy Shield native update failed.");
-      recordStreamSessionEvent(createStreamSafetyEvent("privacy-shield-failed", safeMessage));
+      if (stopPendingBroadcast) {
+        recordStreamSessionEvent(createStreamSafetyEvent(
+          "privacy-shield-failed",
+          errorToSafeMessage(error, "Privacy Shield could not confirm that the pending broadcast stopped.")
+        ));
+        return;
+      }
+      const updateMessage = errorToSafeMessage(error, "Privacy Shield native update failed.");
+      let failClosedMessage = `${updateMessage} Emergency stream stop requested.`;
+      try {
+        await stopNativeStreamWithConfirmation(engine, { forceCommand: true });
+        sceneUpdateQueue.resetAfterNativeIdleConfirmation();
+      } catch (stopError) {
+        failClosedMessage = `${updateMessage} ${errorToSafeMessage(stopError, "Emergency stream stop also failed.")}`;
+      }
+      recordStreamSessionEvent(createStreamSafetyEvent("privacy-shield-failed", failClosedMessage));
+    } finally {
+      privacyShieldInFlight.current = false;
     }
   }, [
     clearChatReadout,
@@ -1534,8 +2126,7 @@ export const MobileApp = () => {
     profile,
     recordStreamSessionEvent,
     sceneCollection,
-    snapshot.state.status,
-    startSceneTransitionPreview
+    sceneUpdateQueue
   ]);
 
   const updatePlatformChatSettings = (settings: Partial<PlatformChatSettings>) => {
@@ -1701,6 +2292,8 @@ export const MobileApp = () => {
             platformChatConnection: platformChatConnection.connection,
             audioRoute,
             audioLevelSamples: getAudioLevelSamples(),
+            sessionSummaryPending: streamSessionSummaries.summaryPending,
+            sessionMicExpected: streamSessionSummaries.sessionMicExpected,
             liveCaption
           }
         );
@@ -1717,7 +2310,8 @@ export const MobileApp = () => {
           platformChatConnection: platformChatConnection.connection,
           audioRoute,
           faceTracking: diagnostics.faceTracking,
-          liveCaption: diagnostics.liveCaption
+          liveCaption: diagnostics.liveCaption,
+          evidencePersistence
         });
         const publicLaunchChecklist = createPublicLaunchChecklist({
           preflight: startPreflight,
@@ -1801,6 +2395,41 @@ export const MobileApp = () => {
     streamSessionSummaries.clearSummaries();
   };
 
+  const retryEvidencePersistence = async () => {
+    const sessionRequest = sessionSummaryPersistenceRequest.current + 1;
+    const validationRequest = validationRunPersistenceRequest.current + 1;
+    sessionSummaryPersistenceRequest.current = sessionRequest;
+    validationRunPersistenceRequest.current = validationRequest;
+    setStreamSessionSummaryPersistenceStatus("loading");
+    setStreamValidationRunPersistenceStatus("loading");
+
+    const [sessionResult, validationResult] = await Promise.allSettled([
+      loadMobileStreamSessionSummaries(),
+      loadMobileStreamValidationRuns()
+    ]);
+
+    if (sessionSummaryPersistenceRequest.current === sessionRequest) {
+      if (sessionResult.status === "fulfilled") {
+        setPersistedStreamSessionSummaries(sessionResult.value);
+        setStreamSessionSummaryPersistenceStatus("ready");
+      } else {
+        setStreamSessionSummaryPersistenceStatus("unavailable");
+      }
+      setStreamSessionSummariesLoaded(true);
+    }
+
+    if (validationRunPersistenceRequest.current === validationRequest) {
+      if (validationResult.status === "fulfilled") {
+        setStreamValidationRuns((current) => mergeStreamValidationRuns(current, validationResult.value));
+        setPersistedStreamValidationRuns(validationResult.value);
+        setStreamValidationRunPersistenceStatus("ready");
+      } else {
+        setStreamValidationRunPersistenceStatus("unavailable");
+      }
+      setStreamValidationRunsLoaded(true);
+    }
+  };
+
   const recordStreamValidationRun = (run: StreamValidationRun) => {
     setStreamValidationRuns((current) => {
       const next = appendStreamValidationRun(current, run);
@@ -1810,7 +2439,34 @@ export const MobileApp = () => {
 
   const clearRecordedStreamValidationRuns = () => {
     setStreamValidationRuns([]);
-    void clearMobileStreamValidationRuns().catch(() => undefined);
+    const request = validationRunPersistenceRequest.current + 1;
+    validationRunPersistenceRequest.current = request;
+    const clearing = transitionEvidencePersistenceClear(
+      {
+        loaded: streamValidationRunsLoaded,
+        status: streamValidationRunPersistenceStatus
+      },
+      "started"
+    );
+    setStreamValidationRunsLoaded(clearing.loaded);
+    setStreamValidationRunPersistenceStatus(clearing.status);
+    void clearMobileStreamValidationRuns()
+      .then(() => {
+        if (validationRunPersistenceRequest.current !== request) {
+          return;
+        }
+        const settled = transitionEvidencePersistenceClear(clearing, "verified");
+        setPersistedStreamValidationRuns([]);
+        setStreamValidationRunsLoaded(settled.loaded);
+        setStreamValidationRunPersistenceStatus(settled.status);
+      })
+      .catch(() => {
+        if (validationRunPersistenceRequest.current === request) {
+          const settled = transitionEvidencePersistenceClear(clearing, "failed");
+          setStreamValidationRunsLoaded(settled.loaded);
+          setStreamValidationRunPersistenceStatus(settled.status);
+        }
+      });
   };
 
   return (
@@ -1827,10 +2483,14 @@ export const MobileApp = () => {
         streamSessionEvents={streamSessionEvents}
         streamHealthSamples={streamHealthSamples}
         streamSessionSummaries={streamSessionSummaries.summaries}
+        streamSessionSummaryPending={streamSessionSummaries.summaryPending}
+        streamSessionMicExpected={streamSessionSummaries.sessionMicExpected}
         audioLevelSamples={getAudioLevelSamples()}
-        streamValidationRuns={streamValidationRuns}
-        qualityAutomationDecision={qualityAutomationDecision}
+        streamValidationRuns={persistedStreamValidationRuns}
+        evidencePersistence={evidencePersistence}
+        qualityAutomationDecision={qualityAutomationPresentation}
         operationStatus={operationStatus}
+        encoderCompatibility={encoderCompatibility}
         streamAnnouncementPromptNonce={streamAnnouncementPromptNonce}
         streamAnnouncementAutoPostStatus={streamAnnouncementAutoPostStatus}
         streamAnnouncementWebhookStorageNotice="Discord webhook URL is stored in the mobile secure store."
@@ -1838,6 +2498,7 @@ export const MobileApp = () => {
         liveCaption={liveCaption}
         liveCaptionCues={liveCaptionCues}
         chatReader={chatReader}
+        chatReadoutStopStatus={chatReadoutStopStatus}
         platformChat={profile.platformChat}
         platformChatAuth={platformChatAuth}
         platformChatOAuth={platformChatOAuth}
@@ -1862,6 +2523,7 @@ export const MobileApp = () => {
         onMicLevelChange={updateMicLevel}
         onExpressionChange={updateExpression}
         onFaceTrackingCalibrate={calibrateFaceTracking}
+        onEncoderCompatibilityCheck={() => checkEncoderCompatibility(profile).then(() => undefined)}
         onStart={startStream}
         onStop={stopStream}
         onReconnect={reconnectStream}
@@ -1871,7 +2533,7 @@ export const MobileApp = () => {
         onChatReaderSettingsChange={updateChatSettings}
         onChatCommentsClear={clearChatComments}
         onLiveCaptionSettingsChange={updateLiveCaptionSettings}
-        onLiveCaptionClear={clearLiveCaptions}
+        onLiveCaptionClear={() => setLiveCaption(clearLiveCaptionDisplay)}
         onLiveCaptionTestCue={submitTestLiveCaptionCue}
         onPlatformChatSettingsChange={updatePlatformChatSettings}
         onPlatformChatAuthChange={updatePlatformChatAuth}
@@ -1891,6 +2553,7 @@ export const MobileApp = () => {
         onClearStreamKey={clearSavedStreamKey}
         onPrivacyShieldActivate={activatePrivacyShield}
         onClearStreamSessionSummaries={clearCompletedStreamSessionSummaries}
+        onEvidencePersistenceRetry={retryEvidencePersistence}
         onRecordStreamValidationRun={recordStreamValidationRun}
         onClearStreamValidationRuns={clearRecordedStreamValidationRuns}
       />
@@ -1931,6 +2594,9 @@ const applyAvatarRuntime = (
 
 const shouldPushSceneToEngine = (status: NativeEngineSnapshot["state"]["status"]) =>
   status === "preparing" || status === "live" || status === "reconnecting";
+
+const shouldAnimateSceneTransition = (status: NativeEngineSnapshot["state"]["status"]) =>
+  status === "live" || status === "reconnecting";
 
 const mergeOAuthAuth = (
   current: PlatformChatAuthSession,

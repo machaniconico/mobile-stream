@@ -9,9 +9,12 @@ import {
   getQualityOrientation,
   getQualityResolutionOptions,
   markDestinationCustom,
+  matchesQualityPreset,
+  qualityFrameRateOptions,
   qualityProfiles,
   qualitySettingsLimits,
   redactStreamKey,
+  selectQualityPresetPreservingOrientation,
   serverUrlWithProtocol,
   type AndroidPublisherMode,
   type DestinationPresetId,
@@ -89,7 +92,7 @@ export const LiveSetupScreen = ({
   });
   const webhookUrlPresent = Boolean(profile.streamAnnouncement.discordWebhookUrl.trim());
   const webhookUrlValid = isValidDiscordWebhookUrl(profile.streamAnnouncement.discordWebhookUrl);
-  const activeQualityPreset = qualityProfiles.find((quality) => quality.id === profile.quality.id);
+  const activeQualityPreset = qualityProfiles.find((quality) => matchesQualityPreset(profile.quality, quality));
   const qualityOrientation = getQualityOrientation(profile.quality);
   const orientedQualityResolutionOptions = getQualityResolutionOptions(qualityOrientation);
   const activeQualityResolution = orientedQualityResolutionOptions.find(
@@ -548,16 +551,22 @@ export const LiveSetupScreen = ({
           onChange={(event) => {
             const quality = qualityProfiles.find((item) => item.id === event.target.value);
             if (quality) {
-              onProfileChange({ ...profile, quality });
+              onProfileChange({
+                ...profile,
+                quality: selectQualityPresetPreservingOrientation(profile.quality, quality)
+              });
             }
           }}
         >
           {!activeQualityPreset ? <option value="quality-custom">Custom</option> : null}
-          {qualityProfiles.map((quality) => (
-            <option key={quality.id} value={quality.id}>
-              {quality.name}
-            </option>
-          ))}
+          {qualityProfiles.map((quality) => {
+            const appliedQuality = selectQualityPresetPreservingOrientation(profile.quality, quality);
+            return (
+              <option key={quality.id} value={quality.id}>
+                {quality.name} ({appliedQuality.width}x{appliedQuality.height})
+              </option>
+            );
+          })}
         </select>
       </label>
 
@@ -615,9 +624,17 @@ export const LiveSetupScreen = ({
 
           <label className="field">
             <span>Frame rate</span>
-            <select value={profile.quality.fps} onChange={(event) => updateQuality({ fps: Number(event.target.value) as 30 | 60 })}>
-              <option value={30}>30 fps</option>
-              <option value={60}>60 fps</option>
+            <select
+              value={profile.quality.fps}
+              onChange={(event) =>
+                updateQuality({ fps: Number(event.target.value) as StudioProfile["quality"]["fps"] })
+              }
+            >
+              {qualityFrameRateOptions.map((fps) => (
+                <option key={fps} value={fps}>
+                  {fps} fps
+                </option>
+              ))}
             </select>
           </label>
 

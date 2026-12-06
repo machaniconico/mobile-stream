@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -119,6 +120,7 @@ export async function verifyUi({
       });
 
       await page.close();
+      await verifyCaptionLanguageInteraction(browser, target, viewport);
     }
     finishReport(report, "passed");
   } catch (error) {
@@ -162,6 +164,16 @@ async function selectPngTuberSourceForUiProof(page, viewportName) {
   if (progressBarCount < 3) {
     throw new Error(`Rig quality panel is missing score bars at ${viewportName}`);
   }
+  await waitForRequiredText(page, "Mesh columns", viewportName);
+  await waitForRequiredText(page, "Mesh rows", viewportName);
+  const meshButton = page.getByRole("button", { name: "Mesh", exact: true }).first();
+  const legacyButton = page.getByRole("button", { name: "Legacy", exact: true }).first();
+  await meshButton.waitFor({ timeout: 10_000 });
+  await legacyButton.waitFor({ timeout: 10_000 });
+  await legacyButton.click();
+  await waitForRequiredText(page, "Rig slices", viewportName);
+  await meshButton.click();
+  await waitForRequiredText(page, "Mesh columns", viewportName);
   return progressBarCount;
 }
 
@@ -198,6 +210,80 @@ async function verifyQuickTextInteraction(page, viewportName) {
   };
 }
 
+async function verifyCaptionLanguageInteraction(browser, target, viewport) {
+  // A separate context keeps synthetic caption activity out of the release screenshots.
+  const page = await browser.newPage({ viewport });
+  try {
+    await page.clock.setFixedTime(new Date());
+    await page.addInitScript(() => {
+      const proof = { starts: [], emit: null };
+      window.__captionLanguageProof = proof;
+      Object.defineProperty(window, "SpeechRecognition", { value: class {
+        start() {
+          proof.starts.push(this.lang);
+          this.onstart();
+          proof.emit = (text) => this.onresult({
+            resultIndex: 0,
+            results: [{ 0: { transcript: text }, isFinal: true }]
+          });
+        }
+        stop() {
+          proof.emit = null;
+        }
+      } });
+    });
+    await page.goto(target);
+    const panel = page.locator("section.panel").filter({ has: page.getByText("Live Captions", { exact: true }) });
+    const input = panel.getByRole("textbox", { name: "Language" });
+    const applyButton = panel.getByRole("button", { name: "Apply Language" });
+    const starts = () => page.evaluate(() => window.__captionLanguageProof.starts);
+    const emit = (text) => page.evaluate((cue) => window.__captionLanguageProof.emit(cue), text);
+    await panel.getByRole("button", { name: "Captions Off" }).click();
+    await page.waitForFunction(() => window.__captionLanguageProof.starts.includes("ja-JP"));
+    await emit("Previous language caption");
+    const previousCue = panel.getByText("Previous language caption", { exact: true });
+    await previousCue.waitFor({ timeout: 5000 });
+
+    await input.fill("");
+    await input.pressSequentially("en-");
+    await input.press("Tab");
+    assert.equal(await input.inputValue(), "en-");
+    await applyButton.click();
+    await panel.getByRole("alert").filter({ hasText: "Invalid language tag." }).waitFor({ timeout: 5000 });
+    assert.deepEqual(await starts(), ["ja-JP"]);
+    assert.equal(await previousCue.isVisible(), true, "Invalid submission erased the current caption");
+
+    await input.fill(" EN_GB ");
+    await input.press("Enter");
+    await page.waitForFunction(() => window.__captionLanguageProof.starts.includes("en-GB"));
+    assert.deepEqual(await starts(), ["ja-JP", "en-GB"]);
+    assert.equal(await panel.getByText("No caption cues", { exact: true }).isVisible(), true, "Previous language captions survived a successful switch");
+    await emit("New language caption");
+    await panel.getByText("New language caption", { exact: true }).waitFor({ timeout: 5000 });
+
+    await input.fill(" EN_gb ");
+    await applyButton.click();
+    assert.equal(await input.inputValue(), "en-GB");
+    assert.deepEqual(await starts(), ["ja-JP", "en-GB"]);
+
+    await input.fill("zh_HANT_tw");
+    await applyButton.click();
+    await page.waitForFunction(() => window.__captionLanguageProof.starts.includes("zh-Hant-TW"));
+    assert.equal(await input.inputValue(), "zh-Hant-TW");
+    await emit("Traditional Chinese caption");
+    const scriptCue = panel.getByText("Traditional Chinese caption", { exact: true });
+    await scriptCue.waitFor({ timeout: 5000 });
+    await input.fill("ZH_hant_tw");
+    await input.press("Enter");
+    assert.deepEqual(await starts(), ["ja-JP", "en-GB", "zh-Hant-TW"]);
+    assert.equal(await scriptCue.isVisible(), true, "Equivalent tag cleared the active caption");
+  } catch (error) {
+    throw new Error(`Caption language interaction failed at ${viewport.name}: ${error.message}`, { cause: error });
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyQualityInteraction(page, viewportName) {
   const setupPanel = page.locator(".control-panel").filter({ hasText: "Live Setup" }).first();
   await setupPanel.waitFor({ timeout: 10_000 });
@@ -218,11 +304,11 @@ async function verifyQualityInteraction(page, viewportName) {
     throw new Error(`Portrait stream orientation was not selected at ${viewportName}.`);
   }
   await resolution.selectOption("540p");
-  await frameRate.selectOption("60");
+  await frameRate.selectOption("50");
   await setRangeInputValue(videoBitrate, 5000);
   await setRangeInputValue(audioBitrate, 192);
 
-  const expectedValues = ["540x960", "60 fps", "5000 kbps", "192 kbps", "6490 kbps"];
+  const expectedValues = ["540x960", "50 fps", "5000 kbps", "192 kbps", "6490 kbps"];
   await page.waitForFunction(
     (values) => {
       const panels = Array.from(document.querySelectorAll(".control-panel"));
@@ -243,14 +329,14 @@ async function verifyQualityInteraction(page, viewportName) {
   const recommendation = setupPanel.locator(".platform-quality-recommendation");
   await recommendation.getByText("TUNE", { exact: true }).waitFor({ timeout: 10_000 });
   const recommendationBeforeApply = normalizeTextForReport(await recommendation.innerText());
-  for (const value of ["540x960", "60 fps", "Video 6000 kbps", "Audio 128 kbps", "Upload 7660 kbps"]) {
+  for (const value of ["540x960", "50 fps", "Video 6000 kbps", "Audio 128 kbps", "Upload 7660 kbps"]) {
     if (!recommendationBeforeApply.includes(value)) {
       throw new Error(`Platform quality recommendation is missing "${value}" at ${viewportName}.`);
     }
   }
 
   await recommendation.locator(".platform-quality-action").click();
-  const recommendedValues = ["540x960", "60 fps", "6000 kbps", "128 kbps", "7660 kbps"];
+  const recommendedValues = ["540x960", "50 fps", "6000 kbps", "128 kbps", "7660 kbps"];
   await page.waitForFunction(
     (values) => {
       const panels = Array.from(document.querySelectorAll(".control-panel"));
@@ -270,7 +356,7 @@ async function verifyQualityInteraction(page, viewportName) {
     custom: {
       orientation: "portrait",
       resolution: "540x960",
-      fps: 60,
+      fps: 50,
       videoBitrateKbps: 5000,
       audioBitrateKbps: 192,
       estimatedUploadKbps: 6490,
@@ -281,7 +367,7 @@ async function verifyQualityInteraction(page, viewportName) {
       statusAfterApply: "matched",
       orientation: "portrait",
       resolution: "540x960",
-      fps: 60,
+      fps: 50,
       videoBitrateKbps: 6000,
       audioBitrateKbps: 128,
       estimatedUploadKbps: 7660,

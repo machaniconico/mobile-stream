@@ -1686,6 +1686,10 @@ select:focus-visible {
   font-weight: 900;
 }
 
+.rig-map-line.left {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
 .rig-map-line i {
   height: 2px;
   border-radius: 999px;
@@ -1696,6 +1700,11 @@ select:focus-visible {
   margin-left: 5px;
   color: var(--text);
   font-size: 9px;
+}
+
+.rig-map-line.left b {
+  margin-right: 5px;
+  margin-left: 0;
 }
 
 .rig-map-anchor {
@@ -1784,6 +1793,12 @@ select:focus-visible {
   background: rgba(45, 212, 191, 0.14);
 }
 
+.avatar-deformation-mode {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
 .chat-reader-status {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
@@ -1799,6 +1814,35 @@ select:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 7px;
+}
+
+.chat-readout-live-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.chat-readout-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: #fde68a;
+  font-size: 13px;
+}
+
+.chat-readout-recovery button {
+  min-height: 44px;
+}
+
+.chat-readout-recovery button[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.48;
 }
 
 .chat-submit {
@@ -2487,4 +2531,60 @@ select:focus-visible {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }
+}
+
+.app-crash-fallback {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #111216;
+  color: #f8fafc;
+}
+
+.app-crash-panel {
+  width: min(100%, 520px);
+  display: grid;
+  gap: 14px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 24px;
+  background: #191b21;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.36);
+}
+
+.app-crash-panel h1,
+.app-crash-panel p {
+  margin: 0;
+}
+
+.app-crash-panel h1 {
+  font-size: 28px;
+  line-height: 1.15;
+}
+
+.app-crash-panel > p:not(.app-crash-product):not(.app-crash-incident) {
+  color: #cbd5e1;
+  line-height: 1.55;
+}
+
+.app-crash-product {
+  color: #a7f3d0;
+  font-size: 12px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.app-crash-incident {
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.app-crash-action {
+  width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }

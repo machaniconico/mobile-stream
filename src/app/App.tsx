@@ -21,9 +21,11 @@ import {
 } from "../domain/faceTracking";
 import {
   clearLiveCaptionCues,
+  clearLiveCaptionDisplay,
   createDefaultLiveCaptionState,
   formatLiveCaptionFailureLogMessage,
   ingestLiveCaptionCue,
+  insertLiveCaptionTestCue,
   selectLiveCaptionCues,
   setLiveCaptionStatus,
   updateLiveCaptionSettings as updateLiveCaptionSettingsDomain,
@@ -77,6 +79,7 @@ import {
   formatPublicLaunchChecklistBlockMessage
 } from "../domain/publicLaunchChecklist";
 import {
+  completePublicLaunchStart,
   createPublicLaunchConfirmation,
   formatPublicLaunchConfirmationCancelMessage,
   formatPublicLaunchConfirmationEventMessage
@@ -91,6 +94,10 @@ import {
 } from "../domain/platformStreamKeys";
 import { applyEmergencyBroadcastMute, clearStreamKey, createDefaultStudioProfile, type StudioProfile } from "../domain/profiles";
 import { createReadinessReport } from "../domain/readiness";
+import {
+  createNativeSceneTransitionRequest,
+  type NativeSceneTransitionRequest
+} from "../domain/nativeSceneTransition";
 import {
   addSceneToCollection,
   activatePrivacyShieldScene,
@@ -145,11 +152,13 @@ import {
   createStreamPlatformApiOperationEvent,
   createStreamQualityAutomationEvent,
   createStreamRecoveryEvent,
-  createStreamSafetyEvent
+  createStreamSafetyEvent,
+  createStreamSceneUpdateFailureEvent
 } from "../domain/streamSessionLog";
 import {
   applyStreamQualityAdvisorTarget,
-  canApplyStreamQualityAdvisorTargetLive
+  canApplyStreamQualityAdvisorTargetLive,
+  commitAppliedLiveQuality
 } from "../domain/streamQualityAdvisor";
 import {
   createStreamQualityAutomationDecision,
@@ -167,13 +176,18 @@ import {
   normalizeStreamValidationRuns,
   type StreamValidationRun
 } from "../domain/streamValidationEvidence";
-import type { NativeEngineSnapshot } from "../native/LiveCasterNative";
+import { createNativePreparationId, type NativeEngineSnapshot } from "../native/LiveCasterNative";
+import { NativeSceneUpdateQueue } from "../native/NativeSceneUpdateQueue";
+import { withNativeControlDeadline } from "../native/NativeControlOperation";
+import { NativeStreamStopConfirmationError, stopNativeStreamWithConfirmation } from "../native/NativeStreamStopConfirmation";
+import { reconnectNativeStreamFailClosed } from "../native/NativeReconnectConfirmation";
 import { MockLiveCaster } from "../native/MockLiveCaster";
-import { formatChatSpeechFailureLogMessage, useChatSpeechQueue, type ChatSpeechQueueEvent } from "../native/ChatSpeechEngine";
+import { useChatSpeechQueue, type ChatSpeechQueueEvent } from "../native/ChatSpeechEngine";
 import { usePlatformChatConnection } from "../native/usePlatformChatConnection";
 import { useStreamAutoRecovery } from "../native/useStreamAutoRecovery";
 import { useStreamHealthHistory } from "../native/useStreamHealthHistory";
 import { useStreamQualityAutomation } from "../native/useStreamQualityAutomation";
+import { useQualityProfileOwner } from "../native/useQualityProfileOwner";
 import { useStreamSessionLog } from "../native/useStreamSessionLog";
 import { useStreamSessionSummaries } from "../native/useStreamSessionSummaries";
 import {
@@ -190,6 +204,12 @@ import {
 } from "../storage/localStore";
 import { WebChatSpeechEngine } from "./WebChatSpeechEngine";
 import { WebLiveCaptionEngine } from "./WebLiveCaptionEngine";
+import {
+  applyCurrentWebAvatarRig,
+  commitWebAvatarRigSynchronously,
+  type WebAvatarAutoRigInput,
+  type WebAvatarAutoRigRequest
+} from "../screens/webAvatarAutoRig";
 
 const StudioScreen = lazy(() => import("../screens/StudioScreen").then((module) => ({ default: module.StudioScreen })));
 
@@ -203,7 +223,10 @@ export const App = () => {
   const liveCaptionEngine = useMemo(() => new WebLiveCaptionEngine(), []);
   const [sceneCollection, setSceneCollection] = useState<SceneCollection>(() => loadSceneCollection() ?? createDefaultSceneCollection());
   const scene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
-  const [profile, setProfile] = useState<StudioProfile>(() => loadProfile() ?? createDefaultStudioProfile());
+  const {
+    profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
+    beginQualitySession, commitLiveQuality, commitDeferredQuality
+  } = useQualityProfileOwner(() => loadProfile() ?? createDefaultStudioProfile());
   const [chatReader, setChatReader] = useState(() => createDefaultChatReaderState());
   const [liveCaption, setLiveCaption] = useState(() => createDefaultLiveCaptionState());
   const [liveCaptionClock, setLiveCaptionClock] = useState(() => Date.now());
@@ -229,6 +252,10 @@ export const App = () => {
   const [streamAnnouncementPromptNonce, setStreamAnnouncementPromptNonce] = useState(0);
   const [streamAnnouncementAutoPostStatus, setStreamAnnouncementAutoPostStatus] = useState("");
   const operationInFlight = useRef(false);
+  const latestAvatarRigTickets = useRef(new Map<string, object>());
+  const activeReconnect = useRef<{ controller: AbortController; operation: Promise<void> } | null>(null);
+  const pendingSceneTransitionRef = useRef<NativeSceneTransitionRequest | null>(null);
+  const suppressNextScenePushRef = useRef<string | null>(null);
   const streamAnnouncementAutoPostedSessionKeys = useRef(new Set<string>());
   const streamAnnouncementAutoPostPendingSessionKeys = useRef(new Set<string>());
   const audioLevelSamplesRef = useRef<StreamAudioLevelSample[]>([]);
@@ -296,6 +323,22 @@ export const App = () => {
     snapshot,
     streamSessionRedactionSecrets
   );
+  const sceneUpdateQueue = useMemo(
+    () => new NativeSceneUpdateQueue(engine, {
+      onSuccess: (request) => {
+        const transitionId = request.transition?.transitionId;
+        if (transitionId && pendingSceneTransitionRef.current?.transitionId === transitionId) {
+          pendingSceneTransitionRef.current = null;
+        }
+      },
+      onError: (error) => recordStreamSessionEvent(
+        createStreamSceneUpdateFailureEvent(errorToSafeMessage(error, "Native scene update failed."))
+      )
+    }),
+    [engine, recordStreamSessionEvent]
+  );
+  useEffect(() => () => sceneUpdateQueue.clear(), [sceneUpdateQueue]);
+  useEffect(() => () => activeReconnect.current?.controller.abort(), [engine]);
   const recordAudioLevelSample = useCallback((level: number, source: StreamAudioLevelSource) => {
     audioLevelSamplesRef.current = appendStreamAudioLevelSample(
       audioLevelSamplesRef.current,
@@ -438,6 +481,9 @@ export const App = () => {
     events: streamSessionEvents,
     healthSamples: streamHealthSamples,
     quality: readiness.sanitizedProfile.quality,
+    micExpected:
+      !readiness.sanitizedProfile.broadcastMixer.mic.muted &&
+      readiness.sanitizedProfile.broadcastMixer.mic.volume > 0,
     initialSummaries: initialStreamSessionSummaries,
     onSummariesChange: persistStreamSessionSummaries,
     onSummariesClear: clearPersistedStreamSessionSummaries,
@@ -445,7 +491,7 @@ export const App = () => {
   });
 
   useEffect(() => engine.subscribe(setSnapshot), [engine]);
-  useChatSpeechQueue(chatReader, setChatReader, chatSpeechEngine, { onSpeechEvent: recordChatSpeechEvent });
+  const { cancelSpeech, stopStatus: chatReadoutStopStatus } = useChatSpeechQueue(chatReader, setChatReader, chatSpeechEngine, { onSpeechEvent: recordChatSpeechEvent });
 
   useEffect(() => {
     if (!liveCaption.settings.enabled) {
@@ -537,6 +583,38 @@ export const App = () => {
     []
   );
 
+  const requestAvatarAutoRig = useCallback(async (
+    target: Omit<WebAvatarAutoRigRequest, "ticket">,
+    analyze: () => Promise<WebAvatarAutoRigInput>
+  ) => {
+    const setupLocked = () => {
+      const status = engine.getSnapshot().state.status;
+      return status === "live" || status === "reconnecting" || status === "preparing" || status === "stopping" ||
+        operationInFlight.current || Boolean(platformApiOperationGate.getCurrentLabel());
+    };
+    if (setupLocked()) return;
+
+    const key = JSON.stringify([target.sceneId, target.sourceId]);
+    const request = { ...target, ticket: {} };
+    latestAvatarRigTickets.current.set(key, request.ticket);
+    let input: WebAvatarAutoRigInput;
+    try {
+      input = await analyze();
+    } catch {
+      return;
+    }
+    const latestTicket = latestAvatarRigTickets.current.get(key);
+    if (latestTicket !== request.ticket || setupLocked()) return;
+
+    commitWebAvatarRigSynchronously(() => {
+      setSceneCollection((currentCollection) => {
+        const current = selectActiveScene(currentCollection);
+        const next = applyCurrentWebAvatarRig(current, request, input, { setupLocked: false, latestTicket });
+        return next === current ? currentCollection : updateActiveScene(currentCollection, next);
+      });
+    });
+  }, [engine, platformApiOperationGate]);
+
   const startSceneTransitionPreview = useCallback((fromScene: SceneDocument, settings: SceneTransitionSettings) => {
     if (settings.kind !== "fade" || settings.durationMs <= 0) {
       setSceneTransitionPreview(null);
@@ -556,6 +634,10 @@ export const App = () => {
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = setActiveScene(sceneCollection, sceneId);
     if (nextCollection.activeSceneId !== sceneCollection.activeSceneId) {
+      pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
+        fromScene,
+        sceneCollection.transition
+      );
       startSceneTransitionPreview(fromScene, sceneCollection.transition);
       setSceneCollection(nextCollection);
     }
@@ -564,6 +646,10 @@ export const App = () => {
   const createScene = useCallback((templateId: SceneTemplateId) => {
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = addSceneToCollection(sceneCollection, createSceneFromTemplate(templateId));
+    pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
+      fromScene,
+      sceneCollection.transition
+    );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
   }, [sceneCollection, startSceneTransitionPreview]);
@@ -571,6 +657,10 @@ export const App = () => {
   const duplicateScene = useCallback(() => {
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = duplicateActiveScene(sceneCollection);
+    pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
+      fromScene,
+      sceneCollection.transition
+    );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
   }, [sceneCollection, startSceneTransitionPreview]);
@@ -592,10 +682,23 @@ export const App = () => {
 
   useEffect(() => {
     if (!shouldPushSceneToEngine(snapshot.state.status)) {
+      pendingSceneTransitionRef.current = null;
+      sceneUpdateQueue.clear();
       return;
     }
-    void engine.updateScene(scene, renderGraphRuntime);
-  }, [engine, renderGraphRuntime, scene, snapshot.state.status]);
+    if (suppressNextScenePushRef.current === scene.id) {
+      suppressNextScenePushRef.current = null;
+      sceneUpdateQueue.clear();
+      return;
+    }
+    const transition = shouldAnimateSceneTransition(snapshot.state.status)
+      ? pendingSceneTransitionRef.current
+      : null;
+    if (!shouldAnimateSceneTransition(snapshot.state.status)) {
+      pendingSceneTransitionRef.current = null;
+    }
+    sceneUpdateQueue.enqueue({ scene, runtime: renderGraphRuntime, transition });
+  }, [renderGraphRuntime, scene, sceneUpdateQueue, snapshot.state.status]);
 
   useEffect(() => {
     saveProfile(profile);
@@ -668,10 +771,10 @@ export const App = () => {
     }));
   };
 
-  const clearChatReadout = useCallback(() => {
-    void chatSpeechEngine.stop().catch((error) => console.warn("Chat speech stop failed", formatChatSpeechFailureLogMessage(error)));
+  const clearChatReadout = useCallback(({ retryUnconfirmed = true } = {}) => {
+    void cancelSpeech({ retryUnconfirmed });
     setChatReader(clearChatReaderSession);
-  }, [chatSpeechEngine]);
+  }, [cancelSpeech]);
 
   const clearLiveCaptions = useCallback(() => {
     void liveCaptionEngine.stop().catch((error) => console.warn("Live caption stop failed", formatLiveCaptionFailureLogMessage(error)));
@@ -695,6 +798,8 @@ export const App = () => {
           chatReader: chatReader.settings,
           platformChatConnection: platformChatConnection.connection,
           audioLevelSamples: getAudioLevelSamples(),
+          sessionSummaryPending: streamSessionSummaries.summaryPending,
+          sessionMicExpected: streamSessionSummaries.sessionMicExpected,
           liveCaption
         }
       );
@@ -732,12 +837,20 @@ export const App = () => {
           recordStreamSessionEvent(createStreamSafetyEvent("public-launch-cancelled", message));
           throw new StreamOperationCancelledError(message);
         }
-        recordStreamSessionEvent(
-          createStreamSafetyEvent("public-launch-confirmed", formatPublicLaunchConfirmationEventMessage(publicLaunchConfirmation))
-        );
       }
-      await engine.prepare(scene, readiness.sanitizedProfile, renderGraphRuntime);
-      await engine.start();
+      await completePublicLaunchStart({
+        confirmation: publicLaunchConfirmation,
+        prepare: () => {
+          beginQualitySession(operatorRevision);
+          return engine.prepare(scene, readiness.sanitizedProfile, createNativePreparationId(), renderGraphRuntime);
+        },
+        start: () => engine.start(),
+        onConfirmedStart: (confirmation) => {
+          recordStreamSessionEvent(
+            createStreamSafetyEvent("public-launch-confirmed", formatPublicLaunchConfirmationEventMessage(confirmation))
+          );
+        }
+      });
       if (profile.streamAnnouncement.promptAfterGoLive) {
         setStreamAnnouncementPromptNonce((current) => current + 1);
       }
@@ -755,10 +868,16 @@ export const App = () => {
   };
 
   const stopStream = async () => {
+    const reconnect = activeReconnect.current;
+    if (reconnect) {
+      reconnect.controller.abort();
+      await reconnect.operation;
+    }
     await runStreamOperation("stop", async () => {
       const shouldDisconnectChat = shouldDisconnectPlatformChatOnStreamStop(platformChatConnection.connection.phase);
       try {
-        await engine.stop();
+        await stopNativeStreamWithConfirmation(engine);
+        sceneUpdateQueue.resetAfterNativeIdleConfirmation();
       } finally {
         if (shouldDisconnectChat) {
           platformChatConnection.disconnect();
@@ -770,13 +889,28 @@ export const App = () => {
             )
           );
         }
-        clearChatReadout();
+        clearChatReadout({ retryUnconfirmed: false });
       }
     });
   };
 
   const reconnectStream = async () => {
-    await runStreamOperation("reconnect", () => engine.reconnect());
+    if (operationInFlight.current) return;
+    const controller = new AbortController();
+    const operation = runStreamOperation("reconnect", async () => {
+      await reconnectNativeStreamFailClosed(engine, {
+        signal: controller.signal,
+        onCleanupConfirmed: () => sceneUpdateQueue.resetAfterNativeIdleConfirmation()
+      });
+    });
+    activeReconnect.current = { controller, operation };
+    try {
+      await operation;
+    } finally {
+      if (activeReconnect.current?.operation === operation) {
+        activeReconnect.current = null;
+      }
+    }
   };
 
   const runStreamOperation = useCallback(async (action: StreamControlAction, operation: () => Promise<void>) => {
@@ -797,9 +931,10 @@ export const App = () => {
         recordStreamSessionEvent(createStreamOperationEvent(action, "cancelled", error.message));
         return;
       }
-      const failed = createFailedStreamOperation(action, error);
+      const failedAction = error instanceof NativeStreamStopConfirmationError ? "stop" : action;
+      const failed = createFailedStreamOperation(failedAction, error);
       setOperationStatus(failed);
-      recordStreamSessionEvent(createStreamOperationEvent(action, "failed", failed.message));
+      recordStreamSessionEvent(createStreamOperationEvent(failedAction, "failed", failed.message));
     } finally {
       operationInFlight.current = false;
     }
@@ -880,6 +1015,8 @@ export const App = () => {
         chatReader: chatReader.settings,
         platformChatConnection: platformChatConnection.connection,
         audioLevelSamples: getAudioLevelSamples(),
+        sessionSummaryPending: streamSessionSummaries.summaryPending,
+        sessionMicExpected: streamSessionSummaries.sessionMicExpected,
         liveCaption
       }
     );
@@ -924,6 +1061,8 @@ export const App = () => {
     streamHealthSamples,
     streamSessionEvents,
     streamSessionSummaries.summaries,
+    streamSessionSummaries.summaryPending,
+    streamSessionSummaries.sessionMicExpected,
     streamValidationRuns
   ]);
   const qualityAutomationDiagnostics = useMemo(
@@ -942,6 +1081,8 @@ export const App = () => {
           chatReader: chatReader.settings,
           platformChatConnection: platformChatConnection.connection,
           audioLevelSamples: getAudioLevelSamples(),
+          sessionSummaryPending: streamSessionSummaries.summaryPending,
+          sessionMicExpected: streamSessionSummaries.sessionMicExpected,
           liveCaption
         }
       ),
@@ -958,28 +1099,37 @@ export const App = () => {
       streamHealthSamples,
       streamSessionEvents,
       streamSessionSummaries.summaries,
+      streamSessionSummaries.summaryPending,
+      streamSessionSummaries.sessionMicExpected,
       streamValidationRuns
     ]
   );
-  const qualityAutomationDecision = useMemo(
+  const { decision: qualityAutomationDecision, owner: qualityDecisionOwner } = useMemo(
     () => {
       const decision = createStreamQualityAutomationDecision({
         advisor: qualityAutomationDiagnostics.qualityAdvisor,
         streamStatus: snapshot.state.status,
         elapsedSeconds: snapshot.health.elapsedSeconds,
+        allowDeferredTarget: qualitySessionOwner?.operatorRevision === operatorRevision &&
+          (snapshot.state.status === "live" || snapshot.state.status === "reconnecting"),
         canApplyLiveTarget: canApplyStreamQualityAdvisorTargetLive(
           profile,
           qualityAutomationDiagnostics.qualityAdvisor.suggestedTarget,
           { videoBitrate: true, audioBitrate: true, fps: true }
         )
       });
-      return deferNativeOwnedBitrateDecision(
-        decision,
-        snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner === "native"
-      );
+      return {
+        decision: deferNativeOwnedBitrateDecision(
+          decision,
+          snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner === "native"
+        ),
+        owner: qualitySessionOwner && { session: qualitySessionOwner.session, operatorRevision }
+      };
     },
     [
       profile,
+      operatorRevision,
+      qualitySessionOwner,
       qualityAutomationDiagnostics.qualityAdvisor,
       snapshot.health.elapsedSeconds,
       snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner,
@@ -994,16 +1144,21 @@ export const App = () => {
     canStart: autoRecoveryCanStart,
     operationInFlight,
     runStreamOperation,
+    reconnectStream,
     onRecoveryDecision: recordRecoveryDecision
   });
-  useStreamQualityAutomation({
+  const qualityAutomationPresentation = useStreamQualityAutomation({
     decision: qualityAutomationDecision,
+    decisionOwner: qualityDecisionOwner,
+    owner: qualitySessionOwner,
+    operatorRevision,
+    receipt: qualityWriteReceipt,
     streamStatus: snapshot.state.status,
     onDecision: (decision) => recordStreamSessionEvent(createStreamQualityAutomationEvent(decision)),
     onApplyLiveTarget: (target) => {
       const nextProfile = applyStreamQualityAdvisorTarget(profile, target);
       void engine.updateQuality(nextProfile)
-        .then(() => setProfile(nextProfile))
+        .then(() => commitLiveQuality((current) => commitAppliedLiveQuality(current, profile, nextProfile.quality)))
         .catch((error) => {
           const safeMessage = errorToSafeMessage(error, "Live quality update failed.");
           recordStreamSessionEvent(
@@ -1020,9 +1175,7 @@ export const App = () => {
           );
         });
     },
-    onApplyNextTarget: (target) => {
-      setProfile((current) => applyStreamQualityAdvisorTarget(current, target));
-    }
+    onApplyNextTarget: commitDeferredQuality
   });
 
   const submitChatComment = (author: string, body: string) => {
@@ -1038,6 +1191,7 @@ export const App = () => {
   };
 
   const updateChatSettings = (settings: Partial<ChatReaderSettings>) => {
+    if (settings.enabled === false) void cancelSpeech();
     setChatReader((current) => updateChatReaderSettings(current, settings));
   };
 
@@ -1047,22 +1201,13 @@ export const App = () => {
 
   const updateLiveCaptionSettings = (settings: Partial<LiveCaptionSettings>) => {
     setSceneCollection((currentCollection) =>
-      updateActiveScene(currentCollection, syncLiveCaptionTextSourceForSettings(selectActiveScene(currentCollection), settings))
+      updateActiveScene(currentCollection, syncLiveCaptionTextSourceForSettings(selectActiveScene(currentCollection), settings, profile.quality))
     );
     setLiveCaption((current) => updateLiveCaptionSettingsDomain(current, settings));
   };
 
   const submitTestLiveCaptionCue = () => {
-    setLiveCaption((current) =>
-      ingestLiveCaptionCue(current, {
-        speaker: "Host",
-        text: "ライブ字幕テスト",
-        language: current.settings.language,
-        confidence: 1,
-        isFinal: true,
-        timestampMs: Date.now()
-      })
-    );
+    setLiveCaption((current) => insertLiveCaptionTestCue(current));
   };
 
   const activatePrivacyShield = useCallback(async () => {
@@ -1071,9 +1216,11 @@ export const App = () => {
     const nextScene = selectActiveScene(nextCollection);
     const nextProfile = applyEmergencyBroadcastMute(profile);
 
-    if (nextCollection.activeSceneId !== sceneCollection.activeSceneId) {
-      startSceneTransitionPreview(fromScene, sceneCollection.transition);
-    }
+    const sceneChanged = nextCollection.activeSceneId !== sceneCollection.activeSceneId;
+    setSceneTransitionPreview(null);
+    pendingSceneTransitionRef.current = null;
+    sceneUpdateQueue.clear();
+    suppressNextScenePushRef.current = sceneChanged ? nextScene.id : null;
     setSceneCollection(nextCollection);
     setProfile(nextProfile);
     clearChatReadout();
@@ -1090,11 +1237,32 @@ export const App = () => {
     }
 
     try {
-      await engine.updateScene(nextScene, { chatMessages: [], captions: [], captionsEnabled: false });
-      await engine.updateQuality(nextProfile);
+      await Promise.all([
+        withNativeControlDeadline(
+          () => engine.updateScene(
+            nextScene,
+            { chatMessages: [], captions: [], captionsEnabled: false },
+            sceneChanged
+              ? createNativeSceneTransitionRequest(fromScene, sceneCollection.transition, { forceCut: true })
+              : null
+          ),
+          { kind: "privacy-shield-scene" }
+        ),
+        withNativeControlDeadline(
+          () => engine.updateQuality(nextProfile),
+          { kind: "privacy-shield-quality" }
+        )
+      ]);
     } catch (error) {
-      const safeMessage = errorToSafeMessage(error, "Privacy Shield native update failed.");
-      recordStreamSessionEvent(createStreamSafetyEvent("privacy-shield-failed", safeMessage));
+      const updateMessage = errorToSafeMessage(error, "Privacy Shield native update failed.");
+      let failClosedMessage = `${updateMessage} Emergency stream stop requested.`;
+      try {
+        await stopNativeStreamWithConfirmation(engine, { forceCommand: true });
+        sceneUpdateQueue.resetAfterNativeIdleConfirmation();
+      } catch (stopError) {
+        failClosedMessage = `${updateMessage} ${errorToSafeMessage(stopError, "Emergency stream stop also failed.")}`;
+      }
+      recordStreamSessionEvent(createStreamSafetyEvent("privacy-shield-failed", failClosedMessage));
     }
   }, [
     clearChatReadout,
@@ -1103,8 +1271,8 @@ export const App = () => {
     profile,
     recordStreamSessionEvent,
     sceneCollection,
-    snapshot.state.status,
-    startSceneTransitionPreview
+    sceneUpdateQueue,
+    snapshot.state.status
   ]);
 
   const updatePlatformChatSettings = (settings: Partial<PlatformChatSettings>) => {
@@ -1280,6 +1448,8 @@ export const App = () => {
             chatReader: chatReader.settings,
             platformChatConnection: platformChatConnection.connection,
             audioLevelSamples: getAudioLevelSamples(),
+            sessionSummaryPending: streamSessionSummaries.summaryPending,
+            sessionMicExpected: streamSessionSummaries.sessionMicExpected,
             liveCaption
           }
         );
@@ -1399,9 +1569,11 @@ export const App = () => {
         streamSessionEvents={streamSessionEvents}
         streamHealthSamples={streamHealthSamples}
         streamSessionSummaries={streamSessionSummaries.summaries}
+        streamSessionSummaryPending={streamSessionSummaries.summaryPending}
+        streamSessionMicExpected={streamSessionSummaries.sessionMicExpected}
         audioLevelSamples={getAudioLevelSamples()}
         streamValidationRuns={streamValidationRuns}
-        qualityAutomationDecision={qualityAutomationDecision}
+        qualityAutomationDecision={qualityAutomationPresentation}
         operationStatus={operationStatus}
         streamAnnouncementPromptNonce={streamAnnouncementPromptNonce}
         streamAnnouncementAutoPostStatus={streamAnnouncementAutoPostStatus}
@@ -1410,6 +1582,7 @@ export const App = () => {
         liveCaption={liveCaption}
         liveCaptionCues={liveCaptionCues}
         chatReader={chatReader}
+        chatReadoutStopStatus={chatReadoutStopStatus}
         platformChat={profile.platformChat}
         platformChatAuth={platformChatAuth}
         platformChatOAuth={platformChatOAuth}
@@ -1424,6 +1597,7 @@ export const App = () => {
         avatarRuntime={avatarRuntime}
         faceTrackingRuntime={faceTrackingRuntime}
         onSceneChange={updateActiveSceneDocument}
+        onAvatarAutoRig={requestAvatarAutoRig}
         onSceneSwitch={switchScene}
         onSceneCreate={createScene}
         onSceneDuplicate={duplicateScene}
@@ -1442,7 +1616,7 @@ export const App = () => {
         onChatReaderSettingsChange={updateChatSettings}
         onChatCommentsClear={clearChatComments}
         onLiveCaptionSettingsChange={updateLiveCaptionSettings}
-        onLiveCaptionClear={clearLiveCaptions}
+        onLiveCaptionClear={() => setLiveCaption(clearLiveCaptionDisplay)}
         onLiveCaptionTestCue={submitTestLiveCaptionCue}
         onPlatformChatSettingsChange={updatePlatformChatSettings}
         onPlatformChatAuthChange={updatePlatformChatAuth}
@@ -1501,6 +1675,9 @@ const applyAvatarRuntime = (
 
 const shouldPushSceneToEngine = (status: NativeEngineSnapshot["state"]["status"]) =>
   status === "preparing" || status === "live" || status === "reconnecting";
+
+const shouldAnimateSceneTransition = (status: NativeEngineSnapshot["state"]["status"]) =>
+  status === "live" || status === "reconnecting";
 
 const mergeOAuthAuth = (
   current: PlatformChatAuthSession,

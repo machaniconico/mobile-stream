@@ -20,6 +20,9 @@ describe("web stream announcement UI", () => {
     expect(setupSource).toContain("qualitySettingsLimits.videoBitrateKbps");
     expect(setupSource).toContain("qualitySettingsLimits.audioBitrateKbps");
     expect(setupSource).toContain("applyCustomQualitySettings(profile, update)");
+    expect(setupSource).toContain("selectQualityPresetPreservingOrientation(profile.quality, quality)");
+    expect(setupSource).toContain("matchesQualityPreset(profile.quality, quality)");
+    expect(setupSource).toContain("{quality.name} ({appliedQuality.width}x{appliedQuality.height})");
     expect(setupSource).toContain("Upload target");
   });
 
@@ -34,6 +37,16 @@ describe("web stream announcement UI", () => {
     expect(studioSource).toContain('aspectRatio: `${quality.width} / ${quality.height}`');
   });
 
+  it("exposes localized mesh controls with an explicit legacy fallback", () => {
+    expect(studioSource).toContain('aria-label="Avatar deformation mode"');
+    expect(studioSource).toContain('updateSelectedIllustrationRig("deformationMode", "mesh-v1")');
+    expect(studioSource).toContain('updateSelectedIllustrationRig("deformationMode", "slices-v1")');
+    expect(studioSource).toContain('label="Mesh columns"');
+    expect(studioSource).toContain('label="Mesh rows"');
+    expect(studioSource).toContain('label="Rig slices"');
+    expect(studioSource).toContain('label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"}');
+  });
+
   it("shows native device resource telemetry in diagnostics", () => {
     expect(studioSource).toContain("deviceResourceMetricLabel");
     expect(studioSource).toContain("Device resources");
@@ -41,9 +54,22 @@ describe("web stream announcement UI", () => {
     expect(studioSource).toContain("lowPowerMode");
   });
 
+  it("shows VRM render operation telemetry in current and retained diagnostics", () => {
+    expect(studioSource).toContain("vrmRenderTelemetryMetricLabel(diagnostics.nativeRuntime.composition)");
+    expect(studioSource).toContain("vrmRenderTelemetryMetricLabel(summary.nativeRuntime)");
+    expect(studioSource).toContain("vrmRenderTelemetryMetricLabel(run.nativeRuntime)");
+    expect(studioSource).toContain("render attempts ${metrics.vrmRenderAttemptCount ?? 0}");
+    expect(studioSource).toContain("success ${metrics.vrmRenderSuccessCount ?? 0}");
+    expect(studioSource).toContain("failed ${metrics.vrmRenderFailureAttemptCount ?? 0}");
+    expect(studioSource).toContain("coalesced ${metrics.vrmRenderCoalescedRequestCount ?? 0}");
+    expect(studioSource).toContain("last ${metrics.vrmLastRenderDurationMs ?? 0}ms");
+    expect(studioSource).toContain("max ${metrics.vrmMaxRenderDurationMs ?? 0}ms");
+    expect(studioSource).toContain('last failure ${metrics.vrmLastRenderFailureCode || "none"}');
+  });
+
   it("labels real PCM evidence in audio diagnostics", () => {
     expect(studioSource).toContain("audioSilenceGuard.evidenceSource");
-    expect(studioSource).toContain("nativeClippedSamplePercent");
+    expect(studioSource).toContain("formatBroadcastPcmMeter(diagnostics.audio.audioGuard)");
     expect(studioSource).toContain("Audio silence");
   });
 
