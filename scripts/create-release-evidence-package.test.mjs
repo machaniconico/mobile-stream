@@ -69,6 +69,7 @@ describe("release evidence package creator", () => {
     // The fork owns its cwd; a child of the checkout still resolves the same Git HEAD.
     process.chdir(fixtureWorkspace);
     for (const path of [...releaseConfigArtifactPaths, "android/build-tools-version.txt", "android/app/debug.keystore"]) {
+      if (path.endsWith(".keystore") && !existsSync(resolve(checkoutRoot, path))) continue; // gitignored; absent in CI
       writeFile(path, readFileSync(resolve(checkoutRoot, path)));
     }
     writeFixtureFiles();

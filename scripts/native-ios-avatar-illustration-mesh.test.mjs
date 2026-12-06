@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +8,10 @@ const root = resolve(import.meta.dirname, "..");
 const meshSource = join(root, "ios/MobileLiveCasterBroadcastUpload/BroadcastAvatarIllustrationMesh.swift");
 const sampleHandlerSource = join(root, "ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift");
 const projectSource = join(root, "ios/MobileLiveCaster.xcodeproj/project.pbxproj");
+
+const hasSwiftToolchain =
+  process.platform === "darwin" &&
+  spawnSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"], { encoding: "utf8" }).status === 0;
 
 const harness = String.raw`
 import Foundation
@@ -354,7 +358,7 @@ print("avatar-illustration-mesh-ok")
 `;
 
 describe("native iOS avatar illustration mesh", () => {
-  it("compiles and dynamically verifies aspect-fit, expressions, and mesh-v1 geometry", () => {
+  it.skipIf(!hasSwiftToolchain)("compiles and dynamically verifies aspect-fit, expressions, and mesh-v1 geometry", () => {
     const directory = mkdtempSync(join(tmpdir(), "mobile-live-caster-avatar-mesh-"));
     try {
       const mainSource = join(directory, "main.swift");

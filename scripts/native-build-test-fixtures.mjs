@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -208,7 +208,7 @@ export function createAndroidDebugApkFixture() {
       [
         "sign",
         "--ks",
-        "android/app/debug.keystore",
+        resolveFixtureKeystorePath(root),
         "--ks-key-alias",
         "androiddebugkey",
         "--ks-pass",
@@ -260,6 +260,36 @@ function currentCommit() {
 function writeFile(path, content) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
+}
+
+// *.keystore is gitignored, so fresh checkouts (CI) have none: sign with a throwaway key instead.
+function resolveFixtureKeystorePath(root) {
+  if (existsSync("android/app/debug.keystore")) return "android/app/debug.keystore";
+  const keystorePath = join(root, "debug.keystore");
+  runFixtureCommand(
+    "keytool",
+    [
+      "-genkeypair",
+      "-keystore",
+      keystorePath,
+      "-storepass",
+      "android",
+      "-keypass",
+      "android",
+      "-alias",
+      "androiddebugkey",
+      "-keyalg",
+      "RSA",
+      "-keysize",
+      "2048",
+      "-validity",
+      "10000",
+      "-dname",
+      "CN=Android Debug,O=Android,C=US"
+    ],
+    root
+  );
+  return keystorePath;
 }
 
 function runFixtureCommand(command, args, cwd) {
