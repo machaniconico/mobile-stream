@@ -5,21 +5,32 @@ const bridge = readFileSync("ios/MobileLiveCaster/LiveCasterBridge.swift", "utf8
 const credentialStore = readFileSync("ios/MobileLiveCaster/LiveCasterBroadcastCredentialStore.swift", "utf8");
 const broadcastHandler = readFileSync("ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift", "utf8");
 const xcodeProject = readFileSync("ios/MobileLiveCaster.xcodeproj/project.pbxproj", "utf8");
+const hostEntitlements = readFileSync(
+  "ios/MobileLiveCaster/MobileLiveCaster.entitlements",
+  "utf8"
+);
 
 describe("iOS broadcast credential handoff", () => {
   it("keeps RTMP credentials out of the App Group configuration payload", () => {
     const payload = swiftFunctionBlock(
       bridge,
-      "func payload(renderGraphJSON: String, handoffID: String, expiresAt: Double)"
+      "func payload("
     );
+    const persistedMetadata = swiftFunctionBlock(
+      bridge,
+      "private var persistedRecoveryMetadataPayload"
+    );
+    const persistedConfiguration = `${payload}\n${persistedMetadata}`;
 
-    expect(payload).not.toContain('"serverUrl"');
-    expect(payload).not.toContain('"streamKey"');
-    expect(payload).not.toContain('"publishUrl"');
+    expect(persistedConfiguration).not.toContain('"serverUrl"');
+    expect(persistedConfiguration).not.toContain('"streamKey"');
+    expect(persistedConfiguration).not.toContain('"publishUrl"');
     expect(payload).toContain('"handoffId"');
     expect(payload).toContain('"expiresAt"');
-    expect(payload).toContain('"destinationName"');
+    expect(payload).toContain('"qualityUpdateBaseline"');
+    expect(persistedMetadata).toContain('"destinationName"');
     expect(payload).toContain('"renderGraph"');
+    expect(payload).toContain('"transitionJson"');
   });
 
   it("stores expiring publish URLs in generation-scoped shared Keychain items", () => {
@@ -34,6 +45,40 @@ describe("iOS broadcast credential handoff", () => {
     expect(credentialStore).toContain("try clear(handoffID: normalizedHandoffID)");
     expect(credentialStore).toContain("static func clearExpiredCredentials(");
     expect(bridge).toContain("let handoffID = UUID().uuidString.lowercased()");
+  });
+
+  it("scopes every host-relaunch credential query to the discovered private host group", () => {
+    const recoveryCredentialStore = swiftFunctionBlock(
+      bridge,
+      "private enum LiveCasterHostRecoveryCredentialStore"
+    );
+    const save = swiftFunctionBlock(recoveryCredentialStore, "static func savePublishURL(");
+    const load = swiftFunctionBlock(recoveryCredentialStore, "static func loadPublishURL(");
+    const clear = swiftFunctionBlock(recoveryCredentialStore, "static func clear(handoffID:");
+    const clearAll = swiftFunctionBlock(recoveryCredentialStore, "private static func clearAll()");
+    const baseServiceQuery = swiftFunctionBlock(
+      recoveryCredentialStore,
+      "private static func baseServiceQuery()"
+    );
+    const accessGroupDiscovery = swiftFunctionBlock(
+      recoveryCredentialStore,
+      "private static func discoverHostPrivateAccessGroup()"
+    );
+
+    expect(recoveryCredentialStore).toContain("kSecClassGenericPassword");
+    expect(recoveryCredentialStore).toContain("kSecAttrService as String: service");
+    expect(baseServiceQuery).toContain("kSecAttrAccessGroup as String: try hostPrivateAccessGroup()");
+    expect(save).toContain("var query = try baseQuery(");
+    expect(load).toContain("var query = try baseQuery(");
+    expect(clear).toContain("try delete(baseQuery(");
+    expect(clearAll).toContain("try delete(baseServiceQuery())");
+    expect(accessGroupDiscovery).toContain("kSecReturnAttributes as String");
+    expect(accessGroupDiscovery).toContain("attributes[kSecAttrAccessGroup as String]");
+    expect(accessGroupDiscovery).toContain("deleteQuery[kSecAttrAccessGroup as String] = accessGroup");
+    expect(recoveryCredentialStore).not.toContain("liveCasterAppGroup");
+    expect(credentialStore).toContain("kSecAttrAccessGroup");
+    expect(credentialStore).toContain('accessGroup = "group.com.mobilelivecaster.app"');
+    expect(hostEntitlements).not.toContain("keychain-access-groups");
   });
 
   it("updates non-secret metadata without recreating consumed credentials", () => {

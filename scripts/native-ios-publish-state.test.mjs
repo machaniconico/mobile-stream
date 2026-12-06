@@ -39,8 +39,17 @@ describe("iOS native publish state contract", () => {
       "private func waitForPublishStart("
     );
 
-    expect(connectAndPublish.indexOf("try waitForPublishStart()")).toBeLessThan(
-      connectAndPublish.indexOf("self.currentStats.recordPublishedStream(streamId)")
+    const publishStartIndex = connectAndPublish.indexOf(
+      "try waitForPublishStart(session: session)"
+    );
+    const recordPublishedIndex = connectAndPublish.indexOf(
+      "stats.recordPublishedStream(streamId)"
+    );
+    expect(publishStartIndex).toBeGreaterThan(-1);
+    expect(recordPublishedIndex).toBeGreaterThan(-1);
+    expect(publishStartIndex).toBeLessThan(recordPublishedIndex);
+    expect(connectAndPublish.slice(publishStartIndex)).toMatch(
+      /waitForPublishStart\(session: session\)\s*guard updateStatsIfCurrent\(session, update:[\s\S]*?stats\.recordPublishedStream\(streamId\)\s*\}\) else \{\s*return/
     );
     expect(publishStart).toContain('code == "NetStream.Publish.Start"');
     expect(publishStart).toContain('values[0] == .string("_error")');
@@ -86,6 +95,22 @@ describe("iOS native publish state contract", () => {
 
   it("forwards current publish generation evidence through the iOS bridge", () => {
     const nativeRuntimeMap = swiftFunctionBlock(bridge, "private static func nativeRuntimeMap(");
+    const publishSessionID = swiftFunctionBlock(
+      bridge,
+      "private func publishSessionIDLocked("
+    );
+    const restorePersistedState = swiftFunctionBlock(
+      bridge,
+      "private func restorePersistedBroadcastStateLocked("
+    );
+    const pollRuntimeState = swiftFunctionBlock(
+      bridge,
+      "private func pollRuntimeStateLocked("
+    );
+    const applyRuntimeState = swiftFunctionBlock(
+      bridge,
+      "private func applyRuntimeStateLocked("
+    );
 
     expect(nativeRuntimeMap).toContain(
       '"currentPublishVideoFrames": publisher.intValue("currentPublishVideoMessagesSent")'
@@ -95,6 +120,21 @@ describe("iOS native publish state contract", () => {
     );
     expect(nativeRuntimeMap).toContain(
       '"publishGeneration": publisher.intValue("publishGeneration")'
+    );
+    expect(nativeRuntimeMap).toContain('"publishSessionId": publishSessionID');
+    expect(nativeRuntimeMap).not.toContain('"handoffId"');
+    expect(publishSessionID).toContain("runtimeStateMatchesCurrentHandoffLocked(runtimeState)");
+    expect(publishSessionID).toContain("publishSessionHandoffID != handoffID");
+    expect(publishSessionID).toContain('return "pub-\\(publishSessionSequence)"');
+    expect(publishSessionID).not.toContain("return handoffID");
+    expect(restorePersistedState).toContain(
+      "publishSessionID: publishSessionIDLocked(for: matchingRuntimeState)"
+    );
+    expect(pollRuntimeState).toContain(
+      "publishSessionID: publishSessionIDLocked(for: runtimeState)"
+    );
+    expect(applyRuntimeState).toContain(
+      "publishSessionID: publishSessionIDLocked(for: runtimeState)"
     );
   });
 
@@ -153,7 +193,8 @@ describe("iOS native publish state contract", () => {
     );
     const consumeVideo = swiftFunctionBlock(broadcastHandler, "func consumeVideo(");
 
-    expect(connectionFailure).toContain("ReconnectPolicy.maxAttempts");
+    expect(connectionFailure).toContain("reconnectPolicy.recordConnectionFailure()");
+    expect(connectionFailure).toContain("reconnectDecision.maxAttempts");
     expect(connectionFailure).toContain("self.currentStats.fail(message)");
     expect(pipelineSave).toContain("let effectivePublisherStats = overridePublisherStats ?? publisher?.stats");
     expect(pipelineSave).toContain("publisherStats: effectivePublisherStats");
@@ -162,6 +203,102 @@ describe("iOS native publish state contract", () => {
     );
     expect(sharedStoreSave).toContain('payload["error"] = error');
     expect(consumeVideo).toContain("saveRuntimeState()");
+  });
+
+  it("resets only the consecutive reconnect budget after a publish succeeds", () => {
+    const stopLocked = swiftFunctionBlock(broadcastHandler, "private func stopLocked()");
+    const connectAndPublish = swiftFunctionBlock(
+      broadcastHandler,
+      "private func connectAndPublish("
+    );
+    const connectionFailure = swiftFunctionBlock(
+      broadcastHandler,
+      "private func handleConnectionFailure("
+    );
+    const reconnectSchedule = swiftFunctionBlock(
+      broadcastHandler,
+      "private func scheduleReconnect("
+    );
+    const reconnectStart = swiftFunctionBlock(
+      broadcastHandler,
+      "private func beginReconnectAttempt("
+    );
+    const connect = swiftFunctionBlock(broadcastHandler, "private func connect(");
+
+    expect(broadcastHandler).toContain(
+      "private var reconnectPolicy = BroadcastRTMPReconnectPolicy()"
+    );
+    expect(broadcastHandler).not.toContain("private var reconnectAttempts = 0");
+    expect(stopLocked).toContain("reconnectPolicy.stop()");
+    expect(connectAndPublish).toContain("reconnectPolicy.beginSession()");
+    const publishStartIndex = connectAndPublish.indexOf(
+      "try waitForPublishStart(session: session)"
+    );
+    const successIndex = connectAndPublish.indexOf(
+      "reconnectPolicy.recordPublishSuccess()"
+    );
+    const publishedIndex = connectAndPublish.indexOf(
+      "stats.recordPublishedStream(streamId)"
+    );
+    expect(publishStartIndex).toBeGreaterThan(-1);
+    expect(successIndex).toBeGreaterThan(publishStartIndex);
+    expect(publishedIndex).toBeGreaterThan(successIndex);
+    expect(connectionFailure).toContain(
+      "let reconnectDecision = reconnectPolicy.recordConnectionFailure()"
+    );
+    expect(connectionFailure).toContain("case .waitForNetwork:");
+    expect(connectionFailure).toContain("case .reconnect:");
+    expect(connectionFailure).toContain("case .fail:");
+    expect(reconnectSchedule).toContain("decision.delayMilliseconds");
+    expect(reconnectSchedule).toContain("beginReconnectAttempt(attempt");
+    expect(reconnectStart).not.toContain("recordReconnectTransportStarted(");
+    expect(reconnectStart).toContain("reconnectAttempt: attempt");
+    expect(connectAndPublish).toContain("reconnectPolicy.recordReconnectTransportStarted(reconnectAttempt)");
+    expect(connectAndPublish).toContain("recordReconnectAttemptStarted(");
+    expect(connect).toContain("try onTransportStarted?()");
+    expect(connect.indexOf("nextConnection.start(queue: callbackQueue)")).toBeLessThan(
+      connect.indexOf("try onTransportStarted?()")
+    );
+  });
+
+  it("pauses retries while iOS has no network path and debounces recovery", () => {
+    const networkUpdate = swiftFunctionBlock(
+      broadcastHandler,
+      "func updateNetworkStatus("
+    );
+    const networkChange = swiftFunctionBlock(
+      broadcastHandler,
+      "private func handleNetworkStatusChanged("
+    );
+    const stableRecovery = swiftFunctionBlock(
+      broadcastHandler,
+      "private func resumeAfterStableNetworkRecovery()"
+    );
+    const recovery = swiftFunctionBlock(
+      broadcastHandler,
+      "private func resumeAfterNetworkRecovery()"
+    );
+    const pipelineUpdate = swiftFunctionBlock(
+      broadcastHandler,
+      "func updateNetworkPath("
+    );
+    const pipelineStart = swiftFunctionBlock(broadcastHandler, "func start(setupInfo:");
+
+    expect(networkUpdate).toContain("latestNetworkStatus = status");
+    expect(networkUpdate).toContain("cancelCurrentConnection()");
+    expect(networkChange).toContain("status == .unavailable && currentConnectionSession() == nil");
+    expect(networkChange).toContain("status == currentNetworkStatus() || detachedByOfflineUpdate");
+    expect(networkChange).toContain("guard !isStopRequested, stats.state != .failed");
+    expect(recovery).toContain("guard !isStopRequested, stats.state != .failed");
+    expect(networkChange).toContain("status == .unavailable");
+    expect(networkChange).toContain("reconnectWorkItem?.cancel()");
+    expect(networkChange).toContain("NetworkRecoveryPolicy.stableMilliseconds");
+    expect(stableRecovery).toContain("currentNetworkStatus() == .available");
+    expect(stableRecovery).toContain("resumeAfterNetworkRecovery()");
+    expect(recovery).toContain("case .fail:");
+    expect(recovery).toContain("self.currentStats.fail(");
+    expect(pipelineUpdate).toContain("latestNetworkPathStatus = snapshot.status");
+    expect(pipelineStart).toContain("nextPublisher.updateNetworkStatus(latestNetworkPathStatus)");
   });
 
   it("atomically refreshes publisher status and current-generation media on every heartbeat", () => {

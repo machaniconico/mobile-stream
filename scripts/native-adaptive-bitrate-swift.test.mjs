@@ -73,6 +73,10 @@ describe("native adaptive bitrate Swift policy", () => {
       "utf8"
     );
     const ios = readFileSync("ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift", "utf8");
+    const iosReconnectPolicy = readFileSync(
+      "ios/MobileLiveCasterBroadcastUpload/BroadcastRTMPReconnectPolicy.swift",
+      "utf8"
+    );
     const mobileApp = readFileSync("src/mobile/MobileApp.tsx", "utf8");
     const commercialGate = readFileSync("src/domain/commercialReleaseGate.ts", "utf8");
 
@@ -102,7 +106,9 @@ describe("native adaptive bitrate Swift policy", () => {
     expect(ios).toContain("private let videoBitrateUpdateLock = NSLock()");
     expect(ios).toContain("try videoEncoder.updateBitrate(targetKbps: decision.targetKbps)");
     expect(ios).toContain("try videoEncoder.updateBitrate(targetKbps: effectiveTargetKbps)");
-    expect(ios).toContain("cumulativeReconnectCount += 1");
+    expect(iosReconnectPolicy).toContain("cumulativeReconnectCount += 1");
+    expect(iosReconnectPolicy).toContain("func recordReconnectTransportStarted(");
+    expect(ios).toContain("recordReconnectAttemptStarted(");
     expect(ios).toContain("bitrateAdaptationSnapshot: adaptiveBitrateSnapshot()");
     expect(ios).toContain("thermalState: deviceResourceSnapshot.thermalState");
     expect(ios).toContain("memoryPressureState: deviceResourceSnapshot.memoryPressureState");

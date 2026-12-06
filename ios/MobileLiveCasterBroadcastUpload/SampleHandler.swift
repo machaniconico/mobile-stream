@@ -26,6 +26,7 @@ struct BroadcastDeviceResourceSnapshot {
     let charging: Bool
     let lowPowerMode: Bool
     let powerSource: String
+    let network: BroadcastNetworkPathSnapshot
     let sampledAt: Double
 
     func asDictionary() -> [String: Any] {
@@ -39,8 +40,109 @@ struct BroadcastDeviceResourceSnapshot {
             "charging": charging,
             "lowPowerMode": lowPowerMode,
             "powerSource": powerSource,
+            "network": network.asDictionary(),
             "sampledAt": sampledAt
         ]
+    }
+}
+
+private final class BroadcastNetworkPathMonitor {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "MobileLiveCaster.broadcast.network-path")
+    private var generation = 0
+    private var monitor: NWPathMonitor?
+    private var tracker = BroadcastNetworkPathTracker()
+    private var updateHandler: ((BroadcastNetworkPathSnapshot) -> Void)?
+
+    func setUpdateHandler(_ handler: ((BroadcastNetworkPathSnapshot) -> Void)?) {
+        lock.performLocked {
+            updateHandler = handler
+        }
+    }
+
+    func start() {
+        let nextMonitor = NWPathMonitor()
+        let state = lock.performLocked { () -> (previous: NWPathMonitor?, generation: Int) in
+            generation += 1
+            let previous = monitor
+            monitor = nextMonitor
+            tracker.reset()
+            return (previous, generation)
+        }
+        state.previous?.cancel()
+        nextMonitor.pathUpdateHandler = { [weak self] path in
+            self?.record(path, generation: state.generation)
+        }
+        nextMonitor.start(queue: queue)
+    }
+
+    func stop() {
+        let previous = lock.performLocked { () -> NWPathMonitor? in
+            generation += 1
+            let previous = monitor
+            monitor = nil
+            tracker.reset()
+            return previous
+        }
+        previous?.cancel()
+    }
+
+    func snapshot() -> BroadcastNetworkPathSnapshot {
+        lock.performLocked {
+            let sampledAt = Date().timeIntervalSince1970 * 1_000
+            return tracker.snapshot(sampledAt: sampledAt) ?? .unknown(sampledAt: sampledAt)
+        }
+    }
+
+    private func record(_ path: NWPath, generation: Int) {
+        let status: BroadcastNetworkPathStatus
+        switch path.status {
+        case .satisfied:
+            status = .available
+        case .requiresConnection:
+            status = .limited
+        case .unsatisfied:
+            status = .unavailable
+        @unknown default:
+            status = .unknown
+        }
+        let expensive = path.isExpensive
+        let observation = BroadcastNetworkPathObservation(
+            status: status,
+            transport: Self.transport(for: path),
+            expensive: expensive,
+            constrained: path.isConstrained,
+            metered: expensive,
+            downstreamKbps: -1,
+            upstreamKbps: -1,
+            sampledAt: Date().timeIntervalSince1970 * 1_000
+        )
+        let update = lock.performLocked { () -> (BroadcastNetworkPathSnapshot, ((BroadcastNetworkPathSnapshot) -> Void)?)? in
+            guard generation == self.generation, monitor != nil else {
+                return nil
+            }
+            let snapshot = tracker.record(observation)
+            return (snapshot, updateHandler)
+        }
+        if let update {
+            update.1?(update.0)
+        }
+    }
+
+    private static func transport(for path: NWPath) -> BroadcastNetworkPathTransport {
+        if path.usesInterfaceType(.wifi) {
+            return .wifi
+        }
+        if path.usesInterfaceType(.cellular) {
+            return .cellular
+        }
+        if path.usesInterfaceType(.wiredEthernet) {
+            return .ethernet
+        }
+        if path.usesInterfaceType(.other) || path.usesInterfaceType(.loopback) {
+            return .other
+        }
+        return .unknown
     }
 }
 
@@ -85,18 +187,24 @@ final class BroadcastDeviceResourceMonitor {
     private let memoryPressureLock = NSLock()
     private let memoryPressureQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.memory-pressure")
     private var memoryPressureEventState = MemoryPressureState.unknown
+    private var availableMemoryState = MemoryPressureState.unknown
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private let networkPathMonitor = BroadcastNetworkPathMonitor()
     private var started = false
 
     private init() {}
 
-    func start() {
+    func start(
+        networkPathUpdateHandler: ((BroadcastNetworkPathSnapshot) -> Void)? = nil
+    ) {
+        networkPathMonitor.setUpdateHandler(networkPathUpdateHandler)
         DispatchQueue.main.async { [weak self] in
             self?.startOnMainQueue()
         }
     }
 
     func stop() {
+        networkPathMonitor.setUpdateHandler(nil)
         DispatchQueue.main.async { [weak self] in
             self?.stopOnMainQueue()
         }
@@ -120,6 +228,8 @@ final class BroadcastDeviceResourceMonitor {
         }
         let battery = batteryLock.performLocked { batterySnapshot }
         let memory = memoryPressureSnapshot()
+        let network = networkPathMonitor.snapshot()
+        let sampledAt = Date().timeIntervalSince1970 * 1_000
 
         return BroadcastDeviceResourceSnapshot(
             thermalState: normalizedThermalState,
@@ -131,7 +241,8 @@ final class BroadcastDeviceResourceMonitor {
             charging: battery.charging,
             lowPowerMode: processInfo.isLowPowerModeEnabled,
             powerSource: battery.powerSource,
-            sampledAt: Date().timeIntervalSince1970 * 1_000
+            network: network,
+            sampledAt: sampledAt
         )
     }
 
@@ -140,6 +251,7 @@ final class BroadcastDeviceResourceMonitor {
             return
         }
         started = true
+        networkPathMonitor.start()
         startMemoryPressureMonitoring()
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshBatteryOnMainQueue()
@@ -166,6 +278,7 @@ final class BroadcastDeviceResourceMonitor {
         guard started else {
             return
         }
+        networkPathMonitor.stop()
         stopMemoryPressureMonitoring()
         batteryObserverTokens.forEach { NotificationCenter.default.removeObserver($0) }
         batteryObserverTokens.removeAll()
@@ -191,6 +304,7 @@ final class BroadcastDeviceResourceMonitor {
     }
 
     private func startMemoryPressureMonitoring() {
+        BroadcastStillImageCache.shared.setStorageEnabled(true)
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.normal, .warning, .critical],
             queue: memoryPressureQueue
@@ -200,6 +314,7 @@ final class BroadcastDeviceResourceMonitor {
         }
         memoryPressureLock.performLocked {
             memoryPressureEventState = .unknown
+            availableMemoryState = .unknown
             memoryPressureSource = source
         }
         source.activate()
@@ -210,15 +325,16 @@ final class BroadcastDeviceResourceMonitor {
             let source = memoryPressureSource
             memoryPressureSource = nil
             memoryPressureEventState = .unknown
+            availableMemoryState = .unknown
             return source
         }
         source?.cancel()
     }
 
     private func recordMemoryPressureEvent() {
-        memoryPressureLock.performLocked {
+        let state = memoryPressureLock.performLocked { () -> MemoryPressureState in
             guard let event = memoryPressureSource?.data else {
-                return
+                return MemoryPressureState.worse(memoryPressureEventState, availableMemoryState)
             }
             if event.contains(.critical) {
                 memoryPressureEventState = .critical
@@ -227,7 +343,9 @@ final class BroadcastDeviceResourceMonitor {
             } else if event.contains(.normal) {
                 memoryPressureEventState = .normal
             }
+            return MemoryPressureState.worse(memoryPressureEventState, availableMemoryState)
         }
+        BroadcastStillImageCache.shared.setStorageEnabled(Self.allowsStillImageCaching(for: state))
     }
 
     private func memoryPressureSnapshot() -> (state: MemoryPressureState, availableBytes: UInt64) {
@@ -242,8 +360,16 @@ final class BroadcastDeviceResourceMonitor {
         } else {
             availableMemoryState = .normal
         }
-        let eventState = memoryPressureLock.performLocked { memoryPressureEventState }
-        return (MemoryPressureState.worse(eventState, availableMemoryState), availableMemoryBytes)
+        let state = memoryPressureLock.performLocked { () -> MemoryPressureState in
+            self.availableMemoryState = availableMemoryState
+            return MemoryPressureState.worse(memoryPressureEventState, availableMemoryState)
+        }
+        BroadcastStillImageCache.shared.setStorageEnabled(Self.allowsStillImageCaching(for: state))
+        return (state, availableMemoryBytes)
+    }
+
+    private static func allowsStillImageCaching(for state: MemoryPressureState) -> Bool {
+        state == .unknown || state == .normal
     }
 }
 
@@ -251,20 +377,66 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let pipelineQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.pipeline")
     private lazy var pipeline = BroadcastUploadPipeline(mediaContinuityQueue: pipelineQueue) { [weak self] command in
         self?.handleControlCommand(command)
+    } fatalErrorHandler: { [weak self] message in
+        self?.handlePipelineFatalError(message)
+    } publisherShutdownHandler: { [ownerID = self.extensionLeaseOwnerID] handoffID, stopRequestID in
+        Self.handleLatePublisherShutdown(
+            ownerID: ownerID,
+            handoffID: handoffID,
+            stopRequestID: stopRequestID
+        )
     }
+    private lazy var sampleIngress = BroadcastSampleIngressCoordinator<CMSampleBuffer>(
+        pipelineQueue: pipelineQueue,
+        copyPayload: { sampleBuffer in
+            var copiedSampleBuffer: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopy(
+                allocator: kCFAllocatorDefault,
+                sampleBuffer: sampleBuffer,
+                sampleBufferOut: &copiedSampleBuffer
+            )
+            guard status == noErr else {
+                return nil
+            }
+            return copiedSampleBuffer
+        },
+        telemetryHandler: { [weak self] snapshot in
+            self?.pipeline.recordSampleIngress(snapshot)
+        },
+        sampleHandler: { [weak self] delivery in
+            guard let self else {
+                return
+            }
+            switch delivery.kind {
+            case .video:
+                self.pipeline.consumeVideo(delivery.payload)
+            case .appAudio:
+                self.pipeline.consumeAppAudio(delivery.payload)
+            case .microphoneAudio:
+                self.pipeline.consumeMicrophone(delivery.payload)
+            }
+        }
+    )
     private let logger = Logger(subsystem: "MobileLiveCaster", category: "BroadcastUploadLifecycle")
+    private let extensionLeaseOwnerID = UUID().uuidString.lowercased()
     private var activeHandoffID: String?
     private var extensionLease: LiveCasterBroadcastExtensionLease?
     private var terminatingStopRequestID: String?
+    private var fatalBroadcastErrorReported = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        fatalBroadcastErrorReported = false
         do {
             extensionLease = try LiveCasterBroadcastControlStore.acquireExtensionLease()
         } catch {
             finishBroadcastWithError(BroadcastUploadError.asNSError(error))
             return
         }
-        BroadcastDeviceResourceMonitor.shared.start()
+        BroadcastDeviceResourceMonitor.shared.start { [weak self] snapshot in
+            self?.pipelineQueue.async { [weak self] in
+                self?.pipeline.updateNetworkPath(snapshot)
+            }
+        }
         let requestedHandoffID = BroadcastSharedStore.currentHandoffID()
         if let requestedHandoffID {
             BroadcastSharedStore.saveExtensionObservation(handoffID: requestedHandoffID)
@@ -289,8 +461,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let startPipeline = {
                     switch self.pipeline.start(setupInfo: effectiveSetupInfo) {
                     case .success:
+                        let ingressSnapshot = self.sampleIngress.start()
+                        self.pipeline.recordSampleIngress(ingressSnapshot)
                         self.activeHandoffID = handoffID
                     case .failure(let error):
+                        _ = self.sampleIngress.stopAndDiscard()
                         BroadcastDeviceResourceMonitor.shared.stop()
                         self.clearCredential(handoffID: handoffID)
                         startError = BroadcastUploadError.asNSError(error)
@@ -323,37 +498,49 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastPaused() {
-        pipelineQueue.sync { pipeline.pause() }
+        let ingressSnapshot = sampleIngress.pauseAndDiscard()
+        pipelineQueue.sync {
+            pipeline.recordSampleIngress(ingressSnapshot, resetAudioOnDrop: false)
+            pipeline.pause()
+        }
     }
 
     override func broadcastResumed() {
-        pipelineQueue.sync { pipeline.resume() }
+        pipelineQueue.sync {
+            pipeline.recordSampleIngress(sampleIngress.resume())
+            pipeline.resume()
+        }
     }
 
     override func broadcastFinished() {
+        let ingressSnapshot = sampleIngress.stopAndDiscard()
         pipelineQueue.sync {
+            pipeline.recordSampleIngress(ingressSnapshot, resetAudioOnDrop: false)
             let handoffID = activeHandoffID
-            stopPipelineForLatestCommand(handoffID: handoffID, markExtensionFinished: true)
+            let publisherShutdownConfirmed = stopPipelineForLatestCommand(
+                handoffID: handoffID,
+                markExtensionFinished: true
+            )
             BroadcastDeviceResourceMonitor.shared.stop()
+            BroadcastStillImageCache.shared.removeAll()
             activeHandoffID = nil
             clearCredential(handoffID: handoffID)
             terminatingStopRequestID = nil
-            extensionLease?.release()
-            extensionLease = nil
+            releaseExtensionLeaseIfSafe(publisherShutdownConfirmed: publisherShutdownConfirmed)
         }
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
-        pipelineQueue.sync {
-            switch sampleBufferType {
-            case .video:
-                pipeline.consumeVideo(sampleBuffer)
-            case .audioApp:
-                pipeline.consumeAppAudio(sampleBuffer)
-            case .audioMic:
-                pipeline.consumeMicrophone(sampleBuffer)
-            @unknown default:
-                pipeline.dropUnknownSample()
+        switch sampleBufferType {
+        case .video:
+            sampleIngress.enqueue(sampleBuffer, kind: .video)
+        case .audioApp:
+            sampleIngress.enqueue(sampleBuffer, kind: .appAudio)
+        case .audioMic:
+            sampleIngress.enqueue(sampleBuffer, kind: .microphoneAudio)
+        @unknown default:
+            pipelineQueue.async { [weak self] in
+                self?.pipeline.dropUnknownSample()
             }
         }
     }
@@ -383,13 +570,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func stopPipelineForLatestCommand(
         handoffID: String?,
         markExtensionFinished: Bool = false
-    ) {
+    ) -> Bool {
         guard let handoffID else {
-            pipeline.stop(stopRequestID: terminatingStopRequestID)
-            return
+            return pipeline.stop(stopRequestID: terminatingStopRequestID)
         }
         do {
-            try LiveCasterBroadcastControlStore.withExclusiveLifecycleCommand(
+            return try LiveCasterBroadcastControlStore.withExclusiveLifecycleCommand(
                 expectedHandoffID: handoffID
             ) { command in
                 if let command {
@@ -399,20 +585,60 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 if markExtensionFinished {
                     BroadcastSharedStore.saveExtensionFinished(
                         handoffID: handoffID,
-                        stopRequestID: publisherStopped ? terminatingStopRequestID : nil
+                        stopRequestID: terminatingStopRequestID,
+                        publisherShutdownConfirmed: publisherStopped
                     )
                 }
+                return publisherStopped
             }
         } catch {
             let publisherStopped = pipeline.stop(stopRequestID: terminatingStopRequestID)
             if markExtensionFinished {
                 BroadcastSharedStore.saveExtensionFinished(
                     handoffID: handoffID,
-                    stopRequestID: publisherStopped ? terminatingStopRequestID : nil
+                    stopRequestID: terminatingStopRequestID,
+                    publisherShutdownConfirmed: publisherStopped
                 )
             }
             logger.error("Broadcast lifecycle lock failed during stop: \(error.localizedDescription, privacy: .public)")
+            return publisherStopped
         }
+    }
+
+    private func releaseExtensionLeaseIfSafe(publisherShutdownConfirmed: Bool) {
+        guard LiveCasterBroadcastStopEvidencePolicy.shouldReleaseExtensionLease(
+            publisherShutdownConfirmed: publisherShutdownConfirmed
+        ) else {
+            if let extensionLease {
+                LiveCasterBroadcastControlStore.retainExtensionLeaseUntilProcessExit(
+                    extensionLease,
+                    ownerID: extensionLeaseOwnerID
+                )
+                self.extensionLease = nil
+            }
+            logger.error("Retaining broadcast extension lease because RTMP publisher shutdown is unconfirmed")
+            return
+        }
+        extensionLease?.release()
+        extensionLease = nil
+        LiveCasterBroadcastControlStore.releaseRetainedExtensionLease(ownerID: extensionLeaseOwnerID)
+    }
+
+    private static func handleLatePublisherShutdown(
+        ownerID: String,
+        handoffID: String?,
+        stopRequestID: String?
+    ) {
+        if let handoffID {
+            BroadcastSharedStore.saveExtensionFinished(
+                handoffID: handoffID,
+                stopRequestID: stopRequestID,
+                publisherShutdownConfirmed: true
+            )
+        }
+        LiveCasterBroadcastControlStore.releaseRetainedExtensionLease(ownerID: ownerID)
+        Logger(subsystem: "MobileLiveCaster", category: "BroadcastUploadLifecycle")
+            .info("Reconciled delayed RTMP publisher shutdown")
     }
 
     private func stopBroadcastError() -> NSError {
@@ -435,6 +661,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 return
             }
             self.terminatingStopRequestID = command.requestID
+            let ingressSnapshot = self.sampleIngress.stopAndDiscard()
+            self.pipeline.recordSampleIngress(ingressSnapshot, resetAudioOnDrop: false)
             self.pipeline.stop(stopRequestID: command.requestID)
             BroadcastDeviceResourceMonitor.shared.stop()
             let handoffID = self.activeHandoffID
@@ -443,6 +671,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
             DispatchQueue.main.async { [weak self] in
                 self?.finishBroadcastWithError(error)
             }
+        }
+    }
+
+    private func handlePipelineFatalError(_ message: String) {
+        guard !fatalBroadcastErrorReported else {
+            return
+        }
+        fatalBroadcastErrorReported = true
+        _ = sampleIngress.stopAndDiscard()
+        BroadcastDeviceResourceMonitor.shared.stop()
+        BroadcastStillImageCache.shared.removeAll()
+        clearCredential(handoffID: activeHandoffID)
+        releaseExtensionLeaseIfSafe(publisherShutdownConfirmed: pipeline.isPublisherShutdownConfirmed)
+        let error = NSError(
+            domain: "MobileLiveCaster.BroadcastUpload",
+            code: 2001,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.finishBroadcastWithError(error)
         }
     }
 }
@@ -457,6 +705,13 @@ enum BroadcastUploadState: Equatable {
 
     var acceptsSamples: Bool {
         self == .running
+    }
+
+    var failureMessage: String? {
+        if case .failed(let message) = self {
+            return message
+        }
+        return nil
     }
 
     var sharedStatus: String {
@@ -480,6 +735,8 @@ enum BroadcastUploadState: Equatable {
 enum BroadcastUploadError: LocalizedError, Equatable {
     case missingDestination
     case invalidDestination
+    case invalidFrameRate
+    case invalidQualityUpdateRequestID
 
     var errorDescription: String? {
         switch self {
@@ -487,6 +744,10 @@ enum BroadcastUploadError: LocalizedError, Equatable {
             return "Broadcast destination is missing. Open MobileLiveCaster and configure an RTMP or RTMPS destination."
         case .invalidDestination:
             return "Broadcast destination must be a valid RTMP or RTMPS URL."
+        case .invalidFrameRate:
+            return "Broadcast frame rate must be 24, 25, 30, 50, or 60 fps."
+        case .invalidQualityUpdateRequestID:
+            return "Broadcast quality update request ID is invalid."
         }
     }
 
@@ -496,6 +757,10 @@ enum BroadcastUploadError: LocalizedError, Equatable {
             return 1001
         case .invalidDestination:
             return 1002
+        case .invalidFrameRate:
+            return 1003
+        case .invalidQualityUpdateRequestID:
+            return 1004
         }
     }
 
@@ -512,6 +777,8 @@ enum BroadcastUploadError: LocalizedError, Equatable {
 enum BroadcastVideoEncoderError: LocalizedError, Equatable {
     case pixelBufferMissing
     case sessionCreateFailed(OSStatus)
+    case sessionPrepareFailed(OSStatus)
+    case hardwareEncoderUnavailable(OSStatus)
     case propertySetFailed(String, OSStatus)
     case encodeFailed(OSStatus)
 
@@ -521,6 +788,10 @@ enum BroadcastVideoEncoderError: LocalizedError, Equatable {
             return "ReplayKit video sample did not contain a pixel buffer"
         case .sessionCreateFailed(let status):
             return "VideoToolbox encoder could not be created: \(status)"
+        case .sessionPrepareFailed(let status):
+            return "VideoToolbox encoder could not prepare to encode frames: \(status)"
+        case .hardwareEncoderUnavailable(let status):
+            return "VideoToolbox hardware H.264 encoder is unavailable: \(status)"
         case .propertySetFailed(let property, let status):
             return "VideoToolbox property \(property) could not be set: \(status)"
         case .encodeFailed(let status):
@@ -532,8 +803,25 @@ enum BroadcastVideoEncoderError: LocalizedError, Equatable {
         switch self {
         case .pixelBufferMissing:
             return nil
-        case .sessionCreateFailed(let status), .propertySetFailed(_, let status), .encodeFailed(let status):
+        case .sessionCreateFailed(let status),
+             .sessionPrepareFailed(let status),
+             .hardwareEncoderUnavailable(let status),
+             .propertySetFailed(_, let status),
+             .encodeFailed(let status):
             return status
+        }
+    }
+
+    var requiresImmediateFailClosed: Bool {
+        switch self {
+        case .sessionCreateFailed, .sessionPrepareFailed, .hardwareEncoderUnavailable, .propertySetFailed:
+            return true
+        case .encodeFailed(let status):
+            return status == kVTInvalidSessionErr ||
+                status == kVTVideoEncoderMalfunctionErr ||
+                status == kVTVideoEncoderAuthorizationErr
+        case .pixelBufferMissing:
+            return false
         }
     }
 }
@@ -541,6 +829,7 @@ enum BroadcastVideoEncoderError: LocalizedError, Equatable {
 enum BroadcastAudioEncoderError: LocalizedError, Equatable {
     case dataBufferMissing
     case formatDescriptionMissing
+    case invalidPresentationTime
     case unsupportedInputFormat(AudioFormatID)
     case unsupportedSampleRate(Double)
     case converterCreateFailed(OSStatus)
@@ -553,6 +842,8 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
             return "ReplayKit audio sample did not contain a data buffer"
         case .formatDescriptionMissing:
             return "ReplayKit audio sample did not contain an audio format description"
+        case .invalidPresentationTime:
+            return "ReplayKit audio sample did not contain a finite numeric presentation timestamp"
         case .unsupportedInputFormat(let formatID):
             return "ReplayKit audio input format is not supported: \(formatID)"
         case .unsupportedSampleRate(let sampleRate):
@@ -568,7 +859,8 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
 
     var statusCode: OSStatus? {
         switch self {
-        case .dataBufferMissing, .formatDescriptionMissing, .unsupportedInputFormat, .unsupportedSampleRate:
+        case .dataBufferMissing, .formatDescriptionMissing, .invalidPresentationTime,
+             .unsupportedInputFormat, .unsupportedSampleRate:
             return nil
         case .converterCreateFailed(let status), .propertySetFailed(_, let status), .encodeFailed(let status):
             return status
@@ -579,7 +871,8 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
         switch self {
         case .converterCreateFailed, .propertySetFailed, .encodeFailed:
             return true
-        case .dataBufferMissing, .formatDescriptionMissing, .unsupportedInputFormat, .unsupportedSampleRate:
+        case .dataBufferMissing, .formatDescriptionMissing, .invalidPresentationTime,
+             .unsupportedInputFormat, .unsupportedSampleRate:
             return false
         }
     }
@@ -591,14 +884,26 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
         case .encodeFailed(let status): return "encode-\(status)"
         case .dataBufferMissing: return "data-buffer-missing"
         case .formatDescriptionMissing: return "format-description-missing"
+        case .invalidPresentationTime: return "invalid-presentation-time"
         case .unsupportedInputFormat(let formatID): return "unsupported-input-format-\(formatID)"
         case .unsupportedSampleRate(let sampleRate): return "unsupported-sample-rate-\(Int(sampleRate.rounded()))"
+        }
+    }
+
+    var requiresImmediateFailClosed: Bool {
+        switch self {
+        case .unsupportedInputFormat, .unsupportedSampleRate, .propertySetFailed:
+            return true
+        case .dataBufferMissing, .formatDescriptionMissing, .invalidPresentationTime,
+             .converterCreateFailed, .encodeFailed:
+            return false
         }
     }
 }
 
 struct BroadcastUploadConfiguration: Equatable {
     let handoffID: String?
+    let qualityUpdateRequestID: String?
     let publishURL: URL
     let destinationName: String
     let width: Int
@@ -608,6 +913,8 @@ struct BroadcastUploadConfiguration: Equatable {
     let audioBitrateKbps: Int
     let renderGraphJSON: String?
     let renderGraphUpdatedAt: Double
+    let transitionJSON: String?
+    let sceneTransition: BroadcastSceneTransition?
     let micEffects: BroadcastMicEffectsConfiguration
     let broadcastMixer: BroadcastMixerConfiguration
 
@@ -621,16 +928,29 @@ struct BroadcastUploadConfiguration: Equatable {
 
     init(setupInfo: [String: NSObject]) throws {
         let resolvedURL = try Self.resolvePublishURL(setupInfo: setupInfo)
+        guard let resolvedFPS = Self.resolvedFrameRate(in: setupInfo) else {
+            throw BroadcastUploadError.invalidFrameRate
+        }
         handoffID = Self.stringValue(["handoffId"], in: setupInfo)
+        if let rawRequestID = Self.stringValue(["qualityUpdateRequestId"], in: setupInfo) {
+            guard let requestUUID = UUID(uuidString: rawRequestID) else {
+                throw BroadcastUploadError.invalidQualityUpdateRequestID
+            }
+            qualityUpdateRequestID = requestUUID.uuidString.lowercased()
+        } else {
+            qualityUpdateRequestID = nil
+        }
         publishURL = resolvedURL
         destinationName = Self.stringValue(["destinationName", "presetName", "platform"], in: setupInfo) ?? "RTMP"
         width = Self.clampedInt(["width", "videoWidth"], in: setupInfo, defaultValue: 1280, range: 360...3840)
         height = Self.clampedInt(["height", "videoHeight"], in: setupInfo, defaultValue: 720, range: 360...2160)
-        fps = Self.clampedInt(["fps", "frameRate"], in: setupInfo, defaultValue: 30, range: 15...60)
+        fps = resolvedFPS
         videoBitrateKbps = Self.clampedInt(["videoBitrateKbps", "bitrateKbps"], in: setupInfo, defaultValue: 4500, range: 800...20000)
         audioBitrateKbps = Self.clampedInt(["audioBitrateKbps"], in: setupInfo, defaultValue: 128, range: 64...320)
         renderGraphJSON = Self.stringValue(["renderGraph", "renderGraphJSON"], in: setupInfo)
         renderGraphUpdatedAt = Self.doubleValue(["renderGraphUpdatedAt", "createdAt"], in: setupInfo)
+        transitionJSON = Self.stringValue(["transitionJson", "transitionJSON"], in: setupInfo)
+        sceneTransition = BroadcastSceneTransition.parse(json: transitionJSON)
         micEffects = BroadcastMicEffectsConfiguration(payload: Self.dictionaryValue(["micEffects"], in: setupInfo))
         broadcastMixer = BroadcastMixerConfiguration(payload: Self.dictionaryValue(["broadcastMixer"], in: setupInfo))
     }
@@ -748,6 +1068,10 @@ struct BroadcastUploadConfiguration: Equatable {
         return min(max(parsedValue, range.lowerBound), range.upperBound)
     }
 
+    private static func resolvedFrameRate(in setupInfo: [String: NSObject]) -> Int? {
+        LiveCasterFrameRatePolicy.resolveStoredValue(stringValue(["fps", "frameRate"], in: setupInfo))
+    }
+
     private static func doubleValue(_ keys: [String], in setupInfo: [String: NSObject], defaultValue: Double = 0) -> Double {
         guard let rawValue = stringValue(keys, in: setupInfo), let parsedValue = Double(rawValue) else {
             return defaultValue
@@ -785,6 +1109,24 @@ struct BroadcastMicEffectsConfiguration: Equatable {
     let inputGainDb: Float
     let noiseGateDb: Float
     let compression: Float
+    let duckingEnabled: Bool
+    let duckingThresholdDb: Float
+    let duckingAttenuationDb: Float
+    let duckingAttackMs: Float
+    let duckingHoldMs: Float
+    let duckingReleaseMs: Float
+    let compressorAdvancedEnabled: Bool
+    let compressorThresholdDb: Float
+    let compressorRatio: Float
+    let compressorKneeDb: Float
+    let compressorAttackMs: Float
+    let compressorReleaseMs: Float
+    let compressorMakeupGainDb: Float
+    let eqLowDb: Float
+    let eqMidDb: Float
+    let eqHighDb: Float
+    let voicePitchSemitones: Float
+    let reverbMix: Float
     let monitorEnabled: Bool
     let monitorVolume: Float
     let monitorHeadphonesOnly: Bool
@@ -795,6 +1137,24 @@ struct BroadcastMicEffectsConfiguration: Equatable {
         inputGainDb = Self.floatValue(payload?["inputGainDb"], fallback: 0, range: -12...12)
         noiseGateDb = Self.floatValue(payload?["noiseGateDb"], fallback: -60, range: (-70)...(-25))
         compression = Self.floatValue(payload?["compression"], fallback: 0.15, range: 0...1)
+        duckingEnabled = Self.boolValue(payload?["duckingEnabled"], fallback: false)
+        duckingThresholdDb = Self.floatValue(payload?["duckingThresholdDb"], fallback: -32, range: (-60)...(-10))
+        duckingAttenuationDb = Self.floatValue(payload?["duckingAttenuationDb"], fallback: 12, range: 0...24)
+        duckingAttackMs = Self.floatValue(payload?["duckingAttackMs"], fallback: 20, range: 5...250)
+        duckingHoldMs = Self.floatValue(payload?["duckingHoldMs"], fallback: 180, range: 0...1_000)
+        duckingReleaseMs = Self.floatValue(payload?["duckingReleaseMs"], fallback: 350, range: 50...2_000)
+        compressorAdvancedEnabled = Self.boolValue(payload?["compressorAdvancedEnabled"], fallback: false)
+        compressorThresholdDb = Self.floatValue(payload?["compressorThresholdDb"], fallback: -12, range: (-40)...(-3))
+        compressorRatio = Self.floatValue(payload?["compressorRatio"], fallback: 4, range: 1...20)
+        compressorKneeDb = Self.floatValue(payload?["compressorKneeDb"], fallback: 6, range: 0...12)
+        compressorAttackMs = Self.floatValue(payload?["compressorAttackMs"], fallback: 8, range: 1...100)
+        compressorReleaseMs = Self.floatValue(payload?["compressorReleaseMs"], fallback: 120, range: 20...1_000)
+        compressorMakeupGainDb = Self.floatValue(payload?["compressorMakeupGainDb"], fallback: 0, range: 0...12)
+        eqLowDb = Self.floatValue(payload?["eqLowDb"], fallback: 0, range: -12...12)
+        eqMidDb = Self.floatValue(payload?["eqMidDb"], fallback: 0, range: -12...12)
+        eqHighDb = Self.floatValue(payload?["eqHighDb"], fallback: 0, range: -12...12)
+        voicePitchSemitones = Self.floatValue(payload?["voicePitchSemitones"], fallback: 0, range: -12...12)
+        reverbMix = Self.floatValue(payload?["reverbMix"], fallback: 0, range: 0...0.5)
         monitorEnabled = Self.boolValue(payload?["monitorEnabled"], fallback: false)
         monitorVolume = Self.floatValue(payload?["monitorVolume"], fallback: 0.45, range: 0...1)
         monitorHeadphonesOnly = Self.boolValue(payload?["monitorHeadphonesOnly"], fallback: true)
@@ -807,6 +1167,24 @@ struct BroadcastMicEffectsConfiguration: Equatable {
             "inputGainDb": inputGainDb,
             "noiseGateDb": noiseGateDb,
             "compression": compression,
+            "duckingEnabled": duckingEnabled,
+            "duckingThresholdDb": duckingThresholdDb,
+            "duckingAttenuationDb": duckingAttenuationDb,
+            "duckingAttackMs": duckingAttackMs,
+            "duckingHoldMs": duckingHoldMs,
+            "duckingReleaseMs": duckingReleaseMs,
+            "compressorAdvancedEnabled": compressorAdvancedEnabled,
+            "compressorThresholdDb": compressorThresholdDb,
+            "compressorRatio": compressorRatio,
+            "compressorKneeDb": compressorKneeDb,
+            "compressorAttackMs": compressorAttackMs,
+            "compressorReleaseMs": compressorReleaseMs,
+            "compressorMakeupGainDb": compressorMakeupGainDb,
+            "eqLowDb": eqLowDb,
+            "eqMidDb": eqMidDb,
+            "eqHighDb": eqHighDb,
+            "voicePitchSemitones": voicePitchSemitones,
+            "reverbMix": reverbMix,
             "monitorEnabled": monitorEnabled,
             "monitorVolume": monitorVolume,
             "monitorHeadphonesOnly": monitorHeadphonesOnly
@@ -853,10 +1231,194 @@ struct BroadcastMicEffectsConfiguration: Equatable {
         } else {
             parsed = nil
         }
-        guard let parsed else {
+        guard let parsed, parsed.isFinite else {
             return fallback
         }
         return min(max(parsed, range.lowerBound), range.upperBound)
+    }
+}
+
+struct BroadcastAudioDuckingSnapshot: Equatable {
+    let supported: Bool
+    let active: Bool
+    let duckedFrames: Int
+    let currentGain: Float
+    let maximumReductionDb: Float
+    let backend: String
+}
+
+struct BroadcastAudioDucker {
+    static let backend = "ios-replaykit-mixer"
+
+    private static let defaultSampleRate: Double = 48_000
+    private static let minimumSampleRate: Double = 8_000
+    private static let maximumSampleRate: Double = 192_000
+    private static let unityEpsilon: Float = 0.000_01
+    private static let minimumGain: Float = 0.000_001
+
+    private var configuration: BroadcastMicEffectsConfiguration
+    private var thresholdAmplitude: Float
+    private var attenuationGain: Float
+    private var timingSampleRate: Double = 0
+    private var attackCoefficient: Float = 0
+    private var releaseCoefficient: Float = 0
+    private var configuredHoldFrames = 0
+    private var holdFramesRemaining = 0
+    private(set) var currentGain: Float = 1
+    private(set) var duckedFrames = 0
+    private(set) var maximumReductionDb: Float = 0
+
+    init(configuration: BroadcastMicEffectsConfiguration) {
+        self.configuration = configuration
+        thresholdAmplitude = Self.amplitude(db: configuration.duckingThresholdDb)
+        attenuationGain = Self.amplitude(db: -configuration.duckingAttenuationDb)
+    }
+
+    var snapshot: BroadcastAudioDuckingSnapshot {
+        BroadcastAudioDuckingSnapshot(
+            supported: true,
+            active: configuration.duckingEnabled && currentGain < 1 - Self.unityEpsilon,
+            duckedFrames: duckedFrames,
+            currentGain: currentGain.isFinite ? min(1, max(0, currentGain)) : 1,
+            maximumReductionDb: maximumReductionDb.isFinite ? max(0, maximumReductionDb) : 0,
+            backend: Self.backend
+        )
+    }
+
+    mutating func updateConfiguration(_ configuration: BroadcastMicEffectsConfiguration) {
+        self.configuration = configuration
+        thresholdAmplitude = Self.amplitude(db: configuration.duckingThresholdDb)
+        attenuationGain = Self.amplitude(db: -configuration.duckingAttenuationDb)
+        timingSampleRate = 0
+        configuredHoldFrames = 0
+        holdFramesRemaining = 0
+        if !configuration.duckingEnabled || configuration.duckingAttenuationDb <= 0 {
+            resetEnvelope()
+        }
+    }
+
+    @discardableResult
+    mutating func processFrame(
+        microphoneSamples: [Float],
+        frameOffset: Int,
+        channelCount: Int,
+        microphoneGain: Float,
+        sampleRate: Double
+    ) -> Float {
+        guard
+            configuration.duckingEnabled,
+            configuration.duckingAttenuationDb > 0,
+            microphoneGain.isFinite,
+            microphoneGain > 0
+        else {
+            resetEnvelope()
+            return 1
+        }
+
+        configureTiming(sampleRate: sampleRate)
+        var framePeak: Float = 0
+        if frameOffset >= 0, frameOffset < microphoneSamples.count {
+            let resolvedChannelCount = min(
+                max(channelCount, 1),
+                microphoneSamples.count - frameOffset
+            )
+            for channel in 0..<resolvedChannelCount {
+                let sample = microphoneSamples[frameOffset + channel]
+                guard sample.isFinite else {
+                    continue
+                }
+                let postFaderMagnitude = abs(sample * microphoneGain)
+                if postFaderMagnitude.isFinite {
+                    framePeak = max(framePeak, postFaderMagnitude)
+                }
+            }
+        }
+
+        updateEnvelope(framePeak: framePeak)
+        return currentGain
+    }
+
+    mutating func resetEnvelope() {
+        currentGain = 1
+        holdFramesRemaining = 0
+    }
+
+    private mutating func configureTiming(sampleRate: Double) {
+        let resolvedSampleRate = Self.resolvedSampleRate(sampleRate)
+        guard resolvedSampleRate != timingSampleRate else {
+            return
+        }
+        timingSampleRate = resolvedSampleRate
+        attackCoefficient = Self.exponentialCoefficient(
+            durationMs: configuration.duckingAttackMs,
+            sampleRate: resolvedSampleRate
+        )
+        releaseCoefficient = Self.exponentialCoefficient(
+            durationMs: configuration.duckingReleaseMs,
+            sampleRate: resolvedSampleRate
+        )
+        configuredHoldFrames = max(
+            0,
+            Int((Double(configuration.duckingHoldMs) * resolvedSampleRate / 1_000).rounded())
+        )
+        holdFramesRemaining = min(holdFramesRemaining, configuredHoldFrames)
+    }
+
+    private mutating func updateEnvelope(framePeak: Float) {
+        let thresholdExceeded = framePeak.isFinite && framePeak > thresholdAmplitude
+        if thresholdExceeded {
+            holdFramesRemaining = configuredHoldFrames
+        }
+
+        let shouldDuck = thresholdExceeded || holdFramesRemaining > 0
+        if !thresholdExceeded, holdFramesRemaining > 0 {
+            holdFramesRemaining -= 1
+        }
+
+        let targetGain = shouldDuck ? attenuationGain : 1
+        let coefficient = targetGain < currentGain ? attackCoefficient : releaseCoefficient
+        let nextGain = targetGain + (currentGain - targetGain) * coefficient
+        guard nextGain.isFinite else {
+            resetEnvelope()
+            return
+        }
+        currentGain = min(1, max(attenuationGain, nextGain))
+        if abs(currentGain - targetGain) <= Self.unityEpsilon {
+            currentGain = targetGain
+        }
+
+        guard currentGain < 1 - Self.unityEpsilon else {
+            return
+        }
+        if duckedFrames < Int.max {
+            duckedFrames += 1
+        }
+        let reductionDb = Float(-20 * Darwin.log10(Double(max(currentGain, Self.minimumGain))))
+        if reductionDb.isFinite {
+            maximumReductionDb = max(maximumReductionDb, min(24, max(0, reductionDb)))
+        }
+    }
+
+    private static func resolvedSampleRate(_ sampleRate: Double) -> Double {
+        guard
+            sampleRate.isFinite,
+            sampleRate >= minimumSampleRate,
+            sampleRate <= maximumSampleRate
+        else {
+            return defaultSampleRate
+        }
+        return sampleRate
+    }
+
+    private static func exponentialCoefficient(durationMs: Float, sampleRate: Double) -> Float {
+        let durationFrames = max(Double(durationMs) * sampleRate / 1_000, 1)
+        let coefficient = Float(Darwin.exp(-1 / durationFrames))
+        return coefficient.isFinite ? min(1, max(0, coefficient)) : 0
+    }
+
+    private static func amplitude(db: Float) -> Float {
+        let amplitude = Float(Darwin.pow(10, Double(db) / 20))
+        return amplitude.isFinite ? min(1, max(minimumGain, amplitude)) : 1
     }
 }
 
@@ -958,6 +1520,13 @@ struct BroadcastUploadStats: Equatable {
     private(set) var lastVideoEncodeStatus: Int32 = 0
     private(set) var audioEncodeFailures: Int = 0
     private(set) var lastAudioEncodeStatus: Int32 = 0
+    private(set) var encoderFailurePolicy = BroadcastEncoderFailurePolicySnapshot.empty
+    private(set) var ingressDroppedVideoSamples: Int = 0
+    private(set) var ingressDroppedAudioSamples: Int = 0
+    private(set) var ingressCopyFailureCount: Int = 0
+    private(set) var ingressPendingVideoSamples: Int = 0
+    private(set) var ingressPendingAudioSamples: Int = 0
+    private(set) var ingressMaxPendingAudioSamples: Int = 0
 
     var elapsedSeconds: Int {
         guard let startedAt else {
@@ -1000,6 +1569,13 @@ struct BroadcastUploadStats: Equatable {
         lastVideoEncodeStatus = 0
         audioEncodeFailures = 0
         lastAudioEncodeStatus = 0
+        encoderFailurePolicy = .empty
+        ingressDroppedVideoSamples = 0
+        ingressDroppedAudioSamples = 0
+        ingressCopyFailureCount = 0
+        ingressPendingVideoSamples = 0
+        ingressPendingAudioSamples = 0
+        ingressMaxPendingAudioSamples = 0
     }
 
     mutating func stop() {
@@ -1041,6 +1617,20 @@ struct BroadcastUploadStats: Equatable {
         unknownSamples += 1
     }
 
+    mutating func recordSampleIngress(_ snapshot: BroadcastSampleIngressSnapshot) {
+        let previousDroppedSamples = ingressDroppedVideoSamples + ingressDroppedAudioSamples
+        let nextDroppedSamples = snapshot.droppedVideoSamples + snapshot.droppedAudioSamples
+        if nextDroppedSamples > previousDroppedSamples {
+            droppedSamples += nextDroppedSamples - previousDroppedSamples
+        }
+        ingressDroppedVideoSamples = snapshot.droppedVideoSamples
+        ingressDroppedAudioSamples = snapshot.droppedAudioSamples
+        ingressCopyFailureCount = snapshot.copyFailureCount
+        ingressPendingVideoSamples = snapshot.pendingVideoSamples
+        ingressPendingAudioSamples = snapshot.pendingAudioSamples
+        ingressMaxPendingAudioSamples = snapshot.maxPendingAudioSamples
+    }
+
     mutating func recordVideoEncodeFailure(_ error: BroadcastVideoEncoderError) {
         videoEncodeFailures += 1
         lastVideoEncodeStatus = error.statusCode ?? -1
@@ -1049,6 +1639,10 @@ struct BroadcastUploadStats: Equatable {
     mutating func recordAudioEncodeFailure(_ error: BroadcastAudioEncoderError) {
         audioEncodeFailures += 1
         lastAudioEncodeStatus = error.statusCode ?? -1
+    }
+
+    mutating func recordEncoderFailurePolicy(_ snapshot: BroadcastEncoderFailurePolicySnapshot) {
+        encoderFailurePolicy = snapshot
     }
 
     func asDictionary() -> [String: Any] {
@@ -1068,17 +1662,53 @@ struct BroadcastUploadStats: Equatable {
             "videoEncodeFailures": videoEncodeFailures,
             "lastVideoEncodeStatus": lastVideoEncodeStatus,
             "audioEncodeFailures": audioEncodeFailures,
-            "lastAudioEncodeStatus": lastAudioEncodeStatus
+            "lastAudioEncodeStatus": lastAudioEncodeStatus,
+            "encoderFailurePolicy": encoderFailurePolicy.asDictionary(),
+            "ingressDroppedVideoSamples": ingressDroppedVideoSamples,
+            "ingressDroppedAudioSamples": ingressDroppedAudioSamples,
+            "ingressCopyFailureCount": ingressCopyFailureCount,
+            "ingressPendingVideoSamples": ingressPendingVideoSamples,
+            "ingressPendingAudioSamples": ingressPendingAudioSamples,
+            "ingressMaxPendingAudioSamples": ingressMaxPendingAudioSamples
         ]
     }
 
     private func sampleTimeSeconds(_ sampleBuffer: CMSampleBuffer) -> Double? {
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard time.isValid && time.timescale != 0 else {
+        guard time.isValid, time.isNumeric else {
             return nil
         }
+        let seconds = CMTimeGetSeconds(time)
+        return seconds.isFinite ? seconds : nil
+    }
+}
 
-        return CMTimeGetSeconds(time)
+struct BroadcastQualityUpdateEvidence: Equatable {
+    let requestID: String
+    let status: String
+    let appliedTargetKbps: Int
+    let failure: String
+
+    static func applied(requestID: String, targetKbps: Int) -> BroadcastQualityUpdateEvidence {
+        BroadcastQualityUpdateEvidence(
+            requestID: requestID,
+            status: "applied",
+            appliedTargetKbps: max(0, targetKbps),
+            failure: ""
+        )
+    }
+
+    static func failed(
+        requestID: String,
+        appliedTargetKbps: Int,
+        failure: String
+    ) -> BroadcastQualityUpdateEvidence {
+        BroadcastQualityUpdateEvidence(
+            requestID: requestID,
+            status: "failed",
+            appliedTargetKbps: max(0, appliedTargetKbps),
+            failure: failure
+        )
     }
 }
 
@@ -1170,11 +1800,16 @@ final class BroadcastSharedStore {
             status: "idle",
             handoffID: handoffID,
             stopRequestID: stopRequestID,
-            extensionFinished: true
+            extensionFinished: true,
+            publisherShutdownConfirmed: true
         )
     }
 
-    static func saveExtensionFinished(handoffID: String, stopRequestID: String?) {
+    static func saveExtensionFinished(
+        handoffID: String,
+        stopRequestID: String?,
+        publisherShutdownConfirmed: Bool
+    ) {
         runtimeStateLock.lock()
         defer { runtimeStateLock.unlock() }
         guard let defaults else {
@@ -1184,15 +1819,24 @@ final class BroadcastSharedStore {
         var payload = defaults.dictionary(forKey: broadcastRuntimeStateKey) ?? [
             "stats": BroadcastUploadStats().asDictionary()
         ]
-        payload["status"] = "idle"
+        let previousStatus = payload["status"] as? String
+        payload["status"] = LiveCasterBroadcastStopEvidencePolicy.terminalRuntimeStatus(
+            previousStatus: previousStatus,
+            stopRequestID: stopRequestID,
+            publisherShutdownConfirmed: publisherShutdownConfirmed
+        )
         payload["updatedAt"] = finishedAt
         payload["extensionObservedAt"] = payload["extensionObservedAt"] ?? finishedAt
         payload["extensionFinishedAt"] = finishedAt
         payload["handoffId"] = handoffID
+        payload["publisherShutdownConfirmed"] = publisherShutdownConfirmed
         if let stopRequestID {
             payload["stopRequestId"] = stopRequestID
         } else {
             payload.removeValue(forKey: "stopRequestId")
+        }
+        if !publisherShutdownConfirmed, payload["error"] == nil {
+            payload["error"] = "RTMP publisher shutdown timed out"
         }
         defaults.set(payload, forKey: broadcastRuntimeStateKey)
         defaults.synchronize()
@@ -1202,7 +1846,8 @@ final class BroadcastSharedStore {
         status: String,
         handoffID: String,
         stopRequestID: String? = nil,
-        extensionFinished: Bool = false
+        extensionFinished: Bool = false,
+        publisherShutdownConfirmed: Bool? = nil
     ) {
         runtimeStateLock.lock()
         defer { runtimeStateLock.unlock() }
@@ -1223,6 +1868,9 @@ final class BroadcastSharedStore {
         if extensionFinished {
             payload["extensionFinishedAt"] = observedAt
         }
+        if let publisherShutdownConfirmed {
+            payload["publisherShutdownConfirmed"] = publisherShutdownConfirmed
+        }
         defaults.set(payload, forKey: broadcastRuntimeStateKey)
         defaults.synchronize()
     }
@@ -1242,8 +1890,10 @@ final class BroadcastSharedStore {
         publisherStats: BroadcastRTMPPublisherStats?,
         continuitySnapshot: BroadcastMediaContinuitySnapshot?,
         sceneCompositionSummary: BroadcastSceneCompositionSummary?,
+        qualityUpdateEvidence: BroadcastQualityUpdateEvidence?,
         handoffID: String? = nil,
-        stopRequestID: String? = nil
+        stopRequestID: String? = nil,
+        publisherShutdownConfirmed: Bool? = nil
     ) {
         runtimeStateLock.lock()
         defer { runtimeStateLock.unlock() }
@@ -1293,12 +1943,23 @@ final class BroadcastSharedStore {
             payload["error"] = error
         }
 
+        if let qualityUpdateEvidence {
+            payload["qualityUpdateRequestId"] = qualityUpdateEvidence.requestID
+            payload["qualityUpdateStatus"] = qualityUpdateEvidence.status
+            payload["qualityUpdateAppliedTargetKbps"] = qualityUpdateEvidence.appliedTargetKbps
+            payload["qualityUpdateFailure"] = qualityUpdateEvidence.failure
+        }
+
         if let effectiveHandoffID = configuration?.handoffID ?? handoffID {
             payload["handoffId"] = effectiveHandoffID
         }
 
         if let stopRequestID {
             payload["stopRequestId"] = stopRequestID
+        }
+
+        if let publisherShutdownConfirmed {
+            payload["publisherShutdownConfirmed"] = publisherShutdownConfirmed
         }
 
         if let configuration {
@@ -1419,6 +2080,10 @@ private struct BroadcastPCMAudioFrame {
 }
 
 struct BroadcastVideoEncoderStats: Equatable {
+    private static let measuredFrameRateWindowSeconds = 5.0
+    private static let maximumMeasuredFrameRate = 240.0
+    private static let maximumMeasuredArrivalTimeMagnitudeSeconds = 1_000_000_000_000.0
+
     private(set) var encodedFrames: Int = 0
     private(set) var keyframes: Int = 0
     private(set) var encodedBytes: Int = 0
@@ -1429,11 +2094,16 @@ struct BroadcastVideoEncoderStats: Equatable {
     private(set) var outputEncoderInstanceID = ""
     private(set) var sessionExpectedFrameRate: Double = 0
     private(set) var outputNominalFrameRate: Double = 0
+    private(set) var outputMeasuredFrameRate: Double = 0
+    private(set) var outputMeasuredFrameIntervalSampleCount: Int = 0
+    private(set) var hardwareVideoEncoderRequired = false
+    private(set) var hardwareVideoEncoderVerified = false
     private(set) var consecutiveOutputCadenceMatchCount: Int = 0
     private(set) var outputWidth: Int = 0
     private(set) var outputHeight: Int = 0
     private(set) var outputFormatIsH264 = false
     private(set) var bitrateTracker = LiveVideoBitrateTracker()
+    private var measuredFrameArrivalTimes: [Double] = []
 
     var activeEncoderInstanceVerified: Bool {
         !encoderInstanceID.isEmpty &&
@@ -1443,13 +2113,19 @@ struct BroadcastVideoEncoderStats: Equatable {
             sessionExpectedFrameRate.isFinite &&
             sessionExpectedFrameRate > 0 &&
             outputNominalFrameRate == sessionExpectedFrameRate &&
+            (!hardwareVideoEncoderRequired || hardwareVideoEncoderVerified) &&
             consecutiveOutputCadenceMatchCount >= 2 &&
             outputWidth > 0 &&
             outputHeight > 0 &&
             outputFormatIsH264
     }
 
-    mutating func configureActiveEncoder(instanceID: String, expectedFrameRate: Double) {
+    mutating func configureActiveEncoder(
+        instanceID: String,
+        expectedFrameRate: Double,
+        hardwareVideoEncoderRequired: Bool,
+        hardwareVideoEncoderVerified: Bool
+    ) {
         encoderInstanceID = instanceID
         outputEncoderInstanceID = ""
         lastStatus = 0
@@ -1458,13 +2134,20 @@ struct BroadcastVideoEncoderStats: Equatable {
             ? expectedFrameRate
             : 0
         outputNominalFrameRate = 0
+        resetMeasuredFrameRateWindow()
+        self.hardwareVideoEncoderRequired = hardwareVideoEncoderRequired
+        self.hardwareVideoEncoderVerified = hardwareVideoEncoderVerified
         consecutiveOutputCadenceMatchCount = 0
         outputWidth = 0
         outputHeight = 0
         outputFormatIsH264 = false
     }
 
-    mutating func record(_ frame: BroadcastEncodedVideoFrame, encoderInstanceID: String) {
+    mutating func record(
+        _ frame: BroadcastEncodedVideoFrame,
+        encoderInstanceID: String,
+        outputArrivalTimeSeconds: Double
+    ) {
         if encodedFrames > 0, frame.durationSeconds > 0 {
             let outputInterval = frame.presentationTimeSeconds - lastPresentationTimeSeconds
             let cadenceToleranceSeconds = 0.000_001
@@ -1474,6 +2157,7 @@ struct BroadcastVideoEncoderStats: Equatable {
                 consecutiveOutputCadenceMatchCount = 0
             }
         }
+        recordMeasuredFrameArrivalTime(outputArrivalTimeSeconds)
         encodedFrames += 1
         if frame.isKeyframe {
             keyframes += 1
@@ -1487,6 +2171,73 @@ struct BroadcastVideoEncoderStats: Equatable {
         outputWidth = frame.outputWidth
         outputHeight = frame.outputHeight
         outputFormatIsH264 = frame.outputCodecType == kCMVideoCodecType_H264
+    }
+
+    private mutating func recordMeasuredFrameArrivalTime(_ outputArrivalTimeSeconds: Double) {
+        guard
+            outputArrivalTimeSeconds.isFinite,
+            outputArrivalTimeSeconds.magnitude <= Self.maximumMeasuredArrivalTimeMagnitudeSeconds
+        else {
+            resetMeasuredFrameRateWindow()
+            return
+        }
+
+        guard let previousArrivalTimeSeconds = measuredFrameArrivalTimes.last else {
+            measuredFrameArrivalTimes = [outputArrivalTimeSeconds]
+            return
+        }
+
+        let latestIntervalSeconds = outputArrivalTimeSeconds - previousArrivalTimeSeconds
+        guard
+            latestIntervalSeconds.isFinite,
+            latestIntervalSeconds > 0,
+            latestIntervalSeconds <= Self.measuredFrameRateWindowSeconds
+        else {
+            resetMeasuredFrameRateWindow(startingAt: outputArrivalTimeSeconds)
+            return
+        }
+
+        measuredFrameArrivalTimes.append(outputArrivalTimeSeconds)
+        let windowStart = outputArrivalTimeSeconds - Self.measuredFrameRateWindowSeconds
+        if let firstRetainedIndex = measuredFrameArrivalTimes.firstIndex(where: { $0 >= windowStart }),
+           firstRetainedIndex > 0 {
+            measuredFrameArrivalTimes.removeFirst(firstRetainedIndex)
+        }
+
+        let intervalSampleCount = measuredFrameArrivalTimes.count - 1
+        guard
+            intervalSampleCount > 0,
+            let firstArrivalTimeSeconds = measuredFrameArrivalTimes.first
+        else {
+            outputMeasuredFrameRate = 0
+            outputMeasuredFrameIntervalSampleCount = 0
+            return
+        }
+
+        let elapsedSeconds = outputArrivalTimeSeconds - firstArrivalTimeSeconds
+        let measuredFrameRate = Double(intervalSampleCount) / elapsedSeconds
+        guard
+            elapsedSeconds.isFinite,
+            elapsedSeconds > 0,
+            measuredFrameRate.isFinite,
+            measuredFrameRate > 0,
+            measuredFrameRate <= Self.maximumMeasuredFrameRate
+        else {
+            resetMeasuredFrameRateWindow(startingAt: outputArrivalTimeSeconds)
+            return
+        }
+
+        outputMeasuredFrameRate = measuredFrameRate
+        outputMeasuredFrameIntervalSampleCount = intervalSampleCount
+    }
+
+    private mutating func resetMeasuredFrameRateWindow(startingAt outputArrivalTimeSeconds: Double? = nil) {
+        measuredFrameArrivalTimes.removeAll(keepingCapacity: true)
+        if let outputArrivalTimeSeconds {
+            measuredFrameArrivalTimes.append(outputArrivalTimeSeconds)
+        }
+        outputMeasuredFrameRate = 0
+        outputMeasuredFrameIntervalSampleCount = 0
     }
 
     mutating func recordStatus(_ status: OSStatus) {
@@ -1528,6 +2279,10 @@ struct BroadcastVideoEncoderStats: Equatable {
             "activeEncoderInstanceVerified": activeEncoderInstanceVerified,
             "sessionExpectedFrameRate": sessionExpectedFrameRate,
             "outputNominalFrameRate": outputNominalFrameRate,
+            "outputMeasuredFrameRate": outputMeasuredFrameRate,
+            "outputMeasuredFrameIntervalSampleCount": outputMeasuredFrameIntervalSampleCount,
+            "hardwareVideoEncoderRequired": hardwareVideoEncoderRequired,
+            "hardwareVideoEncoderVerified": hardwareVideoEncoderVerified,
             "consecutiveOutputCadenceMatchCount": consecutiveOutputCadenceMatchCount,
             "outputWidth": outputWidth,
             "outputHeight": outputHeight,
@@ -1542,6 +2297,96 @@ fileprivate struct BroadcastMicrophoneProcessingResult: Equatable {
     let samples: [Float]
     let gatedSamples: Int
     let limitedSamples: Int
+    let compressedSamples: Int
+    let maximumCompressorGainReductionDb: Float
+    let algorithmicLatencyFrames: Int
+    let alignmentWarmupFrames: Int
+    let alignmentWarmupDiscardFrames: Int
+    let alignmentReady: Bool
+}
+
+fileprivate enum BroadcastAudioSoftLimiter {
+    static let kneeStart: Float = 0.82
+    static let truePeakCeiling: Float = 0.89125094 // -1 dBFS
+
+    static func limit(_ value: Float) -> Float {
+        guard value.isFinite else {
+            return 0
+        }
+        let magnitude = abs(value)
+        guard magnitude > kneeStart else {
+            return value
+        }
+        let headroom = truePeakCeiling - kneeStart
+        let limitedMagnitude = kneeStart + headroom * Float(
+            Darwin.tanh(Double((magnitude - kneeStart) / headroom))
+        )
+        return min(
+            truePeakCeiling,
+            max(-truePeakCeiling, value < 0 ? -limitedMagnitude : limitedMagnitude)
+        )
+    }
+}
+
+fileprivate final class BroadcastInterleavedFrameDelay {
+    private let maximumDelayFrames: Int
+    private let maximumChannelCount: Int
+    private var storage: [Float]
+    private var configuredDelayFrames = -1
+    private var configuredChannelCount = 0
+    private var writeFrame = 0
+
+    init(maximumDelayFrames: Int, maximumChannelCount: Int) {
+        self.maximumDelayFrames = max(maximumDelayFrames, 1)
+        self.maximumChannelCount = max(maximumChannelCount, 1)
+        storage = [Float](
+            repeating: 0,
+            count: self.maximumDelayFrames * self.maximumChannelCount
+        )
+    }
+
+    func reset() {
+        storage.withUnsafeMutableBufferPointer { buffer in
+            buffer.initialize(repeating: 0)
+        }
+        configuredDelayFrames = -1
+        configuredChannelCount = 0
+        writeFrame = 0
+    }
+
+    func process(_ samples: [Float], delayFrames requestedDelayFrames: Int, channelCount: Int) -> [Float] {
+        let channelCount = min(max(channelCount, 1), maximumChannelCount)
+        let delayFrames = min(max(requestedDelayFrames, 0), maximumDelayFrames)
+        guard delayFrames > 0 else {
+            if configuredDelayFrames != 0 || configuredChannelCount != channelCount {
+                reset()
+                configuredDelayFrames = 0
+                configuredChannelCount = channelCount
+            }
+            return samples
+        }
+        if configuredDelayFrames != delayFrames || configuredChannelCount != channelCount {
+            reset()
+            configuredDelayFrames = delayFrames
+            configuredChannelCount = channelCount
+        }
+
+        var output = samples
+        let frameCount = samples.count / channelCount
+        for frame in 0..<frameCount {
+            let sampleOffset = frame * channelCount
+            let delayOffset = writeFrame * maximumChannelCount
+            for channel in 0..<channelCount {
+                output[sampleOffset + channel] = storage[delayOffset + channel]
+                storage[delayOffset + channel] = samples[sampleOffset + channel]
+            }
+            writeFrame += 1
+            if writeFrame == delayFrames {
+                writeFrame = 0
+            }
+        }
+        return output
+    }
 }
 
 fileprivate struct BroadcastMicrophoneMonitorSnapshot: Equatable {
@@ -1719,10 +2564,44 @@ struct BroadcastAudioEncoderStats: Equatable {
     private(set) var recoveryLastRecoveryAt: Double = 0
     private(set) var micEffectsEnabled = false
     private(set) var micEffectsPresetId = "clean"
+    private(set) var micEffectsInputGainDb: Float = 0
+    private(set) var micEffectsNoiseGateDb: Float = -60
+    private(set) var micEffectsCompression: Float = 0.15
+    private(set) var micEffectsDuckingEnabled = false
+    private(set) var micEffectsDuckingThresholdDb: Float = -32
+    private(set) var micEffectsDuckingAttenuationDb: Float = 12
+    private(set) var micEffectsDuckingAttackMs: Float = 20
+    private(set) var micEffectsDuckingHoldMs: Float = 180
+    private(set) var micEffectsDuckingReleaseMs: Float = 350
+    private(set) var micEffectsDuckingSupported = true
+    private(set) var micEffectsDuckingActive = false
+    private(set) var micEffectsDuckedFrames = 0
+    private(set) var micEffectsDuckingCurrentGain: Float = 1
+    private(set) var micEffectsMaximumDuckingReductionDb: Float = 0
+    private(set) var micEffectsDuckingBackend = "ios-replaykit-mixer"
+    private(set) var micEffectsCompressorAdvancedEnabled = false
+    private(set) var micEffectsCompressorThresholdDb: Float = -12
+    private(set) var micEffectsCompressorRatio: Float = 4
+    private(set) var micEffectsCompressorKneeDb: Float = 6
+    private(set) var micEffectsCompressorAttackMs: Float = 8
+    private(set) var micEffectsCompressorReleaseMs: Float = 120
+    private(set) var micEffectsCompressorMakeupGainDb: Float = 0
+    private(set) var micEffectsEqLowDb: Float = 0
+    private(set) var micEffectsEqMidDb: Float = 0
+    private(set) var micEffectsEqHighDb: Float = 0
+    private(set) var micEffectsVoicePitchSemitones: Float = 0
+    private(set) var micEffectsReverbMix: Float = 0
     private(set) var micEffectsProcessedFrames = 0
     private(set) var micEffectsProcessedSamples = 0
     private(set) var micEffectsGatedSamples = 0
+    private(set) var micEffectsCompressedSamples = 0
+    private(set) var micEffectsMaximumCompressorGainReductionDb: Float = 0
     private(set) var micEffectsLimitedSamples = 0
+    private(set) var micEffectsAlgorithmicLatencyFrames = 0
+    private(set) var micEffectsAlgorithmicLatencyMs = 0
+    private(set) var micEffectsAlignmentWarmupFrames = 0
+    private(set) var micEffectsAppAudioAligned = false
+    private(set) var micEffectsTimestampAdjusted = false
     private(set) var monitorEnabled = false
     private(set) var monitorRunning = false
     private(set) var monitorVolume: Float = 0
@@ -1782,10 +2661,44 @@ struct BroadcastAudioEncoderStats: Equatable {
     mutating func configureMicEffects(_ configuration: BroadcastMicEffectsConfiguration) {
         micEffectsEnabled = configuration.enabled
         micEffectsPresetId = configuration.presetId
+        micEffectsInputGainDb = configuration.inputGainDb
+        micEffectsNoiseGateDb = configuration.noiseGateDb
+        micEffectsCompression = configuration.compression
+        micEffectsDuckingEnabled = configuration.duckingEnabled
+        micEffectsDuckingThresholdDb = configuration.duckingThresholdDb
+        micEffectsDuckingAttenuationDb = configuration.duckingAttenuationDb
+        micEffectsDuckingAttackMs = configuration.duckingAttackMs
+        micEffectsDuckingHoldMs = configuration.duckingHoldMs
+        micEffectsDuckingReleaseMs = configuration.duckingReleaseMs
+        micEffectsDuckingSupported = true
+        micEffectsDuckingActive = false
+        micEffectsDuckedFrames = 0
+        micEffectsDuckingCurrentGain = 1
+        micEffectsMaximumDuckingReductionDb = 0
+        micEffectsDuckingBackend = "ios-replaykit-mixer"
+        micEffectsCompressorAdvancedEnabled = configuration.compressorAdvancedEnabled
+        micEffectsCompressorThresholdDb = configuration.compressorThresholdDb
+        micEffectsCompressorRatio = configuration.compressorRatio
+        micEffectsCompressorKneeDb = configuration.compressorKneeDb
+        micEffectsCompressorAttackMs = configuration.compressorAttackMs
+        micEffectsCompressorReleaseMs = configuration.compressorReleaseMs
+        micEffectsCompressorMakeupGainDb = configuration.compressorMakeupGainDb
+        micEffectsEqLowDb = configuration.eqLowDb
+        micEffectsEqMidDb = configuration.eqMidDb
+        micEffectsEqHighDb = configuration.eqHighDb
+        micEffectsVoicePitchSemitones = configuration.voicePitchSemitones
+        micEffectsReverbMix = configuration.reverbMix
         micEffectsProcessedFrames = 0
         micEffectsProcessedSamples = 0
         micEffectsGatedSamples = 0
+        micEffectsCompressedSamples = 0
+        micEffectsMaximumCompressorGainReductionDb = 0
         micEffectsLimitedSamples = 0
+        micEffectsAlgorithmicLatencyFrames = 0
+        micEffectsAlgorithmicLatencyMs = 0
+        micEffectsAlignmentWarmupFrames = 0
+        micEffectsAppAudioAligned = false
+        micEffectsTimestampAdjusted = false
         monitorEnabled = configuration.monitorEnabled
         monitorRunning = false
         monitorVolume = configuration.monitorVolume
@@ -1810,6 +2723,69 @@ struct BroadcastAudioEncoderStats: Equatable {
         monitorSuspended = false
     }
 
+    mutating func updateMicEffectsConfiguration(_ configuration: BroadcastMicEffectsConfiguration) {
+        micEffectsEnabled = configuration.enabled
+        micEffectsPresetId = configuration.presetId
+        micEffectsInputGainDb = configuration.inputGainDb
+        micEffectsNoiseGateDb = configuration.noiseGateDb
+        micEffectsCompression = configuration.compression
+        micEffectsDuckingEnabled = configuration.duckingEnabled
+        micEffectsDuckingThresholdDb = configuration.duckingThresholdDb
+        micEffectsDuckingAttenuationDb = configuration.duckingAttenuationDb
+        micEffectsDuckingAttackMs = configuration.duckingAttackMs
+        micEffectsDuckingHoldMs = configuration.duckingHoldMs
+        micEffectsDuckingReleaseMs = configuration.duckingReleaseMs
+        micEffectsDuckingSupported = true
+        micEffectsDuckingBackend = "ios-replaykit-mixer"
+        if !configuration.duckingEnabled || configuration.duckingAttenuationDb <= 0 {
+            micEffectsDuckingActive = false
+            micEffectsDuckingCurrentGain = 1
+        }
+        micEffectsCompressorAdvancedEnabled = configuration.compressorAdvancedEnabled
+        micEffectsCompressorThresholdDb = configuration.compressorThresholdDb
+        micEffectsCompressorRatio = configuration.compressorRatio
+        micEffectsCompressorKneeDb = configuration.compressorKneeDb
+        micEffectsCompressorAttackMs = configuration.compressorAttackMs
+        micEffectsCompressorReleaseMs = configuration.compressorReleaseMs
+        micEffectsCompressorMakeupGainDb = configuration.compressorMakeupGainDb
+        micEffectsEqLowDb = configuration.eqLowDb
+        micEffectsEqMidDb = configuration.eqMidDb
+        micEffectsEqHighDb = configuration.eqHighDb
+        micEffectsVoicePitchSemitones = configuration.voicePitchSemitones
+        micEffectsReverbMix = configuration.reverbMix
+        micEffectsAlgorithmicLatencyFrames = 0
+        micEffectsAlgorithmicLatencyMs = 0
+        micEffectsAlignmentWarmupFrames = 0
+        micEffectsAppAudioAligned = false
+        micEffectsTimestampAdjusted = false
+        monitorEnabled = configuration.monitorEnabled
+        monitorVolume = configuration.monitorVolume
+        monitorHeadphonesOnly = configuration.monitorHeadphonesOnly
+        if !configuration.monitorEnabled || configuration.monitorVolume <= 0 {
+            monitorRunning = false
+            monitorEstimatedLatencyMs = 0
+            monitorLatencySource = ""
+        }
+    }
+
+    fileprivate mutating func recordDucking(
+        active: Bool,
+        duckedFrames: Int,
+        currentGain: Float,
+        maximumReductionDb: Float
+    ) {
+        let resolvedGain = currentGain.isFinite ? min(1, max(0, currentGain)) : 1
+        micEffectsDuckingActive = active && resolvedGain < 1
+        micEffectsDuckedFrames = max(0, duckedFrames)
+        micEffectsDuckingCurrentGain = resolvedGain
+        if maximumReductionDb.isFinite {
+            micEffectsMaximumDuckingReductionDb = max(
+                micEffectsMaximumDuckingReductionDb,
+                min(24, max(0, maximumReductionDb))
+            )
+        }
+    }
+
     mutating func record(_ frame: BroadcastEncodedAudioFrame) {
         encodedFrames += 1
         switch frame.source {
@@ -1827,14 +2803,40 @@ struct BroadcastAudioEncoderStats: Equatable {
         outputEncoderInstanceID = frame.encoderInstanceID
     }
 
-    fileprivate mutating func recordMicrophoneProcessing(_ result: BroadcastMicrophoneProcessingResult) {
+    fileprivate mutating func recordMicrophoneProcessing(
+        _ result: BroadcastMicrophoneProcessingResult,
+        sampleRate: Double
+    ) {
         guard result.applied else {
             return
         }
         micEffectsProcessedFrames += 1
         micEffectsProcessedSamples += result.samples.count
         micEffectsGatedSamples += result.gatedSamples
+        micEffectsCompressedSamples += result.compressedSamples
+        micEffectsMaximumCompressorGainReductionDb = max(
+            micEffectsMaximumCompressorGainReductionDb,
+            result.maximumCompressorGainReductionDb
+        )
         micEffectsLimitedSamples += result.limitedSamples
+        micEffectsAlgorithmicLatencyFrames = result.algorithmicLatencyFrames
+        micEffectsAlgorithmicLatencyMs = sampleRate.isFinite && sampleRate > 0
+            ? Int((Double(result.algorithmicLatencyFrames) * 1_000 / sampleRate).rounded())
+            : 0
+        micEffectsAlignmentWarmupFrames = result.alignmentWarmupFrames
+        micEffectsAppAudioAligned = result.algorithmicLatencyFrames > 0 && result.alignmentReady
+        if !micEffectsAppAudioAligned {
+            micEffectsTimestampAdjusted = false
+        }
+    }
+
+    fileprivate mutating func recordPitchTimestampAdjustment(
+        latencyFrames: Int,
+        alignmentReady: Bool
+    ) {
+        if latencyFrames > 0, alignmentReady {
+            micEffectsTimestampAdjusted = true
+        }
     }
 
     fileprivate mutating func recordMicrophoneMonitor(_ snapshot: BroadcastMicrophoneMonitorSnapshot) {
@@ -1849,8 +2851,16 @@ struct BroadcastAudioEncoderStats: Equatable {
         monitorDroppedFrames = snapshot.droppedFrames
         monitorWrittenBuffers = snapshot.writtenBuffers
         monitorDroppedBuffers = snapshot.droppedBuffers
-        monitorEstimatedLatencyMs = snapshot.estimatedLatencyMs
-        monitorLatencySource = snapshot.latencySource
+        let includesPitchLatency =
+            snapshot.running && micEffectsAppAudioAligned && micEffectsAlgorithmicLatencyMs > 0
+        monitorEstimatedLatencyMs = snapshot.estimatedLatencyMs + (
+            includesPitchLatency ? micEffectsAlgorithmicLatencyMs : 0
+        )
+        monitorLatencySource = includesPitchLatency
+            ? [snapshot.latencySource, "mic-pitch-algorithmic-latency"]
+                .filter { !$0.isEmpty }
+                .joined(separator: "+")
+            : snapshot.latencySource
         monitorLastError = snapshot.lastError
         monitorLifecycleEventCount = snapshot.lifecycleEventCount
         monitorRouteChangeCount = snapshot.routeChangeCount
@@ -1963,12 +2973,47 @@ struct BroadcastAudioEncoderStats: Equatable {
             "mixedAudioClippedSampleCount": mixedAudioClippedSampleCount,
             "mixedAudioLevelUpdatedAt": mixedAudioLevelUpdatedAt,
             "micEffects": [
+                "settingsReported": true,
                 "enabled": micEffectsEnabled,
                 "presetId": micEffectsPresetId,
+                "inputGainDb": micEffectsInputGainDb,
+                "noiseGateDb": micEffectsNoiseGateDb,
+                "compression": micEffectsCompression,
+                "duckingEnabled": micEffectsDuckingEnabled,
+                "duckingThresholdDb": micEffectsDuckingThresholdDb,
+                "duckingAttenuationDb": micEffectsDuckingAttenuationDb,
+                "duckingAttackMs": micEffectsDuckingAttackMs,
+                "duckingHoldMs": micEffectsDuckingHoldMs,
+                "duckingReleaseMs": micEffectsDuckingReleaseMs,
+                "duckingSupported": micEffectsDuckingSupported,
+                "duckingActive": micEffectsDuckingActive,
+                "duckedFrames": micEffectsDuckedFrames,
+                "duckingCurrentGain": micEffectsDuckingCurrentGain,
+                "maximumDuckingReductionDb": micEffectsMaximumDuckingReductionDb,
+                "duckingBackend": micEffectsDuckingBackend,
+                "compressorAdvancedEnabled": micEffectsCompressorAdvancedEnabled,
+                "compressorThresholdDb": micEffectsCompressorThresholdDb,
+                "compressorRatio": micEffectsCompressorRatio,
+                "compressorKneeDb": micEffectsCompressorKneeDb,
+                "compressorAttackMs": micEffectsCompressorAttackMs,
+                "compressorReleaseMs": micEffectsCompressorReleaseMs,
+                "compressorMakeupGainDb": micEffectsCompressorMakeupGainDb,
+                "eqLowDb": micEffectsEqLowDb,
+                "eqMidDb": micEffectsEqMidDb,
+                "eqHighDb": micEffectsEqHighDb,
+                "voicePitchSemitones": micEffectsVoicePitchSemitones,
+                "reverbMix": micEffectsReverbMix,
                 "processedFrames": micEffectsProcessedFrames,
                 "processedSamples": micEffectsProcessedSamples,
                 "gatedSamples": micEffectsGatedSamples,
+                "compressedSamples": micEffectsCompressedSamples,
+                "maximumCompressorGainReductionDb": micEffectsMaximumCompressorGainReductionDb,
                 "limitedSamples": micEffectsLimitedSamples,
+                "algorithmicLatencyFrames": micEffectsAlgorithmicLatencyFrames,
+                "algorithmicLatencyMs": micEffectsAlgorithmicLatencyMs,
+                "alignmentWarmupFrames": micEffectsAlignmentWarmupFrames,
+                "appAudioAligned": micEffectsAppAudioAligned,
+                "timestampAdjusted": micEffectsTimestampAdjusted,
                 "monitor": [
                     "enabled": monitorEnabled,
                     "running": monitorRunning,
@@ -2021,11 +3066,27 @@ struct BroadcastRTMPPublisherStats: Equatable {
     private(set) var audioBytesSent: Int = 0
     private(set) var droppedAudioFrames: Int = 0
     private(set) var bytesWritten: Int = 0
+    private(set) var inboundBytesRead: Int = 0
+    private(set) var currentConnectionInboundBytesRead: Int = 0
+    private(set) var connectionGeneration: Int = 0
+    private(set) var inboundChunkSize: Int = 128
+    private(set) var acknowledgementWindowSize: UInt32 = 0
+    private(set) var peerBandwidthWindowSize: UInt32 = 0
+    private(set) var peerBandwidthLimitType: UInt8 = 0
+    private(set) var acknowledgementsSent: Int = 0
+    private(set) var lastAcknowledgementSequence: UInt32 = 0
+    private(set) var pingRequestsReceived: Int = 0
+    private(set) var pingResponsesSent: Int = 0
+    private(set) var postPublishReceivePumpStarts: Int = 0
     private(set) var streamId: Int = 0
     private(set) var lastTimestampMs: Int = 0
     private(set) var reconnectAttempts: Int = 0
     private(set) var cumulativeReconnectCount: Int = 0
     private(set) var nextReconnectDelayMs: Int = 0
+    private(set) var networkWaitActive = false
+    private(set) var networkWaitDurationMs: Int = 0
+    private(set) var networkRecoveryCount: Int = 0
+    private var networkWaitStartedAtMs: Double = 0
     private(set) var cacheSize: Int = 0
     private(set) var itemsInCache: Int = 0
     private(set) var queuedBytes: Int = 0
@@ -2037,6 +3098,9 @@ struct BroadcastRTMPPublisherStats: Equatable {
     private var mediaTimestampTracker = BroadcastMediaTimestampTracker()
 
     mutating func updateState(_ nextState: BroadcastRTMPPublisherState) {
+        if nextState == .stopped {
+            finishNetworkWait(countRecovery: false)
+        }
         state = nextState
         if nextState != .failed {
             lastError = ""
@@ -2076,12 +3140,36 @@ struct BroadcastRTMPPublisherStats: Equatable {
         droppedAudioFrames += 1
     }
 
-    mutating func recordReconnectAttempt(_ attempt: Int, delayMs: Int, reason: String) {
+    mutating func recordReconnectScheduled(_ attempt: Int, delayMs: Int, reason: String) {
         state = .reconnecting
-        reconnectAttempts = attempt
-        cumulativeReconnectCount += 1
         nextReconnectDelayMs = delayMs
         lastError = reason
+    }
+
+    mutating func recordReconnectAttemptStarted(
+        _ attempt: Int,
+        cumulativeCount: Int,
+        reason: String
+    ) {
+        state = .reconnecting
+        reconnectAttempts = attempt
+        cumulativeReconnectCount = max(cumulativeReconnectCount, cumulativeCount)
+        nextReconnectDelayMs = 0
+        lastError = reason
+    }
+
+    mutating func recordWaitingForNetwork(reason: String) {
+        state = .reconnecting
+        nextReconnectDelayMs = 0
+        lastError = reason
+        if !networkWaitActive {
+            networkWaitActive = true
+            networkWaitStartedAtMs = Date().timeIntervalSince1970 * 1_000
+        }
+    }
+
+    mutating func recordNetworkRecovery() {
+        finishNetworkWait(countRecovery: true)
     }
 
     mutating func recordReconnectSuccess() {
@@ -2092,6 +3180,51 @@ struct BroadcastRTMPPublisherStats: Equatable {
 
     mutating func recordBytesWritten(_ count: Int) {
         bytesWritten += count
+    }
+
+    mutating func recordConnectionGeneration(_ generation: Int) {
+        connectionGeneration = generation
+        currentConnectionInboundBytesRead = 0
+        inboundChunkSize = 128
+        acknowledgementWindowSize = 0
+        peerBandwidthWindowSize = 0
+        peerBandwidthLimitType = 0
+    }
+
+    mutating func recordInboundBytes(_ count: Int) {
+        let safeCount = max(0, count)
+        inboundBytesRead += safeCount
+        currentConnectionInboundBytesRead += safeCount
+    }
+
+    mutating func recordInboundChunkSize(_ size: Int) {
+        inboundChunkSize = max(1, size)
+    }
+
+    mutating func recordAcknowledgementWindowSize(_ size: UInt32) {
+        acknowledgementWindowSize = size
+    }
+
+    mutating func recordPeerBandwidth(windowSize: UInt32, limitType: UInt8) {
+        peerBandwidthWindowSize = windowSize
+        peerBandwidthLimitType = limitType
+    }
+
+    mutating func recordAcknowledgementSent(sequence: UInt32) {
+        acknowledgementsSent += 1
+        lastAcknowledgementSequence = sequence
+    }
+
+    mutating func recordPingRequest() {
+        pingRequestsReceived += 1
+    }
+
+    mutating func recordPingResponse() {
+        pingResponsesSent += 1
+    }
+
+    mutating func recordPostPublishReceivePumpStart() {
+        postPublishReceivePumpStarts += 1
     }
 
     mutating func recordQueue(
@@ -2111,6 +3244,7 @@ struct BroadcastRTMPPublisherStats: Equatable {
     }
 
     mutating func fail(_ message: String) {
+        finishNetworkWait(countRecovery: false)
         state = .failed
         lastError = message
     }
@@ -2128,11 +3262,26 @@ struct BroadcastRTMPPublisherStats: Equatable {
             "audioBytesSent": audioBytesSent,
             "droppedAudioFrames": droppedAudioFrames,
             "bytesWritten": bytesWritten,
+            "inboundBytesRead": inboundBytesRead,
+            "currentConnectionInboundBytesRead": currentConnectionInboundBytesRead,
+            "connectionGeneration": connectionGeneration,
+            "inboundChunkSize": inboundChunkSize,
+            "acknowledgementWindowSize": acknowledgementWindowSize,
+            "peerBandwidthWindowSize": peerBandwidthWindowSize,
+            "peerBandwidthLimitType": peerBandwidthLimitType,
+            "acknowledgementsSent": acknowledgementsSent,
+            "lastAcknowledgementSequence": lastAcknowledgementSequence,
+            "pingRequestsReceived": pingRequestsReceived,
+            "pingResponsesSent": pingResponsesSent,
+            "postPublishReceivePumpStarts": postPublishReceivePumpStarts,
             "streamId": streamId,
             "lastTimestampMs": lastTimestampMs,
             "reconnectAttempts": reconnectAttempts,
             "cumulativeReconnectCount": cumulativeReconnectCount,
             "nextReconnectDelayMs": nextReconnectDelayMs,
+            "networkWaitActive": networkWaitActive,
+            "networkWaitDurationMs": effectiveNetworkWaitDurationMs,
+            "networkRecoveryCount": networkRecoveryCount,
             "cacheSize": cacheSize,
             "itemsInCache": itemsInCache,
             "queuedBytes": queuedBytes,
@@ -2144,6 +3293,27 @@ struct BroadcastRTMPPublisherStats: Equatable {
             "lastError": lastError
         ]
     }
+
+    private var effectiveNetworkWaitDurationMs: Int {
+        guard networkWaitActive else {
+            return networkWaitDurationMs
+        }
+        let now = Date().timeIntervalSince1970 * 1_000
+        return networkWaitDurationMs + max(0, Int(now - networkWaitStartedAtMs))
+    }
+
+    private mutating func finishNetworkWait(countRecovery: Bool) {
+        guard networkWaitActive else {
+            return
+        }
+        let now = Date().timeIntervalSince1970 * 1_000
+        networkWaitDurationMs += max(0, Int(now - networkWaitStartedAtMs))
+        networkWaitStartedAtMs = 0
+        networkWaitActive = false
+        if countRecovery {
+            networkRecoveryCount += 1
+        }
+    }
 }
 
 enum BroadcastRTMPPublisherError: LocalizedError {
@@ -2153,6 +3323,8 @@ enum BroadcastRTMPPublisherError: LocalizedError {
     case readTimeout(Int)
     case writeTimeout
     case writeFailed(String)
+    case peerAcknowledgementTimeout(unacknowledgedBytes: UInt64, windowSize: UInt32)
+    case controlResponseQueueOverflow
     case handshakeFailed
     case commandRejected(String)
     case createStreamFailed
@@ -2172,6 +3344,10 @@ enum BroadcastRTMPPublisherError: LocalizedError {
             return "RTMP write timed out"
         case .writeFailed(let message):
             return "RTMP write failed: \(message)"
+        case .peerAcknowledgementTimeout(let unacknowledgedBytes, let windowSize):
+            return "RTMP peer acknowledgement timed out with \(unacknowledgedBytes) unacknowledged bytes in a \(windowSize)-byte window"
+        case .controlResponseQueueOverflow:
+            return "RTMP control response queue exceeded its bounded capacity"
         case .handshakeFailed:
             return "RTMP handshake failed"
         case .commandRejected(let message):
@@ -2238,17 +3414,861 @@ private struct RTMPMessage {
 }
 
 private struct RTMPIncomingChunk {
-    var timestamp: Int = 0
+    var timestamp: UInt32 = 0
+    var timestampDelta: UInt32 = 0
+    var extendedTimestampValue: UInt32?
     var messageLength: Int = 0
     var typeId: UInt8 = 0
     var streamId: UInt32 = 0
     var payload = Data()
+    var messageInProgress = false
+    var usesExtendedTimestamp = false
+}
+
+private struct RTMPChunkParserState {
+    enum ParserError: LocalizedError {
+        case invalidMessageHeader(format: UInt8, byteCount: Int)
+        case missingPreviousHeader(chunkStreamId: Int)
+        case messageAlreadyInProgress(chunkStreamId: Int)
+        case missingExtendedTimestamp(chunkStreamId: Int)
+        case unexpectedExtendedTimestamp(chunkStreamId: Int)
+        case mismatchedExtendedTimestamp(chunkStreamId: Int)
+        case invalidPayloadLength(expected: Int, actual: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidMessageHeader(let format, let byteCount):
+                return "Invalid RTMP fmt \(format) message header length \(byteCount)"
+            case .missingPreviousHeader(let chunkStreamId):
+                return "RTMP chunk stream \(chunkStreamId) has no previous header"
+            case .messageAlreadyInProgress(let chunkStreamId):
+                return "RTMP chunk stream \(chunkStreamId) started a new message before completing the previous one"
+            case .missingExtendedTimestamp(let chunkStreamId):
+                return "RTMP chunk stream \(chunkStreamId) is missing its extended timestamp"
+            case .unexpectedExtendedTimestamp(let chunkStreamId):
+                return "RTMP chunk stream \(chunkStreamId) has an unexpected extended timestamp"
+            case .mismatchedExtendedTimestamp(let chunkStreamId):
+                return "RTMP chunk stream \(chunkStreamId) changed its inherited extended timestamp"
+            case .invalidPayloadLength(let expected, let actual):
+                return "Invalid RTMP chunk payload length \(actual); expected \(expected)"
+            }
+        }
+    }
+
+    struct ReadPlan {
+        let format: UInt8
+        let chunkStreamId: Int
+        let chunk: RTMPIncomingChunk
+        let timestampField: UInt32?
+        let startsNewMessage: Bool
+        let requiresExtendedTimestamp: Bool
+        let payloadLength: Int
+    }
+
+    private var incomingChunks: [Int: RTMPIncomingChunk] = [:]
+
+    func prepareChunk(
+        format: UInt8,
+        chunkStreamId: Int,
+        messageHeader: Data,
+        inboundChunkSize: Int
+    ) throws -> ReadPlan {
+        let expectedHeaderLength: Int
+        switch format {
+        case 0:
+            expectedHeaderLength = 11
+        case 1:
+            expectedHeaderLength = 7
+        case 2:
+            expectedHeaderLength = 3
+        case 3:
+            expectedHeaderLength = 0
+        default:
+            throw ParserError.invalidMessageHeader(format: format, byteCount: messageHeader.count)
+        }
+        guard messageHeader.count == expectedHeaderLength else {
+            throw ParserError.invalidMessageHeader(format: format, byteCount: messageHeader.count)
+        }
+
+        let previous = incomingChunks[chunkStreamId]
+        if format != 0, previous == nil {
+            throw ParserError.missingPreviousHeader(chunkStreamId: chunkStreamId)
+        }
+        if format != 3, previous?.messageInProgress == true {
+            throw ParserError.messageAlreadyInProgress(chunkStreamId: chunkStreamId)
+        }
+
+        var chunk = previous ?? RTMPIncomingChunk()
+        var timestampField: UInt32?
+        let startsNewMessage: Bool
+
+        switch format {
+        case 0:
+            timestampField = Self.readUInt24BE(messageHeader, at: 0)
+            chunk.messageLength = Int(Self.readUInt24BE(messageHeader, at: 3))
+            chunk.typeId = messageHeader[6]
+            chunk.streamId = Self.readUInt32LE(messageHeader, at: 7)
+            chunk.payload = Data()
+            chunk.messageInProgress = true
+            chunk.usesExtendedTimestamp = timestampField == 0x00ff_ffff
+            chunk.extendedTimestampValue = nil
+            startsNewMessage = true
+        case 1:
+            timestampField = Self.readUInt24BE(messageHeader, at: 0)
+            chunk.messageLength = Int(Self.readUInt24BE(messageHeader, at: 3))
+            chunk.typeId = messageHeader[6]
+            chunk.payload = Data()
+            chunk.messageInProgress = true
+            chunk.usesExtendedTimestamp = timestampField == 0x00ff_ffff
+            chunk.extendedTimestampValue = nil
+            startsNewMessage = true
+        case 2:
+            timestampField = Self.readUInt24BE(messageHeader, at: 0)
+            chunk.payload = Data()
+            chunk.messageInProgress = true
+            chunk.usesExtendedTimestamp = timestampField == 0x00ff_ffff
+            chunk.extendedTimestampValue = nil
+            startsNewMessage = true
+        case 3:
+            startsNewMessage = !chunk.messageInProgress
+            if startsNewMessage {
+                chunk.payload = Data()
+                chunk.messageInProgress = true
+            }
+        default:
+            throw ParserError.invalidMessageHeader(format: format, byteCount: messageHeader.count)
+        }
+
+        let remaining = chunk.messageLength - chunk.payload.count
+        guard remaining >= 0 else {
+            throw ParserError.invalidPayloadLength(expected: chunk.messageLength, actual: chunk.payload.count)
+        }
+        return ReadPlan(
+            format: format,
+            chunkStreamId: chunkStreamId,
+            chunk: chunk,
+            timestampField: timestampField,
+            startsNewMessage: startsNewMessage,
+            requiresExtendedTimestamp: chunk.usesExtendedTimestamp,
+            payloadLength: min(max(1, inboundChunkSize), remaining)
+        )
+    }
+
+    mutating func completeChunk(
+        _ plan: ReadPlan,
+        extendedTimestamp: UInt32?,
+        payload: Data
+    ) throws -> RTMPMessage? {
+        if plan.requiresExtendedTimestamp, extendedTimestamp == nil {
+            throw ParserError.missingExtendedTimestamp(chunkStreamId: plan.chunkStreamId)
+        }
+        if !plan.requiresExtendedTimestamp, extendedTimestamp != nil {
+            throw ParserError.unexpectedExtendedTimestamp(chunkStreamId: plan.chunkStreamId)
+        }
+        guard payload.count == plan.payloadLength else {
+            throw ParserError.invalidPayloadLength(expected: plan.payloadLength, actual: payload.count)
+        }
+
+        var chunk = plan.chunk
+        switch plan.format {
+        case 0:
+            let timestamp = extendedTimestamp ?? plan.timestampField ?? 0
+            chunk.timestamp = timestamp
+            chunk.timestampDelta = timestamp
+            chunk.extendedTimestampValue = extendedTimestamp
+        case 1, 2:
+            let delta = extendedTimestamp ?? plan.timestampField ?? 0
+            chunk.timestampDelta = delta
+            chunk.timestamp &+= delta
+            chunk.extendedTimestampValue = extendedTimestamp
+        case 3:
+            if extendedTimestamp != chunk.extendedTimestampValue {
+                throw ParserError.mismatchedExtendedTimestamp(chunkStreamId: plan.chunkStreamId)
+            }
+            if plan.startsNewMessage {
+                chunk.timestamp &+= chunk.timestampDelta
+            }
+        default:
+            throw ParserError.invalidMessageHeader(format: plan.format, byteCount: 0)
+        }
+
+        chunk.payload.append(payload)
+        guard chunk.payload.count <= chunk.messageLength else {
+            throw ParserError.invalidPayloadLength(expected: chunk.messageLength, actual: chunk.payload.count)
+        }
+
+        let message: RTMPMessage?
+        if chunk.payload.count == chunk.messageLength {
+            message = RTMPMessage(
+                typeId: chunk.typeId,
+                streamId: chunk.streamId,
+                timestamp: Int(chunk.timestamp),
+                payload: chunk.payload
+            )
+            chunk.payload = Data()
+            chunk.messageInProgress = false
+        } else {
+            message = nil
+        }
+        incomingChunks[plan.chunkStreamId] = chunk
+        return message
+    }
+
+    mutating func abort(chunkStreamId: Int) {
+        incomingChunks.removeValue(forKey: chunkStreamId)
+    }
+
+    func hasPartialMessage(chunkStreamId: Int) -> Bool {
+        incomingChunks[chunkStreamId]?.messageInProgress == true
+    }
+
+    private static func readUInt24BE(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 16)
+            | (UInt32(data[offset + 1]) << 8)
+            | UInt32(data[offset + 2])
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+}
+
+private struct RTMPOutboundFlowControlState {
+    private(set) var totalBytesSent: UInt64 = 0
+    private(set) var totalBytesAcknowledged: UInt64 = 0
+    private(set) var peerBandwidthWindowSize: UInt32 = 0
+
+    var sentButUnacknowledgedBytes: UInt64 {
+        totalBytesSent - totalBytesAcknowledged
+    }
+
+    mutating func setPeerBandwidthWindow(_ windowSize: UInt32) {
+        peerBandwidthWindowSize = windowSize
+    }
+
+    func canAdmit(
+        byteCount: Int,
+        isControlResponse: Bool,
+        controlReserveBytes: Int
+    ) -> Bool {
+        guard byteCount >= 0 else {
+            return false
+        }
+        let windowSize = UInt64(peerBandwidthWindowSize)
+        guard windowSize > 0 else {
+            return true
+        }
+        let controlAllowance = isControlResponse ? UInt64(max(0, controlReserveBytes)) : 0
+        let (expandedLimit, limitOverflowed) = windowSize.addingReportingOverflow(controlAllowance)
+        let admissionLimit = limitOverflowed ? UInt64.max : expandedLimit
+        let (projectedBytes, overflowed) = sentButUnacknowledgedBytes.addingReportingOverflow(
+            UInt64(byteCount)
+        )
+        return !overflowed && projectedBytes <= admissionLimit
+    }
+
+    func maximumReservationByteCount(
+        requestedByteCount: Int,
+        isControlResponse: Bool,
+        controlReserveBytes: Int
+    ) -> Int {
+        guard requestedByteCount > 0 else {
+            return 0
+        }
+        let windowSize = UInt64(peerBandwidthWindowSize)
+        guard windowSize > 0 else {
+            return requestedByteCount
+        }
+        let controlAllowance = isControlResponse ? UInt64(max(0, controlReserveBytes)) : 0
+        let (expandedLimit, overflowed) = windowSize.addingReportingOverflow(controlAllowance)
+        let reservationLimit = overflowed ? UInt64.max : expandedLimit
+        guard sentButUnacknowledgedBytes < reservationLimit else {
+            return 0
+        }
+        let availableByteCount = reservationLimit - sentButUnacknowledgedBytes
+        return Int(min(UInt64(requestedByteCount), min(availableByteCount, UInt64(Int.max))))
+    }
+
+    mutating func recordSentBytes(_ count: Int) {
+        guard count > 0 else {
+            return
+        }
+        totalBytesSent &+= UInt64(count)
+    }
+
+    @discardableResult
+    mutating func recordAcknowledgement(_ sequence: UInt32) -> Bool {
+        let sequenceModulus = UInt64(UInt32.max) + 1
+        let acknowledgementBase = totalBytesAcknowledged - (totalBytesAcknowledged % sequenceModulus)
+        var candidate = acknowledgementBase + UInt64(sequence)
+        if candidate <= totalBytesAcknowledged {
+            let (wrappedCandidate, overflowed) = candidate.addingReportingOverflow(sequenceModulus)
+            guard !overflowed else {
+                return false
+            }
+            candidate = wrappedCandidate
+        }
+        guard candidate <= totalBytesSent else {
+            return false
+        }
+        totalBytesAcknowledged = candidate
+        return true
+    }
+}
+
+private enum RTMPOutboundAdmission: Equatable {
+    case admitted
+    case timedOut
+    case invalidated
+    case interrupted
+}
+
+private final class RTMPOutboundFlowController {
+    private let condition = NSCondition()
+    private var state = RTMPOutboundFlowControlState()
+    private var invalidated = false
+    private var enforcementEnabled: Bool
+
+    init(enforcementEnabled: Bool = true) {
+        self.enforcementEnabled = enforcementEnabled
+    }
+
+    func enableEnforcement() {
+        condition.lock()
+        enforcementEnabled = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func setPeerBandwidthWindow(_ windowSize: UInt32) {
+        condition.lock()
+        state.setPeerBandwidthWindow(windowSize)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    @discardableResult
+    func recordAcknowledgement(_ sequence: UInt32) -> Bool {
+        condition.lock()
+        let advanced = state.recordAcknowledgement(sequence)
+        if advanced {
+            condition.broadcast()
+        }
+        condition.unlock()
+        return advanced
+    }
+
+    func reserve(
+        byteCount: Int,
+        isControlResponse: Bool,
+        controlReserveBytes: Int,
+        timeoutMilliseconds: Int,
+        onWait: (() -> Bool)? = nil
+    ) -> RTMPOutboundAdmission {
+        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMilliseconds)) / 1_000)
+        while true {
+            condition.lock()
+            if invalidated {
+                condition.unlock()
+                return .invalidated
+            }
+            if !enforcementEnabled {
+                state.recordSentBytes(byteCount)
+                condition.unlock()
+                return .admitted
+            }
+            if state.canAdmit(
+                byteCount: byteCount,
+                isControlResponse: isControlResponse,
+                controlReserveBytes: controlReserveBytes
+            ) {
+                state.recordSentBytes(byteCount)
+                condition.unlock()
+                return .admitted
+            }
+            condition.unlock()
+
+            guard Date() < deadline else {
+                return .timedOut
+            }
+            if let onWait, !onWait() {
+                return .interrupted
+            }
+
+            condition.lock()
+            if invalidated {
+                condition.unlock()
+                return .invalidated
+            }
+            let wakeDeadline = min(deadline, Date().addingTimeInterval(0.05))
+            _ = condition.wait(until: wakeDeadline)
+            condition.unlock()
+        }
+    }
+
+    func reserveAvailableByteCount(
+        maximumByteCount: Int,
+        isControlResponse: Bool,
+        controlReserveBytes: Int,
+        timeoutMilliseconds: Int,
+        onWait: (() -> Bool)? = nil
+    ) -> (admission: RTMPOutboundAdmission, byteCount: Int) {
+        guard maximumByteCount > 0 else {
+            return (.admitted, 0)
+        }
+        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMilliseconds)) / 1_000)
+        while true {
+            condition.lock()
+            if invalidated {
+                condition.unlock()
+                return (.invalidated, 0)
+            }
+            if !enforcementEnabled {
+                state.recordSentBytes(maximumByteCount)
+                condition.unlock()
+                return (.admitted, maximumByteCount)
+            }
+            let byteCount = state.maximumReservationByteCount(
+                requestedByteCount: maximumByteCount,
+                isControlResponse: isControlResponse,
+                controlReserveBytes: controlReserveBytes
+            )
+            if byteCount > 0 {
+                state.recordSentBytes(byteCount)
+                condition.unlock()
+                return (.admitted, byteCount)
+            }
+            condition.unlock()
+
+            guard Date() < deadline else {
+                return (.timedOut, 0)
+            }
+            if let onWait, !onWait() {
+                return (.interrupted, 0)
+            }
+
+            condition.lock()
+            if invalidated {
+                condition.unlock()
+                return (.invalidated, 0)
+            }
+            let wakeDeadline = min(deadline, Date().addingTimeInterval(0.05))
+            _ = condition.wait(until: wakeDeadline)
+            condition.unlock()
+        }
+    }
+
+    func snapshot() -> RTMPOutboundFlowControlState {
+        condition.lock()
+        defer { condition.unlock() }
+        return state
+    }
+
+    func invalidate() {
+        condition.lock()
+        invalidated = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+private enum RTMPOutboundControlResponse: Equatable {
+    case acknowledgement(UInt32)
+    case windowAcknowledgementSize(UInt32)
+    case pingResponse(UInt32)
+
+    var typeId: UInt8 {
+        switch self {
+        case .acknowledgement:
+            return 3
+        case .windowAcknowledgementSize:
+            return 5
+        case .pingResponse:
+            return 4
+        }
+    }
+
+    var payload: Data {
+        var bytes = Data()
+        switch self {
+        case .acknowledgement(let sequence), .windowAcknowledgementSize(let sequence):
+            Self.appendUInt32BE(sequence, to: &bytes)
+        case .pingResponse(let timestamp):
+            bytes.append(0)
+            bytes.append(7)
+            Self.appendUInt32BE(timestamp, to: &bytes)
+        }
+        return bytes
+    }
+
+    private static func appendUInt32BE(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8((value >> 24) & 0xff))
+        data.append(UInt8((value >> 16) & 0xff))
+        data.append(UInt8((value >> 8) & 0xff))
+        data.append(UInt8(value & 0xff))
+    }
+}
+
+private struct RTMPInboundControlUpdate: Equatable {
+    let consumed: Bool
+    let inboundChunkSize: Int?
+    let abortChunkStreamId: Int?
+    let peerAcknowledgementSequence: UInt32?
+    let acknowledgementWindowSize: UInt32?
+    let peerBandwidthWindowSize: UInt32?
+    let peerBandwidthLimitType: UInt8?
+    let pingRequestTimestamp: UInt32?
+    let responses: [RTMPOutboundControlResponse]
+
+    static let ignored = RTMPInboundControlUpdate(
+        consumed: false,
+        inboundChunkSize: nil,
+        abortChunkStreamId: nil,
+        peerAcknowledgementSequence: nil,
+        acknowledgementWindowSize: nil,
+        peerBandwidthWindowSize: nil,
+        peerBandwidthLimitType: nil,
+        pingRequestTimestamp: nil,
+        responses: []
+    )
+}
+
+private struct RTMPInboundControlState: Equatable {
+    private(set) var totalBytesReceived: UInt64 = 0
+    private(set) var acknowledgementWindowSize: UInt32 = 0
+    private(set) var lastAcknowledgedByteCount: UInt64 = 0
+    private(set) var peerBandwidthWindowSize: UInt32 = 0
+    private(set) var peerBandwidthLimitType: UInt8?
+    private(set) var advertisedWindowSize: UInt32 = 0
+
+    mutating func recordReceivedBytes(_ count: Int) -> [RTMPOutboundControlResponse] {
+        guard count > 0 else {
+            return []
+        }
+        totalBytesReceived &+= UInt64(count)
+        return pendingAcknowledgement().map { [$0] } ?? []
+    }
+
+    mutating func process(typeId: UInt8, payload: Data) -> RTMPInboundControlUpdate {
+        switch typeId {
+        case 1:
+            guard payload.count >= 4 else {
+                return consumedUpdate()
+            }
+            let rawChunkSize = Self.readUInt32BE(payload, at: 0)
+            guard rawChunkSize > 0, rawChunkSize & 0x8000_0000 == 0 else {
+                return consumedUpdate()
+            }
+            return consumedUpdate(inboundChunkSize: Int(rawChunkSize))
+        case 2:
+            guard payload.count >= 4 else {
+                return consumedUpdate()
+            }
+            return consumedUpdate(
+                abortChunkStreamId: Int(Self.readUInt32BE(payload, at: 0))
+            )
+        case 3:
+            guard payload.count >= 4 else {
+                return consumedUpdate()
+            }
+            return consumedUpdate(
+                peerAcknowledgementSequence: Self.readUInt32BE(payload, at: 0)
+            )
+        case 4:
+            guard payload.count >= 2 else {
+                return consumedUpdate()
+            }
+            let eventType = Self.readUInt16BE(payload, at: 0)
+            guard eventType == 6, payload.count >= 6 else {
+                return consumedUpdate()
+            }
+            let timestamp = Self.readUInt32BE(payload, at: 2)
+            return consumedUpdate(
+                pingRequestTimestamp: timestamp,
+                responses: [.pingResponse(timestamp)]
+            )
+        case 5:
+            guard payload.count >= 4 else {
+                return consumedUpdate()
+            }
+            let windowSize = Self.readUInt32BE(payload, at: 0)
+            guard windowSize > 0 else {
+                return consumedUpdate()
+            }
+            acknowledgementWindowSize = windowSize
+            let responses = pendingAcknowledgement().map { [$0] } ?? []
+            return consumedUpdate(
+                acknowledgementWindowSize: windowSize,
+                responses: responses
+            )
+        case 6:
+            guard payload.count >= 5 else {
+                return consumedUpdate()
+            }
+            let windowSize = Self.readUInt32BE(payload, at: 0)
+            let limitType = payload[4]
+            guard windowSize > 0, limitType <= 2 else {
+                return consumedUpdate()
+            }
+            guard acceptPeerBandwidth(windowSize: windowSize, limitType: limitType) else {
+                return consumedUpdate()
+            }
+            let shouldAdvertise = advertisedWindowSize != peerBandwidthWindowSize
+            if shouldAdvertise {
+                advertisedWindowSize = peerBandwidthWindowSize
+            }
+            return consumedUpdate(
+                peerBandwidthWindowSize: peerBandwidthWindowSize,
+                peerBandwidthLimitType: peerBandwidthLimitType,
+                responses: shouldAdvertise ? [.windowAcknowledgementSize(peerBandwidthWindowSize)] : []
+            )
+        default:
+            return .ignored
+        }
+    }
+
+    private mutating func pendingAcknowledgement() -> RTMPOutboundControlResponse? {
+        let windowSize = UInt64(acknowledgementWindowSize)
+        guard windowSize > 0, totalBytesReceived - lastAcknowledgedByteCount >= windowSize else {
+            return nil
+        }
+        lastAcknowledgedByteCount = totalBytesReceived
+        return .acknowledgement(UInt32(truncatingIfNeeded: totalBytesReceived))
+    }
+
+    private mutating func acceptPeerBandwidth(windowSize: UInt32, limitType: UInt8) -> Bool {
+        switch limitType {
+        case 0:
+            peerBandwidthWindowSize = windowSize
+            peerBandwidthLimitType = limitType
+            return true
+        case 1:
+            if peerBandwidthWindowSize == 0 || windowSize < peerBandwidthWindowSize {
+                peerBandwidthWindowSize = windowSize
+            }
+            peerBandwidthLimitType = limitType
+            return true
+        case 2:
+            guard peerBandwidthLimitType == 0 else {
+                return false
+            }
+            peerBandwidthWindowSize = windowSize
+            peerBandwidthLimitType = 0
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func consumedUpdate(
+        inboundChunkSize: Int? = nil,
+        abortChunkStreamId: Int? = nil,
+        peerAcknowledgementSequence: UInt32? = nil,
+        acknowledgementWindowSize: UInt32? = nil,
+        peerBandwidthWindowSize: UInt32? = nil,
+        peerBandwidthLimitType: UInt8? = nil,
+        pingRequestTimestamp: UInt32? = nil,
+        responses: [RTMPOutboundControlResponse] = []
+    ) -> RTMPInboundControlUpdate {
+        RTMPInboundControlUpdate(
+            consumed: true,
+            inboundChunkSize: inboundChunkSize,
+            abortChunkStreamId: abortChunkStreamId,
+            peerAcknowledgementSequence: peerAcknowledgementSequence,
+            acknowledgementWindowSize: acknowledgementWindowSize,
+            peerBandwidthWindowSize: peerBandwidthWindowSize,
+            peerBandwidthLimitType: peerBandwidthLimitType,
+            pingRequestTimestamp: pingRequestTimestamp,
+            responses: responses
+        )
+    }
+
+    private static func readUInt16BE(_ data: Data, at offset: Int) -> UInt16 {
+        (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+}
+
+private final class RTMPConnectionSession {
+    let connection: NWConnection
+    let generation: Int
+    var inboundChunkSize = 128
+    var chunkParserState = RTMPChunkParserState()
+    var inboundControlState = RTMPInboundControlState()
+    let outboundFlowController = RTMPOutboundFlowController(enforcementEnabled: false)
+
+    init(connection: NWConnection, generation: Int) {
+        self.connection = connection
+        self.generation = generation
+    }
 }
 
 private struct RTMPPendingMediaEntry {
     let id: Int64
     let byteCount: Int
     let enqueuedAt: Double
+}
+
+private struct RTMPPendingControlResponse {
+    let response: RTMPOutboundControlResponse
+    let session: RTMPConnectionSession
+}
+
+private struct RTMPBoundedQueue<Element> {
+    let capacity: Int
+    private var storage: [Element?]
+    private var head = 0
+    private(set) var count = 0
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+        storage = Array(repeating: nil, count: capacity)
+    }
+
+    @discardableResult
+    mutating func append(_ element: Element) -> Bool {
+        guard count < capacity else {
+            return false
+        }
+        let tail = (head + count) % capacity
+        storage[tail] = element
+        count += 1
+        return true
+    }
+
+    mutating func popFirst() -> Element? {
+        guard count > 0 else {
+            return nil
+        }
+        let element = storage[head]
+        storage[head] = nil
+        head = (head + 1) % capacity
+        count -= 1
+        if count == 0 {
+            head = 0
+        }
+        return element
+    }
+
+    mutating func removeAll() {
+        for index in storage.indices {
+            storage[index] = nil
+        }
+        head = 0
+        count = 0
+    }
+}
+
+private func rtmpTimestamp32(_ timestamp: Int) -> UInt32 {
+    UInt32(truncatingIfNeeded: max(0, timestamp))
+}
+
+private func checkedRTMPTimestampMilliseconds(_ seconds: Double) -> Int? {
+    guard seconds.isFinite else {
+        return nil
+    }
+    let milliseconds = seconds * 1_000
+    guard milliseconds.isFinite else {
+        return nil
+    }
+    return Int(exactly: milliseconds.rounded(.towardZero))
+}
+
+private func checkedRTMPRelativeTimestampMs(
+    _ presentationTimeSeconds: Double,
+    relativeTo basePresentationTimeSeconds: Double
+) -> Int? {
+    guard
+        checkedRTMPTimestampMilliseconds(presentationTimeSeconds) != nil,
+        checkedRTMPTimestampMilliseconds(basePresentationTimeSeconds) != nil
+    else {
+        return nil
+    }
+    let relativeSeconds = presentationTimeSeconds - basePresentationTimeSeconds
+    guard relativeSeconds.isFinite else {
+        return nil
+    }
+    guard let timestamp = checkedRTMPTimestampMilliseconds(relativeSeconds) else {
+        return nil
+    }
+    return max(0, timestamp)
+}
+
+private struct BroadcastPublisherStopContext: Equatable {
+    let handoffID: String?
+    private(set) var stopRequestID: String?
+
+    mutating func merge(stopRequestID: String?) {
+        if let stopRequestID {
+            self.stopRequestID = stopRequestID
+        }
+    }
+}
+
+private struct BroadcastPublisherStopContextKey: Hashable {
+    let publisherID: ObjectIdentifier
+    let handoffID: String?
+
+    init(publisher: AnyObject, handoffID: String?) {
+        publisherID = ObjectIdentifier(publisher)
+        self.handoffID = handoffID
+    }
+}
+
+private struct BroadcastPublisherStopRegistration: Equatable {
+    let shouldStartPhysicalShutdown: Bool
+    let context: BroadcastPublisherStopContext
+}
+
+private struct BroadcastPublisherStopContextRegistry {
+    private var contexts: [BroadcastPublisherStopContextKey: BroadcastPublisherStopContext] = [:]
+
+    mutating func register(
+        publisher: AnyObject,
+        handoffID: String?,
+        stopRequestID: String?
+    ) -> BroadcastPublisherStopRegistration {
+        let key = BroadcastPublisherStopContextKey(publisher: publisher, handoffID: handoffID)
+        if var context = contexts[key] {
+            context.merge(stopRequestID: stopRequestID)
+            contexts[key] = context
+            return BroadcastPublisherStopRegistration(
+                shouldStartPhysicalShutdown: false,
+                context: context
+            )
+        }
+        let context = BroadcastPublisherStopContext(
+            handoffID: handoffID,
+            stopRequestID: stopRequestID
+        )
+        contexts[key] = context
+        return BroadcastPublisherStopRegistration(
+            shouldStartPhysicalShutdown: true,
+            context: context
+        )
+    }
+
+    mutating func complete(
+        publisher: AnyObject,
+        handoffID: String?
+    ) -> BroadcastPublisherStopContext? {
+        contexts.removeValue(
+            forKey: BroadcastPublisherStopContextKey(
+                publisher: publisher,
+                handoffID: handoffID
+            )
+        )
+    }
 }
 
 private struct RTMPPendingMediaSnapshot {
@@ -2259,36 +4279,54 @@ private struct RTMPPendingMediaSnapshot {
 }
 
 final class BroadcastRTMPPublisher {
-    private enum ReconnectPolicy {
-        static let maxAttempts = 5
-        static let initialDelayMilliseconds = 1_500
-        static let maxDelayMilliseconds = 15_000
-    }
-
     private enum MediaQueuePolicy {
         static let congestionItems = 90
         static let maximumItems = 180
         static let congestionAgeMs = 2_000
     }
 
+    private enum FlowControlPolicy {
+        static let acknowledgementWaitMilliseconds = 1_500
+        static let controlReserveBytes = 16_384
+    }
+
+    private enum ControlResponseQueuePolicy {
+        static let maximumItems = 128
+    }
+
+    private enum NetworkRecoveryPolicy {
+        static let stableMilliseconds = 1_000
+    }
+
     private let target: RTMPPublishTarget
     private let publishURL: String
+    private let logger = Logger(subsystem: "MobileLiveCaster", category: "BroadcastRTMPPublisher")
     private let queue = DispatchQueue(label: "MobileLiveCaster.broadcast.rtmp.publisher")
+    private let receiveQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.rtmp.receive")
     private let callbackQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.rtmp.network")
     private let statsLock = NSLock()
     private let pendingMediaLock = NSLock()
+    private let pendingControlResponseLock = NSLock()
     private let transportLock = NSLock()
+    private let networkStatusLock = NSLock()
     private var currentStats = BroadcastRTMPPublisherStats()
     private var pendingMediaEntries: [RTMPPendingMediaEntry] = []
     private var pendingMediaBytes = 0
     private var nextPendingMediaID: Int64 = 0
+    private var pendingControlResponses = RTMPBoundedQueue<RTMPPendingControlResponse>(
+        capacity: ControlResponseQueuePolicy.maximumItems
+    )
+    private var pendingControlResponseDrainScheduled = false
+    private var pendingControlResponseOverflowed = false
     private var connection: NWConnection?
+    private var connectionSession: RTMPConnectionSession?
+    private var connectionGeneration = 0
     private var reconnectWorkItem: DispatchWorkItem?
+    private var networkRecoveryWorkItem: DispatchWorkItem?
     private var stopped = false
-    private var reconnectAttempts = 0
+    private var reconnectPolicy = BroadcastRTMPReconnectPolicy()
+    private var latestNetworkStatus = BroadcastRTMPReconnectNetworkStatus.unknown
     private var outboundChunkSize = 128
-    private var inboundChunkSize = 128
-    private var incomingChunks: [Int: RTMPIncomingChunk] = [:]
     private var messageStreamId: UInt32 = 0
     private var sentAVCSequenceHeader = false
     private var sentAACSequenceHeader = false
@@ -2321,6 +4359,33 @@ final class BroadcastRTMPPublisher {
         }
     }
 
+    func updateNetworkStatus(_ rawStatus: String) {
+        guard !isStopRequested else {
+            return
+        }
+        let status = BroadcastRTMPReconnectNetworkStatus(rawValue: rawStatus) ?? .unknown
+        networkStatusLock.performLocked {
+            latestNetworkStatus = status
+        }
+        if status == .unavailable {
+            cancelCurrentConnection()
+        }
+        queue.async { [weak self] in
+            self?.handleNetworkStatusChanged(status)
+        }
+    }
+
+    func requestReconnect(reason: String) {
+        guard !isStopRequested else {
+            return
+        }
+        cancelCurrentConnection()
+        let recoveryError = BroadcastRTMPPublisherError.connectionFailed(sanitizeError(reason))
+        queue.async { [weak self] in
+            self?.handleConnectionFailure(recoveryError)
+        }
+    }
+
     func stop() {
         requestStopImmediately()
         queue.async { [self] in
@@ -2333,20 +4398,27 @@ final class BroadcastRTMPPublisher {
     }
 
     @discardableResult
-    func stopAndWait(timeout: DispatchTimeInterval = .seconds(3)) -> Bool {
+    func stopAndWait(
+        timeout: DispatchTimeInterval = .seconds(3),
+        onStopped: @escaping () -> Void = {}
+    ) -> Bool {
         requestStopImmediately()
-        let completion = DispatchSemaphore(value: 0)
+        let stoppedSignal = DispatchSemaphore(value: 0)
         queue.async { [self] in
             stopLocked()
-            completion.signal()
+            stoppedSignal.signal()
+            onStopped()
         }
-        return completion.wait(timeout: .now() + timeout) == .success
+        return stoppedSignal.wait(timeout: .now() + timeout) == .success
     }
 
     private func stopLocked() {
         requestStopImmediately()
+        reconnectPolicy.stop()
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        networkRecoveryWorkItem?.cancel()
+        networkRecoveryWorkItem = nil
         statsLock.performLocked {
             currentStats.updateState(.stopped)
         }
@@ -2357,22 +4429,36 @@ final class BroadcastRTMPPublisher {
     }
 
     private func requestStopImmediately() {
-        let connectionToCancel = transportLock.performLocked { () -> NWConnection? in
+        let transportToCancel = transportLock.performLocked {
+            () -> (connection: NWConnection?, session: RTMPConnectionSession?) in
             stopped = true
             let activeConnection = connection
+            let activeSession = connectionSession
             connection = nil
-            return activeConnection
+            connectionSession = nil
+            if activeConnection != nil {
+                connectionGeneration += 1
+            }
+            return (activeConnection, activeSession)
         }
-        connectionToCancel?.cancel()
+        transportToCancel.session?.outboundFlowController.invalidate()
+        transportToCancel.connection?.cancel()
+        discardPendingControlResponses()
     }
 
-    private func installConnection(_ nextConnection: NWConnection) -> Bool {
+    private func installConnection(_ nextConnection: NWConnection) -> RTMPConnectionSession? {
         transportLock.performLocked {
             guard !stopped else {
-                return false
+                return nil
             }
+            connectionGeneration += 1
             connection = nextConnection
-            return true
+            let session = RTMPConnectionSession(
+                connection: nextConnection,
+                generation: connectionGeneration
+            )
+            connectionSession = session
+            return session
         }
     }
 
@@ -2380,17 +4466,62 @@ final class BroadcastRTMPPublisher {
         transportLock.performLocked { connection }
     }
 
-    private func isCurrentConnection(_ candidate: NWConnection) -> Bool {
-        transportLock.performLocked { connection === candidate }
+    private func currentConnectionSession() -> RTMPConnectionSession? {
+        transportLock.performLocked { connectionSession }
+    }
+
+    private func isCurrentConnection(_ session: RTMPConnectionSession) -> Bool {
+        transportLock.performLocked {
+            !stopped &&
+                connection === session.connection &&
+                connectionSession === session &&
+                connectionGeneration == session.generation
+        }
+    }
+
+    @discardableResult
+    private func updateStatsIfCurrent(
+        _ session: RTMPConnectionSession,
+        update: (inout BroadcastRTMPPublisherStats) -> Void
+    ) -> Bool {
+        transportLock.lock()
+        defer { transportLock.unlock() }
+        guard
+            !stopped,
+            connection === session.connection,
+            connectionGeneration == session.generation
+        else {
+            return false
+        }
+        statsLock.performLocked {
+            update(&currentStats)
+        }
+        return true
     }
 
     private func cancelCurrentConnection() {
-        let connectionToCancel = transportLock.performLocked { () -> NWConnection? in
+        let transportToCancel = transportLock.performLocked {
+            () -> (connection: NWConnection?, session: RTMPConnectionSession?) in
             let activeConnection = connection
+            let activeSession = connectionSession
             connection = nil
-            return activeConnection
+            connectionSession = nil
+            if activeConnection != nil {
+                connectionGeneration += 1
+            }
+            return (activeConnection, activeSession)
         }
-        connectionToCancel?.cancel()
+        transportToCancel.session?.outboundFlowController.invalidate()
+        transportToCancel.connection?.cancel()
+        discardPendingControlResponses()
+    }
+
+    private func discardPendingControlResponses() {
+        pendingControlResponseLock.performLocked {
+            pendingControlResponses.removeAll()
+            pendingControlResponseDrainScheduled = false
+            pendingControlResponseOverflowed = false
+        }
     }
 
     func publishVideoFrame(_ frame: BroadcastEncodedVideoFrame) {
@@ -2492,33 +4623,68 @@ final class BroadcastRTMPPublisher {
         }
     }
 
-    private func connectAndPublish(resetReconnectAttempts: Bool) {
+    private func connectAndPublish(
+        resetReconnectAttempts: Bool,
+        reconnectAttempt: Int? = nil,
+        reconnectReason: String = ""
+    ) {
         do {
             reconnectWorkItem = nil
             if resetReconnectAttempts {
-                reconnectAttempts = 0
+                reconnectPolicy.beginSession()
+            }
+            let networkStatus = currentNetworkStatus()
+            reconnectPolicy.recordNetworkStatus(networkStatus)
+            guard networkStatus != .unavailable else {
+                throw BroadcastRTMPPublisherError.connectionFailed("Network connection is unavailable")
             }
             resetConnectionState()
-            try connect()
-            try performHandshake()
-            statsLock.performLocked {
-                self.currentStats.updateState(.publishing)
+            let session = try connect { [self] in
+                guard let reconnectAttempt else {
+                    return
+                }
+                let startDecision = reconnectPolicy.recordReconnectTransportStarted(reconnectAttempt)
+                guard startDecision.action == .reconnect else {
+                    throw BroadcastRTMPPublisherError.connectionFailed(
+                        "Reconnect transport started without an active retry reservation"
+                    )
+                }
+                statsLock.performLocked {
+                    self.currentStats.recordReconnectAttemptStarted(
+                        startDecision.attempt,
+                        cumulativeCount: startDecision.cumulativeReconnectCount,
+                        reason: reconnectReason
+                    )
+                }
+            }
+            try performHandshake(session)
+            guard updateStatsIfCurrent(session, update: { stats in
+                stats.updateState(.publishing)
+            }) else {
+                return
             }
             try sendSetChunkSize(4096)
             outboundChunkSize = 4096
             try sendConnect()
-            try waitForCommandResult(transactionId: 1)
+            try waitForCommandResult(transactionId: 1, session: session)
             try sendCommand(name: "releaseStream", transactionId: 2, commandObject: .null, arguments: [.string(target.streamName)], messageStreamId: 0)
             try sendCommand(name: "FCPublish", transactionId: 3, commandObject: .null, arguments: [.string(target.streamName)], messageStreamId: 0)
             try sendCommand(name: "createStream", transactionId: 4, commandObject: .null, arguments: [], messageStreamId: 0)
-            let streamId = try waitForCreateStreamResult(transactionId: 4)
+            let streamId = try waitForCreateStreamResult(transactionId: 4, session: session)
             messageStreamId = UInt32(streamId)
             try sendCommand(name: "publish", transactionId: 5, commandObject: .null, arguments: [.string(target.streamName), .string("live")], messageStreamId: messageStreamId)
-            try waitForPublishStart()
-            statsLock.performLocked {
-                self.currentStats.recordReconnectSuccess()
-                self.currentStats.recordPublishedStream(streamId)
+            try waitForPublishStart(session: session)
+            guard updateStatsIfCurrent(session, update: { stats in
+                self.reconnectPolicy.recordPublishSuccess()
+                stats.recordReconnectSuccess()
+                stats.recordPublishedStream(streamId)
+            }) else {
+                return
             }
+            networkRecoveryWorkItem?.cancel()
+            networkRecoveryWorkItem = nil
+            session.outboundFlowController.enableEnforcement()
+            startPostPublishReceivePump(session)
         } catch {
             handleConnectionFailure(error)
         }
@@ -2534,30 +4700,139 @@ final class BroadcastRTMPPublisher {
         guard reconnectWorkItem == nil else {
             return
         }
-        guard reconnectAttempts < ReconnectPolicy.maxAttempts else {
-            let message = sanitizeError("Connection lost after \(ReconnectPolicy.maxAttempts) reconnect attempts: \(error.localizedDescription)")
+
+        reconnectPolicy.recordNetworkStatus(currentNetworkStatus())
+        let reconnectDecision = reconnectPolicy.recordConnectionFailure()
+        switch reconnectDecision.action {
+        case .none:
+            return
+        case .waitForNetwork:
+            let reconnectReason = sanitizeError(error.localizedDescription)
+            statsLock.performLocked {
+                self.currentStats.recordWaitingForNetwork(reason: reconnectReason)
+            }
+            return
+        case .fail:
+            let message = sanitizeError("Connection lost after \(reconnectDecision.maxAttempts) consecutive reconnect attempts: \(error.localizedDescription)")
             statsLock.performLocked {
                 self.currentStats.fail(message)
             }
             return
+        case .reconnect:
+            let reconnectReason = sanitizeError(error.localizedDescription)
+            scheduleReconnect(reconnectDecision, reason: reconnectReason)
+        }
+    }
+
+    private func currentNetworkStatus() -> BroadcastRTMPReconnectNetworkStatus {
+        networkStatusLock.performLocked { latestNetworkStatus }
+    }
+
+    private func handleNetworkStatusChanged(_ status: BroadcastRTMPReconnectNetworkStatus) {
+        guard !isStopRequested, stats.state != .failed else {
+            return
+        }
+        // An offline update already detached the transport before entering this queue.
+        let detachedByOfflineUpdate = status == .unavailable && currentConnectionSession() == nil
+        guard status == currentNetworkStatus() || detachedByOfflineUpdate else {
+            return
         }
 
-        reconnectAttempts += 1
-        let delayMs = min(
-            ReconnectPolicy.maxDelayMilliseconds,
-            ReconnectPolicy.initialDelayMilliseconds * (1 << max(0, reconnectAttempts - 1))
-        )
-        let reconnectReason = sanitizeError(error.localizedDescription)
+        let wasWaiting = reconnectPolicy.isWaitingForNetwork
+        reconnectPolicy.recordNetworkStatus(status)
+        if status == .unavailable {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            networkRecoveryWorkItem?.cancel()
+            networkRecoveryWorkItem = nil
+            statsLock.performLocked {
+                self.currentStats.recordWaitingForNetwork(reason: "Network connection is unavailable")
+            }
+            return
+        }
+
+        guard wasWaiting || reconnectPolicy.isWaitingForNetwork else {
+            return
+        }
+
+        networkRecoveryWorkItem?.cancel()
+        networkRecoveryWorkItem = nil
+        if status == .available {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.resumeAfterStableNetworkRecovery()
+            }
+            networkRecoveryWorkItem = workItem
+            queue.asyncAfter(
+                deadline: .now() + .milliseconds(NetworkRecoveryPolicy.stableMilliseconds),
+                execute: workItem
+            )
+        } else {
+            resumeAfterNetworkRecovery()
+        }
+    }
+
+    private func resumeAfterStableNetworkRecovery() {
+        networkRecoveryWorkItem = nil
+        guard currentNetworkStatus() == .available else {
+            return
+        }
+        resumeAfterNetworkRecovery()
+    }
+
+    private func resumeAfterNetworkRecovery() {
+        guard !isStopRequested, stats.state != .failed else {
+            return
+        }
+        reconnectPolicy.recordNetworkStatus(currentNetworkStatus())
+        let reconnectDecision = reconnectPolicy.recordNetworkRecovery()
+        switch reconnectDecision.action {
+        case .none, .waitForNetwork:
+            return
+        case .fail:
+            statsLock.performLocked {
+                self.currentStats.fail(
+                    "Connection lost after \(reconnectDecision.maxAttempts) consecutive reconnect attempts"
+                )
+            }
+            return
+        case .reconnect:
+            statsLock.performLocked {
+                self.currentStats.recordNetworkRecovery()
+            }
+            scheduleReconnect(reconnectDecision, reason: "Network connection restored")
+        }
+    }
+
+    private func scheduleReconnect(
+        _ decision: BroadcastRTMPReconnectDecision,
+        reason: String
+    ) {
         statsLock.performLocked {
-            self.currentStats.recordReconnectAttempt(reconnectAttempts, delayMs: delayMs, reason: reconnectReason)
+            self.currentStats.recordReconnectScheduled(
+                decision.attempt,
+                delayMs: decision.delayMilliseconds,
+                reason: reason
+            )
         }
-
+        let attempt = decision.attempt
         let workItem = DispatchWorkItem { [weak self] in
-            self?.connectAndPublish(resetReconnectAttempts: false)
+            self?.beginReconnectAttempt(attempt, reason: reason)
         }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = workItem
-        queue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
+        queue.asyncAfter(
+            deadline: .now() + .milliseconds(decision.delayMilliseconds),
+            execute: workItem
+        )
+    }
+
+    private func beginReconnectAttempt(_ attempt: Int, reason: String) {
+        reconnectWorkItem = nil
+        connectAndPublish(
+            resetReconnectAttempts: false,
+            reconnectAttempt: attempt,
+            reconnectReason: reason
+        )
     }
 
     private func sanitizeError(_ message: String) -> String {
@@ -2580,8 +4855,6 @@ final class BroadcastRTMPPublisher {
 
     private func resetConnectionState() {
         outboundChunkSize = 128
-        inboundChunkSize = 128
-        incomingChunks = [:]
         messageStreamId = 0
         sentAVCSequenceHeader = false
         sentAACSequenceHeader = false
@@ -2589,7 +4862,9 @@ final class BroadcastRTMPPublisher {
         firstMediaPresentationTimeSeconds = nil
     }
 
-    private func connect() throws {
+    private func connect(
+        onTransportStarted: (() throws -> Void)? = nil
+    ) throws -> RTMPConnectionSession {
         guard !isStopRequested else {
             throw BroadcastRTMPPublisherError.publisherStopped
         }
@@ -2604,7 +4879,13 @@ final class BroadcastRTMPPublisher {
         }
 
         let nextConnection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: parameters)
-        guard installConnection(nextConnection) else {
+        guard let session = installConnection(nextConnection) else {
+            nextConnection.cancel()
+            throw BroadcastRTMPPublisherError.publisherStopped
+        }
+        guard updateStatsIfCurrent(session, update: { stats in
+            stats.recordConnectionGeneration(session.generation)
+        }) else {
             nextConnection.cancel()
             throw BroadcastRTMPPublisherError.publisherStopped
         }
@@ -2620,7 +4901,7 @@ final class BroadcastRTMPPublisher {
             case .failed(let error):
                 if connectionReady {
                     self?.queue.async {
-                        guard self?.isCurrentConnection(nextConnection) == true else {
+                        guard self?.isCurrentConnection(session) == true else {
                             return
                         }
                         self?.handleConnectionFailure(error)
@@ -2639,6 +4920,7 @@ final class BroadcastRTMPPublisher {
             }
         }
         nextConnection.start(queue: callbackQueue)
+        try onTransportStarted?()
 
         guard semaphore.wait(timeout: .now() + 10) == .success else {
             throw BroadcastRTMPPublisherError.connectionTimeout
@@ -2646,12 +4928,13 @@ final class BroadcastRTMPPublisher {
         if let connectedError {
             throw BroadcastRTMPPublisherError.connectionFailed(connectedError.localizedDescription)
         }
-        guard !isStopRequested else {
+        guard isCurrentConnection(session) else {
             throw BroadcastRTMPPublisherError.publisherStopped
         }
+        return session
     }
 
-    private func performHandshake() throws {
+    private func performHandshake(_ session: RTMPConnectionSession) throws {
         statsLock.performLocked {
             self.currentStats.updateState(.handshaking)
         }
@@ -2664,19 +4947,51 @@ final class BroadcastRTMPPublisher {
             seed = 1103515245 &* seed &+ 12345
             c0c1.append(UInt8((seed >> 16) & 0xff))
         }
-        try write(c0c1)
+        try write(c0c1, session: session, countsTowardPeerBandwidth: false)
 
-        let s0s1s2 = try readExactly(3073)
+        let s0s1s2 = try readExactly(3073, session: session)
         guard s0s1s2.first == 3, s0s1s2.count == 3073 else {
             throw BroadcastRTMPPublisherError.handshakeFailed
         }
-        try write(Data(s0s1s2[1...1536]))
+        try write(
+            Data(s0s1s2[1...1536]),
+            session: session,
+            countsTowardPeerBandwidth: false
+        )
     }
 
     private func sendSetChunkSize(_ size: Int) throws {
         var payload = Data()
         payload.appendUInt32BE(UInt32(size))
         try sendMessage(typeId: 1, streamId: 0, timestamp: 0, chunkStreamId: 2, payload: payload)
+    }
+
+    private func sendControlResponse(
+        _ response: RTMPOutboundControlResponse,
+        session: RTMPConnectionSession
+    ) throws {
+        guard isCurrentConnection(session) else {
+            throw BroadcastRTMPPublisherError.publisherStopped
+        }
+        try sendMessage(
+            typeId: response.typeId,
+            streamId: 0,
+            timestamp: 0,
+            chunkStreamId: 2,
+            payload: response.payload,
+            session: session,
+            isControlResponse: true
+        )
+        statsLock.performLocked {
+            switch response {
+            case .acknowledgement(let sequence):
+                self.currentStats.recordAcknowledgementSent(sequence: sequence)
+            case .pingResponse:
+                self.currentStats.recordPingResponse()
+            case .windowAcknowledgementSize:
+                break
+            }
+        }
     }
 
     private func sendConnect() throws {
@@ -2715,9 +5030,9 @@ final class BroadcastRTMPPublisher {
         try sendMessage(typeId: 20, streamId: messageStreamId, timestamp: 0, chunkStreamId: 3, payload: payload)
     }
 
-    private func waitForCommandResult(transactionId: Double) throws {
+    private func waitForCommandResult(transactionId: Double, session: RTMPConnectionSession) throws {
         while true {
-            let message = try readMessage()
+            let message = try readMessageDuringSetup(session)
             guard message.typeId == 20 || message.typeId == 17 else {
                 continue
             }
@@ -2735,9 +5050,9 @@ final class BroadcastRTMPPublisher {
         }
     }
 
-    private func waitForCreateStreamResult(transactionId: Double) throws -> Int {
+    private func waitForCreateStreamResult(transactionId: Double, session: RTMPConnectionSession) throws -> Int {
         while true {
-            let message = try readMessage()
+            let message = try readMessageDuringSetup(session)
             guard message.typeId == 20 || message.typeId == 17 else {
                 continue
             }
@@ -2759,9 +5074,9 @@ final class BroadcastRTMPPublisher {
         }
     }
 
-    private func waitForPublishStart() throws {
+    private func waitForPublishStart(session: RTMPConnectionSession) throws {
         while true {
-            let message = try readMessage()
+            let message = try readMessageDuringSetup(session)
             guard message.typeId == 20 || message.typeId == 17 else {
                 continue
             }
@@ -2805,66 +5120,290 @@ final class BroadcastRTMPPublisher {
         }
     }
 
-    private func readMessage() throws -> RTMPMessage {
+    private func startPostPublishReceivePump(_ session: RTMPConnectionSession) {
+        guard updateStatsIfCurrent(session, update: { stats in
+            stats.recordPostPublishReceivePumpStart()
+        }) else {
+            return
+        }
+        receiveQueue.async { [weak self] in
+            self?.runPostPublishReceivePump(session)
+        }
+    }
+
+    private func runPostPublishReceivePump(_ session: RTMPConnectionSession) {
+        while isCurrentConnection(session) {
+            do {
+                _ = try readMessage(session, timeoutMilliseconds: nil) { [weak self] response in
+                    self?.enqueueControlResponse(response, session: session)
+                }
+            } catch {
+                guard isCurrentConnection(session) else {
+                    return
+                }
+                queue.async { [weak self] in
+                    guard let self, self.isCurrentConnection(session) else {
+                        return
+                    }
+                    self.handleConnectionFailure(error)
+                }
+                return
+            }
+        }
+    }
+
+    private func enqueueControlResponse(
+        _ response: RTMPOutboundControlResponse,
+        session: RTMPConnectionSession
+    ) {
+        guard isCurrentConnection(session) else {
+            return
+        }
+        let shouldScheduleDrain = pendingControlResponseLock.performLocked { () -> Bool in
+            if !pendingControlResponseOverflowed,
+               !pendingControlResponses.append(RTMPPendingControlResponse(response: response, session: session)) {
+                pendingControlResponseOverflowed = true
+            }
+            guard !pendingControlResponseDrainScheduled else {
+                return false
+            }
+            pendingControlResponseDrainScheduled = true
+            return true
+        }
+        guard shouldScheduleDrain else {
+            return
+        }
+        queue.async { [weak self] in
+            guard let self else {
+                return
+            }
+            do {
+                try self.drainPendingControlResponsesOnPublisherQueue()
+            } catch {
+                guard !self.isStopRequested else {
+                    return
+                }
+                self.handleConnectionFailure(error)
+            }
+        }
+    }
+
+    private func drainPendingControlResponsesOnPublisherQueue() throws {
         while true {
-            let basicHeader = try readBasicHeader()
-            let previous = incomingChunks[basicHeader.chunkStreamId] ?? RTMPIncomingChunk()
-            var chunk = previous
-
-            switch basicHeader.format {
-            case 0:
-                let header = try readExactly(11)
-                chunk.timestamp = Int(header.readUInt24BE(at: 0))
-                chunk.messageLength = Int(header.readUInt24BE(at: 3))
-                chunk.typeId = header[6]
-                chunk.streamId = header.readUInt32LE(at: 7)
-                chunk.payload = Data()
-            case 1:
-                let header = try readExactly(7)
-                chunk.timestamp += Int(header.readUInt24BE(at: 0))
-                chunk.messageLength = Int(header.readUInt24BE(at: 3))
-                chunk.typeId = header[6]
-                chunk.payload = Data()
-            case 2:
-                let header = try readExactly(3)
-                chunk.timestamp += Int(header.readUInt24BE(at: 0))
-                chunk.payload = Data()
-            default:
-                break
+            let next = pendingControlResponseLock.performLocked {
+                () -> (pending: RTMPPendingControlResponse?, overflowed: Bool) in
+                if pendingControlResponseOverflowed {
+                    pendingControlResponses.removeAll()
+                    pendingControlResponseOverflowed = false
+                    pendingControlResponseDrainScheduled = false
+                    return (nil, true)
+                }
+                guard let pending = pendingControlResponses.popFirst() else {
+                    pendingControlResponseDrainScheduled = false
+                    return (nil, false)
+                }
+                return (pending, false)
             }
-
-            let remaining = chunk.messageLength - chunk.payload.count
-            let bytesToRead = max(0, min(inboundChunkSize, remaining))
-            if bytesToRead > 0 {
-                chunk.payload.append(try readExactly(bytesToRead))
+            if next.overflowed {
+                throw BroadcastRTMPPublisherError.controlResponseQueueOverflow
             }
-            incomingChunks[basicHeader.chunkStreamId] = chunk
-
-            guard chunk.messageLength > 0, chunk.payload.count >= chunk.messageLength else {
+            guard let pending = next.pending else {
+                return
+            }
+            guard isCurrentConnection(pending.session) else {
                 continue
             }
+            try sendControlResponse(pending.response, session: pending.session)
+        }
+    }
 
-            incomingChunks[basicHeader.chunkStreamId]?.payload = Data()
-            let message = RTMPMessage(typeId: chunk.typeId, streamId: chunk.streamId, timestamp: chunk.timestamp, payload: chunk.payload)
-            if message.typeId == 1, message.payload.count >= 4 {
-                inboundChunkSize = Int(message.payload.readUInt32BE(at: 0))
+    private func readMessageDuringSetup(_ session: RTMPConnectionSession) throws -> RTMPMessage {
+        try readMessage(session) { response in
+            try self.sendControlResponse(response, session: session)
+        }
+    }
+
+    private func readMessage(
+        _ session: RTMPConnectionSession,
+        timeoutMilliseconds: Int? = 10_000,
+        responseHandler: (RTMPOutboundControlResponse) throws -> Void
+    ) throws -> RTMPMessage {
+        while true {
+            let basicHeader = try readBasicHeader(
+                session,
+                timeoutMilliseconds: timeoutMilliseconds,
+                responseHandler: responseHandler
+            )
+            let messageHeaderLength: Int
+            switch basicHeader.format {
+            case 0:
+                messageHeaderLength = 11
+            case 1:
+                messageHeaderLength = 7
+            case 2:
+                messageHeaderLength = 3
+            default:
+                messageHeaderLength = 0
+            }
+            let messageHeader = try readRTMPBytes(
+                messageHeaderLength,
+                session: session,
+                timeoutMilliseconds: timeoutMilliseconds,
+                responseHandler: responseHandler
+            )
+            let plan = try session.chunkParserState.prepareChunk(
+                format: basicHeader.format,
+                chunkStreamId: basicHeader.chunkStreamId,
+                messageHeader: messageHeader,
+                inboundChunkSize: session.inboundChunkSize
+            )
+            let extendedTimestamp: UInt32?
+            if plan.requiresExtendedTimestamp {
+                let bytes = try readRTMPBytes(
+                    4,
+                    session: session,
+                    timeoutMilliseconds: timeoutMilliseconds,
+                    responseHandler: responseHandler
+                )
+                extendedTimestamp = (UInt32(bytes[0]) << 24)
+                    | (UInt32(bytes[1]) << 16)
+                    | (UInt32(bytes[2]) << 8)
+                    | UInt32(bytes[3])
+            } else {
+                extendedTimestamp = nil
+            }
+            let payload = try readRTMPBytes(
+                plan.payloadLength,
+                session: session,
+                timeoutMilliseconds: timeoutMilliseconds,
+                responseHandler: responseHandler
+            )
+            guard let message = try session.chunkParserState.completeChunk(
+                plan,
+                extendedTimestamp: extendedTimestamp,
+                payload: payload
+            ) else {
+                continue
+            }
+            let update = session.inboundControlState.process(
+                typeId: message.typeId,
+                payload: message.payload
+            )
+            try applyInboundControlUpdate(
+                update,
+                session: session,
+                responseHandler: responseHandler
+            )
+            if update.consumed {
                 continue
             }
             return message
         }
     }
 
-    private func readBasicHeader() throws -> (format: UInt8, chunkStreamId: Int) {
-        let first = try readExactly(1)[0]
+    private func readBasicHeader(
+        _ session: RTMPConnectionSession,
+        timeoutMilliseconds: Int?,
+        responseHandler: (RTMPOutboundControlResponse) throws -> Void
+    ) throws -> (format: UInt8, chunkStreamId: Int) {
+        let first = try readRTMPBytes(
+            1,
+            session: session,
+            timeoutMilliseconds: timeoutMilliseconds,
+            responseHandler: responseHandler
+        )[0]
         let format = first >> 6
         var chunkStreamId = Int(first & 0x3f)
         if chunkStreamId == 0 {
-            chunkStreamId = Int(try readExactly(1)[0]) + 64
+            chunkStreamId = Int(
+                try readRTMPBytes(
+                    1,
+                    session: session,
+                    timeoutMilliseconds: timeoutMilliseconds,
+                    responseHandler: responseHandler
+                )[0]
+            ) + 64
         } else if chunkStreamId == 1 {
-            let bytes = try readExactly(2)
+            let bytes = try readRTMPBytes(
+                2,
+                session: session,
+                timeoutMilliseconds: timeoutMilliseconds,
+                responseHandler: responseHandler
+            )
             chunkStreamId = Int(bytes[0]) + Int(bytes[1]) * 256 + 64
         }
         return (format, chunkStreamId)
+    }
+
+    private func readRTMPBytes(
+        _ count: Int,
+        session: RTMPConnectionSession,
+        timeoutMilliseconds: Int?,
+        responseHandler: (RTMPOutboundControlResponse) throws -> Void
+    ) throws -> Data {
+        let data = try readExactly(
+            count,
+            session: session,
+            timeoutMilliseconds: timeoutMilliseconds
+        )
+        guard updateStatsIfCurrent(session, update: { stats in
+            stats.recordInboundBytes(data.count)
+        }) else {
+            throw BroadcastRTMPPublisherError.publisherStopped
+        }
+        let responses = session.inboundControlState.recordReceivedBytes(data.count)
+        for response in responses {
+            try responseHandler(response)
+        }
+        return data
+    }
+
+    private func applyInboundControlUpdate(
+        _ update: RTMPInboundControlUpdate,
+        session: RTMPConnectionSession,
+        responseHandler: (RTMPOutboundControlResponse) throws -> Void
+    ) throws {
+        if let inboundChunkSize = update.inboundChunkSize {
+            session.inboundChunkSize = inboundChunkSize
+        }
+        if let abortChunkStreamId = update.abortChunkStreamId {
+            session.chunkParserState.abort(chunkStreamId: abortChunkStreamId)
+        }
+        if let peerAcknowledgementSequence = update.peerAcknowledgementSequence {
+            _ = session.outboundFlowController.recordAcknowledgement(
+                peerAcknowledgementSequence
+            )
+        }
+        if let peerBandwidthWindowSize = update.peerBandwidthWindowSize {
+            session.outboundFlowController.setPeerBandwidthWindow(
+                peerBandwidthWindowSize
+            )
+        }
+        guard updateStatsIfCurrent(session, update: { stats in
+            if let inboundChunkSize = update.inboundChunkSize {
+                stats.recordInboundChunkSize(inboundChunkSize)
+            }
+            if let acknowledgementWindowSize = update.acknowledgementWindowSize {
+                stats.recordAcknowledgementWindowSize(acknowledgementWindowSize)
+            }
+            if
+                let peerBandwidthWindowSize = update.peerBandwidthWindowSize,
+                let peerBandwidthLimitType = update.peerBandwidthLimitType
+            {
+                stats.recordPeerBandwidth(
+                    windowSize: peerBandwidthWindowSize,
+                    limitType: peerBandwidthLimitType
+                )
+            }
+            if update.pingRequestTimestamp != nil {
+                stats.recordPingRequest()
+            }
+        }) else {
+            throw BroadcastRTMPPublisherError.publisherStopped
+        }
+        for response in update.responses {
+            try responseHandler(response)
+        }
     }
 
     private func publishVideoFrameLocked(_ frame: BroadcastEncodedVideoFrame) {
@@ -2872,6 +5411,13 @@ final class BroadcastRTMPPublisher {
             statsLock.performLocked {
                 self.currentStats.recordDroppedVideoFrame()
             }
+            return
+        }
+        guard let timestampMs = relativeTimestampMs(frame.presentationTimeSeconds) else {
+            statsLock.performLocked {
+                self.currentStats.recordDroppedVideoFrame()
+            }
+            logger.error("Dropping RTMP video frame with an invalid presentation timestamp")
             return
         }
 
@@ -2886,7 +5432,6 @@ final class BroadcastRTMPPublisher {
                 sentAVCSequenceHeader = true
             }
 
-            let timestampMs = relativeTimestampMs(frame.presentationTimeSeconds)
             var payload = Data()
             payload.append((frame.isKeyframe ? UInt8(1) : UInt8(2)) << 4 | 7)
             payload.append(1)
@@ -2908,6 +5453,13 @@ final class BroadcastRTMPPublisher {
             }
             return
         }
+        guard let timestampMs = relativeTimestampMs(frame.presentationTimeSeconds) else {
+            statsLock.performLocked {
+                self.currentStats.recordDroppedAudioFrame()
+            }
+            logger.error("Dropping RTMP audio frame with an invalid presentation timestamp")
+            return
+        }
 
         do {
             if !sentAACSequenceHeader || lastAACAudioSpecificConfig != frame.audioSpecificConfig {
@@ -2916,7 +5468,6 @@ final class BroadcastRTMPPublisher {
                 lastAACAudioSpecificConfig = frame.audioSpecificConfig
             }
 
-            let timestampMs = relativeTimestampMs(frame.presentationTimeSeconds)
             var payload = Data()
             payload.append(aacAudioHeader(channelCount: frame.channelCount))
             payload.append(1)
@@ -2977,32 +5528,56 @@ final class BroadcastRTMPPublisher {
         return soundFormatAAC | soundRate44k | soundSize16Bit | soundTypeStereo
     }
 
-    private func relativeTimestampMs(_ presentationTimeSeconds: Double) -> Int {
+    private func relativeTimestampMs(_ presentationTimeSeconds: Double) -> Int? {
+        guard checkedRTMPTimestampMilliseconds(presentationTimeSeconds) != nil else {
+            return nil
+        }
+        if
+            let firstMediaPresentationTimeSeconds,
+            checkedRTMPTimestampMilliseconds(firstMediaPresentationTimeSeconds) == nil
+        {
+            self.firstMediaPresentationTimeSeconds = nil
+        }
         if firstMediaPresentationTimeSeconds == nil {
             firstMediaPresentationTimeSeconds = presentationTimeSeconds
         }
         let base = firstMediaPresentationTimeSeconds ?? presentationTimeSeconds
-        return max(0, Int((presentationTimeSeconds - base) * 1000))
+        return checkedRTMPRelativeTimestampMs(
+            presentationTimeSeconds,
+            relativeTo: base
+        )
     }
 
-    private func sendMessage(typeId: UInt8, streamId: UInt32, timestamp: Int, chunkStreamId: UInt8, payload: Data) throws {
-        let extendedTimestamp = timestamp >= 0x00ff_ffff
+    private func sendMessage(
+        typeId: UInt8,
+        streamId: UInt32,
+        timestamp: Int,
+        chunkStreamId: UInt8,
+        payload: Data,
+        session: RTMPConnectionSession? = nil,
+        isControlResponse: Bool = false
+    ) throws {
+        let wireTimestamp = rtmpTimestamp32(timestamp)
+        let extendedTimestamp = wireTimestamp >= 0x00ff_ffff
         var remaining = payload
         var firstChunk = true
 
         while !remaining.isEmpty || firstChunk {
+            if !isControlResponse {
+                try drainPendingControlResponsesOnPublisherQueue()
+            }
             var chunk = Data()
             chunk.append((firstChunk ? UInt8(0) : UInt8(0xc0)) | chunkStreamId)
             if firstChunk {
-                chunk.appendUInt24BE(UInt32(extendedTimestamp ? 0x00ff_ffff : timestamp))
+                chunk.appendUInt24BE(extendedTimestamp ? 0x00ff_ffff : wireTimestamp)
                 chunk.appendUInt24BE(UInt32(payload.count))
                 chunk.append(typeId)
                 chunk.appendUInt32LE(streamId)
                 if extendedTimestamp {
-                    chunk.appendUInt32BE(UInt32(timestamp))
+                    chunk.appendUInt32BE(wireTimestamp)
                 }
             } else if extendedTimestamp {
-                chunk.appendUInt32BE(UInt32(timestamp))
+                chunk.appendUInt32BE(wireTimestamp)
             }
 
             let payloadCount = min(outboundChunkSize, remaining.count)
@@ -3010,19 +5585,100 @@ final class BroadcastRTMPPublisher {
                 chunk.append(remaining.prefix(payloadCount))
                 remaining.removeFirst(payloadCount)
             }
-            try write(chunk)
+            try write(
+                chunk,
+                session: session,
+                isControlResponse: isControlResponse
+            )
             firstChunk = false
         }
     }
 
-    private func write(_ data: Data) throws {
-        guard let connection = currentConnection(), !isStopRequested else {
+    private func write(
+        _ data: Data,
+        session expectedSession: RTMPConnectionSession? = nil,
+        countsTowardPeerBandwidth: Bool = true,
+        isControlResponse: Bool = false
+    ) throws {
+        guard
+            let session = currentConnectionSession(),
+            expectedSession == nil || expectedSession === session,
+            isCurrentConnection(session)
+        else {
+            throw BroadcastRTMPPublisherError.publisherStopped
+        }
+
+        var offset = 0
+        while offset < data.count {
+            guard isCurrentConnection(session) else {
+                throw BroadcastRTMPPublisherError.publisherStopped
+            }
+            let remainingByteCount = data.count - offset
+            let segmentByteCount: Int
+            if countsTowardPeerBandwidth {
+                var waitingError: Error?
+                let reservation = session.outboundFlowController.reserveAvailableByteCount(
+                    maximumByteCount: remainingByteCount,
+                    isControlResponse: isControlResponse,
+                    controlReserveBytes: FlowControlPolicy.controlReserveBytes,
+                    timeoutMilliseconds: FlowControlPolicy.acknowledgementWaitMilliseconds,
+                    onWait: { [weak self] in
+                        guard let self, self.isCurrentConnection(session) else {
+                            return false
+                        }
+                        guard !isControlResponse else {
+                            return true
+                        }
+                        do {
+                            try self.drainPendingControlResponsesOnPublisherQueue()
+                            return true
+                        } catch {
+                            waitingError = error
+                            return false
+                        }
+                    }
+                )
+                if let waitingError {
+                    throw waitingError
+                }
+                switch reservation.admission {
+                case .admitted:
+                    guard reservation.byteCount > 0 else {
+                        throw BroadcastRTMPPublisherError.publisherStopped
+                    }
+                    segmentByteCount = reservation.byteCount
+                case .timedOut:
+                    let flowState = session.outboundFlowController.snapshot()
+                    throw BroadcastRTMPPublisherError.peerAcknowledgementTimeout(
+                        unacknowledgedBytes: flowState.sentButUnacknowledgedBytes,
+                        windowSize: flowState.peerBandwidthWindowSize
+                    )
+                case .invalidated, .interrupted:
+                    throw BroadcastRTMPPublisherError.publisherStopped
+                }
+            } else {
+                segmentByteCount = remainingByteCount
+            }
+
+            let segment: Data
+            if offset == 0, segmentByteCount == data.count {
+                segment = data
+            } else {
+                segment = data.subdata(in: offset..<(offset + segmentByteCount))
+            }
+            try sendNetworkSegment(segment, session: session)
+            offset += segmentByteCount
+        }
+    }
+
+    private func sendNetworkSegment(_ data: Data, session: RTMPConnectionSession) throws {
+        guard isCurrentConnection(session) else {
             throw BroadcastRTMPPublisherError.publisherStopped
         }
 
         let semaphore = DispatchSemaphore(value: 0)
         var writeError: Error?
-        connection.send(content: data, completion: .contentProcessed { error in
+        session.connection.send(content: data, completion: .contentProcessed { error in
             writeError = error
             semaphore.signal()
         })
@@ -3032,26 +5688,35 @@ final class BroadcastRTMPPublisher {
         if let writeError {
             throw BroadcastRTMPPublisherError.writeFailed(writeError.localizedDescription)
         }
-        statsLock.performLocked {
-            self.currentStats.recordBytesWritten(data.count)
+        guard updateStatsIfCurrent(session, update: { stats in
+            stats.recordBytesWritten(data.count)
+        }) else {
+            throw BroadcastRTMPPublisherError.publisherStopped
         }
     }
 
-    private func readExactly(_ count: Int) throws -> Data {
+    private func readExactly(
+        _ count: Int,
+        session: RTMPConnectionSession,
+        timeoutMilliseconds: Int? = 10_000
+    ) throws -> Data {
         guard count > 0 else {
             return Data()
         }
-        guard let connection = currentConnection() else {
+        guard isCurrentConnection(session) else {
             throw BroadcastRTMPPublisherError.publisherStopped
         }
 
         var output = Data()
         while output.count < count {
+            guard isCurrentConnection(session) else {
+                throw BroadcastRTMPPublisherError.publisherStopped
+            }
             let semaphore = DispatchSemaphore(value: 0)
             var chunk = Data()
             var readError: Error?
             let requested = count - output.count
-            connection.receive(minimumIncompleteLength: 1, maximumLength: requested) { data, _, _, error in
+            session.connection.receive(minimumIncompleteLength: 1, maximumLength: requested) { data, _, _, error in
                 if let data {
                     chunk = data
                 }
@@ -3059,11 +5724,24 @@ final class BroadcastRTMPPublisher {
                 semaphore.signal()
             }
 
-            guard semaphore.wait(timeout: .now() + 10) == .success else {
-                throw BroadcastRTMPPublisherError.readTimeout(count)
+            if let timeoutMilliseconds {
+                guard semaphore.wait(
+                    timeout: .now() + .milliseconds(max(1, timeoutMilliseconds))
+                ) == .success else {
+                    throw BroadcastRTMPPublisherError.readTimeout(count)
+                }
+            } else {
+                while semaphore.wait(timeout: .now() + .seconds(1)) != .success {
+                    guard isCurrentConnection(session) else {
+                        throw BroadcastRTMPPublisherError.publisherStopped
+                    }
+                }
             }
             if let readError {
                 throw BroadcastRTMPPublisherError.connectionFailed(readError.localizedDescription)
+            }
+            guard isCurrentConnection(session) else {
+                throw BroadcastRTMPPublisherError.publisherStopped
             }
             guard !chunk.isEmpty else {
                 throw BroadcastRTMPPublisherError.connectionFailed("Remote host closed the connection")
@@ -3143,6 +5821,14 @@ private final class BroadcastAudioPCMConverter {
     }
 
     func convert(sampleBuffer: CMSampleBuffer) throws -> BroadcastPCMAudioFrame {
+        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard presentationTime.isValid, presentationTime.isNumeric else {
+            throw BroadcastAudioEncoderError.invalidPresentationTime
+        }
+        let presentationTimeSeconds = CMTimeGetSeconds(presentationTime)
+        guard presentationTimeSeconds.isFinite else {
+            throw BroadcastAudioEncoderError.invalidPresentationTime
+        }
         guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
             throw BroadcastAudioEncoderError.formatDescriptionMissing
         }
@@ -3229,12 +5915,18 @@ private final class BroadcastAudioPCMConverter {
             }
         }
 
-        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let duration = CMSampleBufferGetDuration(sampleBuffer)
+        let durationSeconds: Double
+        if duration.isValid, duration.isNumeric {
+            let seconds = CMTimeGetSeconds(duration)
+            durationSeconds = seconds.isFinite ? seconds : 0
+        } else {
+            durationSeconds = 0
+        }
         return BroadcastPCMAudioFrame(
             source: .mixed,
-            presentationTimeSeconds: presentationTime.isValid ? CMTimeGetSeconds(presentationTime) : 0,
-            durationSeconds: duration.isValid && duration.isNumeric ? CMTimeGetSeconds(duration) : 0,
+            presentationTimeSeconds: presentationTimeSeconds,
+            durationSeconds: durationSeconds,
             sampleRate: outputFormat.mSampleRate,
             channelCount: Int(outputFormat.mChannelsPerFrame),
             samples: samples
@@ -3293,56 +5985,238 @@ private final class BroadcastAudioPCMConverter {
 }
 
 private final class BroadcastMicrophoneProcessor {
+    private static let gateHysteresisRatio: Float = 0.7
+    private static let gateEnvelopeReleaseSeconds: Double = 0.030
+    private static let gateHoldSeconds: Double = 0.080
+    private static let gateAttackSeconds: Double = 0.005
+    private static let gateReleaseSeconds: Double = 0.120
+    private static let gateUnityEpsilon: Float = 0.0001
+    private static let compressorThresholdDb: Double = -12
+    private static let compressorKneeDb: Double = 6
+    private static let compressorAttackSeconds: Double = 0.008
+    private static let compressorReleaseSeconds: Double = 0.120
+    private static let compressorMinimumAmplitude: Float = 0.000_001
+    private static let compressorUnityEpsilon: Float = 0.0001
+    private static let compressorMaximumReportedReductionDb: Float = 120
+    private static let fallbackSampleRate: Double = 48_000
+    private static let minimumSampleRate: Double = 8_000
+    private static let maximumSampleRate: Double = 192_000
+    private static let lowShelfFrequencyHz: Double = 120
+    private static let midPeakFrequencyHz: Double = 1_500
+    private static let midPeakQ: Double = 0.8
+    private static let highShelfFrequencyHz: Double = 6_000
+    private static let maximumEQFrequencyRatio: Double = 0.45
+    private static let minimumBiquadA0: Double = 1e-12
+    private static let pitchMinimumDelaySeconds: Double = 0.012
+    private static let pitchMaximumDelaySeconds: Double = 0.052
+    private static let reverbFirstTapSeconds: Double = 0.0297
+    private static let reverbSecondTapSeconds: Double = 0.0411
+    private static let reverbThirdTapSeconds: Double = 0.0537
+    private static let reverbFirstTapWeight: Float = 0.52
+    private static let reverbSecondTapWeight: Float = 0.31
+    private static let reverbThirdTapWeight: Float = 0.17
+    private static let reverbFeedback: Float = 0.42
+    private static let reverbFeedbackLimit: Float = 2
+    private static let reverbStateLimit: Float = 4
+    private static let dspStateLimit: Float = 256
+
     private let configuration: BroadcastMicEffectsConfiguration
     private let gain: Float
-    private let gateThreshold: Float
-    private let compressorThreshold: Float = 0.42
+    private let gateOpenThreshold: Float
+    private let gateCloseThreshold: Float
+    private let compressorEnabled: Bool
     private let compressorRatio: Float
+    private let resolvedCompressorThresholdDb: Double
+    private let resolvedCompressorKneeDb: Double
+    private let resolvedCompressorAttackSeconds: Double
+    private let resolvedCompressorReleaseSeconds: Double
+    private let compressorMakeupGain: Float
+    private let equalizerEnabled: Bool
+    private let pitchShiftEnabled: Bool
+    private let reverbEnabled: Bool
+    private let extendedEffectsBypassed: Bool
+    private var gateEnvelope: Float = 0
+    private var gateIsOpen = false
+    private var gateGain: Float = 0
+    private var gateHoldFramesRemaining = 0
+    private var compressorGain: Float = 1
     private var robotPhase: Float = 0
-    private var sampleCursor: Int64 = 0
+    private var partialFrameSampleCount = 0
+    private var partialFramePeak: Float = 0
+    private var partialFrameGateGain: Float = 0
+    private var partialFrameCompressorPeak: Float = 0
+    private var partialFrameCompressorGain: Float = 1
+    private var partialFrameChannelCount = 0
+    private var processingSampleRate: Double = 0
+    private var extendedEffectsSampleRate: Double = 0
+    private var extendedEffectsChannelCount = 0
+    private var equalizer: StereoThreeBandEqualizer?
+    private var pitchShifter: DualWindowPitchShifter?
+    private var roomReverb: ThreeTapRoomReverb?
 
     init(configuration: BroadcastMicEffectsConfiguration) {
         self.configuration = configuration
         gain = Float(Darwin.pow(10.0, Double(configuration.inputGainDb) / 20.0))
-        gateThreshold = Float(Darwin.pow(10.0, Double(configuration.noiseGateDb) / 20.0))
-        compressorRatio = 1 + configuration.compression * 7
+        gateOpenThreshold = Float(Darwin.pow(10.0, Double(configuration.noiseGateDb) / 20.0))
+        gateCloseThreshold = gateOpenThreshold * Self.gateHysteresisRatio
+        if configuration.compressorAdvancedEnabled {
+            compressorRatio = configuration.compressorRatio
+            resolvedCompressorThresholdDb = Double(configuration.compressorThresholdDb)
+            resolvedCompressorKneeDb = Double(configuration.compressorKneeDb)
+            resolvedCompressorAttackSeconds = Double(configuration.compressorAttackMs) / 1_000
+            resolvedCompressorReleaseSeconds = Double(configuration.compressorReleaseMs) / 1_000
+            compressorMakeupGain = Float(
+                Darwin.pow(10.0, Double(configuration.compressorMakeupGainDb) / 20.0)
+            )
+            compressorEnabled = configuration.compressorRatio > 1 || configuration.compressorMakeupGainDb > 0
+        } else {
+            compressorRatio = 1 + configuration.compression * 7
+            resolvedCompressorThresholdDb = Self.compressorThresholdDb
+            resolvedCompressorKneeDb = Self.compressorKneeDb
+            resolvedCompressorAttackSeconds = Self.compressorAttackSeconds
+            resolvedCompressorReleaseSeconds = Self.compressorReleaseSeconds
+            compressorMakeupGain = 1
+            compressorEnabled = configuration.compression > 0
+        }
+        equalizerEnabled = configuration.enabled && (
+            configuration.eqLowDb != 0 ||
+            configuration.eqMidDb != 0 ||
+            configuration.eqHighDb != 0
+        )
+        pitchShiftEnabled = configuration.enabled && configuration.voicePitchSemitones != 0
+        reverbEnabled = configuration.enabled && configuration.reverbMix != 0
+        extendedEffectsBypassed =
+            configuration.eqLowDb == 0 &&
+            configuration.eqMidDb == 0 &&
+            configuration.eqHighDb == 0 &&
+            configuration.voicePitchSemitones == 0 &&
+            configuration.reverbMix == 0
+    }
+
+    func algorithmicLatencyFrames(sampleRate: Double) -> Int {
+        guard pitchShiftEnabled else {
+            return 0
+        }
+        let resolvedSampleRate = Self.resolveSampleRate(sampleRate)
+        let minimum = max(Int((resolvedSampleRate * Self.pitchMinimumDelaySeconds).rounded()), 1)
+        let maximum = max(
+            Int((resolvedSampleRate * Self.pitchMaximumDelaySeconds).rounded()),
+            minimum + 2
+        )
+        return (minimum + maximum) / 2
+    }
+
+    func alignmentWarmupFrames(sampleRate: Double) -> Int {
+        guard pitchShiftEnabled else {
+            return 0
+        }
+        let resolvedSampleRate = Self.resolveSampleRate(sampleRate)
+        return max(Int((resolvedSampleRate * Self.pitchMaximumDelaySeconds).rounded()), 1)
     }
 
     func process(_ samples: [Float], channelCount: Int, sampleRate: Double) -> BroadcastMicrophoneProcessingResult {
         guard configuration.enabled, !samples.isEmpty else {
-            return BroadcastMicrophoneProcessingResult(applied: false, samples: samples, gatedSamples: 0, limitedSamples: 0)
+            return BroadcastMicrophoneProcessingResult(
+                applied: false,
+                samples: samples,
+                gatedSamples: 0,
+                limitedSamples: 0,
+                compressedSamples: 0,
+                maximumCompressorGainReductionDb: 0,
+                algorithmicLatencyFrames: 0,
+                alignmentWarmupFrames: 0,
+                alignmentWarmupDiscardFrames: 0,
+                alignmentReady: true
+            )
         }
 
-        let resolvedChannelCount = max(channelCount, 1)
-        let robotStep = sampleRate > 0 ? Float(2.0 * Double.pi * 32.0 / sampleRate) : 0
-        var processed = [Float]()
-        processed.reserveCapacity(samples.count)
+        let resolvedChannelCount = min(max(channelCount, 1), 2)
+        let resolvedSampleRate = Self.resolveSampleRate(sampleRate)
+        let robotStep = Float(2.0 * Double.pi * 32.0 / resolvedSampleRate)
+        let envelopeReleaseCoefficient = Float(
+            Darwin.exp(-1.0 / (Self.gateEnvelopeReleaseSeconds * resolvedSampleRate))
+        )
+        let gateHoldFrames = max(Int((Self.gateHoldSeconds * resolvedSampleRate).rounded()), 1)
+        let gateAttackStep = Float(1.0 / max(Self.gateAttackSeconds * resolvedSampleRate, 1.0))
+        let gateReleaseStep = Float(1.0 / max(Self.gateReleaseSeconds * resolvedSampleRate, 1.0))
+        let compressorAttackCoefficient = Float(
+            Darwin.exp(-1.0 / (resolvedCompressorAttackSeconds * resolvedSampleRate))
+        )
+        let compressorReleaseCoefficient = Float(
+            Darwin.exp(-1.0 / (resolvedCompressorReleaseSeconds * resolvedSampleRate))
+        )
+        var processed = samples
         var gatedSamples = 0
         var limitedSamples = 0
+        var compressedSamples = 0
+        var maximumCompressorGainReductionDb: Float = 0
+        var alignmentWarmupDiscardFrames = 0
 
-        for sample in samples {
-            var normalized = sample
+        if partialFrameSampleCount > 0,
+           partialFrameChannelCount != resolvedChannelCount ||
+            (processingSampleRate > 0 && processingSampleRate != resolvedSampleRate) {
+            resetPartialFrame()
+        }
+        processingSampleRate = resolvedSampleRate
+        if !extendedEffectsBypassed {
+            prepareExtendedEffects(sampleRate: resolvedSampleRate, channelCount: resolvedChannelCount)
+        }
+        let algorithmicLatencyFrames = pitchShifter?.algorithmicLatencyFrames ?? 0
+        let alignmentWarmupFrames = pitchShifter?.maximumDelayFrames ?? 0
+        var frameAlignmentReady = pitchShifter?.alignmentReady ?? true
 
-            if abs(normalized) < gateThreshold {
-                normalized = 0
+        for sampleIndex in processed.indices {
+            let isFrameStart = partialFrameSampleCount == 0
+            if isFrameStart {
+                partialFrameChannelCount = resolvedChannelCount
+                partialFramePeak = 0
+                let frameGateGain = gateGain
+                partialFrameGateGain = frameGateGain
+                partialFrameCompressorPeak = 0
+                partialFrameCompressorGain = compressorGain
+                frameAlignmentReady = pitchShifter?.alignmentReady ?? true
+            }
+
+            let channelIndex = partialFrameSampleCount
+            let sample = processed[sampleIndex]
+            let sanitizedSample = sample.isFinite ? sample : 0
+            partialFramePeak = max(partialFramePeak, abs(sanitizedSample))
+            let frameGateGain = partialFrameGateGain
+            let frameIsGated = frameGateGain < 1 - Self.gateUnityEpsilon
+
+            var normalized = sanitizedSample * frameGateGain
+
+            if frameIsGated {
                 gatedSamples += 1
             }
 
             normalized *= gain
 
-            if configuration.compression > 0 {
-                let direction: Float = normalized < 0 ? -1 : 1
-                let magnitude = abs(normalized)
-                if magnitude > compressorThreshold {
-                    normalized = direction * (compressorThreshold + (magnitude - compressorThreshold) / compressorRatio)
+            if equalizerEnabled, let equalizer {
+                normalized = equalizer.process(normalized, channel: channelIndex)
+            }
+
+            if compressorEnabled {
+                if normalized.isFinite {
+                    partialFrameCompressorPeak = max(partialFrameCompressorPeak, abs(normalized))
                 }
+                let appliedGain = min(1, max(0, partialFrameCompressorGain))
+                normalized *= appliedGain
+                if appliedGain < 1 - Self.compressorUnityEpsilon {
+                    compressedSamples += 1
+                    maximumCompressorGainReductionDb = max(
+                        maximumCompressorGainReductionDb,
+                        Self.compressorGainReductionDb(appliedGain)
+                    )
+                }
+                normalized *= compressorMakeupGain
             }
 
             switch configuration.presetId {
             case "bright":
                 normalized += normalized * abs(normalized) * 0.16
             case "robot":
-                if sampleCursor % Int64(resolvedChannelCount) == 0 {
+                if isFrameStart {
                     robotPhase = (robotPhase + robotStep).truncatingRemainder(dividingBy: 2 * Float.pi)
                 }
                 normalized *= 0.55 + 0.45 * Float(Darwin.sin(Double(robotPhase)))
@@ -3350,30 +6224,614 @@ private final class BroadcastMicrophoneProcessor {
                 break
             }
 
-            let limited = softLimit(normalized)
-            if abs(limited - normalized) > 0.0001 {
+            if pitchShiftEnabled, let pitchShifter {
+                normalized = pitchShifter.process(normalized, channel: channelIndex)
+            }
+            if reverbEnabled, let roomReverb {
+                normalized = roomReverb.process(normalized, channel: channelIndex)
+            }
+            if pitchShiftEnabled, !frameAlignmentReady {
+                normalized = 0
+            }
+
+            if abs(normalized) > BroadcastAudioSoftLimiter.kneeStart {
                 limitedSamples += 1
             }
-            processed.append(min(Float(1), max(Float(-1), limited)))
-            sampleCursor += 1
+            processed[sampleIndex] = BroadcastAudioSoftLimiter.limit(normalized)
+
+            partialFrameSampleCount += 1
+            if partialFrameSampleCount == partialFrameChannelCount {
+                if pitchShiftEnabled, !frameAlignmentReady {
+                    alignmentWarmupDiscardFrames += 1
+                }
+                pitchShifter?.advanceFrame()
+                roomReverb?.advanceFrame()
+                advanceGate(
+                    framePeak: partialFramePeak,
+                    envelopeReleaseCoefficient: envelopeReleaseCoefficient,
+                    gateHoldFrames: gateHoldFrames,
+                    gateAttackStep: gateAttackStep,
+                    gateReleaseStep: gateReleaseStep
+                )
+                advanceCompressor(
+                    framePeak: partialFrameCompressorPeak,
+                    attackCoefficient: compressorAttackCoefficient,
+                    releaseCoefficient: compressorReleaseCoefficient
+                )
+                resetPartialFrame()
+            }
         }
 
         return BroadcastMicrophoneProcessingResult(
             applied: true,
             samples: processed,
             gatedSamples: gatedSamples,
-            limitedSamples: limitedSamples
+            limitedSamples: limitedSamples,
+            compressedSamples: compressedSamples,
+            maximumCompressorGainReductionDb: maximumCompressorGainReductionDb,
+            algorithmicLatencyFrames: algorithmicLatencyFrames,
+            alignmentWarmupFrames: alignmentWarmupFrames,
+            alignmentWarmupDiscardFrames: alignmentWarmupDiscardFrames,
+            alignmentReady: pitchShifter?.alignmentReady ?? true
         )
     }
 
-    private func softLimit(_ value: Float) -> Float {
-        let numerator = Darwin.tanh(Double(value * 1.25))
-        let denominator = Darwin.tanh(1.25)
-        guard denominator != 0 else {
-            return min(Float(1), max(Float(-1), value))
-        }
-        return min(Float(1), max(Float(-1), Float(numerator / denominator)))
+    func reset() {
+        gateEnvelope = 0
+        gateIsOpen = false
+        gateGain = 0
+        gateHoldFramesRemaining = 0
+        compressorGain = 1
+        robotPhase = 0
+        resetPartialFrame()
+        processingSampleRate = 0
+        extendedEffectsSampleRate = 0
+        extendedEffectsChannelCount = 0
+        equalizer = nil
+        pitchShifter = nil
+        roomReverb = nil
     }
+
+    private func prepareExtendedEffects(sampleRate: Double, channelCount: Int) {
+        guard
+            sampleRate != extendedEffectsSampleRate ||
+            channelCount != extendedEffectsChannelCount
+        else {
+            return
+        }
+
+        if partialFrameSampleCount > 0 {
+            resetPartialFrame()
+        }
+        extendedEffectsSampleRate = sampleRate
+        extendedEffectsChannelCount = channelCount
+        equalizer = equalizerEnabled
+            ? StereoThreeBandEqualizer(
+                sampleRate: sampleRate,
+                lowGainDb: configuration.eqLowDb,
+                midGainDb: configuration.eqMidDb,
+                highGainDb: configuration.eqHighDb
+            )
+            : nil
+        pitchShifter = pitchShiftEnabled
+            ? DualWindowPitchShifter(
+                sampleRate: sampleRate,
+                channelCount: channelCount,
+                semitones: configuration.voicePitchSemitones
+            )
+            : nil
+        roomReverb = reverbEnabled
+            ? ThreeTapRoomReverb(
+                sampleRate: sampleRate,
+                channelCount: channelCount,
+                mix: configuration.reverbMix
+            )
+            : nil
+    }
+
+    private final class StereoThreeBandEqualizer {
+        private var lowShelf: StereoBiquad
+        private var midPeak: StereoBiquad
+        private var highShelf: StereoBiquad
+
+        init(sampleRate: Double, lowGainDb: Float, midGainDb: Float, highGainDb: Float) {
+            lowShelf = .lowShelf(
+                sampleRate: sampleRate,
+                frequency: BroadcastMicrophoneProcessor.lowShelfFrequencyHz,
+                gainDb: lowGainDb
+            )
+            midPeak = .peaking(
+                sampleRate: sampleRate,
+                frequency: BroadcastMicrophoneProcessor.midPeakFrequencyHz,
+                q: BroadcastMicrophoneProcessor.midPeakQ,
+                gainDb: midGainDb
+            )
+            highShelf = .highShelf(
+                sampleRate: sampleRate,
+                frequency: BroadcastMicrophoneProcessor.highShelfFrequencyHz,
+                gainDb: highGainDb
+            )
+        }
+
+        func process(_ input: Float, channel: Int) -> Float {
+            let low = lowShelf.process(input, channel: channel)
+            let mid = midPeak.process(low, channel: channel)
+            return highShelf.process(mid, channel: channel)
+        }
+    }
+
+    private struct StereoBiquad {
+        private static let denormalThreshold: Float = 1e-20
+
+        private let bypassed: Bool
+        private let b0: Float
+        private let b1: Float
+        private let b2: Float
+        private let a1: Float
+        private let a2: Float
+        private var leftZ1: Float = 0
+        private var leftZ2: Float = 0
+        private var rightZ1: Float = 0
+        private var rightZ2: Float = 0
+
+        private init(
+            bypassed: Bool,
+            b0: Float = 1,
+            b1: Float = 0,
+            b2: Float = 0,
+            a1: Float = 0,
+            a2: Float = 0
+        ) {
+            self.bypassed = bypassed
+            self.b0 = b0
+            self.b1 = b1
+            self.b2 = b2
+            self.a1 = a1
+            self.a2 = a2
+        }
+
+        static func lowShelf(sampleRate: Double, frequency: Double, gainDb: Float) -> Self {
+            guard gainDb != 0 else {
+                return Self(bypassed: true)
+            }
+            let frequency = clampedFrequency(frequency, sampleRate: sampleRate)
+            let amplitude = Darwin.pow(10.0, Double(gainDb) / 40.0)
+            let omega = 2 * Double.pi * frequency / sampleRate
+            let cosine = Darwin.cos(omega)
+            let sine = Darwin.sin(omega)
+            let alpha = sine / Darwin.sqrt(2.0)
+            let twoRootAmplitudeAlpha = 2 * Darwin.sqrt(amplitude) * alpha
+            let a0 = (amplitude + 1) + (amplitude - 1) * cosine + twoRootAmplitudeAlpha
+            return normalized(
+                b0: amplitude * ((amplitude + 1) - (amplitude - 1) * cosine + twoRootAmplitudeAlpha),
+                b1: 2 * amplitude * ((amplitude - 1) - (amplitude + 1) * cosine),
+                b2: amplitude * ((amplitude + 1) - (amplitude - 1) * cosine - twoRootAmplitudeAlpha),
+                a0: a0,
+                a1: -2 * ((amplitude - 1) + (amplitude + 1) * cosine),
+                a2: (amplitude + 1) + (amplitude - 1) * cosine - twoRootAmplitudeAlpha
+            )
+        }
+
+        static func peaking(
+            sampleRate: Double,
+            frequency: Double,
+            q: Double,
+            gainDb: Float
+        ) -> Self {
+            guard gainDb != 0 else {
+                return Self(bypassed: true)
+            }
+            let frequency = clampedFrequency(frequency, sampleRate: sampleRate)
+            let amplitude = Darwin.pow(10.0, Double(gainDb) / 40.0)
+            let omega = 2 * Double.pi * frequency / sampleRate
+            let cosine = Darwin.cos(omega)
+            let alpha = Darwin.sin(omega) / (2 * q)
+            return normalized(
+                b0: 1 + alpha * amplitude,
+                b1: -2 * cosine,
+                b2: 1 - alpha * amplitude,
+                a0: 1 + alpha / amplitude,
+                a1: -2 * cosine,
+                a2: 1 - alpha / amplitude
+            )
+        }
+
+        static func highShelf(sampleRate: Double, frequency: Double, gainDb: Float) -> Self {
+            guard gainDb != 0 else {
+                return Self(bypassed: true)
+            }
+            let frequency = clampedFrequency(frequency, sampleRate: sampleRate)
+            let amplitude = Darwin.pow(10.0, Double(gainDb) / 40.0)
+            let omega = 2 * Double.pi * frequency / sampleRate
+            let cosine = Darwin.cos(omega)
+            let sine = Darwin.sin(omega)
+            let alpha = sine / Darwin.sqrt(2.0)
+            let twoRootAmplitudeAlpha = 2 * Darwin.sqrt(amplitude) * alpha
+            let a0 = (amplitude + 1) - (amplitude - 1) * cosine + twoRootAmplitudeAlpha
+            return normalized(
+                b0: amplitude * ((amplitude + 1) + (amplitude - 1) * cosine + twoRootAmplitudeAlpha),
+                b1: -2 * amplitude * ((amplitude - 1) + (amplitude + 1) * cosine),
+                b2: amplitude * ((amplitude + 1) + (amplitude - 1) * cosine - twoRootAmplitudeAlpha),
+                a0: a0,
+                a1: 2 * ((amplitude - 1) - (amplitude + 1) * cosine),
+                a2: (amplitude + 1) - (amplitude - 1) * cosine - twoRootAmplitudeAlpha
+            )
+        }
+
+        mutating func process(_ input: Float, channel: Int) -> Float {
+            guard !bypassed else {
+                return input
+            }
+
+            var z1 = channel == 0 ? leftZ1 : rightZ1
+            var z2 = channel == 0 ? leftZ2 : rightZ2
+            let output = b0 * input + z1
+            z1 = b1 * input - a1 * output + z2
+            z2 = b2 * input - a2 * output
+            guard output.isFinite, z1.isFinite, z2.isFinite else {
+                if channel == 0 {
+                    leftZ1 = 0
+                    leftZ2 = 0
+                } else {
+                    rightZ1 = 0
+                    rightZ2 = 0
+                }
+                return 0
+            }
+
+            z1 = abs(z1) < Self.denormalThreshold
+                ? 0
+                : min(
+                    BroadcastMicrophoneProcessor.dspStateLimit,
+                    max(-BroadcastMicrophoneProcessor.dspStateLimit, z1)
+                )
+            z2 = abs(z2) < Self.denormalThreshold
+                ? 0
+                : min(
+                    BroadcastMicrophoneProcessor.dspStateLimit,
+                    max(-BroadcastMicrophoneProcessor.dspStateLimit, z2)
+                )
+            if channel == 0 {
+                leftZ1 = z1
+                leftZ2 = z2
+            } else {
+                rightZ1 = z1
+                rightZ2 = z2
+            }
+            return min(
+                BroadcastMicrophoneProcessor.dspStateLimit,
+                max(-BroadcastMicrophoneProcessor.dspStateLimit, output)
+            )
+        }
+
+        private static func clampedFrequency(_ frequency: Double, sampleRate: Double) -> Double {
+            min(
+                max(frequency, 20),
+                max(20, sampleRate * BroadcastMicrophoneProcessor.maximumEQFrequencyRatio)
+            )
+        }
+
+        private static func normalized(
+            b0: Double,
+            b1: Double,
+            b2: Double,
+            a0: Double,
+            a1: Double,
+            a2: Double
+        ) -> Self {
+            guard
+                b0.isFinite,
+                b1.isFinite,
+                b2.isFinite,
+                a0.isFinite,
+                a1.isFinite,
+                a2.isFinite,
+                abs(a0) >= BroadcastMicrophoneProcessor.minimumBiquadA0
+            else {
+                return Self(bypassed: true)
+            }
+            return Self(
+                bypassed: false,
+                b0: Float(b0 / a0),
+                b1: Float(b1 / a0),
+                b2: Float(b2 / a0),
+                a1: Float(a1 / a0),
+                a2: Float(a2 / a0)
+            )
+        }
+    }
+
+    private final class DualWindowPitchShifter {
+        private let channelCount: Int
+        private let capacityFrames: Int
+        private let minimumDelayFrames: Double
+        private let delayRangeFrames: Double
+        private let shiftsUp: Bool
+        private let phaseIncrement: Double
+        let algorithmicLatencyFrames: Int
+        let maximumDelayFrames: Int
+        private var delayLine: [Float]
+        private var writeFrame = 0
+        private var phase: Double = 0
+        private var processedFrames = 0
+        private var delayAFrames: Double
+        private var delayBFrames: Double
+        private var weightA: Float = 0
+
+        init(sampleRate: Double, channelCount: Int, semitones: Float) {
+            self.channelCount = channelCount
+            let minimumDelayFrameCount = max(
+                Int((sampleRate * BroadcastMicrophoneProcessor.pitchMinimumDelaySeconds).rounded()),
+                1
+            )
+            let maximumDelayFrameCount = max(
+                Int((sampleRate * BroadcastMicrophoneProcessor.pitchMaximumDelaySeconds).rounded()),
+                minimumDelayFrameCount + 2
+            )
+            maximumDelayFrames = maximumDelayFrameCount
+            algorithmicLatencyFrames = (minimumDelayFrameCount + maximumDelayFrameCount) / 2
+            minimumDelayFrames = Double(minimumDelayFrameCount)
+            let maximumDelayFrames = Double(maximumDelayFrameCount)
+            delayRangeFrames = maximumDelayFrames - minimumDelayFrames
+            capacityFrames = maximumDelayFrameCount + 2
+            delayLine = [Float](repeating: 0, count: capacityFrames * channelCount)
+            let pitchRatio = Darwin.pow(2.0, Double(semitones) / 12.0)
+            shiftsUp = pitchRatio > 1
+            phaseIncrement = abs(1 - pitchRatio) / delayRangeFrames
+            delayAFrames = shiftsUp ? maximumDelayFrames : minimumDelayFrames
+            delayBFrames = shiftsUp
+                ? maximumDelayFrames - delayRangeFrames * 0.5
+                : minimumDelayFrames + delayRangeFrames * 0.5
+        }
+
+        func process(_ input: Float, channel: Int) -> Float {
+            let sampleA = interpolatedSample(delayFrames: delayAFrames, channel: channel)
+            let sampleB = interpolatedSample(delayFrames: delayBFrames, channel: channel)
+            delayLine[writeFrame * channelCount + channel] = BroadcastMicrophoneProcessor.boundedFinite(
+                input,
+                limit: BroadcastMicrophoneProcessor.dspStateLimit
+            )
+            let output = sampleA * weightA + sampleB * (1 - weightA)
+            return BroadcastMicrophoneProcessor.boundedFinite(
+                output,
+                limit: BroadcastMicrophoneProcessor.dspStateLimit
+            )
+        }
+
+        func advanceFrame() {
+            writeFrame += 1
+            if writeFrame == capacityFrames {
+                writeFrame = 0
+            }
+            phase += phaseIncrement
+            phase -= Darwin.floor(phase)
+            let phaseB = phase < 0.5 ? phase + 0.5 : phase - 0.5
+            let maximumDelayFrameValue = minimumDelayFrames + delayRangeFrames
+            delayAFrames = shiftsUp
+                ? maximumDelayFrameValue - delayRangeFrames * phase
+                : minimumDelayFrames + delayRangeFrames * phase
+            delayBFrames = shiftsUp
+                ? maximumDelayFrameValue - delayRangeFrames * phaseB
+                : minimumDelayFrames + delayRangeFrames * phaseB
+            weightA = Float(0.5 - 0.5 * Darwin.cos(2 * Double.pi * phase))
+            if processedFrames < maximumDelayFrames {
+                processedFrames += 1
+            }
+        }
+
+        var alignmentReady: Bool {
+            processedFrames >= maximumDelayFrames
+        }
+
+        private func interpolatedSample(delayFrames: Double, channel: Int) -> Float {
+            var readPosition = Double(writeFrame) - delayFrames
+            if readPosition < 0 {
+                readPosition += Double(capacityFrames)
+            }
+            if readPosition < 0 {
+                readPosition += Double(capacityFrames)
+            }
+            let lowerFrame = Int(Darwin.floor(readPosition))
+            let upperFrame = lowerFrame + 1 == capacityFrames ? 0 : lowerFrame + 1
+            let fraction = Float(readPosition - Double(lowerFrame))
+            let lower = delayLine[lowerFrame * channelCount + channel]
+            let upper = delayLine[upperFrame * channelCount + channel]
+            return lower + (upper - lower) * fraction
+        }
+    }
+
+    private final class ThreeTapRoomReverb {
+        private let channelCount: Int
+        private let capacityFrames: Int
+        private let firstTapFrames: Int
+        private let secondTapFrames: Int
+        private let thirdTapFrames: Int
+        private let mix: Float
+        private var delayLine: [Float]
+        private var writeFrame = 0
+
+        init(sampleRate: Double, channelCount: Int, mix: Float) {
+            self.channelCount = channelCount
+            self.mix = mix
+            firstTapFrames = max(
+                Int((sampleRate * BroadcastMicrophoneProcessor.reverbFirstTapSeconds).rounded()),
+                1
+            )
+            secondTapFrames = max(
+                Int((sampleRate * BroadcastMicrophoneProcessor.reverbSecondTapSeconds).rounded()),
+                firstTapFrames + 1
+            )
+            thirdTapFrames = max(
+                Int((sampleRate * BroadcastMicrophoneProcessor.reverbThirdTapSeconds).rounded()),
+                secondTapFrames + 1
+            )
+            capacityFrames = thirdTapFrames + 1
+            delayLine = [Float](repeating: 0, count: capacityFrames * channelCount)
+        }
+
+        func process(_ input: Float, channel: Int) -> Float {
+            let first = delayedSample(firstTapFrames, channel: channel)
+            let second = delayedSample(secondTapFrames, channel: channel)
+            let third = delayedSample(thirdTapFrames, channel: channel)
+            let wet = BroadcastMicrophoneProcessor.boundedFinite(
+                first * BroadcastMicrophoneProcessor.reverbFirstTapWeight +
+                    second * BroadcastMicrophoneProcessor.reverbSecondTapWeight +
+                    third * BroadcastMicrophoneProcessor.reverbThirdTapWeight,
+                limit: BroadcastMicrophoneProcessor.reverbStateLimit
+            )
+            let feedback = min(
+                BroadcastMicrophoneProcessor.reverbFeedbackLimit,
+                max(
+                    -BroadcastMicrophoneProcessor.reverbFeedbackLimit,
+                    wet * BroadcastMicrophoneProcessor.reverbFeedback
+                )
+            )
+            let feedbackInput = BroadcastMicrophoneProcessor.boundedFinite(
+                input + feedback,
+                limit: BroadcastMicrophoneProcessor.reverbStateLimit
+            )
+            delayLine[writeFrame * channelCount + channel] = feedbackInput
+            let output = input * (1 - mix) + wet * mix
+            return BroadcastMicrophoneProcessor.boundedFinite(
+                output,
+                limit: BroadcastMicrophoneProcessor.dspStateLimit
+            )
+        }
+
+        func advanceFrame() {
+            writeFrame += 1
+            if writeFrame == capacityFrames {
+                writeFrame = 0
+            }
+        }
+
+        private func delayedSample(_ delayFrames: Int, channel: Int) -> Float {
+            var readFrame = writeFrame - delayFrames
+            if readFrame < 0 {
+                readFrame += capacityFrames
+            }
+            return delayLine[readFrame * channelCount + channel]
+        }
+    }
+
+    private static func boundedFinite(_ value: Float, limit: Float) -> Float {
+        guard value.isFinite else {
+            return 0
+        }
+        return min(limit, max(-limit, value))
+    }
+
+    private static func resolveSampleRate(_ sampleRate: Double) -> Double {
+        guard
+            sampleRate.isFinite,
+            sampleRate >= minimumSampleRate,
+            sampleRate <= maximumSampleRate
+        else {
+            return fallbackSampleRate
+        }
+        return sampleRate
+    }
+
+    private func advanceGate(
+        framePeak: Float,
+        envelopeReleaseCoefficient: Float,
+        gateHoldFrames: Int,
+        gateAttackStep: Float,
+        gateReleaseStep: Float
+    ) {
+        if framePeak >= gateEnvelope {
+            gateEnvelope = framePeak
+        } else {
+            gateEnvelope = framePeak + (gateEnvelope - framePeak) * envelopeReleaseCoefficient
+        }
+
+        if gateIsOpen {
+            if gateEnvelope >= gateCloseThreshold {
+                gateHoldFramesRemaining = gateHoldFrames
+            } else if gateHoldFramesRemaining > 0 {
+                gateHoldFramesRemaining -= 1
+            } else {
+                gateIsOpen = false
+            }
+        } else if gateEnvelope >= gateOpenThreshold {
+            gateIsOpen = true
+            gateHoldFramesRemaining = gateHoldFrames
+        }
+
+        let gateTarget: Float = gateIsOpen ? 1 : 0
+        if gateGain < gateTarget {
+            gateGain = min(gateTarget, gateGain + gateAttackStep)
+        } else if gateGain > gateTarget {
+            gateGain = max(gateTarget, gateGain - gateReleaseStep)
+        }
+    }
+
+    private func advanceCompressor(
+        framePeak: Float,
+        attackCoefficient: Float,
+        releaseCoefficient: Float
+    ) {
+        guard compressorEnabled else {
+            compressorGain = 1
+            return
+        }
+        let targetGain = Self.compressorTargetGain(
+            framePeak,
+            ratio: compressorRatio,
+            thresholdDb: resolvedCompressorThresholdDb,
+            kneeDb: resolvedCompressorKneeDb
+        )
+        let coefficient = targetGain < compressorGain ? attackCoefficient : releaseCoefficient
+        let nextGain = targetGain + (compressorGain - targetGain) * coefficient
+        compressorGain = nextGain.isFinite ? min(1, max(0, nextGain)) : 1
+    }
+
+    private static func compressorTargetGain(
+        _ framePeak: Float,
+        ratio: Float,
+        thresholdDb: Double,
+        kneeDb: Double
+    ) -> Float {
+        guard
+            framePeak.isFinite,
+            framePeak > compressorMinimumAmplitude,
+            ratio > 1
+        else {
+            return 1
+        }
+        let levelDb = 20 * Darwin.log10(Double(max(framePeak, compressorMinimumAmplitude)))
+        let overThresholdDb = levelDb - thresholdDb
+        let resolvedKneeDb = max(0, kneeDb)
+        let halfKneeDb = resolvedKneeDb / 2
+        let reductionSlope = 1 - 1 / Double(ratio)
+        let gainReductionDb: Double
+        if resolvedKneeDb <= 0 {
+            gainReductionDb = overThresholdDb <= 0 ? 0 : overThresholdDb * reductionSlope
+        } else if overThresholdDb <= -halfKneeDb {
+            gainReductionDb = 0
+        } else if overThresholdDb >= halfKneeDb {
+            gainReductionDb = overThresholdDb * reductionSlope
+        } else {
+            let kneePosition = overThresholdDb + halfKneeDb
+            gainReductionDb = reductionSlope * kneePosition * kneePosition / (2 * resolvedKneeDb)
+        }
+        return Float(Darwin.pow(10, -gainReductionDb / 20))
+    }
+
+    private static func compressorGainReductionDb(_ gain: Float) -> Float {
+        let reduction = Float(-20 * Darwin.log10(Double(max(gain, compressorMinimumAmplitude))))
+        return min(compressorMaximumReportedReductionDb, max(0, reduction))
+    }
+
+    private func resetPartialFrame() {
+        partialFrameSampleCount = 0
+        partialFramePeak = 0
+        partialFrameGateGain = gateGain
+        partialFrameCompressorPeak = 0
+        partialFrameCompressorGain = compressorGain
+        partialFrameChannelCount = 0
+    }
+
 }
 
 fileprivate struct BroadcastAudioMonitorRecoverySnapshot: Equatable {
@@ -3391,7 +6849,7 @@ fileprivate enum BroadcastAudioMonitorRecoveryDecision: Equatable {
     case ready
     case suspended
     case waiting
-    case rebuild(String)
+    case rebuild(reason: String, generation: UInt64)
 }
 
 fileprivate struct BroadcastAudioMonitorRecoveryState: Equatable {
@@ -3405,7 +6863,13 @@ fileprivate struct BroadcastAudioMonitorRecoveryState: Equatable {
     private(set) var suspended = false
     private var hasStarted = false
     private var pendingRecoveryReason: String?
+    private var recoveryGeneration: UInt64 = 0
+    private var pendingRecoveryGeneration: UInt64?
     private var retryAfterUptime: TimeInterval = 0
+
+    var currentGeneration: UInt64 {
+        recoveryGeneration
+    }
 
     var snapshot: BroadcastAudioMonitorRecoverySnapshot {
         BroadcastAudioMonitorRecoverySnapshot(
@@ -3444,6 +6908,11 @@ fileprivate struct BroadcastAudioMonitorRecoveryState: Equatable {
         requestRecovery("media-services-reset")
     }
 
+    mutating func recordConfigurationChange(_ reason: String) {
+        lifecycleEventCount += 1
+        requestRecovery(reason)
+    }
+
     mutating func recordEngineStopped() {
         guard !suspended, pendingRecoveryReason == nil else {
             return
@@ -3460,51 +6929,173 @@ fileprivate struct BroadcastAudioMonitorRecoveryState: Equatable {
         if pendingRecoveryReason != nil, nowUptime < retryAfterUptime {
             return .waiting
         }
-        if let pendingRecoveryReason {
-            return .rebuild(pendingRecoveryReason)
+        if let pendingRecoveryReason, let pendingRecoveryGeneration {
+            return .rebuild(
+                reason: pendingRecoveryReason,
+                generation: pendingRecoveryGeneration
+            )
         }
         return .ready
     }
 
-    mutating func recordStarted(recoveryReason: String?, nowEpochMs: Double) {
-        if hasStarted, let recoveryReason {
+    mutating func recordStarted(
+        recoveryReason: String?,
+        expectedGeneration: UInt64,
+        nowEpochMs: Double
+    ) -> Bool {
+        let wasStarted = hasStarted
+        hasStarted = true
+        guard recoveryGeneration == expectedGeneration else {
+            return false
+        }
+        if wasStarted, let recoveryReason {
             recoveryCount += 1
             lastRecoveryReason = recoveryReason
             lastRecoveryAt = nowEpochMs
         }
-        hasStarted = true
         pendingRecoveryReason = nil
+        pendingRecoveryGeneration = nil
         retryAfterUptime = 0
+        return true
     }
 
     mutating func recordRecoveryFailure(
         reason: String?,
+        expectedGeneration: UInt64,
         nowUptime: TimeInterval,
         nowEpochMs: Double
     ) {
-        guard hasStarted, let reason else {
+        guard
+            hasStarted,
+            let reason,
+            recoveryGeneration == expectedGeneration
+        else {
             return
         }
         recoveryFailureCount += 1
         lastRecoveryReason = reason
         lastRecoveryAt = nowEpochMs
         pendingRecoveryReason = reason
+        pendingRecoveryGeneration = expectedGeneration
         retryAfterUptime = nowUptime + 0.5
     }
 
     private mutating func requestRecovery(_ reason: String) {
-        guard hasStarted else {
-            return
-        }
+        recoveryGeneration &+= 1
         pendingRecoveryReason = reason
+        pendingRecoveryGeneration = recoveryGeneration
         retryAfterUptime = 0
     }
 }
 
+fileprivate struct BroadcastAudioMonitorQueueSnapshot: Equatable {
+    let generation: UInt64
+    let scheduledFrames: Int
+    let scheduledBuffers: Int
+}
+
+fileprivate enum BroadcastAudioMonitorQueueAdmission: Equatable {
+    case schedule(generation: UInt64)
+    case replace(
+        generation: UInt64,
+        droppedFrames: Int,
+        droppedBuffers: Int
+    )
+    case reject(droppedFrames: Int, droppedBuffers: Int)
+}
+
+fileprivate struct BroadcastAudioMonitorQueueState: Equatable {
+    private(set) var generation: UInt64 = 0
+    private(set) var scheduledFrames = 0
+    private(set) var scheduledBuffers = 0
+
+    var snapshot: BroadcastAudioMonitorQueueSnapshot {
+        BroadcastAudioMonitorQueueSnapshot(
+            generation: generation,
+            scheduledFrames: scheduledFrames,
+            scheduledBuffers: scheduledBuffers
+        )
+    }
+
+    mutating func admit(
+        frameCount: Int,
+        maximumScheduledFrames: Int
+    ) -> BroadcastAudioMonitorQueueAdmission {
+        guard frameCount > 0, maximumScheduledFrames > 0 else {
+            return .reject(
+                droppedFrames: max(frameCount, 0),
+                droppedBuffers: frameCount > 0 ? 1 : 0
+            )
+        }
+        guard frameCount <= maximumScheduledFrames else {
+            return .reject(droppedFrames: frameCount, droppedBuffers: 1)
+        }
+
+        let projectedFrames = scheduledFrames.addingReportingOverflow(frameCount)
+        if projectedFrames.overflow || projectedFrames.partialValue > maximumScheduledFrames {
+            let droppedFrames = scheduledFrames
+            let droppedBuffers = scheduledBuffers
+            generation &+= 1
+            scheduledFrames = frameCount
+            scheduledBuffers = 1
+            return .replace(
+                generation: generation,
+                droppedFrames: droppedFrames,
+                droppedBuffers: droppedBuffers
+            )
+        }
+
+        scheduledFrames = projectedFrames.partialValue
+        scheduledBuffers += 1
+        return .schedule(generation: generation)
+    }
+
+    mutating func complete(frameCount: Int, generation completedGeneration: UInt64) {
+        guard completedGeneration == generation else {
+            return
+        }
+        scheduledFrames = max(0, scheduledFrames - max(frameCount, 0))
+        scheduledBuffers = max(0, scheduledBuffers - 1)
+    }
+
+    @discardableResult
+    mutating func reset() -> BroadcastAudioMonitorQueueSnapshot {
+        let discarded = snapshot
+        generation &+= 1
+        scheduledFrames = 0
+        scheduledBuffers = 0
+        return discarded
+    }
+}
+
+fileprivate enum BroadcastAudioMonitorRouteSafetyPolicy {
+    static func shouldStopAfterConfigurationUpdate(
+        wasActive: Bool,
+        willBeActive: Bool,
+        wasHeadphonesOnly: Bool,
+        headphonesOnly: Bool,
+        headphonesConnected: Bool
+    ) -> Bool {
+        wasActive &&
+            willBeActive &&
+            !wasHeadphonesOnly &&
+            headphonesOnly &&
+            !headphonesConnected
+    }
+}
+
 private final class BroadcastMicrophoneMonitor {
-    private let configuration: BroadcastMicEffectsConfiguration
+    private static let fallbackSampleRate: Double = 48_000
+    private static let minimumSampleRate: Double = 8_000
+    private static let maximumSampleRate: Double = 192_000
+    private static let maximumScheduledDuration: Double = 0.120
+
+    private var configuration: BroadcastMicEffectsConfiguration
+    private let stateLock = NSRecursiveLock()
     private let recoveryLock = NSLock()
+    private let queueLock = NSLock()
     private var recoveryState = BroadcastAudioMonitorRecoveryState()
+    private var queueState = BroadcastAudioMonitorQueueState()
     private var notificationTokens: [NSObjectProtocol] = []
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
@@ -3515,7 +7106,6 @@ private final class BroadcastMicrophoneMonitor {
     private var droppedFrames = 0
     private var writtenBuffers = 0
     private var droppedBuffers = 0
-    private var lastScheduledBufferFrames = 0
     private var lastError = ""
 
     init(configuration: BroadcastMicEffectsConfiguration) {
@@ -3526,13 +7116,50 @@ private final class BroadcastMicrophoneMonitor {
     }
 
     deinit {
-        notificationTokens.forEach(NotificationCenter.default.removeObserver)
+        unregisterAudioSessionNotifications()
         finish()
     }
 
+    func updateConfiguration(
+        _ nextConfiguration: BroadcastMicEffectsConfiguration
+    ) -> BroadcastMicrophoneMonitorSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let wasActive = configuration.monitorEnabled && configuration.monitorVolume > 0
+        let willBeActive = nextConfiguration.monitorEnabled && nextConfiguration.monitorVolume > 0
+        let shouldStopForUnsafeHeadphonesOnly = BroadcastAudioMonitorRouteSafetyPolicy
+            .shouldStopAfterConfigurationUpdate(
+                wasActive: wasActive,
+                willBeActive: willBeActive,
+                wasHeadphonesOnly: configuration.monitorHeadphonesOnly,
+                headphonesOnly: nextConfiguration.monitorHeadphonesOnly,
+                headphonesConnected: Self.audioRoute().headphonesConnected
+            )
+        configuration = nextConfiguration
+        if !wasActive, willBeActive {
+            registerAudioSessionNotifications()
+        } else if wasActive, !willBeActive {
+            unregisterAudioSessionNotifications()
+            finishAudioGraph()
+        } else if shouldStopForUnsafeHeadphonesOnly {
+            lastError = "Headphones-only monitoring was enabled on an unsafe output; monitor audio stopped immediately."
+            recoveryLock.performLocked {
+                recoveryState.recordConfigurationChange("headphones-only-enabled-unsafe-route")
+            }
+            finishAudioGraph(countPendingAsDropped: true)
+        }
+        return snapshot(
+            route: Self.audioRoute(),
+            running: willBeActive && engine?.isRunning == true && player?.isPlaying == true
+        )
+    }
+
     func write(samples: [Float], channelCount: Int, sampleRate: Double) -> BroadcastMicrophoneMonitorSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         let route = Self.audioRoute()
-        let inputChannelCount = max(channelCount, 1)
+        let inputChannelCount = min(max(channelCount, 1), 2)
+        let resolvedSampleRate = Self.resolveSampleRate(sampleRate)
         let frameCount = max(0, samples.count / inputChannelCount)
 
         guard configuration.monitorEnabled, configuration.monitorVolume > 0, !samples.isEmpty, frameCount > 0 else {
@@ -3545,7 +7172,7 @@ private final class BroadcastMicrophoneMonitor {
             droppedFrames += frameCount
             droppedBuffers += 1
             lastError = "Headphones-only monitor blocked on \(route.outputName)."
-            finish()
+            finishAudioGraph(countPendingAsDropped: true)
             return snapshot(route: route, running: false)
         }
 
@@ -3556,36 +7183,47 @@ private final class BroadcastMicrophoneMonitor {
         }
 
         let nowUptime = ProcessInfo.processInfo.systemUptime
-        let recoveryDecision = recoveryLock.performLocked {
-            recoveryState.decision(nowUptime: nowUptime)
+        let recoveryContext = recoveryLock.performLocked {
+            (
+                decision: recoveryState.decision(nowUptime: nowUptime),
+                generation: recoveryState.currentGeneration
+            )
         }
         let recoveryReason: String?
-        switch recoveryDecision {
+        let expectedRecoveryGeneration: UInt64
+        switch recoveryContext.decision {
         case .suspended:
             droppedFrames += frameCount
             droppedBuffers += 1
             lastError = "Microphone monitor is paused during an audio interruption."
-            finishAudioGraph()
+            finishAudioGraph(countPendingAsDropped: true)
             return snapshot(route: route, running: false)
         case .waiting:
             droppedFrames += frameCount
             droppedBuffers += 1
+            finishAudioGraph(countPendingAsDropped: true)
             return snapshot(route: route, running: false)
-        case .rebuild(let reason):
+        case .rebuild(let reason, let generation):
             recoveryReason = reason
-            finishAudioGraph()
+            expectedRecoveryGeneration = generation
+            finishAudioGraph(countPendingAsDropped: true)
         case .ready:
             recoveryReason = nil
+            expectedRecoveryGeneration = recoveryContext.generation
         }
 
         do {
             let didConfigure: Bool
             do {
-                didConfigure = try configureIfNeeded(sampleRate: sampleRate, channelCount: inputChannelCount)
+                didConfigure = try configureIfNeeded(
+                    sampleRate: resolvedSampleRate,
+                    channelCount: inputChannelCount
+                )
             } catch {
                 recoveryLock.performLocked {
                     recoveryState.recordRecoveryFailure(
                         reason: recoveryReason,
+                        expectedGeneration: expectedRecoveryGeneration,
                         nowUptime: nowUptime,
                         nowEpochMs: Date().timeIntervalSince1970 * 1_000
                     )
@@ -3593,23 +7231,96 @@ private final class BroadcastMicrophoneMonitor {
                 throw error
             }
             if didConfigure {
-                recoveryLock.performLocked {
+                let didCommitRecovery = recoveryLock.performLocked {
                     recoveryState.recordStarted(
                         recoveryReason: recoveryReason,
+                        expectedGeneration: expectedRecoveryGeneration,
                         nowEpochMs: Date().timeIntervalSince1970 * 1_000
                     )
+                }
+                if !didCommitRecovery {
+                    droppedFrames += frameCount
+                    droppedBuffers += 1
+                    lastError = "Microphone monitor route changed during output rebuild."
+                    finishAudioGraph(countPendingAsDropped: true)
+                    return snapshot(route: Self.audioRoute(), running: false)
                 }
             }
             guard let format, let player else {
                 throw BroadcastMicrophoneMonitorError.engineUnavailable
+            }
+            let maximumScheduledFrames = Self.maximumScheduledFrames(sampleRate: resolvedSampleRate)
+            guard frameCount <= maximumScheduledFrames else {
+                droppedFrames += frameCount
+                droppedBuffers += 1
+                lastError = "Microphone monitor rejected an oversized audio buffer."
+                return snapshot(route: route, running: player.isPlaying)
             }
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else {
                 throw BroadcastMicrophoneMonitorError.bufferUnavailable
             }
             buffer.frameLength = AVAudioFrameCount(frameCount)
             try fill(buffer: buffer, samples: samples, channelCount: inputChannelCount, frameCount: frameCount)
-            lastScheduledBufferFrames = frameCount
-            player.scheduleBuffer(buffer, completionHandler: nil)
+
+            let finalRoute = Self.audioRoute()
+            let outputAuthorized = recoveryLock.performLocked {
+                recoveryState.currentGeneration == expectedRecoveryGeneration &&
+                    recoveryState.decision(nowUptime: ProcessInfo.processInfo.systemUptime) == .ready
+            }
+            if
+                !outputAuthorized ||
+                configuration.monitorHeadphonesOnly && !finalRoute.headphonesConnected
+            {
+                if outputAuthorized {
+                    recoveryLock.performLocked {
+                        recoveryState.recordRouteChange("route-revalidated-before-write")
+                    }
+                }
+                droppedFrames += frameCount
+                droppedBuffers += 1
+                lastError = "Microphone monitor route changed before audio admission."
+                finishAudioGraph(countPendingAsDropped: true)
+                return snapshot(route: finalRoute, running: false)
+            }
+
+            let admission = queueLock.performLocked {
+                queueState.admit(
+                    frameCount: frameCount,
+                    maximumScheduledFrames: maximumScheduledFrames
+                )
+            }
+            let scheduleGeneration: UInt64
+            switch admission {
+            case .schedule(let generation):
+                scheduleGeneration = generation
+            case .replace(let generation, let replacedFrames, let replacedBuffers):
+                droppedFrames += replacedFrames
+                droppedBuffers += replacedBuffers
+                scheduleGeneration = generation
+                player.stop()
+            case .reject(let rejectedFrames, let rejectedBuffers):
+                droppedFrames += rejectedFrames
+                droppedBuffers += rejectedBuffers
+                lastError = "Microphone monitor queue rejected an audio buffer."
+                return snapshot(route: route, running: player.isPlaying)
+            }
+
+            player.scheduleBuffer(
+                buffer,
+                at: nil,
+                options: [],
+                completionCallbackType: .dataRendered
+            ) { [weak self] _ in
+                guard let self else {
+                    return
+                }
+                self.queueLock.performLocked {
+                    self.queueState.complete(
+                        frameCount: frameCount,
+                        generation: scheduleGeneration
+                    )
+                }
+            }
             if !player.isPlaying {
                 player.play()
             }
@@ -3621,16 +7332,27 @@ private final class BroadcastMicrophoneMonitor {
             droppedFrames += frameCount
             droppedBuffers += 1
             lastError = error.localizedDescription
-            finish()
+            finishAudioGraph(countPendingAsDropped: true)
             return snapshot(route: route, running: false)
         }
     }
 
-    func finish() {
-        finishAudioGraph()
+    @discardableResult
+    func finish(countPendingAsDropped: Bool = false) -> BroadcastMicrophoneMonitorSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        finishAudioGraph(countPendingAsDropped: countPendingAsDropped)
+        return snapshot(route: Self.audioRoute(), running: false)
     }
 
-    private func finishAudioGraph() {
+    private func finishAudioGraph(countPendingAsDropped: Bool = false) {
+        let discardedQueue = queueLock.performLocked {
+            queueState.reset()
+        }
+        if countPendingAsDropped {
+            droppedFrames += discardedQueue.scheduledFrames
+            droppedBuffers += discardedQueue.scheduledBuffers
+        }
         player?.stop()
         engine?.stop()
         if let player {
@@ -3641,11 +7363,10 @@ private final class BroadcastMicrophoneMonitor {
         format = nil
         sampleRate = 0
         channelCount = 0
-        lastScheduledBufferFrames = 0
     }
 
     private func configureIfNeeded(sampleRate nextSampleRate: Double, channelCount nextChannelCount: Int) throws -> Bool {
-        let resolvedSampleRate = nextSampleRate > 0 ? nextSampleRate : 44100
+        let resolvedSampleRate = Self.resolveSampleRate(nextSampleRate)
         let resolvedChannelCount = max(1, min(nextChannelCount, 2))
         if engine?.isRunning == true,
            player != nil,
@@ -3655,7 +7376,7 @@ private final class BroadcastMicrophoneMonitor {
             return false
         }
 
-        finishAudioGraph()
+        finishAudioGraph(countPendingAsDropped: true)
         guard let nextFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: resolvedSampleRate,
@@ -3714,7 +7435,7 @@ private final class BroadcastMicrophoneMonitor {
             writtenBuffers: writtenBuffers,
             droppedBuffers: droppedBuffers,
             estimatedLatencyMs: estimatedLatencyMs(running: running),
-            latencySource: running ? "ios-avaudiosession-output-buffer" : "",
+            latencySource: running ? "ios-avaudiosession-output-buffer+bounded-queue" : "",
             lastError: lastError,
             lifecycleEventCount: recovery.lifecycleEventCount,
             routeChangeCount: recovery.routeChangeCount,
@@ -3728,6 +7449,9 @@ private final class BroadcastMicrophoneMonitor {
     }
 
     private func registerAudioSessionNotifications() {
+        guard notificationTokens.isEmpty else {
+            return
+        }
         let center = NotificationCenter.default
         let audioSession = AVAudioSession.sharedInstance()
         notificationTokens = [
@@ -3750,14 +7474,19 @@ private final class BroadcastMicrophoneMonitor {
                 object: audioSession,
                 queue: nil
             ) { [weak self] _ in
-                self?.recoveryLock.performLocked {
-                    self?.recoveryState.recordMediaServicesReset()
-                }
+                self?.handleMediaServicesReset()
             }
         ]
     }
 
+    private func unregisterAudioSessionNotifications() {
+        notificationTokens.forEach(NotificationCenter.default.removeObserver)
+        notificationTokens = []
+    }
+
     private func handleInterruption(_ notification: Notification) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard
             let rawType = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue,
             let type = AVAudioSession.InterruptionType(rawValue: rawType)
@@ -3780,11 +7509,33 @@ private final class BroadcastMicrophoneMonitor {
     }
 
     private func handleRouteChange(_ notification: Notification) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         let rawReason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
         let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
         recoveryLock.performLocked {
             recoveryState.recordRouteChange(Self.routeChangeReasonLabel(reason))
         }
+        let route = Self.audioRoute()
+        if
+            configuration.monitorEnabled,
+            configuration.monitorVolume > 0,
+            configuration.monitorHeadphonesOnly,
+            !route.headphonesConnected
+        {
+            lastError = "Headphone output was removed; monitor audio stopped immediately."
+            finishAudioGraph(countPendingAsDropped: true)
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        recoveryLock.performLocked {
+            recoveryState.recordMediaServicesReset()
+        }
+        lastError = "Audio media services reset; monitor output is rebuilding."
+        finishAudioGraph(countPendingAsDropped: true)
     }
 
     private static func routeChangeReasonLabel(_ reason: AVAudioSession.RouteChangeReason?) -> String {
@@ -3815,9 +7566,32 @@ private final class BroadcastMicrophoneMonitor {
             return 0
         }
         let audioSession = AVAudioSession.sharedInstance()
-        let scheduledBufferDuration = Double(max(lastScheduledBufferFrames, 0)) / sampleRate
+        let scheduledFrames = queueLock.performLocked {
+            queueState.snapshot.scheduledFrames
+        }
+        let scheduledBufferDuration = Double(max(scheduledFrames, 0)) / sampleRate
         let totalSeconds = max(0, audioSession.outputLatency + audioSession.ioBufferDuration + scheduledBufferDuration)
-        return Int((totalSeconds * 1000).rounded(.up))
+        let totalMilliseconds = totalSeconds * 1_000
+        guard totalMilliseconds.isFinite else {
+            return 0
+        }
+        return Int(min(totalMilliseconds.rounded(.up), Double(Int.max)))
+    }
+
+    private static func resolveSampleRate(_ sampleRate: Double) -> Double {
+        guard
+            sampleRate.isFinite,
+            sampleRate >= minimumSampleRate,
+            sampleRate <= maximumSampleRate
+        else {
+            return fallbackSampleRate
+        }
+        return sampleRate
+    }
+
+    private static func maximumScheduledFrames(sampleRate: Double) -> Int {
+        let resolvedSampleRate = resolveSampleRate(sampleRate)
+        return max(Int((resolvedSampleRate * maximumScheduledDuration).rounded(.up)), 1)
     }
 
     private static func audioRoute() -> BroadcastAudioRoute {
@@ -3899,6 +7673,99 @@ private struct BroadcastAudioRoute: Equatable {
     let headphonesConnected: Bool
 }
 
+fileprivate struct BroadcastAudioTimestampScheduler {
+    private var nextPresentationTimeSeconds: Double?
+    private var rebaseSourceOnNextValidFrame = false
+
+    mutating func resetForDiscontinuity() {
+        rebaseSourceOnNextValidFrame = true
+    }
+
+    mutating func reset() {
+        nextPresentationTimeSeconds = nil
+        rebaseSourceOnNextValidFrame = false
+    }
+
+    mutating func observeSourcePresentationTime(
+        _ sourcePresentationTimeSeconds: Double,
+        minimumFrameDurationSeconds: Double
+    ) -> Bool {
+        let followingSourcePresentationTimeSeconds =
+            sourcePresentationTimeSeconds + minimumFrameDurationSeconds
+        guard
+            sourcePresentationTimeSeconds.isFinite,
+            minimumFrameDurationSeconds.isFinite,
+            minimumFrameDurationSeconds > 0,
+            followingSourcePresentationTimeSeconds.isFinite,
+            followingSourcePresentationTimeSeconds > sourcePresentationTimeSeconds
+        else {
+            return false
+        }
+        guard let nextPresentationTimeSeconds else {
+            self.nextPresentationTimeSeconds = sourcePresentationTimeSeconds
+            rebaseSourceOnNextValidFrame = false
+            return true
+        }
+        guard nextPresentationTimeSeconds.isFinite else {
+            reset()
+            self.nextPresentationTimeSeconds = sourcePresentationTimeSeconds
+            return true
+        }
+        if rebaseSourceOnNextValidFrame {
+            self.nextPresentationTimeSeconds = max(
+                nextPresentationTimeSeconds,
+                sourcePresentationTimeSeconds
+            )
+            rebaseSourceOnNextValidFrame = false
+        }
+        return true
+    }
+
+    mutating func schedule(frameDurationSeconds: Double) -> Double? {
+        guard
+            frameDurationSeconds.isFinite,
+            frameDurationSeconds > 0,
+            let presentationTimeSeconds = nextPresentationTimeSeconds,
+            presentationTimeSeconds.isFinite
+        else {
+            return nil
+        }
+        let followingPresentationTimeSeconds = presentationTimeSeconds + frameDurationSeconds
+        guard
+            followingPresentationTimeSeconds.isFinite,
+            followingPresentationTimeSeconds > presentationTimeSeconds
+        else {
+            return nil
+        }
+        nextPresentationTimeSeconds = followingPresentationTimeSeconds
+        return presentationTimeSeconds
+    }
+
+    mutating func advance(frameCount: Int, sampleRate: Double) -> Bool {
+        guard
+            frameCount >= 0,
+            sampleRate.isFinite,
+            sampleRate > 0,
+            let nextPresentationTimeSeconds,
+            nextPresentationTimeSeconds.isFinite
+        else {
+            return false
+        }
+        let durationSeconds = Double(frameCount) / sampleRate
+        let advancedPresentationTimeSeconds = nextPresentationTimeSeconds + durationSeconds
+        guard
+            durationSeconds.isFinite,
+            durationSeconds >= 0,
+            advancedPresentationTimeSeconds.isFinite,
+            advancedPresentationTimeSeconds >= nextPresentationTimeSeconds
+        else {
+            return false
+        }
+        self.nextPresentationTimeSeconds = advancedPresentationTimeSeconds
+        return true
+    }
+}
+
 private enum BroadcastMicrophoneMonitorError: LocalizedError {
     case formatUnavailable
     case bufferUnavailable
@@ -3929,18 +7796,27 @@ final class BroadcastAudioEncoder {
     private var audioSpecificConfig = Data()
     private var mixerInputFormat: AudioStreamBasicDescription?
     private var sourceConverters: [BroadcastAudioSource: BroadcastAudioPCMConverter] = [:]
-    private var appPCMQueue: [Float] = []
-    private var microphonePCMQueue: [Float] = []
-    private var mixerNextPresentationTimeSeconds: Double?
+    private var appPCMQueue = BroadcastPCMQueue()
+    private var microphonePCMQueue = BroadcastPCMQueue()
+    private var mixerTimestampScheduler = BroadcastAudioTimestampScheduler()
+    private let appAudioAlignmentDelay = BroadcastInterleavedFrameDelay(
+        maximumDelayFrames: 10_000,
+        maximumChannelCount: 2
+    )
+    private var pitchAlgorithmicLatencyFrames = 0
+    private var pitchAlignmentWarmupFrames = 0
+    private var pitchAlignmentReady = true
+    private var lastAlignedPresentationTimeSeconds: Double?
     private var currentStats = BroadcastAudioEncoderStats()
     private var recoveryTracker = BroadcastAudioEncoderRecoveryTracker()
-    private let microphoneProcessor: BroadcastMicrophoneProcessor
-    private let microphoneMonitor: BroadcastMicrophoneMonitor
+    private var microphoneProcessor: BroadcastMicrophoneProcessor
+    private var microphoneMonitor: BroadcastMicrophoneMonitor
+    private var microphoneDucker: BroadcastAudioDucker
     private let mixerChannelCount = 2
     private let mixerFramesPerAACPacket = 1024
     private let mixerSoloFlushFrameThreshold = 2048
-    private let appGain: Float
-    private let microphoneGain: Float
+    private var appGain: Float
+    private var microphoneGain: Float
 
     var stats: BroadcastAudioEncoderStats {
         statsLock.performLocked {
@@ -3958,7 +7834,33 @@ final class BroadcastAudioEncoder {
         microphoneGain = configuration.broadcastMixer.mic.effectiveVolume
         microphoneProcessor = BroadcastMicrophoneProcessor(configuration: configuration.micEffects)
         microphoneMonitor = BroadcastMicrophoneMonitor(configuration: configuration.micEffects)
+        microphoneDucker = BroadcastAudioDucker(configuration: configuration.micEffects)
         currentStats.configureMicEffects(configuration.micEffects)
+    }
+
+    func updateLiveProcessing(
+        micEffects: BroadcastMicEffectsConfiguration,
+        broadcastMixer: BroadcastMixerConfiguration,
+        micEffectsChanged: Bool
+    ) {
+        encoderLock.lock()
+        defer { encoderLock.unlock() }
+        if micEffectsChanged {
+            microphoneDucker.updateConfiguration(micEffects)
+            microphoneProcessor = BroadcastMicrophoneProcessor(configuration: micEffects)
+            resetPitchAlignmentForLiveConfigurationChange()
+            let monitorSnapshot = microphoneMonitor.updateConfiguration(micEffects)
+            statsLock.performLocked {
+                self.currentStats.updateMicEffectsConfiguration(micEffects)
+                self.currentStats.recordMicrophoneMonitor(monitorSnapshot)
+            }
+        }
+        appGain = broadcastMixer.appAudio.effectiveVolume
+        microphoneGain = broadcastMixer.mic.effectiveVolume
+        if !microphoneGain.isFinite || microphoneGain <= 0 {
+            microphoneDucker.resetEnvelope()
+        }
+        recordDuckingSnapshotLocked()
     }
 
     deinit {
@@ -4066,14 +7968,47 @@ final class BroadcastAudioEncoder {
         sourceConverters = [:]
         appPCMQueue.removeAll(keepingCapacity: false)
         microphonePCMQueue.removeAll(keepingCapacity: false)
-        mixerNextPresentationTimeSeconds = nil
-        microphoneMonitor.finish()
+        mixerTimestampScheduler.reset()
+        appAudioAlignmentDelay.reset()
+        microphoneProcessor.reset()
+        microphoneDucker.resetEnvelope()
+        pitchAlgorithmicLatencyFrames = 0
+        pitchAlignmentWarmupFrames = 0
+        pitchAlignmentReady = true
+        lastAlignedPresentationTimeSeconds = nil
+        let monitorSnapshot = microphoneMonitor.finish()
+        recordDuckingSnapshotLocked()
+        statsLock.performLocked {
+            self.currentStats.recordMicrophoneMonitor(monitorSnapshot)
+        }
+    }
+
+    func resetForDiscontinuity() {
+        encoderLock.lock()
+        defer { encoderLock.unlock() }
+        _ = resetConvertersForDiscontinuityLocked()
+        let monitorSnapshot = microphoneMonitor.finish(countPendingAsDropped: true)
+        statsLock.performLocked {
+            self.currentStats.recordMicrophoneMonitor(monitorSnapshot)
+        }
     }
 
     private func recordRecoverySnapshotLocked() {
         let snapshot = recoveryTracker.snapshot()
         statsLock.performLocked {
             self.currentStats.recordRecovery(snapshot)
+        }
+    }
+
+    private func recordDuckingSnapshotLocked() {
+        let snapshot = microphoneDucker.snapshot
+        statsLock.performLocked {
+            self.currentStats.recordDucking(
+                active: snapshot.active,
+                duckedFrames: snapshot.duckedFrames,
+                currentGain: snapshot.currentGain,
+                maximumReductionDb: snapshot.maximumReductionDb
+            )
         }
     }
 
@@ -4115,7 +8050,12 @@ final class BroadcastAudioEncoder {
         let discardedQueuedFrames = (appPCMQueue.count + microphonePCMQueue.count) / mixerChannelCount
         appPCMQueue.removeAll(keepingCapacity: true)
         microphonePCMQueue.removeAll(keepingCapacity: true)
-        mixerNextPresentationTimeSeconds = nil
+        mixerTimestampScheduler.resetForDiscontinuity()
+        appAudioAlignmentDelay.reset()
+        microphoneProcessor.reset()
+        microphoneDucker.resetEnvelope()
+        recordDuckingSnapshotLocked()
+        pitchAlignmentReady = pitchAlgorithmicLatencyFrames == 0
         return discardedQueuedFrames
     }
 
@@ -4138,8 +8078,14 @@ final class BroadcastAudioEncoder {
             return 0
         }
 
-        if mixerNextPresentationTimeSeconds == nil {
-            mixerNextPresentationTimeSeconds = pcmFrame.presentationTimeSeconds
+        let mixerFrameDurationSeconds = mixerInputFormat.mSampleRate > 0
+            ? Double(mixerFramesPerAACPacket) / mixerInputFormat.mSampleRate
+            : 0
+        guard mixerTimestampScheduler.observeSourcePresentationTime(
+            pcmFrame.presentationTimeSeconds,
+            minimumFrameDurationSeconds: mixerFrameDurationSeconds
+        ) else {
+            throw BroadcastAudioEncoderError.invalidPresentationTime
         }
         appendPCMFrame(pcmFrame, source: source)
         let frames = try drainMixer()
@@ -4171,6 +8117,34 @@ final class BroadcastAudioEncoder {
             mBitsPerChannel: UInt32(MemoryLayout<Float>.size * 8),
             mReserved: 0
         )
+        configurePitchAlignment(sampleRate: resolvedSampleRate)
+    }
+
+    private func configurePitchAlignment(sampleRate: Double, force: Bool = false) {
+        let latencyFrames = microphoneProcessor.algorithmicLatencyFrames(sampleRate: sampleRate)
+        let warmupFrames = microphoneProcessor.alignmentWarmupFrames(sampleRate: sampleRate)
+        guard
+            force ||
+            latencyFrames != pitchAlgorithmicLatencyFrames ||
+            warmupFrames != pitchAlignmentWarmupFrames
+        else {
+            return
+        }
+        appAudioAlignmentDelay.reset()
+        pitchAlgorithmicLatencyFrames = latencyFrames
+        pitchAlignmentWarmupFrames = warmupFrames
+        pitchAlignmentReady = latencyFrames == 0
+    }
+
+    private func resetPitchAlignmentForLiveConfigurationChange() {
+        _ = clearMixerQueuesLocked()
+        guard let mixerInputFormat else {
+            pitchAlgorithmicLatencyFrames = 0
+            pitchAlignmentWarmupFrames = 0
+            pitchAlignmentReady = true
+            return
+        }
+        configurePitchAlignment(sampleRate: mixerInputFormat.mSampleRate, force: true)
     }
 
     private func sourcePCMConverter(
@@ -4196,7 +8170,12 @@ final class BroadcastAudioEncoder {
             statsLock.performLocked {
                 self.currentStats.recordAppAudioLevel(levelMeasurement)
             }
-            appPCMQueue.append(contentsOf: frame.samples)
+            let alignedSamples = appAudioAlignmentDelay.process(
+                frame.samples,
+                delayFrames: pitchAlgorithmicLatencyFrames,
+                channelCount: frame.channelCount
+            )
+            appPCMQueue.append(contentsOf: alignedSamples)
         case .microphone:
             let processedFrame = microphoneProcessor.process(
                 frame.samples,
@@ -4208,16 +8187,29 @@ final class BroadcastAudioEncoder {
                 levelGain: microphoneGain
             )
             statsLock.performLocked {
-                self.currentStats.recordMicrophoneProcessing(processedFrame)
+                self.currentStats.recordMicrophoneProcessing(
+                    processedFrame,
+                    sampleRate: frame.sampleRate
+                )
                 self.currentStats.recordMicrophoneLevel(levelMeasurement)
             }
-            let monitorSnapshot = microphoneMonitor.write(
-                samples: processedFrame.samples,
-                channelCount: frame.channelCount,
-                sampleRate: frame.sampleRate
+            pitchAlignmentReady = processedFrame.alignmentReady
+            let warmupSampleCount = min(
+                processedFrame.alignmentWarmupDiscardFrames * max(frame.channelCount, 1),
+                processedFrame.samples.count
             )
-            statsLock.performLocked {
-                self.currentStats.recordMicrophoneMonitor(monitorSnapshot)
+            let monitorSamples = warmupSampleCount == 0
+                ? processedFrame.samples
+                : Array(processedFrame.samples.dropFirst(warmupSampleCount))
+            if !monitorSamples.isEmpty {
+                let monitorSnapshot = microphoneMonitor.write(
+                    samples: monitorSamples,
+                    channelCount: frame.channelCount,
+                    sampleRate: frame.sampleRate
+                )
+                statsLock.performLocked {
+                    self.currentStats.recordMicrophoneMonitor(monitorSnapshot)
+                }
             }
             microphonePCMQueue.append(contentsOf: processedFrame.samples)
         case .mixed:
@@ -4244,24 +8236,31 @@ final class BroadcastAudioEncoder {
                 break
             }
 
-            let includeApp = bothReady || appSoloReady
-            let includeMicrophone = bothReady || microphoneSoloReady
-            let appSamples = includeApp
-                ? dequeueSamples(from: &appPCMQueue, sampleCount: chunkSamples)
-                : [Float](repeating: 0, count: chunkSamples)
-            let microphoneSamples = includeMicrophone
-                ? dequeueSamples(from: &microphonePCMQueue, sampleCount: chunkSamples)
-                : [Float](repeating: 0, count: chunkSamples)
+            let appSamples = appPCMQueue.dequeue(sampleCount: chunkSamples)
+            let microphoneSamples = microphonePCMQueue.dequeue(sampleCount: chunkSamples)
 
             var mixedSamples = [Float](repeating: 0, count: chunkSamples)
             var mixedClippedSampleCount = 0
-            for index in 0..<chunkSamples {
-                let mixed = appSamples[index] * appGain + microphoneSamples[index] * microphoneGain
-                if !mixed.isFinite || abs(mixed) >= 1 {
-                    mixedClippedSampleCount += 1
+            for frameIndex in 0..<mixerFramesPerAACPacket {
+                let frameOffset = frameIndex * mixerChannelCount
+                let duckingGain = microphoneDucker.processFrame(
+                    microphoneSamples: microphoneSamples,
+                    frameOffset: frameOffset,
+                    channelCount: mixerChannelCount,
+                    microphoneGain: microphoneGain,
+                    sampleRate: mixerInputFormat.mSampleRate
+                )
+                for channel in 0..<mixerChannelCount {
+                    let index = frameOffset + channel
+                    let mixed = appSamples[index] * appGain * duckingGain +
+                        microphoneSamples[index] * microphoneGain
+                    if !mixed.isFinite || abs(mixed) >= 1 {
+                        mixedClippedSampleCount += 1
+                    }
+                    mixedSamples[index] = BroadcastAudioSoftLimiter.limit(mixed)
                 }
-                mixedSamples[index] = Swift.min(Float(1), Swift.max(Float(-1), mixed))
             }
+            recordDuckingSnapshotLocked()
             let levelMeasurement = BroadcastAudioLevelMeasurement(
                 samples: mixedSamples,
                 clippedSampleCount: mixedClippedSampleCount
@@ -4276,16 +8275,6 @@ final class BroadcastAudioEncoder {
         return outputFrames
     }
 
-    private func dequeueSamples(from queue: inout [Float], sampleCount: Int) -> [Float] {
-        var output = [Float](repeating: 0, count: sampleCount)
-        let copiedSampleCount = min(sampleCount, queue.count)
-        if copiedSampleCount > 0 {
-            output.replaceSubrange(0..<copiedSampleCount, with: queue.prefix(copiedSampleCount))
-            queue.removeFirst(copiedSampleCount)
-        }
-        return output
-    }
-
     private func encodeMixedSamples(
         _ samples: [Float],
         inputFormat: AudioStreamBasicDescription
@@ -4296,11 +8285,28 @@ final class BroadcastAudioEncoder {
             throw BroadcastAudioEncoderError.converterCreateFailed(kAudio_ParamError)
         }
 
-        let presentationTimeSeconds = mixerNextPresentationTimeSeconds ?? 0
         let durationSeconds = inputFormat.mSampleRate > 0
             ? Double(mixerFramesPerAACPacket) / inputFormat.mSampleRate
             : 0
-        mixerNextPresentationTimeSeconds = presentationTimeSeconds + durationSeconds
+        guard let scheduledPresentationTimeSeconds = mixerTimestampScheduler.schedule(
+            frameDurationSeconds: durationSeconds
+        ) else {
+            throw BroadcastAudioEncoderError.invalidPresentationTime
+        }
+        let latencySeconds = inputFormat.mSampleRate > 0
+            ? Double(pitchAlgorithmicLatencyFrames) / inputFormat.mSampleRate
+            : 0
+        let latencyAdjustedPresentationTimeSeconds = scheduledPresentationTimeSeconds - latencySeconds
+        let monotonicFloor = lastAlignedPresentationTimeSeconds.map { $0 + durationSeconds }
+            ?? latencyAdjustedPresentationTimeSeconds
+        let presentationTimeSeconds = max(
+            latencyAdjustedPresentationTimeSeconds,
+            monotonicFloor
+        )
+        guard presentationTimeSeconds.isFinite else {
+            throw BroadcastAudioEncoderError.invalidPresentationTime
+        }
+        lastAlignedPresentationTimeSeconds = presentationTimeSeconds
 
         let inputData = samples.withUnsafeBufferPointer { bufferPointer -> Data in
             guard let baseAddress = bufferPointer.baseAddress else {
@@ -4309,7 +8315,7 @@ final class BroadcastAudioEncoder {
             return Data(bytes: baseAddress, count: samples.count * MemoryLayout<Float>.size)
         }
 
-        return try encodeInputData(
+        let encodedFrames = try encodeInputData(
             inputData,
             source: .mixed,
             converter: converter,
@@ -4318,6 +8324,15 @@ final class BroadcastAudioEncoder {
             presentationTimeSeconds: presentationTimeSeconds,
             durationSeconds: durationSeconds
         )
+        if !encodedFrames.isEmpty {
+            statsLock.performLocked {
+                self.currentStats.recordPitchTimestampAdjustment(
+                    latencyFrames: self.pitchAlgorithmicLatencyFrames,
+                    alignmentReady: self.pitchAlignmentReady
+                )
+            }
+        }
+        return encodedFrames
     }
 
     private func configureConverterIfNeeded(inputFormat: inout AudioStreamBasicDescription) throws {
@@ -4580,17 +8595,115 @@ private let videoCompressionOutputCallback: VTCompressionOutputCallback = { refc
         return
     }
     let encoder = Unmanaged<BroadcastVideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-    encoder.handleOutput(status: status, sampleBuffer: sampleBuffer)
+    encoder.handleOutput(
+        status: status,
+        sampleBuffer: sampleBuffer,
+        outputArrivalTimeSeconds: ProcessInfo.processInfo.systemUptime
+    )
+}
+
+fileprivate struct BroadcastVideoTimestampScheduler {
+    private static let maximumCadenceCatchUpFrames = 600
+    private var nextPresentationTime: CMTime?
+    private var sourcePresentationTimeOffset = CMTime.zero
+    private var rebaseSourceOnNextValidFrame = false
+
+    mutating func resetForDiscontinuity() {
+        rebaseSourceOnNextValidFrame = true
+    }
+
+    mutating func reset() {
+        nextPresentationTime = nil
+        sourcePresentationTimeOffset = .zero
+        rebaseSourceOnNextValidFrame = false
+    }
+
+    mutating func schedule(
+        sourcePresentationTime: CMTime,
+        frameDuration: CMTime
+    ) -> CMTime? {
+        guard
+            frameDuration.isValid,
+            frameDuration.isNumeric,
+            CMTimeCompare(frameDuration, .zero) > 0
+        else {
+            return nil
+        }
+        let sourceIsValid = sourcePresentationTime.isValid && sourcePresentationTime.isNumeric
+
+        guard var scheduledPresentationTime = nextPresentationTime else {
+            let firstPresentationTime = sourceIsValid ? sourcePresentationTime : .zero
+            let followingPresentationTime = CMTimeAdd(firstPresentationTime, frameDuration)
+            guard
+                followingPresentationTime.isValid,
+                followingPresentationTime.isNumeric,
+                CMTimeCompare(followingPresentationTime, firstPresentationTime) > 0
+            else {
+                return nil
+            }
+            nextPresentationTime = followingPresentationTime
+            sourcePresentationTimeOffset = .zero
+            rebaseSourceOnNextValidFrame = false
+            return firstPresentationTime
+        }
+
+        if sourceIsValid {
+            if rebaseSourceOnNextValidFrame {
+                sourcePresentationTimeOffset = CMTimeCompare(sourcePresentationTime, scheduledPresentationTime) < 0
+                    ? CMTimeSubtract(scheduledPresentationTime, sourcePresentationTime)
+                    : .zero
+                rebaseSourceOnNextValidFrame = false
+            }
+            let adjustedSourcePresentationTime = CMTimeAdd(
+                sourcePresentationTime,
+                sourcePresentationTimeOffset
+            )
+            guard
+                adjustedSourcePresentationTime.isValid,
+                adjustedSourcePresentationTime.isNumeric,
+                CMTimeCompare(adjustedSourcePresentationTime, scheduledPresentationTime) >= 0
+            else {
+                return nil
+            }
+            let continuityPresentationTime = scheduledPresentationTime
+            var catchUpFrameCount = 0
+            while CMTimeCompare(
+                CMTimeAdd(scheduledPresentationTime, frameDuration),
+                adjustedSourcePresentationTime
+            ) <= 0 {
+                if catchUpFrameCount >= Self.maximumCadenceCatchUpFrames {
+                    scheduledPresentationTime = continuityPresentationTime
+                    sourcePresentationTimeOffset = .zero
+                    rebaseSourceOnNextValidFrame = true
+                    break
+                }
+                scheduledPresentationTime = CMTimeAdd(scheduledPresentationTime, frameDuration)
+                catchUpFrameCount += 1
+            }
+        }
+
+        let followingPresentationTime = CMTimeAdd(scheduledPresentationTime, frameDuration)
+        guard
+            followingPresentationTime.isValid,
+            followingPresentationTime.isNumeric,
+            CMTimeCompare(followingPresentationTime, scheduledPresentationTime) > 0
+        else {
+            return nil
+        }
+        nextPresentationTime = followingPresentationTime
+        return scheduledPresentationTime
+    }
 }
 
 final class BroadcastVideoEncoder {
     private let configuration: BroadcastUploadConfiguration
     private let onEncodedFrame: (BroadcastEncodedVideoFrame) -> Void
+    private let onOutputFailure: (BroadcastVideoEncoderError) -> Void
     private let encoderInstanceID = UUID().uuidString
     private let encoderQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.video-encoder")
     private var session: VTCompressionSession?
     private var forceNextKeyframe = false
-    private var nextFramePresentationTime: CMTime?
+    private var presentationScheduler = BroadcastVideoTimestampScheduler()
     private let statsLock = NSLock()
     private var currentStats = BroadcastVideoEncoderStats()
 
@@ -4602,10 +8715,12 @@ final class BroadcastVideoEncoder {
 
     init(
         configuration: BroadcastUploadConfiguration,
-        onEncodedFrame: @escaping (BroadcastEncodedVideoFrame) -> Void
+        onEncodedFrame: @escaping (BroadcastEncodedVideoFrame) -> Void,
+        onOutputFailure: @escaping (BroadcastVideoEncoderError) -> Void
     ) throws {
         self.configuration = configuration
         self.onEncodedFrame = onEncodedFrame
+        self.onOutputFailure = onOutputFailure
         try configureSession()
     }
 
@@ -4652,6 +8767,13 @@ final class BroadcastVideoEncoder {
         }
     }
 
+    func resetForDiscontinuity() {
+        encoderQueue.sync {
+            presentationScheduler.resetForDiscontinuity()
+            forceNextKeyframe = true
+        }
+    }
+
     private func encodeLocked(_ sampleBuffer: CMSampleBuffer) throws {
         guard let session else {
             throw BroadcastVideoEncoderError.sessionCreateFailed(kVTInvalidSessionErr)
@@ -4692,15 +8814,20 @@ final class BroadcastVideoEncoder {
             VTCompressionSessionInvalidate(session)
             self.session = nil
             forceNextKeyframe = false
-            nextFramePresentationTime = nil
+            presentationScheduler.reset()
         }
     }
 
-    fileprivate func handleOutput(status: OSStatus, sampleBuffer: CMSampleBuffer?) {
+    fileprivate func handleOutput(
+        status: OSStatus,
+        sampleBuffer: CMSampleBuffer?,
+        outputArrivalTimeSeconds: Double
+    ) {
         guard status == noErr else {
             statsLock.performLocked {
                 currentStats.recordStatus(status)
             }
+            onOutputFailure(.encodeFailed(status))
             return
         }
         guard
@@ -4711,23 +8838,39 @@ final class BroadcastVideoEncoder {
             statsLock.performLocked {
                 currentStats.recordStatus(-1)
             }
+            onOutputFailure(.encodeFailed(-1))
             return
         }
 
         statsLock.performLocked {
-            currentStats.record(encodedFrame, encoderInstanceID: encoderInstanceID)
+            currentStats.record(
+                encodedFrame,
+                encoderInstanceID: encoderInstanceID,
+                outputArrivalTimeSeconds: outputArrivalTimeSeconds
+            )
         }
         onEncodedFrame(encodedFrame)
     }
 
     private func configureSession() throws {
         var nextSession: VTCompressionSession?
+        let encoderSpecification: CFDictionary?
+        let hardwareVideoEncoderRequired: Bool
+        if #available(iOS 17.4, *) {
+            encoderSpecification = [
+                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any
+            ] as CFDictionary
+            hardwareVideoEncoderRequired = true
+        } else {
+            encoderSpecification = nil
+            hardwareVideoEncoderRequired = false
+        }
         let createStatus = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             width: Int32(configuration.width),
             height: Int32(configuration.height),
             codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
+            encoderSpecification: encoderSpecification,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
             outputCallback: videoCompressionOutputCallback,
@@ -4735,49 +8878,127 @@ final class BroadcastVideoEncoder {
             compressionSessionOut: &nextSession
         )
 
-        guard createStatus == noErr, let nextSession else {
+        guard createStatus == noErr else {
+            if let nextSession {
+                VTCompressionSessionInvalidate(nextSession)
+            }
+            session = nil
             throw BroadcastVideoEncoderError.sessionCreateFailed(createStatus)
         }
+        guard let nextSession else {
+            session = nil
+            throw BroadcastVideoEncoderError.sessionCreateFailed(kVTInvalidSessionErr)
+        }
 
-        session = nextSession
-        try setProperty(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, name: "RealTime")
-        try setProperty(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, name: "AllowFrameReordering")
-        try setProperty(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel, name: "ProfileLevel")
+        var configurationCommitted = false
+        defer {
+            if !configurationCommitted {
+                VTCompressionSessionInvalidate(nextSession)
+                session = nil
+            }
+        }
+
+        try setProperty(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, name: "RealTime", on: nextSession)
+        try setProperty(
+            kVTCompressionPropertyKey_AllowFrameReordering,
+            kCFBooleanFalse,
+            name: "AllowFrameReordering",
+            on: nextSession
+        )
+        try setProperty(
+            kVTCompressionPropertyKey_ProfileLevel,
+            kVTProfileLevel_H264_Baseline_AutoLevel,
+            name: "ProfileLevel",
+            on: nextSession
+        )
         try setProperty(
             kVTCompressionPropertyKey_AverageBitRate,
             NSNumber(value: configuration.videoBitrateKbps * 1000),
-            name: "AverageBitRate"
+            name: "AverageBitRate",
+            on: nextSession
         )
         statsLock.performLocked {
             currentStats.resetBitrate(targetKbps: configuration.videoBitrateKbps)
         }
-        try setProperty(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: configuration.fps * 2), name: "MaxKeyFrameInterval")
-        try setProperty(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: configuration.fps), name: "ExpectedFrameRate")
+        try setProperty(
+            kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            NSNumber(value: configuration.fps * 2),
+            name: "MaxKeyFrameInterval",
+            on: nextSession
+        )
+        try setProperty(
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+            NSNumber(value: LiveCasterFrameRatePolicy.maximumKeyFrameIntervalSeconds),
+            name: "MaxKeyFrameIntervalDuration",
+            on: nextSession
+        )
+        try setProperty(
+            kVTCompressionPropertyKey_ExpectedFrameRate,
+            NSNumber(value: configuration.fps),
+            name: "ExpectedFrameRate",
+            on: nextSession
+        )
 
-        VTCompressionSessionPrepareToEncodeFrames(nextSession)
-        let expectedFrameRate = copyNumberProperty(kVTCompressionPropertyKey_ExpectedFrameRate) ?? 0
+        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(nextSession)
+        guard prepareStatus == noErr else {
+            throw BroadcastVideoEncoderError.sessionPrepareFailed(prepareStatus)
+        }
+
+        var hardwareVideoEncoderVerified = false
+        if #available(iOS 17.4, *) {
+            let hardwareAcceleration = Self.copyBooleanProperty(
+                nextSession,
+                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder
+            )
+            guard hardwareAcceleration.status == noErr, hardwareAcceleration.value else {
+                throw BroadcastVideoEncoderError.hardwareEncoderUnavailable(
+                    hardwareAcceleration.status == noErr
+                        ? kVTVideoEncoderNotAvailableNowErr
+                        : hardwareAcceleration.status
+                )
+            }
+            hardwareVideoEncoderVerified = true
+        }
+
+        let expectedFrameRate = Self.copyNumberProperty(
+            nextSession,
+            key: kVTCompressionPropertyKey_ExpectedFrameRate
+        ) ?? 0
+        session = nextSession
         statsLock.performLocked {
             currentStats.configureActiveEncoder(
                 instanceID: encoderInstanceID,
-                expectedFrameRate: expectedFrameRate
+                expectedFrameRate: expectedFrameRate,
+                hardwareVideoEncoderRequired: hardwareVideoEncoderRequired,
+                hardwareVideoEncoderVerified: hardwareVideoEncoderVerified
             )
         }
+        configurationCommitted = true
     }
 
     private func setProperty(_ key: CFString, _ value: CFTypeRef, name: String) throws {
         guard let session else {
             throw BroadcastVideoEncoderError.sessionCreateFailed(kVTInvalidSessionErr)
         }
+        try setProperty(key, value, name: name, on: session)
+    }
+
+    private func setProperty(
+        _ key: CFString,
+        _ value: CFTypeRef,
+        name: String,
+        on session: VTCompressionSession
+    ) throws {
         let status = VTSessionSetProperty(session, key: key, value: value)
         guard status == noErr else {
             throw BroadcastVideoEncoderError.propertySetFailed(name, status)
         }
     }
 
-    private func copyNumberProperty(_ key: CFString) -> Double? {
-        guard let session else {
-            return nil
-        }
+    private static func copyNumberProperty(
+        _ session: VTCompressionSession,
+        key: CFString
+    ) -> Double? {
         var unmanagedPropertyValue: Unmanaged<CFTypeRef>?
         let status = withUnsafeMutablePointer(to: &unmanagedPropertyValue) { valuePointer in
             VTSessionCopyProperty(
@@ -4797,33 +9018,38 @@ final class BroadcastVideoEncoder {
         return number.doubleValue
     }
 
+    @available(iOS 17.4, *)
+    private static func copyBooleanProperty(
+        _ session: VTCompressionSession,
+        key: CFString
+    ) -> (status: OSStatus, value: Bool) {
+        var unmanagedPropertyValue: Unmanaged<CFTypeRef>?
+        let status = withUnsafeMutablePointer(to: &unmanagedPropertyValue) { valuePointer in
+            VTSessionCopyProperty(
+                session,
+                key: key,
+                allocator: kCFAllocatorDefault,
+                valueOut: UnsafeMutableRawPointer(valuePointer)
+            )
+        }
+        guard
+            status == noErr,
+            let propertyValue = unmanagedPropertyValue?.takeRetainedValue() as? NSNumber
+        else {
+            return (status, false)
+        }
+        return (status, propertyValue.boolValue)
+    }
+
     private var targetFrameDuration: CMTime {
         CMTime(value: 1, timescale: CMTimeScale(max(configuration.fps, 1)))
     }
 
     private func scheduledPresentationTime(for sourcePresentationTime: CMTime) -> CMTime? {
-        let duration = targetFrameDuration
-        let sourceIsValid = sourcePresentationTime.isValid && sourcePresentationTime.isNumeric
-
-        guard var scheduledPresentationTime = nextFramePresentationTime else {
-            let firstPresentationTime = sourceIsValid
-                ? sourcePresentationTime
-                : CMTime(value: 0, timescale: duration.timescale)
-            nextFramePresentationTime = CMTimeAdd(firstPresentationTime, duration)
-            return firstPresentationTime
-        }
-
-        if sourceIsValid {
-            guard CMTimeCompare(sourcePresentationTime, scheduledPresentationTime) >= 0 else {
-                return nil
-            }
-            while CMTimeCompare(CMTimeAdd(scheduledPresentationTime, duration), sourcePresentationTime) <= 0 {
-                scheduledPresentationTime = CMTimeAdd(scheduledPresentationTime, duration)
-            }
-        }
-
-        nextFramePresentationTime = CMTimeAdd(scheduledPresentationTime, duration)
-        return scheduledPresentationTime
+        presentationScheduler.schedule(
+            sourcePresentationTime: sourcePresentationTime,
+            frameDuration: targetFrameDuration
+        )
     }
 
     private static func makeEncodedFrame(_ sampleBuffer: CMSampleBuffer) -> BroadcastEncodedVideoFrame? {
@@ -5003,6 +9229,10 @@ struct BroadcastSceneCompositionSummary: Equatable {
     let runtimeCompositionFailureCount: Int
     let liveRenderGraphReloadCount: Int
     let liveRenderGraphRejectedUpdateCount: Int
+    let activeRenderGraphUpdatedAt: Double
+    let rejectedRenderGraphUpdatedAt: Double
+    let liveRenderGraphUpdateFailure: String
+    let transitionTelemetry: BroadcastSceneTransitionTelemetry
     let appliedCount: Int
     let appliedKinds: [String]
     let skippedCount: Int
@@ -5032,6 +9262,10 @@ struct BroadcastSceneCompositionSummary: Equatable {
         runtimeCompositionFailureCount: 0,
         liveRenderGraphReloadCount: 0,
         liveRenderGraphRejectedUpdateCount: 0,
+        activeRenderGraphUpdatedAt: 0,
+        rejectedRenderGraphUpdatedAt: 0,
+        liveRenderGraphUpdateFailure: "",
+        transitionTelemetry: .idle,
         appliedCount: 0,
         appliedKinds: [],
         skippedCount: 0,
@@ -5101,13 +9335,16 @@ struct BroadcastSceneCompositionSummary: Equatable {
     }
 
     func asDictionary() -> [String: Any] {
-        [
+        var dictionary: [String: Any] = [
             "runtimeCompositorBackend": runtimeCompositorBackend,
             "runtimeCompositedFrameCount": runtimeCompositedFrameCount,
             "runtimeDroppedFrameCount": runtimeDroppedFrameCount,
             "runtimeCompositionFailureCount": runtimeCompositionFailureCount,
             "liveRenderGraphReloadCount": liveRenderGraphReloadCount,
             "liveRenderGraphRejectedUpdateCount": liveRenderGraphRejectedUpdateCount,
+            "activeRenderGraphUpdatedAt": activeRenderGraphUpdatedAt,
+            "rejectedRenderGraphUpdatedAt": rejectedRenderGraphUpdatedAt,
+            "liveRenderGraphUpdateFailure": liveRenderGraphUpdateFailure,
             "appliedCount": appliedCount,
             "appliedKinds": appliedKinds,
             "skippedCount": skippedCount,
@@ -5132,6 +9369,21 @@ struct BroadcastSceneCompositionSummary: Equatable {
             "live2dActivePoseCount": live2dPoseSummary.activePoseCount,
             "live2dMissingPoseCount": live2dPoseSummary.missingPoseCount,
             "live2dRuntimeStatuses": live2dPoseSummary.runtimeStatuses,
+            "live2dRendererStatus": live2dPoseSummary.rendererStatus,
+            "live2dRendererBackend": live2dPoseSummary.rendererBackend,
+            "live2dSdkAvailable": live2dPoseSummary.sdkAvailable,
+            "live2dSdkCoreVersion": live2dPoseSummary.sdkCoreVersion,
+            "live2dSdkFingerprintVerified": live2dPoseSummary.sdkFingerprintVerified,
+            "live2dSdkMode": live2dPoseSummary.sdkMode,
+            "live2dSdkReleaseTrustVerified": live2dPoseSummary.sdkReleaseTrustVerified,
+            "live2dModelLoadedCount": live2dPoseSummary.modelLoadedCount,
+            "live2dRenderedSourceCount": live2dPoseSummary.renderedSourceCount,
+            "live2dRenderMissingCount": live2dPoseSummary.renderMissingCount,
+            "live2dRenderFailureCount": live2dPoseSummary.renderFailureCount,
+            "live2dRenderAttemptCount": live2dPoseSummary.renderAttemptCount,
+            "live2dRenderSuccessCount": live2dPoseSummary.renderSuccessCount,
+            "live2dRenderedPixelCount": live2dPoseSummary.renderedPixelCount,
+            "live2dPoseAppliedSourceCount": live2dPoseSummary.poseAppliedSourceCount,
             "vrmSourceCount": vrmPoseSummary.sourceCount,
             "vrmPosePayloadCount": vrmPoseSummary.posePayloadCount,
             "vrmActivePoseCount": vrmPoseSummary.activePoseCount,
@@ -5171,8 +9423,17 @@ struct BroadcastSceneCompositionSummary: Equatable {
             "vrmRenderedSourceCount": vrmPoseSummary.renderedSourceCount,
             "vrmRenderMissingCount": vrmPoseSummary.renderMissingCount,
             "vrmRenderFailureCount": vrmPoseSummary.renderFailureCount,
+            "vrmRenderAttemptCount": vrmPoseSummary.renderAttemptCount,
+            "vrmRenderSuccessCount": vrmPoseSummary.renderSuccessCount,
+            "vrmRenderFailureAttemptCount": vrmPoseSummary.renderFailureAttemptCount,
+            "vrmRenderCoalescedRequestCount": vrmPoseSummary.renderCoalescedRequestCount,
+            "vrmLastRenderDurationMs": vrmPoseSummary.lastRenderDurationMs,
+            "vrmMaxRenderDurationMs": vrmPoseSummary.maxRenderDurationMs,
+            "vrmLastRenderFailureCode": vrmPoseSummary.lastRenderFailureCode,
             "message": message
         ]
+        dictionary.merge(transitionTelemetry.asDictionary()) { _, transitionValue in transitionValue }
+        return dictionary
     }
 }
 
@@ -5182,21 +9443,83 @@ struct BroadcastLive2DPoseSummary: Equatable {
     let activePoseCount: Int
     let missingPoseCount: Int
     let runtimeStatuses: [String]
+    let rendererStatus: String
+    let rendererBackend: String
+    let sdkAvailable: Bool
+    let sdkCoreVersion: Int
+    let sdkFingerprintVerified: Bool
+    let sdkMode: String
+    let sdkReleaseTrustVerified: Bool
+    let modelLoadedCount: Int
+    let renderedSourceCount: Int
+    let renderMissingCount: Int
+    let renderFailureCount: Int
+    let renderAttemptCount: Int
+    let renderSuccessCount: Int
+    let renderedPixelCount: Int
+    let poseAppliedSourceCount: Int
 
     static let empty = BroadcastLive2DPoseSummary(
         sourceCount: 0,
         posePayloadCount: 0,
         activePoseCount: 0,
         missingPoseCount: 0,
-        runtimeStatuses: []
+        runtimeStatuses: [],
+        rendererStatus: "not-required",
+        rendererBackend: "none",
+        sdkAvailable: false,
+        sdkCoreVersion: 0,
+        sdkFingerprintVerified: false,
+        sdkMode: "none",
+        sdkReleaseTrustVerified: false,
+        modelLoadedCount: 0,
+        renderedSourceCount: 0,
+        renderMissingCount: 0,
+        renderFailureCount: 0,
+        renderAttemptCount: 0,
+        renderSuccessCount: 0,
+        renderedPixelCount: 0,
+        poseAppliedSourceCount: 0
     )
+
+    static func rendererUnavailable(
+        sourceCount: Int,
+        posePayloadCount: Int,
+        activePoseCount: Int,
+        missingPoseCount: Int,
+        runtimeStatuses: [String]
+    ) -> BroadcastLive2DPoseSummary {
+        BroadcastLive2DPoseSummary(
+            sourceCount: sourceCount,
+            posePayloadCount: posePayloadCount,
+            activePoseCount: activePoseCount,
+            missingPoseCount: missingPoseCount,
+            runtimeStatuses: runtimeStatuses,
+            rendererStatus: "unavailable",
+            rendererBackend: "none",
+            sdkAvailable: false,
+            sdkCoreVersion: 0,
+            sdkFingerprintVerified: false,
+            sdkMode: "none",
+            sdkReleaseTrustVerified: false,
+            modelLoadedCount: 0,
+            renderedSourceCount: 0,
+            renderMissingCount: max(0, sourceCount),
+            renderFailureCount: 0,
+            renderAttemptCount: 0,
+            renderSuccessCount: 0,
+            renderedPixelCount: 0,
+            poseAppliedSourceCount: 0
+        )
+    }
 
     var evidenceMessage: String? {
         guard sourceCount > 0 else {
             return nil
         }
         let statusSuffix = runtimeStatuses.isEmpty ? "" : ", statuses \(runtimeStatuses.joined(separator: "/"))"
-        return "Live2D poses \(activePoseCount)/\(sourceCount) active, payloads \(posePayloadCount), missing \(missingPoseCount)\(statusSuffix)"
+        let rendererEvidence = "renderer \(rendererStatus), backend \(rendererBackend), SDK available \(sdkAvailable), core version \(sdkCoreVersion), fingerprint verified \(sdkFingerprintVerified), models \(modelLoadedCount), rendered \(renderedSourceCount)/\(sourceCount), render missing \(renderMissingCount), failures \(renderFailureCount), attempts \(renderAttemptCount), successes \(renderSuccessCount), pixels \(renderedPixelCount), pose applied \(poseAppliedSourceCount)"
+        return "Live2D poses \(activePoseCount)/\(sourceCount) active, payloads \(posePayloadCount), missing \(missingPoseCount)\(statusSuffix); \(rendererEvidence); fail-closed: Cubism SDK unavailable, fingerprint unverified, no native Live2D render pass attempted, and no Live2D pixels rendered"
     }
 }
 
@@ -5228,18 +9551,25 @@ struct BroadcastVrmPoseSummary: Equatable {
     let unsupportedImageMimeCount: Int
     let transparentMaterialCount: Int
     let poseBoneCount: Int
-    let poseBoneAppliedCount: Int
-    let poseBoneUnsupportedCount: Int
+    var poseBoneAppliedCount: Int
+    var poseBoneUnsupportedCount: Int
     let poseExpressionCount: Int
-    let poseExpressionAppliedCount: Int
-    let poseExpressionUnsupportedCount: Int
+    var poseExpressionAppliedCount: Int
+    var poseExpressionUnsupportedCount: Int
     let runtimeStatuses: [String]
-    let rendererStatus: String
-    let rendererBackend: String
-    let modelLoadedCount: Int
-    let renderedSourceCount: Int
-    let renderMissingCount: Int
-    let renderFailureCount: Int
+    var rendererStatus: String
+    var rendererBackend: String
+    var modelLoadedCount: Int
+    var renderedSourceCount: Int
+    var renderMissingCount: Int
+    var renderFailureCount: Int
+    var renderAttemptCount: Int
+    var renderSuccessCount: Int
+    var renderFailureAttemptCount: Int
+    var renderCoalescedRequestCount: Int
+    var lastRenderDurationMs: Int
+    var maxRenderDurationMs: Int
+    var lastRenderFailureCode: String
 
     static let empty = BroadcastVrmPoseSummary(
         sourceCount: 0,
@@ -5280,7 +9610,14 @@ struct BroadcastVrmPoseSummary: Equatable {
         modelLoadedCount: 0,
         renderedSourceCount: 0,
         renderMissingCount: 0,
-        renderFailureCount: 0
+        renderFailureCount: 0,
+        renderAttemptCount: 0,
+        renderSuccessCount: 0,
+        renderFailureAttemptCount: 0,
+        renderCoalescedRequestCount: 0,
+        lastRenderDurationMs: 0,
+        maxRenderDurationMs: 0,
+        lastRenderFailureCode: "none"
     )
 
     var evidenceMessage: String? {
@@ -5288,7 +9625,29 @@ struct BroadcastVrmPoseSummary: Equatable {
             return nil
         }
         let statusSuffix = runtimeStatuses.isEmpty ? "" : ", statuses \(runtimeStatuses.joined(separator: "/"))"
-        return "VRM poses \(activePoseCount)/\(sourceCount) active, payloads \(posePayloadCount), missing \(missingPoseCount)\(statusSuffix), renderer \(rendererStatus) \(rendererBackend), rendered \(renderedSourceCount)/\(sourceCount), models \(modelLoadedCount)/\(modelUriCount), bones \(humanoidBoneCount), expressions \(expressionCount), primitives \(meshPrimitiveCount), triangles \(trianglePrimitiveCount), unsupported modes \(unsupportedPrimitiveModeCount), skinned \(skinnedMeshPrimitiveCount), joints \(skinJointCount), position accessors \(positionAccessorCount), normals \(normalAccessorCount), uvs \(texcoordAccessorCount), vertices \(vertexCount), indices \(indexCount), bounds \(boundsAccessorCount), skin attrs \(skinningAttributePrimitiveCount), morphs \(morphTargetCount), materials \(materialCount), transparent materials \(transparentMaterialCount), textures \(textureCount), images \(imageCount), unsupported image mimes \(unsupportedImageMimeCount), pose bones \(poseBoneAppliedCount)/\(poseBoneCount), pose expressions \(poseExpressionAppliedCount)/\(poseExpressionCount), failed \(renderFailureCount)"
+        return "VRM poses \(activePoseCount)/\(sourceCount) active, payloads \(posePayloadCount), missing \(missingPoseCount)\(statusSuffix), renderer \(rendererStatus) \(rendererBackend), rendered \(renderedSourceCount)/\(sourceCount), models \(modelLoadedCount)/\(modelUriCount), bones \(humanoidBoneCount), expressions \(expressionCount), primitives \(meshPrimitiveCount), triangles \(trianglePrimitiveCount), unsupported modes \(unsupportedPrimitiveModeCount), skinned \(skinnedMeshPrimitiveCount), joints \(skinJointCount), position accessors \(positionAccessorCount), normals \(normalAccessorCount), uvs \(texcoordAccessorCount), vertices \(vertexCount), indices \(indexCount), bounds \(boundsAccessorCount), skin attrs \(skinningAttributePrimitiveCount), morphs \(morphTargetCount), materials \(materialCount), transparent materials \(transparentMaterialCount), textures \(textureCount), images \(imageCount), unsupported image mimes \(unsupportedImageMimeCount), pose bones \(poseBoneAppliedCount)/\(poseBoneCount), pose expressions \(poseExpressionAppliedCount)/\(poseExpressionCount), failed \(renderFailureCount), render attempts \(renderAttemptCount), successes \(renderSuccessCount), failed attempts \(renderFailureAttemptCount), coalesced \(renderCoalescedRequestCount), last/max \(lastRenderDurationMs)/\(maxRenderDurationMs)ms, last failure \(lastRenderFailureCode)"
+    }
+
+    func applying(_ evidence: BroadcastVrmRendererEvidence) -> BroadcastVrmPoseSummary {
+        var next = self
+        next.rendererStatus = evidence.status
+        next.rendererBackend = evidence.backend
+        next.modelLoadedCount = evidence.modelLoadedCount
+        next.renderedSourceCount = evidence.renderedSourceCount
+        next.renderMissingCount = evidence.renderMissingCount
+        next.renderFailureCount = evidence.renderFailureCount
+        next.renderAttemptCount = evidence.renderAttemptCount
+        next.renderSuccessCount = evidence.renderSuccessCount
+        next.renderFailureAttemptCount = evidence.renderFailureAttemptCount
+        next.renderCoalescedRequestCount = evidence.coalescedRequestCount
+        next.lastRenderDurationMs = evidence.lastRenderDurationMs
+        next.maxRenderDurationMs = evidence.maxRenderDurationMs
+        next.lastRenderFailureCode = evidence.lastFailureCode
+        next.poseBoneAppliedCount = evidence.appliedBoneCount
+        next.poseBoneUnsupportedCount = max(0, poseBoneCount - evidence.appliedBoneCount)
+        next.poseExpressionAppliedCount = evidence.appliedExpressionCount
+        next.poseExpressionUnsupportedCount = max(0, poseExpressionCount - evidence.appliedExpressionCount)
+        return next
     }
 }
 
@@ -5359,6 +9718,11 @@ private struct BroadcastRenderNode {
     let payload: [String: Any]
 }
 
+private enum BroadcastPngTuberDeformationMode: String {
+    case slicesV1 = "slices-v1"
+    case meshV1 = "mesh-v1"
+}
+
 private struct BroadcastPngTuberMotion {
     let offsetX: CGFloat
     let offsetY: CGFloat
@@ -5368,9 +9732,12 @@ private struct BroadcastPngTuberMotion {
     let depthTilt: CGFloat
     let meshWarp: CGFloat
     let eyeSquint: CGFloat
+    let leftEyeSquint: CGFloat
+    let rightEyeSquint: CGFloat
     let mouthDeform: CGFloat
     let hairSway: CGFloat
     let shoulderSway: CGFloat
+    let deformationMode: BroadcastPngTuberDeformationMode
     let rig: BroadcastPngTuberRig
 
     init(
@@ -5382,9 +9749,12 @@ private struct BroadcastPngTuberMotion {
         depthTilt: CGFloat = 0,
         meshWarp: CGFloat = 0,
         eyeSquint: CGFloat = 0,
+        leftEyeSquint: CGFloat = 0,
+        rightEyeSquint: CGFloat = 0,
         mouthDeform: CGFloat = 0,
         hairSway: CGFloat = 0,
         shoulderSway: CGFloat = 0,
+        deformationMode: BroadcastPngTuberDeformationMode = .slicesV1,
         rig: BroadcastPngTuberRig = BroadcastPngTuberRig()
     ) {
         self.offsetX = offsetX
@@ -5395,33 +9765,15 @@ private struct BroadcastPngTuberMotion {
         self.depthTilt = depthTilt
         self.meshWarp = meshWarp
         self.eyeSquint = eyeSquint
+        self.leftEyeSquint = leftEyeSquint
+        self.rightEyeSquint = rightEyeSquint
         self.mouthDeform = mouthDeform
         self.hairSway = hairSway
         self.shoulderSway = shoulderSway
+        self.deformationMode = deformationMode
         self.rig = rig
     }
 
-    var illustrationCacheKey: String {
-        [
-            depthTilt,
-            meshWarp,
-            hairSway,
-            shoulderSway,
-            rig.faceCenterX,
-            rig.faceCenterY,
-            rig.faceRange,
-            rig.hairLineY,
-            rig.shoulderLineY,
-            rig.leftEyeX,
-            rig.rightEyeX,
-            rig.eyeLineY,
-            rig.mouthCenterX,
-            rig.mouthLineY,
-            CGFloat(rig.sliceCount)
-        ]
-            .map { String(format: "%.2f", Double($0)) }
-            .joined(separator: ",")
-    }
 }
 
 private struct BroadcastPngTuberRig {
@@ -5436,6 +9788,8 @@ private struct BroadcastPngTuberRig {
     let mouthCenterX: CGFloat
     let mouthLineY: CGFloat
     let sliceCount: Int
+    let meshColumns: Int
+    let meshRows: Int
 
     init(
         faceCenterX: CGFloat = 0.5,
@@ -5448,7 +9802,9 @@ private struct BroadcastPngTuberRig {
         eyeLineY: CGFloat = 0.35,
         mouthCenterX: CGFloat = 0.5,
         mouthLineY: CGFloat = 0.5,
-        sliceCount: Int = 24
+        sliceCount: Int = 24,
+        meshColumns: Int = 8,
+        meshRows: Int = 16
     ) {
         self.faceCenterX = faceCenterX
         self.faceCenterY = faceCenterY
@@ -5461,6 +9817,8 @@ private struct BroadcastPngTuberRig {
         self.mouthCenterX = mouthCenterX
         self.mouthLineY = mouthLineY
         self.sliceCount = sliceCount
+        self.meshColumns = meshColumns
+        self.meshRows = meshRows
     }
 }
 
@@ -5473,23 +9831,27 @@ private struct BroadcastStillImageAssetResult: Equatable {
 
 final class BroadcastSceneCompositor {
     private static let runtimeCompositorBackend = "ios-replaykit-coregraphics"
-    private let ciContext = CIContext(options: nil)
+    private let stillImageCache = BroadcastStillImageCache.shared
+    private let videoFrameRenderer = BroadcastVideoFrameRenderer()
+    private let pixelBufferPool: BroadcastPixelBufferPool
+    private let vrmRenderer: BroadcastVrmRenderer
+    private let ownsVrmRenderer: Bool
     private let targetWidth: Int
     private let targetHeight: Int
     private let overlayNodes: [BroadcastRenderNode]
+    private let vrmSources: [BroadcastVrmSourceReference]
     private let skippedCount: Int
     private let skippedKinds: [String]
     private let parseFailed: Bool
     private let live2dPoseSummary: BroadcastLive2DPoseSummary
     private let vrmPoseSummary: BroadcastVrmPoseSummary
-    private var cachedImages: [String: UIImage] = [:]
-    private var cachedRiggedImages: [String: UIImage] = [:]
     private var stillImageAssetResults: [String: BroadcastStillImageAssetResult] = [:]
     private var runtimeCompositedFrameCount = 0
     private var runtimeDroppedFrameCount = 0
     private var runtimeCompositionFailureCount = 0
 
     var summary: BroadcastSceneCompositionSummary {
+        let effectiveVrmPoseSummary = vrmPoseSummary.applying(vrmRenderer.evidence(for: vrmSources))
         let stillImageNodes = overlayNodes.filter(Self.requiresStillImageAsset)
         let loadedCount = stillImageAssetResults.values.filter { $0.loaded }.count
         let decodedCount = stillImageAssetResults.values.filter { $0.loaded && $0.pixelCount > 0 }.count
@@ -5504,12 +9866,18 @@ final class BroadcastSceneCompositor {
         let appGroupCompositedPixelCount = appGroupResults.reduce(0) { $0 + $1.compositedPixelCount }
         let missingNodes = stillImageNodes.filter { stillImageAssetResults[Self.assetEvidenceKey(for: $0)]?.loaded != true }
         return BroadcastSceneCompositionSummary(
-            runtimeCompositorBackend: overlayNodes.isEmpty ? "none" : Self.runtimeCompositorBackend,
+            runtimeCompositorBackend: runtimeCompositedFrameCount > 0 || !overlayNodes.isEmpty
+                ? Self.runtimeCompositorBackend
+                : "none",
             runtimeCompositedFrameCount: runtimeCompositedFrameCount,
             runtimeDroppedFrameCount: runtimeDroppedFrameCount,
             runtimeCompositionFailureCount: runtimeCompositionFailureCount,
             liveRenderGraphReloadCount: 0,
             liveRenderGraphRejectedUpdateCount: 0,
+            activeRenderGraphUpdatedAt: 0,
+            rejectedRenderGraphUpdatedAt: 0,
+            liveRenderGraphUpdateFailure: "",
+            transitionTelemetry: .idle,
             appliedCount: overlayNodes.count,
             appliedKinds: overlayNodes.map(Self.appliedKind).sorted(),
             skippedCount: skippedCount,
@@ -5530,16 +9898,45 @@ final class BroadcastSceneCompositor {
             stillImageAssetAppGroupCompositedCount: appGroupCompositedCount,
             stillImageAssetAppGroupCompositedPixelCount: appGroupCompositedPixelCount,
             live2dPoseSummary: live2dPoseSummary,
-            vrmPoseSummary: vrmPoseSummary
+            vrmPoseSummary: effectiveVrmPoseSummary
         )
     }
 
-    init(configuration: BroadcastUploadConfiguration) {
-        targetWidth = configuration.width
-        targetHeight = configuration.height
+    convenience init(
+        configuration: BroadcastUploadConfiguration,
+        pixelBufferPool: BroadcastPixelBufferPool? = nil,
+        vrmRenderer: BroadcastVrmRenderer? = nil
+    ) {
+        self.init(
+            width: configuration.width,
+            height: configuration.height,
+            renderGraphJSON: configuration.renderGraphJSON,
+            pixelBufferPool: pixelBufferPool,
+            vrmRenderer: vrmRenderer
+        )
+    }
 
-        guard let renderGraphJSON = configuration.renderGraphJSON, !renderGraphJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    init(
+        width: Int,
+        height: Int,
+        renderGraphJSON: String?,
+        pixelBufferPool: BroadcastPixelBufferPool? = nil,
+        vrmRenderer: BroadcastVrmRenderer? = nil
+    ) {
+        targetWidth = width
+        targetHeight = height
+        self.pixelBufferPool = pixelBufferPool ?? BroadcastPixelBufferPool(width: width, height: height)
+        if let vrmRenderer {
+            self.vrmRenderer = vrmRenderer
+            ownsVrmRenderer = false
+        } else {
+            self.vrmRenderer = BroadcastVrmRenderer()
+            ownsVrmRenderer = true
+        }
+
+        guard let renderGraphJSON, !renderGraphJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             overlayNodes = []
+            vrmSources = []
             skippedCount = 0
             skippedKinds = []
             parseFailed = false
@@ -5550,6 +9947,7 @@ final class BroadcastSceneCompositor {
 
         guard let renderNodes = Self.parseRenderGraph(renderGraphJSON) else {
             overlayNodes = []
+            vrmSources = []
             skippedCount = 0
             skippedKinds = []
             parseFailed = true
@@ -5559,6 +9957,14 @@ final class BroadcastSceneCompositor {
         }
         live2dPoseSummary = Self.summarizeLive2DPosePayloads(renderNodes)
         vrmPoseSummary = Self.summarizeVrmPosePayloads(renderNodes)
+        vrmSources = renderNodes
+            .filter { $0.kind == "vrm" }
+            .map {
+                BroadcastVrmSourceReference(
+                    id: $0.id,
+                    modelURI: $0.payload.stringValue("modelUri")
+                )
+            }
 
         let primaryScreenOrder = renderNodes
             .filter { $0.kind == "screen" }
@@ -5572,7 +9978,7 @@ final class BroadcastSceneCompositor {
                 node.kind != "screen" && (primaryScreenOrder == nil || node.order > primaryScreenOrder!)
             }
             .sorted { $0.order < $1.order }
-        let supportedKinds: Set<String> = ["pngtuber", "text", "chat", "solid", "image"]
+        let supportedKinds: Set<String> = ["pngtuber", "vrm", "text", "chat", "solid", "image"]
         let supportedOverlays = overlays.filter { supportedKinds.contains($0.kind) }
         let skippedNodes = underlays + overlays.filter { !supportedKinds.contains($0.kind) }
 
@@ -5582,21 +9988,39 @@ final class BroadcastSceneCompositor {
         parseFailed = false
     }
 
-    func compose(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer {
-        guard !overlayNodes.isEmpty else {
-            return sampleBuffer
+    deinit {
+        if ownsVrmRenderer {
+            vrmRenderer.releaseResources()
         }
+    }
+
+    func compose(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer {
         guard let inputPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             runtimeDroppedFrameCount += 1
             return sampleBuffer
         }
-        guard let outputPixelBuffer = Self.makePixelBuffer(width: targetWidth, height: targetHeight) else {
+        let exifOrientation = Self.replayKitExifOrientation(for: sampleBuffer)
+        let requiresOutputFrame = !overlayNodes.isEmpty ||
+            CVPixelBufferGetWidth(inputPixelBuffer) != targetWidth ||
+            CVPixelBufferGetHeight(inputPixelBuffer) != targetHeight ||
+            exifOrientation != 1
+        guard requiresOutputFrame else {
+            return sampleBuffer
+        }
+        guard let outputPixelBuffer = pixelBufferPool.makePixelBuffer() else {
             runtimeDroppedFrameCount += 1
             return sampleBuffer
         }
 
-        renderInput(inputPixelBuffer, to: outputPixelBuffer)
-        guard drawOverlays(to: outputPixelBuffer) else {
+        guard renderInput(
+            inputPixelBuffer,
+            to: outputPixelBuffer,
+            exifOrientation: exifOrientation
+        ) else {
+            runtimeCompositionFailureCount += 1
+            return sampleBuffer
+        }
+        if !overlayNodes.isEmpty && !drawOverlays(to: outputPixelBuffer) {
             runtimeCompositionFailureCount += 1
             return sampleBuffer
         }
@@ -5608,18 +10032,28 @@ final class BroadcastSceneCompositor {
         return composedSampleBuffer
     }
 
-    private func renderInput(_ inputPixelBuffer: CVPixelBuffer, to outputPixelBuffer: CVPixelBuffer) {
-        let sourceImage = CIImage(cvPixelBuffer: inputPixelBuffer)
-        let sourceExtent = sourceImage.extent
-        let xScale = CGFloat(targetWidth) / max(sourceExtent.width, 1)
-        let yScale = CGFloat(targetHeight) / max(sourceExtent.height, 1)
-        let scaledImage = sourceImage.transformed(by: CGAffineTransform(scaleX: xScale, y: yScale))
-        ciContext.render(
-            scaledImage,
-            to: outputPixelBuffer,
-            bounds: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight),
-            colorSpace: CGColorSpaceCreateDeviceRGB()
+    private func renderInput(
+        _ inputPixelBuffer: CVPixelBuffer,
+        to outputPixelBuffer: CVPixelBuffer,
+        exifOrientation: Int32
+    ) -> Bool {
+        videoFrameRenderer.renderAspectFit(
+            inputPixelBuffer: inputPixelBuffer,
+            outputPixelBuffer: outputPixelBuffer,
+            exifOrientation: exifOrientation
         )
+    }
+
+    private static func replayKitExifOrientation(for sampleBuffer: CMSampleBuffer) -> Int32 {
+        guard let orientation = CMGetAttachment(
+            sampleBuffer,
+            key: RPVideoSampleOrientationKey as CFString,
+            attachmentModeOut: nil
+        ) as? NSNumber else {
+            return 1
+        }
+        let rawValue = orientation.int32Value
+        return (1...8).contains(Int(rawValue)) ? rawValue : 1
     }
 
     private func drawOverlays(to pixelBuffer: CVPixelBuffer) -> Bool {
@@ -5636,7 +10070,7 @@ final class BroadcastSceneCompositor {
                 height: targetHeight,
                 bitsPerComponent: 8,
                 bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
-                space: CGColorSpaceCreateDeviceRGB(),
+                space: videoFrameRenderer.colorSpace(for: pixelBuffer),
                 bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             )
         else {
@@ -5665,6 +10099,8 @@ final class BroadcastSceneCompositor {
         switch node.kind {
         case "pngtuber":
             drawPngTuber(node, in: context, rect: localRect)
+        case "vrm":
+            drawVrm(node, in: context, rect: localRect)
         case "text":
             drawText(node, in: context, rect: localRect)
         case "chat":
@@ -5678,6 +10114,19 @@ final class BroadcastSceneCompositor {
         }
 
         context.restoreGState()
+    }
+
+    private func drawVrm(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
+        guard let image = vrmRenderer.frame(
+            sourceID: node.id,
+            modelURI: node.payload.stringValue("modelUri"),
+            poseJSON: node.payload.stringValue("vrmRuntimePoseJson")
+        ) else {
+            return
+        }
+        UIGraphicsPushContext(context)
+        UIImage(cgImage: image).draw(in: rect)
+        UIGraphicsPopContext()
     }
 
     private func rect(for node: BroadcastRenderNode, canvasSize: CGSize) -> CGRect {
@@ -5714,23 +10163,49 @@ final class BroadcastSceneCompositor {
         let bodyBounce = min(max(node.payload.cgFloatValue("bodyBounce"), -1), 1)
         let depthTilt = min(max(node.payload.cgFloatValue("depthTilt"), 0), 1)
         let meshWarp = min(max(node.payload.cgFloatValue("meshWarp"), -1), 1)
-        let eyeSquint = min(max(node.payload.cgFloatValue("eyeSquint"), 0), 1)
+        let eyeSquint = node.payload["eyeSquint"].map { _ in
+            min(max(node.payload.cgFloatValue("eyeSquint"), 0), 1)
+        }
+        let leftEyeSquint = min(max(node.payload.cgFloatValue("leftEyeSquint", fallback: eyeSquint ?? 0), 0), 1)
+        let rightEyeSquint = min(max(node.payload.cgFloatValue("rightEyeSquint", fallback: eyeSquint ?? 0), 0), 1)
         let mouthDeform = min(max(node.payload.cgFloatValue("mouthDeform"), 0), 1)
+        let resolvedExpressions = BroadcastAvatarIllustrationExpressionResolver.resolve(
+            blink: Double(node.payload.cgFloatValue("blink")),
+            eyeSquint: eyeSquint.map { Double($0) },
+            leftEyeSquint: Double(leftEyeSquint),
+            rightEyeSquint: Double(rightEyeSquint),
+            mouthOpen: Double(node.payload.cgFloatValue("mouthOpen")),
+            mouthDeform: Double(mouthDeform)
+        )
+        let resolvedEyeSquint = CGFloat(resolvedExpressions.eyeSquint)
+        let resolvedLeftEyeSquint = CGFloat(resolvedExpressions.leftEyeSquint)
+        let resolvedRightEyeSquint = CGFloat(resolvedExpressions.rightEyeSquint)
+        let resolvedMouthDeform = CGFloat(resolvedExpressions.mouthDeform)
         let hairSway = min(max(node.payload.cgFloatValue("hairSway"), -1), 1)
         let shoulderSway = min(max(node.payload.cgFloatValue("shoulderSway"), -1), 1)
+        let deformationMode: BroadcastPngTuberDeformationMode
+        switch node.payload.stringValue("rigDeformationMode", fallback: "slices-v1") {
+        case "mesh-v1":
+            deformationMode = .meshV1
+        default:
+            deformationMode = .slicesV1
+        }
         let rig = pngTuberRig(for: node)
         return BroadcastPngTuberMotion(
             offsetX: min(max(node.payload.cgFloatValue("headX"), -1), 1) * 0.025,
             offsetY: (min(max(node.payload.cgFloatValue("headY"), -1), 1) + breathing - bodyBounce) * 0.025,
             rotation: bodyLean * 10 + headRoll * 10 + headYaw * 4,
             scaleX: min(max(1 - abs(headYaw) * 0.08 - depthTilt * 0.04, 0.84), 1.02),
-            scaleY: min(max(1 - abs(headPitch) * 0.04 + breathing * 0.5 + mouthDeform * 0.014, 0.9), 1.05),
+            scaleY: min(max(1 - abs(headPitch) * 0.04 + breathing * 0.5 + resolvedMouthDeform * 0.014, 0.9), 1.05),
             depthTilt: depthTilt,
             meshWarp: meshWarp,
-            eyeSquint: eyeSquint,
-            mouthDeform: mouthDeform,
+            eyeSquint: resolvedEyeSquint,
+            leftEyeSquint: resolvedLeftEyeSquint,
+            rightEyeSquint: resolvedRightEyeSquint,
+            mouthDeform: resolvedMouthDeform,
             hairSway: hairSway,
             shoulderSway: shoulderSway,
+            deformationMode: deformationMode,
             rig: rig
         )
     }
@@ -5747,26 +10222,51 @@ final class BroadcastSceneCompositor {
             eyeLineY: min(max(node.payload.cgFloatValue("rigEyeLineY", fallback: 0.35), 0.12), 0.65),
             mouthCenterX: min(max(node.payload.cgFloatValue("rigMouthCenterX", fallback: 0.5), 0.05), 0.95),
             mouthLineY: min(max(node.payload.cgFloatValue("rigMouthLineY", fallback: 0.5), 0.25), 0.85),
-            sliceCount: min(max(Int(node.payload.cgFloatValue("rigSliceCount", fallback: 24).rounded()), 12), 40)
+            sliceCount: min(max(Int(node.payload.cgFloatValue("rigSliceCount", fallback: 24).rounded()), 12), 40),
+            meshColumns: min(max(Int(node.payload.cgFloatValue("rigMeshColumns", fallback: 8).rounded()), 4), 16),
+            meshRows: min(max(Int(node.payload.cgFloatValue("rigMeshRows", fallback: 16).rounded()), 8), 32)
         )
     }
 
     private func drawPngTuber(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
         let motion = pngTuberMotion(for: node)
-        if let image = image(for: node.payload.stringValue("imageUri"), node: node) {
-            let riggedImage = riggedIllustrationImage(image, node: node, motion: motion)
+        if let image = image(
+            for: node.payload.stringValue("imageUri"),
+            node: node,
+            targetPixelSize: rect.size
+        ) {
             UIGraphicsPushContext(context)
-            riggedImage.draw(in: rect)
+            drawRiggedIllustration(image.image, motion: motion, in: context, rect: rect)
             UIGraphicsPopContext()
             recordStillImageAssetComposited(for: node, rect: rect)
             return
         }
 
+        guard let fallbackRenderGeometry = BroadcastAvatarIllustrationRenderGeometry.aspectFit(
+            sourceWidth: 720,
+            sourceHeight: 960,
+            in: BroadcastAvatarIllustrationRenderRect(
+                minX: Double(rect.minX),
+                minY: Double(rect.minY),
+                width: Double(rect.width),
+                height: Double(rect.height)
+            )
+        ) else {
+            return
+        }
+        let fallbackRect = CGRect(
+            x: CGFloat(fallbackRenderGeometry.rect.minX),
+            y: CGFloat(fallbackRenderGeometry.rect.minY),
+            width: CGFloat(fallbackRenderGeometry.rect.width),
+            height: CGFloat(fallbackRenderGeometry.rect.height)
+        )
+
+        context.saveGState()
+        context.clip(to: fallbackRect)
+        defer { context.restoreGState() }
+
         let expression = node.payload.stringValue("expression", fallback: "neutral")
-        let mouthOpen = min(max(node.payload.cgFloatValue("mouthOpen"), 0), 1)
-        let blink = min(max(node.payload.cgFloatValue("blink"), 0), 1)
-        let eyeClose = max(blink, motion.eyeSquint)
-        let mouthLevel = max(mouthOpen, motion.mouthDeform)
+        let mouthLevel = motion.mouthDeform
         let bodyColor: UIColor
         switch expression {
         case "happy":
@@ -5779,45 +10279,50 @@ final class BroadcastSceneCompositor {
             bodyColor = UIColor(red: 139 / 255, green: 92 / 255, blue: 246 / 255, alpha: 1)
         }
 
-        let bodyRect = mapBlueprintRect(CGRect(x: 190, y: 540, width: 340, height: 360), into: rect)
+        let bodyRect = mapBlueprintRect(CGRect(x: 190, y: 540, width: 340, height: 360), into: fallbackRect)
         context.setFillColor(UIColor(red: 45 / 255, green: 212 / 255, blue: 191 / 255, alpha: 0.92).cgColor)
         context.addPath(CGPath(roundedRect: bodyRect, cornerWidth: bodyRect.width * 0.4, cornerHeight: bodyRect.height * 0.32, transform: nil))
         context.fillPath()
 
-        let headRect = mapBlueprintRect(CGRect(x: 135, y: 135, width: 450, height: 475), into: rect)
+        let headRect = mapBlueprintRect(CGRect(x: 135, y: 135, width: 450, height: 475), into: fallbackRect)
         context.setFillColor(bodyColor.cgColor)
         context.addPath(CGPath(ellipseIn: headRect, transform: nil))
         context.fillPath()
         context.setStrokeColor(UIColor(white: 0.98, alpha: 0.86).cgColor)
-        context.setLineWidth(max(rect.width, rect.height) * 0.012)
+        context.setLineWidth(max(fallbackRect.width, fallbackRect.height) * 0.012)
         context.addPath(CGPath(ellipseIn: headRect, transform: nil))
         context.strokePath()
 
         context.setFillColor(UIColor(white: 0.98, alpha: 1).cgColor)
-        let eyeHeight = max(42 * (1 - eyeClose), 5)
+        let leftEyeHeight = CGFloat(BroadcastAvatarIllustrationFallbackGeometry.eyeHeight(
+            squint: Double(motion.leftEyeSquint)
+        ))
+        let rightEyeHeight = CGFloat(BroadcastAvatarIllustrationFallbackGeometry.eyeHeight(
+            squint: Double(motion.rightEyeSquint)
+        ))
         let rig = motion.rig
         let leftEyeCenterX = 720 * rig.leftEyeX
         let rightEyeCenterX = 720 * rig.rightEyeX
         let eyeCenterY = 960 * rig.eyeLineY
-        context.addPath(CGPath(ellipseIn: mapBlueprintRect(CGRect(x: leftEyeCenterX - 25, y: eyeCenterY - eyeHeight / 2, width: 50, height: eyeHeight), into: rect), transform: nil))
+        context.addPath(CGPath(ellipseIn: mapBlueprintRect(CGRect(x: leftEyeCenterX - 25, y: eyeCenterY - leftEyeHeight / 2, width: 50, height: leftEyeHeight), into: fallbackRect), transform: nil))
         context.fillPath()
-        context.addPath(CGPath(ellipseIn: mapBlueprintRect(CGRect(x: rightEyeCenterX - 25, y: eyeCenterY - eyeHeight / 2, width: 50, height: eyeHeight), into: rect), transform: nil))
+        context.addPath(CGPath(ellipseIn: mapBlueprintRect(CGRect(x: rightEyeCenterX - 25, y: eyeCenterY - rightEyeHeight / 2, width: 50, height: rightEyeHeight), into: fallbackRect), transform: nil))
         context.fillPath()
 
         context.setFillColor(UIColor(red: 24 / 255, green: 24 / 255, blue: 31 / 255, alpha: 1).cgColor)
         let mouthHeight = 18 + mouthLevel * 86
         let mouthCenterX = 720 * rig.mouthCenterX
         let mouthCenterY = 960 * rig.mouthLineY
-        context.addPath(CGPath(ellipseIn: mapBlueprintRect(CGRect(x: mouthCenterX - 40, y: mouthCenterY - mouthHeight / 2, width: 80, height: mouthHeight), into: rect), transform: nil))
+        context.addPath(CGPath(ellipseIn: mapBlueprintRect(CGRect(x: mouthCenterX - 40, y: mouthCenterY - mouthHeight / 2, width: 80, height: mouthHeight), into: fallbackRect), transform: nil))
         context.fillPath()
 
         UIGraphicsPushContext(context)
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.alignment = .center
         NSString(string: "PNGTuber").draw(
-            in: mapBlueprintRect(CGRect(x: 0, y: 892, width: 720, height: 60), into: rect),
+            in: mapBlueprintRect(CGRect(x: 0, y: 892, width: 720, height: 60), into: fallbackRect),
             withAttributes: [
-                .font: UIFont.systemFont(ofSize: max(10, rect.height * 0.045), weight: .semibold),
+                .font: UIFont.systemFont(ofSize: max(10, fallbackRect.height * 0.045), weight: .semibold),
                 .foregroundColor: UIColor(white: 0.98, alpha: 0.82),
                 .paragraphStyle: paragraphStyle
             ]
@@ -5825,83 +10330,268 @@ final class BroadcastSceneCompositor {
         UIGraphicsPopContext()
     }
 
-    private func riggedIllustrationImage(
+    private func drawRiggedIllustration(
         _ image: UIImage,
-        node: BroadcastRenderNode,
-        motion: BroadcastPngTuberMotion
-    ) -> UIImage {
-        let intensity = abs(motion.meshWarp) + motion.depthTilt + abs(motion.hairSway) + abs(motion.shoulderSway)
+        motion: BroadcastPngTuberMotion,
+        in context: CGContext,
+        rect: CGRect
+    ) {
+        guard let renderGeometry = BroadcastAvatarIllustrationRenderGeometry.aspectFit(
+            sourceWidth: Double(image.size.width),
+            sourceHeight: Double(image.size.height),
+            in: BroadcastAvatarIllustrationRenderRect(
+                minX: Double(rect.minX),
+                minY: Double(rect.minY),
+                width: Double(rect.width),
+                height: Double(rect.height)
+            )
+        ) else {
+            return
+        }
+        let contentRect = CGRect(
+            x: CGFloat(renderGeometry.rect.minX),
+            y: CGFloat(renderGeometry.rect.minY),
+            width: CGFloat(renderGeometry.rect.width),
+            height: CGFloat(renderGeometry.rect.height)
+        )
+        let intensity = abs(motion.meshWarp) + motion.depthTilt + max(motion.leftEyeSquint, motion.rightEyeSquint) + motion.mouthDeform +
+            abs(motion.hairSway) + abs(motion.shoulderSway)
+
+        context.saveGState()
+        context.clip(to: contentRect)
+        defer { context.restoreGState() }
+
         guard intensity >= 0.01 else {
-            return image
+            image.draw(in: contentRect)
+            return
         }
 
-        let cacheKey = [
-            node.id,
-            node.payload.stringValue("imageUri"),
-            motion.illustrationCacheKey,
-            "\(image.size.width)x\(image.size.height)@\(image.scale)"
-        ].joined(separator: "|")
-        if let cached = cachedRiggedImages[cacheKey] {
-            return cached
+        if motion.deformationMode == .meshV1 {
+            drawMeshRiggedIllustration(
+                image,
+                motion: motion,
+                renderGeometry: renderGeometry,
+                in: context,
+                rect: contentRect
+            )
+            return
         }
 
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = image.scale
-        format.opaque = false
-        let riggedImage = UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
-            let rect = CGRect(origin: .zero, size: image.size)
-            let rig = motion.rig
-            let sliceCount = rig.sliceCount
-            for index in 0..<sliceCount {
-                let sliceTop = CGFloat(index) * rect.height / CGFloat(sliceCount)
-                let sliceBottom = CGFloat(index + 1) * rect.height / CGFloat(sliceCount)
-                let centerY = (sliceTop + sliceBottom) * 0.5 / max(rect.height, 1)
-                let faceFalloff = min(max(1 - abs(centerY - rig.faceCenterY) / rig.faceRange, 0), 1)
-                let hairFalloff = centerY < rig.hairLineY ? min(max(1 - centerY / rig.hairLineY, 0), 1) : 0
-                let shoulderFalloff: CGFloat
-                if centerY > rig.shoulderLineY {
-                    shoulderFalloff = min(max((centerY - rig.shoulderLineY) / max(1 - rig.shoulderLineY, 0.001), 0), 1)
-                } else {
-                    shoulderFalloff = 0
-                }
-                let eyeFalloff = min(max(1 - abs(centerY - rig.eyeLineY) / 0.045, 0), 1)
-                let mouthFalloff = min(max(1 - abs(centerY - rig.mouthLineY) / 0.06, 0), 1)
-                let eyeCenterX = (rig.leftEyeX + rig.rightEyeX) * 0.5
-                let faceAnchorShift = (rig.faceCenterX - 0.5) * motion.depthTilt * 0.012 * faceFalloff
-                let eyeAnchorShift = (eyeCenterX - 0.5) * motion.eyeSquint * 0.014 * eyeFalloff
-                let mouthAnchorShift = (rig.mouthCenterX - 0.5) * motion.mouthDeform * 0.018 * mouthFalloff
-                let shiftX = rect.width * (
-                    motion.meshWarp * 0.026 * faceFalloff +
-                        motion.hairSway * 0.024 * hairFalloff +
-                        motion.shoulderSway * 0.018 * shoulderFalloff +
-                        faceAnchorShift +
-                        eyeAnchorShift +
-                        mouthAnchorShift
-                    )
-                let depthInset = rect.width * motion.depthTilt * 0.015 * faceFalloff
-                let expressionInset = rect.width * (motion.eyeSquint * 0.012 * eyeFalloff - motion.mouthDeform * 0.01 * mouthFalloff)
-                let band = CGRect(
-                    x: rect.minX - rect.width * 0.08,
-                    y: rect.minY + sliceTop,
-                    width: rect.width * 1.16,
-                    height: max(1, sliceBottom - sliceTop + 1)
+        context.interpolationQuality = .high
+        let rig = motion.rig
+        let sliceCount = rig.sliceCount
+        for index in 0..<sliceCount {
+            guard let sliceGeometry = renderGeometry.slice(index: index, count: sliceCount) else {
+                continue
+            }
+            let centerY = CGFloat(sliceGeometry.normalizedCenterY)
+            let faceFalloff = min(max(1 - abs(centerY - rig.faceCenterY) / rig.faceRange, 0), 1)
+            let hairFalloff = centerY < rig.hairLineY ? min(max(1 - centerY / rig.hairLineY, 0), 1) : 0
+            let shoulderFalloff: CGFloat
+            if centerY > rig.shoulderLineY {
+                shoulderFalloff = min(max((centerY - rig.shoulderLineY) / max(1 - rig.shoulderLineY, 0.001), 0), 1)
+            } else {
+                shoulderFalloff = 0
+            }
+            let eyeFalloff = min(max(1 - abs(centerY - rig.eyeLineY) / 0.045, 0), 1)
+            let mouthFalloff = min(max(1 - abs(centerY - rig.mouthLineY) / 0.06, 0), 1)
+            let eyeCenterX = (rig.leftEyeX + rig.rightEyeX) * 0.5
+            let faceAnchorShift = (rig.faceCenterX - 0.5) * motion.depthTilt * 0.012 * faceFalloff
+            let eyeAnchorShift = (eyeCenterX - 0.5) * motion.eyeSquint * 0.014 * eyeFalloff
+            let mouthAnchorShift = (rig.mouthCenterX - 0.5) * motion.mouthDeform * 0.018 * mouthFalloff
+            let shiftX = contentRect.width * (
+                motion.meshWarp * 0.026 * faceFalloff +
+                    motion.hairSway * 0.024 * hairFalloff +
+                    motion.shoulderSway * 0.018 * shoulderFalloff +
+                    faceAnchorShift +
+                    eyeAnchorShift +
+                    mouthAnchorShift
                 )
-                let drawRect = rect.offsetBy(dx: shiftX, dy: 0).insetBy(dx: depthInset + expressionInset, dy: 0)
+            let depthInset = contentRect.width * motion.depthTilt * 0.015 * faceFalloff
+            let expressionInset = contentRect.width * (motion.eyeSquint * 0.012 * eyeFalloff - motion.mouthDeform * 0.01 * mouthFalloff)
+            let band = CGRect(
+                x: CGFloat(sliceGeometry.clipRect.minX),
+                y: CGFloat(sliceGeometry.clipRect.minY),
+                width: CGFloat(sliceGeometry.clipRect.width),
+                height: CGFloat(sliceGeometry.clipRect.height)
+            )
+            let drawRect = contentRect.offsetBy(dx: shiftX, dy: 0).insetBy(dx: depthInset + expressionInset, dy: 0)
 
-                guard let currentContext = UIGraphicsGetCurrentContext() else {
-                    continue
-                }
-                currentContext.saveGState()
-                currentContext.clip(to: band)
-                image.draw(in: drawRect)
-                currentContext.restoreGState()
+            context.saveGState()
+            context.clip(to: band)
+            image.draw(in: drawRect)
+            context.restoreGState()
+        }
+    }
+
+    private func drawMeshRiggedIllustration(
+        _ image: UIImage,
+        motion: BroadcastPngTuberMotion,
+        renderGeometry: BroadcastAvatarIllustrationRenderGeometry,
+        in context: CGContext,
+        rect: CGRect
+    ) {
+        let rig = motion.rig
+        let mesh = BroadcastAvatarIllustrationMeshGenerator.generate(
+            rig: BroadcastAvatarIllustrationMeshRig(
+                meshColumns: rig.meshColumns,
+                meshRows: rig.meshRows,
+                faceCenterX: Double(rig.faceCenterX),
+                faceCenterY: Double(rig.faceCenterY),
+                faceRange: Double(rig.faceRange),
+                hairLineY: Double(rig.hairLineY),
+                shoulderLineY: Double(rig.shoulderLineY),
+                leftEyeX: Double(rig.leftEyeX),
+                rightEyeX: Double(rig.rightEyeX),
+                eyeLineY: Double(rig.eyeLineY),
+                mouthCenterX: Double(rig.mouthCenterX),
+                mouthLineY: Double(rig.mouthLineY)
+            ),
+            motion: BroadcastAvatarIllustrationMeshMotion(
+                meshWarp: Double(motion.meshWarp),
+                depthTilt: Double(motion.depthTilt),
+                eyeSquint: Double(motion.eyeSquint),
+                leftEyeSquint: Double(motion.leftEyeSquint),
+                rightEyeSquint: Double(motion.rightEyeSquint),
+                mouthDeform: Double(motion.mouthDeform),
+                hairSway: Double(motion.hairSway),
+                shoulderSway: Double(motion.shoulderSway)
+            )
+        )
+        let expectedVertexCount = (mesh.meshColumns + 1) * (mesh.meshRows + 1) * 2
+        guard mesh.safety.isFinite,
+              mesh.safety.outerBoundaryFixed,
+              mesh.safety.maxDisplacement <= BroadcastAvatarIllustrationMeshGenerator.maxDisplacement,
+              mesh.safety.minTriangleAreaRatio >= BroadcastAvatarIllustrationMeshGenerator.minimumTriangleAreaRatio,
+              mesh.vertices.count == expectedVertexCount else {
+            image.draw(in: rect)
+            return
+        }
+
+        context.interpolationQuality = .high
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        let overlap: CGFloat = 1
+
+        func sourcePoint(column: Int, row: Int) -> CGPoint {
+            let point = renderGeometry.meshSourcePoint(
+                column: column,
+                row: row,
+                columns: mesh.meshColumns,
+                rows: mesh.meshRows
+            )
+            return CGPoint(x: CGFloat(point.x), y: CGFloat(point.y))
+        }
+
+        func destinationPoint(column: Int, row: Int) -> CGPoint {
+            let point = renderGeometry.meshDestinationPoint(
+                column: column,
+                row: row,
+                columns: mesh.meshColumns,
+                vertices: mesh.vertices
+            )
+            return CGPoint(x: CGFloat(point.x), y: CGFloat(point.y))
+        }
+
+        for row in 0..<mesh.meshRows {
+            for column in 0..<mesh.meshColumns {
+                let sourceTopLeft = sourcePoint(column: column, row: row)
+                let sourceTopRight = sourcePoint(column: column + 1, row: row)
+                let sourceBottomLeft = sourcePoint(column: column, row: row + 1)
+                let sourceBottomRight = sourcePoint(column: column + 1, row: row + 1)
+                let destinationTopLeft = destinationPoint(column: column, row: row)
+                let destinationTopRight = destinationPoint(column: column + 1, row: row)
+                let destinationBottomLeft = destinationPoint(column: column, row: row + 1)
+                let destinationBottomRight = destinationPoint(column: column + 1, row: row + 1)
+
+                drawIllustrationMeshTriangle(
+                    image,
+                    sourceRect: rect,
+                    source: (sourceTopLeft, sourceTopRight, sourceBottomLeft),
+                    destination: (destinationTopLeft, destinationTopRight, destinationBottomLeft),
+                    overlap: overlap,
+                    in: context
+                )
+                drawIllustrationMeshTriangle(
+                    image,
+                    sourceRect: rect,
+                    source: (sourceTopRight, sourceBottomRight, sourceBottomLeft),
+                    destination: (destinationTopRight, destinationBottomRight, destinationBottomLeft),
+                    overlap: overlap,
+                    in: context
+                )
             }
         }
-        if cachedRiggedImages.count > 24 {
-            cachedRiggedImages.removeAll(keepingCapacity: true)
+    }
+
+    private func drawIllustrationMeshTriangle(
+        _ image: UIImage,
+        sourceRect: CGRect,
+        source: (CGPoint, CGPoint, CGPoint),
+        destination: (CGPoint, CGPoint, CGPoint),
+        overlap: CGFloat,
+        in context: CGContext
+    ) {
+        guard let transform = illustrationTriangleTransform(source: source, destination: destination) else {
+            return
         }
-        cachedRiggedImages[cacheKey] = riggedImage
-        return riggedImage
+        let expandedDestination = expandedIllustrationTriangle(destination, by: overlap)
+        let clipPath = CGMutablePath()
+        clipPath.move(to: expandedDestination.0)
+        clipPath.addLine(to: expandedDestination.1)
+        clipPath.addLine(to: expandedDestination.2)
+        clipPath.closeSubpath()
+
+        context.saveGState()
+        context.addPath(clipPath)
+        context.clip()
+        context.concatenate(transform)
+        image.draw(in: sourceRect)
+        context.restoreGState()
+    }
+
+    private func illustrationTriangleTransform(
+        source: (CGPoint, CGPoint, CGPoint),
+        destination: (CGPoint, CGPoint, CGPoint)
+    ) -> CGAffineTransform? {
+        let sourceU = CGPoint(x: source.1.x - source.0.x, y: source.1.y - source.0.y)
+        let sourceV = CGPoint(x: source.2.x - source.0.x, y: source.2.y - source.0.y)
+        let destinationU = CGPoint(x: destination.1.x - destination.0.x, y: destination.1.y - destination.0.y)
+        let destinationV = CGPoint(x: destination.2.x - destination.0.x, y: destination.2.y - destination.0.y)
+        let determinant = sourceU.x * sourceV.y - sourceU.y * sourceV.x
+        guard determinant.isFinite, abs(determinant) > 1e-12 else {
+            return nil
+        }
+
+        let a = (destinationU.x * sourceV.y - destinationV.x * sourceU.y) / determinant
+        let b = (destinationU.y * sourceV.y - destinationV.y * sourceU.y) / determinant
+        let c = (destinationV.x * sourceU.x - destinationU.x * sourceV.x) / determinant
+        let d = (destinationV.y * sourceU.x - destinationU.y * sourceV.x) / determinant
+        let tx = destination.0.x - a * source.0.x - c * source.0.y
+        let ty = destination.0.y - b * source.0.x - d * source.0.y
+        let transform = CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
+        guard [a, b, c, d, tx, ty].allSatisfy(\.isFinite) else {
+            return nil
+        }
+        return transform
+    }
+
+    private func expandedIllustrationTriangle(
+        _ triangle: (CGPoint, CGPoint, CGPoint),
+        by overlap: CGFloat
+    ) -> (CGPoint, CGPoint, CGPoint) {
+        let center = CGPoint(
+            x: (triangle.0.x + triangle.1.x + triangle.2.x) / 3,
+            y: (triangle.0.y + triangle.1.y + triangle.2.y) / 3
+        )
+        func expanded(_ point: CGPoint) -> CGPoint {
+            let dx = point.x - center.x
+            let dy = point.y - center.y
+            let length = max(hypot(dx, dy), 1e-12)
+            let scale = (length + overlap) / length
+            return CGPoint(x: center.x + dx * scale, y: center.y + dy * scale)
+        }
+        return (expanded(triangle.0), expanded(triangle.1), expanded(triangle.2))
     }
 
     private func drawText(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
@@ -6012,40 +10702,35 @@ final class BroadcastSceneCompositor {
     }
 
     private func drawImage(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
-        guard let image = image(for: node.payload.stringValue("uri"), node: node) else {
+        guard let image = image(
+            for: node.payload.stringValue("uri"),
+            node: node,
+            targetPixelSize: rect.size
+        ) else {
             return
         }
         UIGraphicsPushContext(context)
-        image.draw(in: rect)
+        image.image.draw(in: rect)
         UIGraphicsPopContext()
         recordStillImageAssetComposited(for: node, rect: rect)
     }
 
-    private func image(for rawURI: String, node: BroadcastRenderNode) -> UIImage? {
+    private func image(
+        for rawURI: String,
+        node: BroadcastRenderNode,
+        targetPixelSize: CGSize
+    ) -> BroadcastStillImageCacheResult? {
         let trimmedURI = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURI.isEmpty else {
             recordStillImageAssetResult(for: node, image: nil)
             return nil
         }
-        if let cachedImage = cachedImages[trimmedURI] {
-            recordStillImageAssetResult(for: node, image: cachedImage)
-            return cachedImage
-        }
-
-        let image: UIImage?
-        if let url = URL(string: trimmedURI), url.isFileURL {
-            image = UIImage(contentsOfFile: url.path)
-        } else if trimmedURI.hasPrefix("/") {
-            image = UIImage(contentsOfFile: trimmedURI)
-        } else {
-            image = nil
-        }
-
-        if let image {
-            cachedImages[trimmedURI] = image
-        }
-        recordStillImageAssetResult(for: node, image: image)
-        return image
+        let result = stillImageCache.loadFileImage(
+            rawURI: trimmedURI,
+            targetPixelSize: targetPixelSize
+        )
+        recordStillImageAssetResult(for: node, image: result?.image)
+        return result
     }
 
     private func recordStillImageAssetResult(for node: BroadcastRenderNode, image: UIImage?) {
@@ -6172,7 +10857,7 @@ final class BroadcastSceneCompositor {
             runtimeStatuses.insert("missing")
         }
 
-        return BroadcastLive2DPoseSummary(
+        return BroadcastLive2DPoseSummary.rendererUnavailable(
             sourceCount: live2dNodes.count,
             posePayloadCount: posePayloadCount,
             activePoseCount: activePoseCount,
@@ -6325,7 +11010,14 @@ final class BroadcastSceneCompositor {
             modelLoadedCount: modelLoadedCount,
             renderedSourceCount: 0,
             renderMissingCount: vrmNodes.count,
-            renderFailureCount: modelLoadFailureCount
+            renderFailureCount: modelLoadFailureCount,
+            renderAttemptCount: 0,
+            renderSuccessCount: 0,
+            renderFailureAttemptCount: 0,
+            renderCoalescedRequestCount: 0,
+            lastRenderDurationMs: 0,
+            maxRenderDurationMs: 0,
+            lastRenderFailureCode: "none"
         )
     }
 
@@ -6726,27 +11418,6 @@ final class BroadcastSceneCompositor {
         }
     }
 
-    private static func makePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ]
-        var pixelBuffer: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_32BGRA,
-            attributes as CFDictionary,
-            &pixelBuffer
-        )
-        guard status == noErr else {
-            return nil
-        }
-        return pixelBuffer
-    }
-
     private static func makeSampleBuffer(
         pixelBuffer: CVPixelBuffer,
         sourceSampleBuffer: CMSampleBuffer
@@ -6872,6 +11543,7 @@ private extension Data {
 }
 
 final class BroadcastUploadPipeline {
+    private static let initialPublishTimeoutSeconds: TimeInterval = 45
     private let logger = Logger(subsystem: "MobileLiveCaster", category: "BroadcastUpload")
     private(set) var state: BroadcastUploadState = .idle
     private(set) var configuration: BroadcastUploadConfiguration?
@@ -6879,33 +11551,63 @@ final class BroadcastUploadPipeline {
     private var videoEncoder: BroadcastVideoEncoder?
     private var audioEncoder: BroadcastAudioEncoder?
     private var publisher: BroadcastRTMPPublisher?
+    private var latestNetworkPathStatus = BroadcastNetworkPathStatus.unknown.rawValue
     private var sceneCompositor: BroadcastSceneCompositor?
+    private var outgoingSceneCompositor: BroadcastSceneCompositor?
+    private var vrmRenderer: BroadcastVrmRenderer?
+    private var sceneTransitionBlender: BroadcastSceneTransitionFrameBlender?
+    private var scenePixelBufferPool: BroadcastPixelBufferPool?
+    private let sceneTransitionLock = NSLock()
+    private var sceneTransitionState = BroadcastSceneTransitionStateMachine()
     private var activeRenderGraphJSON: String?
     private var activeRenderGraphUpdatedAt: Double = 0
-    private var lastSceneConfigurationCheckAt: TimeInterval = 0
+    private var activeTransitionJSON: String?
     private var liveRenderGraphReloadCount = 0
     private var liveRenderGraphRejectedUpdateCount = 0
     private var lastRejectedRenderGraphUpdateKey: String?
+    private var rejectedRenderGraphUpdatedAt: Double = 0
+    private var liveRenderGraphUpdateFailure = ""
+    private var qualityUpdateEvidence: BroadcastQualityUpdateEvidence?
+    private var transitionBlendFailureCount = 0
+    private var lastTransitionTelemetryProgressBucket = -1
     private let mediaContinuityLock = NSLock()
     private let mediaContinuityQueue: DispatchQueue
     private var mediaContinuityTimer: DispatchSourceTimer?
     private var mediaContinuityHeartbeatGate = BroadcastMediaContinuityHeartbeatGate()
     private var mediaContinuityTracker = BroadcastMediaContinuityTracker()
+    private var mediaStallRecoveryPolicy = BroadcastMediaStallRecoveryPolicy()
     private let adaptiveBitrateLock = NSLock()
     private let videoBitrateUpdateLock = NSLock()
     private var adaptiveBitrateController = NativeAdaptiveBitrateController()
+    private var encoderFailurePolicy = BroadcastEncoderFailurePolicy()
     private let controlActionHandler: (LiveCasterBroadcastControlCommand) -> Void
+    private let fatalErrorHandler: (String) -> Void
+    private let publisherShutdownHandler: (String?, String?) -> Void
+    private var publisherStopContextRegistry = BroadcastPublisherStopContextRegistry()
 
     init(
         mediaContinuityQueue: DispatchQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.media-continuity"),
-        controlActionHandler: @escaping (LiveCasterBroadcastControlCommand) -> Void = { _ in }
+        controlActionHandler: @escaping (LiveCasterBroadcastControlCommand) -> Void = { _ in },
+        fatalErrorHandler: @escaping (String) -> Void = { _ in },
+        publisherShutdownHandler: @escaping (String?, String?) -> Void = { _, _ in }
     ) {
         self.mediaContinuityQueue = mediaContinuityQueue
         self.controlActionHandler = controlActionHandler
+        self.fatalErrorHandler = fatalErrorHandler
+        self.publisherShutdownHandler = publisherShutdownHandler
     }
 
     var isRunning: Bool {
         state.acceptsSamples
+    }
+
+    func updateNetworkPath(_ snapshot: BroadcastNetworkPathSnapshot) {
+        latestNetworkPathStatus = snapshot.status
+        publisher?.updateNetworkStatus(snapshot.status)
+    }
+
+    var isPublisherShutdownConfirmed: Bool {
+        publisher == nil
     }
 
     var snapshot: BroadcastUploadSnapshot {
@@ -6927,23 +11629,66 @@ final class BroadcastUploadPipeline {
 
     func start(setupInfo: [String: NSObject]) -> Result<Void, Error> {
         state = .starting
+        encoderFailurePolicy.reset()
+        stats.recordEncoderFailurePolicy(encoderFailurePolicy.snapshot)
         let attemptedHandoffID = setupInfo["handoffId"] as? String
+        let attemptedQualityUpdateRequestID = (setupInfo["qualityUpdateRequestId"] as? String)
+            .flatMap { UUID(uuidString: $0) }?
+            .uuidString
+            .lowercased()
+        qualityUpdateEvidence = nil
 
         do {
             let nextConfiguration = try BroadcastUploadConfiguration(setupInfo: setupInfo)
             let nextPublisher = try BroadcastRTMPPublisher(configuration: nextConfiguration)
-            let nextVideoEncoder = try BroadcastVideoEncoder(configuration: nextConfiguration) { encodedFrame in
-                nextPublisher.publishVideoFrame(encodedFrame)
-            }
-            let nextAudioEncoder = BroadcastAudioEncoder(configuration: nextConfiguration) { encodedFrame in
+            nextPublisher.updateNetworkStatus(latestNetworkPathStatus)
+            let nextVideoEncoder = try BroadcastVideoEncoder(
+                configuration: nextConfiguration,
+                onEncodedFrame: { [weak self] encodedFrame in
+                    nextPublisher.publishVideoFrame(encodedFrame)
+                    self?.mediaContinuityQueue.async { [weak self] in
+                        self?.recordEncoderOutputSuccess(.video)
+                    }
+                },
+                onOutputFailure: { [weak self] error in
+                    self?.mediaContinuityQueue.async { [weak self] in
+                        _ = self?.handleVideoEncoderFailure(error)
+                    }
+                }
+            )
+            let nextAudioEncoder = BroadcastAudioEncoder(configuration: nextConfiguration) { [weak self] encodedFrame in
                 nextPublisher.publishAudioFrame(encodedFrame)
+                self?.recordEncoderOutputSuccess(.audio)
             }
-            let nextSceneCompositor = BroadcastSceneCompositor(configuration: nextConfiguration)
+            let nextScenePixelBufferPool = BroadcastPixelBufferPool(
+                width: nextConfiguration.width,
+                height: nextConfiguration.height
+            )
+            let nextVrmRenderer = BroadcastVrmRenderer()
+            let nextSceneCompositor = BroadcastSceneCompositor(
+                configuration: nextConfiguration,
+                pixelBufferPool: nextScenePixelBufferPool,
+                vrmRenderer: nextVrmRenderer
+            )
+            let nextSceneTransitionBlender = BroadcastSceneTransitionFrameBlender(
+                width: nextConfiguration.width,
+                height: nextConfiguration.height,
+                pixelBufferPool: nextScenePixelBufferPool
+            )
             configuration = nextConfiguration
             publisher = nextPublisher
             videoEncoder = nextVideoEncoder
             audioEncoder = nextAudioEncoder
             sceneCompositor = nextSceneCompositor
+            outgoingSceneCompositor = nil
+            vrmRenderer = nextVrmRenderer
+            sceneTransitionBlender = nextSceneTransitionBlender
+            scenePixelBufferPool = nextScenePixelBufferPool
+            sceneTransitionLock.performLocked {
+                sceneTransitionState.reset()
+                transitionBlendFailureCount = 0
+                lastTransitionTelemetryProgressBucket = -1
+            }
             adaptiveBitrateLock.performLocked {
                 adaptiveBitrateController.reset(
                     baselineKbps: nextConfiguration.videoBitrateKbps,
@@ -6952,11 +11697,20 @@ final class BroadcastUploadPipeline {
             }
             activeRenderGraphJSON = Self.normalizedRenderGraphJSON(nextConfiguration.renderGraphJSON)
             activeRenderGraphUpdatedAt = nextConfiguration.renderGraphUpdatedAt
-            lastSceneConfigurationCheckAt = 0
+            activeTransitionJSON = Self.normalizedTransitionJSON(nextConfiguration.transitionJSON)
             liveRenderGraphReloadCount = 0
             liveRenderGraphRejectedUpdateCount = 0
             lastRejectedRenderGraphUpdateKey = nil
+            rejectedRenderGraphUpdatedAt = 0
+            liveRenderGraphUpdateFailure = ""
+            if let requestID = nextConfiguration.qualityUpdateRequestID {
+                qualityUpdateEvidence = .applied(
+                    requestID: requestID,
+                    targetKbps: nextConfiguration.videoBitrateKbps
+                )
+            }
             stats.start()
+            stats.recordEncoderFailurePolicy(encoderFailurePolicy.snapshot)
             state = .running
             nextPublisher.start()
             startMediaContinuityHeartbeat(publisher: nextPublisher, videoEncoder: nextVideoEncoder)
@@ -6975,14 +11729,33 @@ final class BroadcastUploadPipeline {
             videoEncoder?.finish()
             videoEncoder = nil
             sceneCompositor = nil
+            outgoingSceneCompositor = nil
+            vrmRenderer?.releaseResources()
+            vrmRenderer = nil
+            sceneTransitionBlender = nil
+            scenePixelBufferPool = nil
+            sceneTransitionLock.performLocked {
+                sceneTransitionState.reset()
+                transitionBlendFailureCount = 0
+                lastTransitionTelemetryProgressBucket = -1
+            }
             activeRenderGraphJSON = nil
             activeRenderGraphUpdatedAt = 0
-            lastSceneConfigurationCheckAt = 0
+            activeTransitionJSON = nil
             liveRenderGraphReloadCount = 0
             liveRenderGraphRejectedUpdateCount = 0
             lastRejectedRenderGraphUpdateKey = nil
+            rejectedRenderGraphUpdatedAt = 0
+            liveRenderGraphUpdateFailure = ""
             configuration = nil
             state = .failed(message)
+            if let requestID = attemptedQualityUpdateRequestID {
+                qualityUpdateEvidence = .failed(
+                    requestID: requestID,
+                    appliedTargetKbps: 0,
+                    failure: message
+                )
+            }
             logger.error("Broadcast upload failed to start: \(message, privacy: .public)")
             saveRuntimeState(handoffID: attemptedHandoffID)
             return .failure(error)
@@ -6994,6 +11767,10 @@ final class BroadcastUploadPipeline {
             return
         }
 
+        videoEncoder?.resetForDiscontinuity()
+        audioEncoder?.resetForDiscontinuity()
+        encoderFailurePolicy.resetTransientFailures()
+        stats.recordEncoderFailurePolicy(encoderFailurePolicy.snapshot)
         state = .paused
         setMediaContinuityEnabled(false)
         logger.info("Broadcast upload paused")
@@ -7013,7 +11790,18 @@ final class BroadcastUploadPipeline {
 
     @discardableResult
     func stop(stopRequestID: String? = nil) -> Bool {
+        stop(stopRequestID: stopRequestID, terminalFailureMessage: nil)
+    }
+
+    @discardableResult
+    private func stop(stopRequestID: String?, terminalFailureMessage: String?) -> Bool {
         if state == .stopped {
+            if stopRequestID != nil {
+                saveRuntimeState(stopRequestID: stopRequestID)
+            }
+            return true
+        }
+        if state.failureMessage != nil, publisher == nil, videoEncoder == nil, audioEncoder == nil {
             if stopRequestID != nil {
                 saveRuntimeState(stopRequestID: stopRequestID)
             }
@@ -7023,18 +11811,37 @@ final class BroadcastUploadPipeline {
             return true
         }
 
+        let stoppingPublisher = publisher
+        let stoppingHandoffID = configuration?.handoffID
+        let stopRegistration = stoppingPublisher.map {
+            publisherStopContextRegistry.register(
+                publisher: $0,
+                handoffID: stoppingHandoffID,
+                stopRequestID: stopRequestID
+            )
+        }
+        if let stopRegistration, !stopRegistration.shouldStartPhysicalShutdown {
+            saveRuntimeState(
+                handoffID: stopRegistration.context.handoffID,
+                stopRequestID: stopRegistration.context.stopRequestID,
+                publisherShutdownConfirmed: false
+            )
+            return false
+        }
+
+        let retainedFailureMessage = terminalFailureMessage ?? state.failureMessage
         let finalSceneCompositionSummary = sceneCompositionSummary()
         stopMediaContinuityHeartbeat()
         videoEncoder?.finish()
         let finalVideoEncoderStats = videoEncoder?.stats
         audioEncoder?.finish()
         let finalAudioEncoderStats = audioEncoder?.stats
-        publisher?.beginStop()
-        let finalPublisherStats = publisher?.statsAfterDrainingPendingMedia()
+        stoppingPublisher?.beginStop()
+        let finalPublisherStats = stoppingPublisher?.statsAfterDrainingPendingMedia()
         let finalContinuitySnapshot = mediaContinuityLock.performLocked {
             mediaContinuityTracker.record(
-                videoMessages: finalPublisherStats?.videoMessagesSent,
-                audioMessages: finalPublisherStats?.audioMessagesSent,
+                videoMessages: finalPublisherStats?.currentPublishVideoMessagesSent,
+                audioMessages: finalPublisherStats?.currentPublishAudioMessagesSent,
                 active: state == .running && finalPublisherStats?.state == .published
             )
         }
@@ -7042,20 +11849,67 @@ final class BroadcastUploadPipeline {
         videoEncoder = nil
         audioEncoder = nil
         sceneCompositor = nil
+        outgoingSceneCompositor = nil
+        vrmRenderer?.releaseResources()
+        vrmRenderer = nil
+        sceneTransitionBlender = nil
+        scenePixelBufferPool = nil
+        sceneTransitionLock.performLocked {
+            sceneTransitionState.reset()
+            transitionBlendFailureCount = 0
+            lastTransitionTelemetryProgressBucket = -1
+        }
         activeRenderGraphJSON = nil
         activeRenderGraphUpdatedAt = 0
-        lastSceneConfigurationCheckAt = 0
+        activeTransitionJSON = nil
         liveRenderGraphReloadCount = 0
         liveRenderGraphRejectedUpdateCount = 0
         lastRejectedRenderGraphUpdateKey = nil
-        let publisherStopped = publisher?.stopAndWait() ?? true
+        rejectedRenderGraphUpdatedAt = 0
+        liveRenderGraphUpdateFailure = ""
+        let publisherStopped = stoppingPublisher?.stopAndWait {
+            guard let stoppingPublisher else {
+                return
+            }
+            self.mediaContinuityQueue.async {
+                self.reconcileDelayedPublisherShutdown(
+                    stoppingPublisher,
+                    handoffID: stoppingHandoffID,
+                    retainedFailureMessage: retainedFailureMessage,
+                    sceneCompositionSummary: finalSceneCompositionSummary,
+                    videoEncoderStats: finalVideoEncoderStats,
+                    audioEncoderStats: finalAudioEncoderStats,
+                    continuitySnapshot: finalContinuitySnapshot
+                )
+            }
+        } ?? true
+        let completedStopContext = publisherStopped
+            ? stoppingPublisher.flatMap {
+                publisherStopContextRegistry.complete(
+                    publisher: $0,
+                    handoffID: stoppingHandoffID
+                )
+            }
+            : nil
+        let effectiveStopRequestID = completedStopContext?.stopRequestID ??
+            stopRegistration?.context.stopRequestID ??
+            stopRequestID
         let terminalPublisherStats = publisherStopped ? (publisher?.stats ?? finalPublisherStats) : finalPublisherStats
         if publisherStopped {
             publisher = nil
-            state = .stopped
-            logger.info("Broadcast upload stopped frames=\(self.stats.videoFrames) dropped=\(self.stats.droppedSamples)")
+            if let retainedFailureMessage {
+                state = .failed(retainedFailureMessage)
+                logger.error("Broadcast upload failed closed: \(retainedFailureMessage, privacy: .public)")
+            } else {
+                state = .stopped
+                logger.info("Broadcast upload stopped frames=\(self.stats.videoFrames) dropped=\(self.stats.droppedSamples)")
+            }
         } else {
-            state = .failed("RTMP publisher shutdown timed out")
+            let shutdownMessage = "RTMP publisher shutdown timed out"
+            let failureMessage = retainedFailureMessage.map { retained in
+                retained.contains(shutdownMessage) ? retained : "\(retained); \(shutdownMessage)"
+            } ?? shutdownMessage
+            state = .failed(failureMessage)
             logger.error("Broadcast upload could not confirm RTMP publisher shutdown")
         }
         saveRuntimeState(
@@ -7064,9 +11918,77 @@ final class BroadcastUploadPipeline {
             audioEncoderStats: finalAudioEncoderStats,
             publisherStats: terminalPublisherStats,
             continuitySnapshot: finalContinuitySnapshot,
-            stopRequestID: publisherStopped ? stopRequestID : nil
+            stopRequestID: effectiveStopRequestID,
+            publisherShutdownConfirmed: publisherStopped
         )
         return publisherStopped
+    }
+
+    private func reconcileDelayedPublisherShutdown(
+        _ stoppedPublisher: BroadcastRTMPPublisher,
+        handoffID: String?,
+        retainedFailureMessage: String?,
+        sceneCompositionSummary: BroadcastSceneCompositionSummary?,
+        videoEncoderStats: BroadcastVideoEncoderStats?,
+        audioEncoderStats: BroadcastAudioEncoderStats?,
+        continuitySnapshot: BroadcastMediaContinuitySnapshot
+    ) {
+        guard let stopContext = publisherStopContextRegistry.complete(
+            publisher: stoppedPublisher,
+            handoffID: handoffID
+        ) else {
+            return
+        }
+        guard publisher === stoppedPublisher, configuration?.handoffID == handoffID else {
+            return
+        }
+        let terminalPublisherStats = stoppedPublisher.stats
+        publisher = nil
+        if let retainedFailureMessage {
+            state = .failed(retainedFailureMessage)
+            logger.error("Broadcast upload publisher stopped after timeout with retained failure: \(retainedFailureMessage, privacy: .public)")
+        } else {
+            state = .stopped
+            logger.info("Broadcast upload publisher shutdown completed after timeout")
+        }
+        saveRuntimeState(
+            sceneCompositionSummary: sceneCompositionSummary,
+            videoEncoderStats: videoEncoderStats,
+            audioEncoderStats: audioEncoderStats,
+            publisherStats: terminalPublisherStats,
+            continuitySnapshot: continuitySnapshot,
+            handoffID: handoffID,
+            stopRequestID: stopContext.stopRequestID,
+            publisherShutdownConfirmed: true
+        )
+        publisherShutdownHandler(handoffID, stopContext.stopRequestID)
+    }
+
+    private func failForMediaStall(_ message: String) {
+        failForTerminalPublisherFailure(message)
+    }
+
+    private func failForTerminalPublisherFailure(_ message: String) {
+        guard state == .running || state == .paused else {
+            return
+        }
+        _ = stop(stopRequestID: nil, terminalFailureMessage: message)
+        fatalErrorHandler(message)
+    }
+
+    func recordSampleIngress(
+        _ snapshot: BroadcastSampleIngressSnapshot,
+        resetAudioOnDrop: Bool = true
+    ) {
+        let previousCopyFailureCount = stats.ingressCopyFailureCount
+        let audioDropDetected = snapshot.droppedAudioSamples > stats.ingressDroppedAudioSamples
+        stats.recordSampleIngress(snapshot)
+        if resetAudioOnDrop, audioDropDetected, state.acceptsSamples {
+            audioEncoder?.resetForDiscontinuity()
+        }
+        if snapshot.copyFailureCount > previousCopyFailureCount {
+            saveRuntimeState()
+        }
     }
 
     func consumeVideo(_ sampleBuffer: CMSampleBuffer) {
@@ -7077,17 +11999,58 @@ final class BroadcastUploadPipeline {
 
         stats.recordVideo(sampleBuffer)
         refreshSceneCompositorIfNeeded()
-        let sampleForEncoding = sceneCompositor?.compose(sampleBuffer) ?? sampleBuffer
-        do {
-            try videoEncoder?.encode(sampleForEncoding)
-        } catch let error as BroadcastVideoEncoderError {
-            stats.recordVideoEncodeFailure(error)
-            logger.error("Video encode failed: \(error.localizedDescription, privacy: .public)")
-        } catch {
-            stats.recordVideoEncodeFailure(.encodeFailed(-1))
-            logger.error("Video encode failed: \(error.localizedDescription, privacy: .public)")
+        let incomingSampleBuffer = sceneCompositor?.compose(sampleBuffer) ?? sampleBuffer
+        var sampleForEncoding = incomingSampleBuffer
+        var shouldPersistTransitionTelemetry = false
+        if
+            let transitionFrame = transitionFrame(for: sampleBuffer),
+            let outgoingSceneCompositor,
+            let sceneTransitionBlender
+        {
+            let outgoingSampleBuffer = outgoingSceneCompositor.compose(sampleBuffer)
+            if let blendedSampleBuffer = sceneTransitionBlender.blend(
+                outgoing: outgoingSampleBuffer,
+                incoming: incomingSampleBuffer,
+                source: sampleBuffer,
+                progress: transitionFrame.progress
+            ) {
+                sampleForEncoding = blendedSampleBuffer
+                shouldPersistTransitionTelemetry = recordTransitionTelemetryProgress(transitionFrame)
+                if transitionFrame.completed {
+                    self.outgoingSceneCompositor = nil
+                }
+            } else {
+                sceneTransitionLock.performLocked {
+                    transitionBlendFailureCount += 1
+                    _ = sceneTransitionState.downgradeActiveFadeToCut(
+                        completedAtMillis: Date().timeIntervalSince1970 * 1_000
+                    )
+                    lastTransitionTelemetryProgressBucket = -1
+                }
+                self.outgoingSceneCompositor = nil
+                shouldPersistTransitionTelemetry = true
+            }
         }
-        if stats.videoFrames == 1 || stats.videoFrames % max(configuration?.fps ?? 30, 1) == 0 {
+        do {
+            guard let videoEncoder else {
+                _ = handleVideoEncoderFailure(.sessionCreateFailed(kVTInvalidSessionErr))
+                return
+            }
+            try videoEncoder.encode(sampleForEncoding)
+        } catch let error as BroadcastVideoEncoderError {
+            if handleVideoEncoderFailure(error) {
+                return
+            }
+        } catch {
+            if handleVideoEncoderFailure(.encodeFailed(-1), fallbackReason: error.localizedDescription) {
+                return
+            }
+        }
+        if
+            shouldPersistTransitionTelemetry ||
+            stats.videoFrames == 1 ||
+            stats.videoFrames % max(configuration?.fps ?? 30, 1) == 0
+        {
             saveRuntimeState()
         }
     }
@@ -7117,6 +12080,73 @@ final class BroadcastUploadPipeline {
         saveRuntimeState()
     }
 
+    private func recordEncoderOutputSuccess(_ media: BroadcastEncoderFailureMedia) {
+        guard state.acceptsSamples else {
+            return
+        }
+        encoderFailurePolicy.recordSuccess(media)
+        stats.recordEncoderFailurePolicy(encoderFailurePolicy.snapshot)
+    }
+
+    @discardableResult
+    private func handleVideoEncoderFailure(
+        _ error: BroadcastVideoEncoderError,
+        fallbackReason: String? = nil
+    ) -> Bool {
+        guard state.acceptsSamples else {
+            return false
+        }
+        stats.recordVideoEncodeFailure(error)
+        let reason = fallbackReason ?? error.localizedDescription
+        let decision = encoderFailurePolicy.recordFailure(
+            .video,
+            immediate: error.requiresImmediateFailClosed,
+            reason: reason
+        )
+        return handleEncoderFailureDecision(decision)
+    }
+
+    @discardableResult
+    private func handleAudioEncoderFailure(
+        _ error: BroadcastAudioEncoderError,
+        fallbackReason: String? = nil
+    ) -> Bool {
+        guard state.acceptsSamples else {
+            return false
+        }
+        stats.recordAudioEncodeFailure(error)
+        let reason = fallbackReason ?? error.localizedDescription
+        let decision = encoderFailurePolicy.recordFailure(
+            .audio,
+            immediate: error.requiresImmediateFailClosed,
+            reason: reason
+        )
+        return handleEncoderFailureDecision(decision)
+    }
+
+    private func handleEncoderFailureDecision(_ decision: BroadcastEncoderFailureDecision) -> Bool {
+        stats.recordEncoderFailurePolicy(encoderFailurePolicy.snapshot)
+        let mediaName = decision.media == .video ? "Video" : "Audio"
+        if !decision.shouldStop {
+            logger.error(
+                "\(mediaName, privacy: .public) encoder failure \(decision.consecutiveFailureCount): \(decision.reason, privacy: .public)"
+            )
+            saveRuntimeState()
+            return false
+        }
+
+        let classification = decision.immediate
+            ? "reported a terminal configuration or session failure"
+            : "failed \(decision.consecutiveFailureCount) consecutive outputs"
+        let message = sanitizeError(
+            "\(mediaName) encoder \(classification): \(decision.reason)"
+        ).prefix(240)
+        let terminalMessage = String(message)
+        logger.error("Failing broadcast closed for encoder output loss: \(terminalMessage, privacy: .public)")
+        failForTerminalPublisherFailure(terminalMessage)
+        return true
+    }
+
     private func saveRuntimeState(
         sceneCompositionSummary snapshotSceneCompositionSummary: BroadcastSceneCompositionSummary? = nil,
         videoEncoderStats overrideVideoEncoderStats: BroadcastVideoEncoderStats? = nil,
@@ -7124,13 +12154,14 @@ final class BroadcastUploadPipeline {
         publisherStats overridePublisherStats: BroadcastRTMPPublisherStats? = nil,
         continuitySnapshot overrideContinuitySnapshot: BroadcastMediaContinuitySnapshot? = nil,
         handoffID: String? = nil,
-        stopRequestID: String? = nil
+        stopRequestID: String? = nil,
+        publisherShutdownConfirmed: Bool? = nil
     ) {
         let effectivePublisherStats = overridePublisherStats ?? publisher?.stats
         let continuitySnapshot = overrideContinuitySnapshot ?? mediaContinuityLock.performLocked {
             mediaContinuityTracker.record(
-                videoMessages: effectivePublisherStats?.videoMessagesSent,
-                audioMessages: effectivePublisherStats?.audioMessagesSent,
+                videoMessages: effectivePublisherStats?.currentPublishVideoMessagesSent,
+                audioMessages: effectivePublisherStats?.currentPublishAudioMessagesSent,
                 active: state == .running && effectivePublisherStats?.state == .published
             )
         }
@@ -7145,8 +12176,10 @@ final class BroadcastUploadPipeline {
             publisherStats: effectivePublisherStats,
             continuitySnapshot: continuitySnapshot,
             sceneCompositionSummary: snapshotSceneCompositionSummary ?? sceneCompositionSummary(),
+            qualityUpdateEvidence: qualityUpdateEvidence,
             handoffID: handoffID,
-            stopRequestID: stopRequestID
+            stopRequestID: stopRequestID,
+            publisherShutdownConfirmed: publisherShutdownConfirmed
         )
     }
 
@@ -7157,9 +12190,11 @@ final class BroadcastUploadPipeline {
         stopMediaContinuityHeartbeat()
         let generation = mediaContinuityLock.performLocked { () -> Int in
             mediaContinuityTracker.reset()
+            mediaStallRecoveryPolicy.reset()
             return mediaContinuityHeartbeatGate.start()
         }
         let timer = DispatchSource.makeTimerSource(queue: mediaContinuityQueue)
+        let initialPublishDeadline = ProcessInfo.processInfo.systemUptime + Self.initialPublishTimeoutSeconds
         timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
         timer.setEventHandler { [weak self, weak publisher] in
             guard let self, let publisher else {
@@ -7188,6 +12223,23 @@ final class BroadcastUploadPipeline {
             guard let heartbeatState else {
                 return
             }
+            if heartbeatState.publisherStats.state == .failed {
+                let publisherFailureMessage = heartbeatState.publisherStats.lastError.isEmpty
+                    ? "RTMP publisher exhausted its reconnect attempts"
+                    : heartbeatState.publisherStats.lastError
+                self.logger.error(
+                    "RTMP publisher reached a terminal failure: \(publisherFailureMessage, privacy: .public)"
+                )
+                self.failForTerminalPublisherFailure(publisherFailureMessage)
+                return
+            }
+            if ProcessInfo.processInfo.systemUptime >= initialPublishDeadline,
+               publisher.stats.publishGeneration == 0 {
+                self.failForTerminalPublisherFailure(
+                    "RTMP did not confirm the initial connection within \(Int(Self.initialPublishTimeoutSeconds))s."
+                )
+                return
+            }
             _ = self.evaluateAdaptiveBitrate(
                 publisherStats: heartbeatState.publisherStats,
                 active: heartbeatState.active,
@@ -7197,7 +12249,8 @@ final class BroadcastUploadPipeline {
             let persistenceState = self.mediaContinuityLock.performLocked {
                 () -> (
                     publisherStats: BroadcastRTMPPublisherStats,
-                    continuitySnapshot: BroadcastMediaContinuitySnapshot
+                    continuitySnapshot: BroadcastMediaContinuitySnapshot,
+                    recoveryDecision: BroadcastMediaStallRecoveryDecision
                 )? in
                 guard self.mediaContinuityHeartbeatGate.isCurrent(generation) else {
                     return nil
@@ -7205,11 +12258,15 @@ final class BroadcastUploadPipeline {
                 let publisherStats = publisher.stats
                 let active = self.mediaContinuityHeartbeatGate.enabled && publisherStats.state == .published
                 let continuitySnapshot = self.mediaContinuityTracker.record(
-                    videoMessages: publisherStats.videoMessagesSent,
-                    audioMessages: publisherStats.audioMessagesSent,
+                    videoMessages: publisherStats.currentPublishVideoMessagesSent,
+                    audioMessages: publisherStats.currentPublishAudioMessagesSent,
                     active: active
                 )
-                return (publisherStats, continuitySnapshot)
+                let recoveryDecision = self.mediaStallRecoveryPolicy.evaluate(
+                    continuity: continuitySnapshot,
+                    active: active
+                )
+                return (publisherStats, continuitySnapshot, recoveryDecision)
             }
             guard let persistenceState else {
                 return
@@ -7218,6 +12275,20 @@ final class BroadcastUploadPipeline {
                 publisherStats: persistenceState.publisherStats,
                 continuitySnapshot: persistenceState.continuitySnapshot
             )
+            switch persistenceState.recoveryDecision.action {
+            case .none:
+                break
+            case .reconnect:
+                self.logger.warning(
+                    "Media continuity watchdog requested RTMP recovery: \(persistenceState.recoveryDecision.message, privacy: .public)"
+                )
+                publisher.requestReconnect(reason: persistenceState.recoveryDecision.message)
+            case .fail:
+                self.logger.error(
+                    "Media continuity watchdog exhausted recovery: \(persistenceState.recoveryDecision.message, privacy: .public)"
+                )
+                self.failForMediaStall(persistenceState.recoveryDecision.message)
+            }
         }
         mediaContinuityTimer = timer
         timer.resume()
@@ -7333,13 +12404,23 @@ final class BroadcastUploadPipeline {
         guard let summary = sceneCompositor?.summary else {
             return nil
         }
+        let transitionSnapshot = sceneTransitionLock.performLocked {
+            (
+                telemetry: sceneTransitionState.telemetry,
+                blendFailureCount: transitionBlendFailureCount
+            )
+        }
         return BroadcastSceneCompositionSummary(
             runtimeCompositorBackend: summary.runtimeCompositorBackend,
             runtimeCompositedFrameCount: summary.runtimeCompositedFrameCount,
             runtimeDroppedFrameCount: summary.runtimeDroppedFrameCount,
-            runtimeCompositionFailureCount: summary.runtimeCompositionFailureCount,
+            runtimeCompositionFailureCount: summary.runtimeCompositionFailureCount + transitionSnapshot.blendFailureCount,
             liveRenderGraphReloadCount: liveRenderGraphReloadCount,
             liveRenderGraphRejectedUpdateCount: liveRenderGraphRejectedUpdateCount,
+            activeRenderGraphUpdatedAt: activeRenderGraphUpdatedAt,
+            rejectedRenderGraphUpdatedAt: rejectedRenderGraphUpdatedAt,
+            liveRenderGraphUpdateFailure: liveRenderGraphUpdateFailure,
+            transitionTelemetry: transitionSnapshot.telemetry,
             appliedCount: summary.appliedCount,
             appliedKinds: summary.appliedKinds,
             skippedCount: summary.skippedCount,
@@ -7368,12 +12449,6 @@ final class BroadcastUploadPipeline {
         guard state.acceptsSamples, let currentConfiguration = configuration else {
             return
         }
-        let now = Date().timeIntervalSince1970
-        guard now - lastSceneConfigurationCheckAt >= 0.5 else {
-            return
-        }
-        lastSceneConfigurationCheckAt = now
-
         guard
             let handoffID = currentConfiguration.handoffID,
             let setupInfo = try? BroadcastSharedStore.loadConfigurationSetupInfo(
@@ -7387,27 +12462,74 @@ final class BroadcastUploadPipeline {
 
         let nextRenderGraphJSON = Self.normalizedRenderGraphJSON(nextConfiguration.renderGraphJSON)
         let currentRenderGraphJSON = activeRenderGraphJSON ?? ""
+        let nextTransitionJSON = Self.normalizedTransitionJSON(nextConfiguration.transitionJSON)
+        let currentTransitionJSON = activeTransitionJSON ?? ""
         let metadataChanged = nextConfiguration.renderGraphUpdatedAt != activeRenderGraphUpdatedAt
         let renderGraphChanged = nextRenderGraphJSON != currentRenderGraphJSON
+        let transitionChanged = nextTransitionJSON != currentTransitionJSON
         let videoBitrateChanged = nextConfiguration.videoBitrateKbps != currentConfiguration.videoBitrateKbps
-        guard metadataChanged || renderGraphChanged || videoBitrateChanged else {
+        let micEffectsChanged = nextConfiguration.micEffects != currentConfiguration.micEffects
+        let broadcastMixerChanged = nextConfiguration.broadcastMixer != currentConfiguration.broadcastMixer
+        let qualityUpdateChanged = nextConfiguration.qualityUpdateRequestID != currentConfiguration.qualityUpdateRequestID
+        guard
+            metadataChanged || renderGraphChanged || transitionChanged || videoBitrateChanged ||
+                micEffectsChanged || broadcastMixerChanged || qualityUpdateChanged
+        else {
             return
         }
         let renderGraphUpdateKey = Self.renderGraphUpdateKey(
             updatedAt: nextConfiguration.renderGraphUpdatedAt,
-            json: nextRenderGraphJSON
+            json: "\(nextRenderGraphJSON)|\(nextTransitionJSON)"
         )
-        let nextRenderGraphUpdateKey = "\(renderGraphUpdateKey)|\(nextConfiguration.videoBitrateKbps)"
+        let liveProcessingUpdateKey = Self.liveProcessingUpdateKey(
+            micEffects: nextConfiguration.micEffects,
+            broadcastMixer: nextConfiguration.broadcastMixer
+        )
+        let nextRenderGraphUpdateKey = "\(renderGraphUpdateKey)|\(nextConfiguration.videoBitrateKbps)|\(nextConfiguration.qualityUpdateRequestID ?? "")|\(liveProcessingUpdateKey)"
         guard lastRejectedRenderGraphUpdateKey != nextRenderGraphUpdateKey else {
             return
         }
         guard Self.canRefreshSceneCompositor(from: currentConfiguration, to: nextConfiguration) else {
-            if lastRejectedRenderGraphUpdateKey != nextRenderGraphUpdateKey {
-                liveRenderGraphRejectedUpdateCount += 1
-                lastRejectedRenderGraphUpdateKey = nextRenderGraphUpdateKey
-                saveRuntimeState()
-            }
+            recordRejectedLiveConfigurationUpdate(
+                nextConfiguration,
+                updateKey: nextRenderGraphUpdateKey,
+                appliedTargetKbps: currentConfiguration.videoBitrateKbps,
+                failure: "The live update attempted to change immutable encoder or destination settings."
+            )
             logger.info("Ignoring live scene update because encoder or RTMP destination settings changed")
+            return
+        }
+
+        let preparedSceneCompositor: BroadcastSceneCompositor?
+        if renderGraphChanged {
+            let candidate = BroadcastSceneCompositor(
+                configuration: nextConfiguration,
+                pixelBufferPool: scenePixelBufferPool,
+                vrmRenderer: vrmRenderer
+            )
+            guard !candidate.summary.parseFailed else {
+                recordRejectedLiveConfigurationUpdate(
+                    nextConfiguration,
+                    updateKey: nextRenderGraphUpdateKey,
+                    appliedTargetKbps: currentConfiguration.videoBitrateKbps,
+                    failure: "The live render graph could not be parsed."
+                )
+                logger.error("Rejected an invalid live render graph")
+                return
+            }
+            preparedSceneCompositor = candidate
+        } else {
+            preparedSceneCompositor = nil
+        }
+
+        let liveProcessingAudioEncoder = (micEffectsChanged || broadcastMixerChanged) ? audioEncoder : nil
+        if (micEffectsChanged || broadcastMixerChanged), liveProcessingAudioEncoder == nil {
+            recordRejectedLiveConfigurationUpdate(
+                nextConfiguration,
+                updateKey: nextRenderGraphUpdateKey,
+                appliedTargetKbps: currentConfiguration.videoBitrateKbps,
+                failure: "The native audio encoder was unavailable for the live update."
+            )
             return
         }
 
@@ -7426,9 +12548,13 @@ final class BroadcastUploadPipeline {
                         nowWallMs: Date().timeIntervalSince1970 * 1_000
                     )
                 }
-                lastRejectedRenderGraphUpdateKey = nextRenderGraphUpdateKey
+                recordRejectedLiveConfigurationUpdate(
+                    nextConfiguration,
+                    updateKey: nextRenderGraphUpdateKey,
+                    appliedTargetKbps: currentConfiguration.videoBitrateKbps,
+                    failure: "The native video encoder was unavailable for the live update."
+                )
                 logger.error("Live VideoToolbox bitrate update failed: encoder unavailable")
-                saveRuntimeState()
                 return
             }
             do {
@@ -7437,25 +12563,72 @@ final class BroadcastUploadPipeline {
                     videoEncoder: videoEncoder
                 )
             } catch {
-                lastRejectedRenderGraphUpdateKey = nextRenderGraphUpdateKey
-                logger.error("Live VideoToolbox bitrate update failed: \(error.localizedDescription, privacy: .public)")
-                saveRuntimeState()
+                let failure = sanitizeError(error.localizedDescription)
+                recordRejectedLiveConfigurationUpdate(
+                    nextConfiguration,
+                    updateKey: nextRenderGraphUpdateKey,
+                    appliedTargetKbps: currentConfiguration.videoBitrateKbps,
+                    failure: failure
+                )
+                logger.error("Live VideoToolbox bitrate update failed: \(failure, privacy: .public)")
                 return
             }
         }
 
+        if micEffectsChanged || broadcastMixerChanged {
+            liveProcessingAudioEncoder?.updateLiveProcessing(
+                micEffects: nextConfiguration.micEffects,
+                broadcastMixer: nextConfiguration.broadcastMixer,
+                micEffectsChanged: micEffectsChanged
+            )
+        }
+
         configuration = nextConfiguration
         activeRenderGraphUpdatedAt = nextConfiguration.renderGraphUpdatedAt
-        if renderGraphChanged {
-            let nextSceneCompositor = BroadcastSceneCompositor(configuration: nextConfiguration)
+        if let nextSceneCompositor = preparedSceneCompositor {
             sceneCompositor = nextSceneCompositor
             activeRenderGraphJSON = nextRenderGraphJSON
             liveRenderGraphReloadCount += 1
             logger.info("Reloaded live scene compositor composition=\(nextSceneCompositor.summary.message, privacy: .public)")
         }
+        activeTransitionJSON = nextTransitionJSON
+        if transitionChanged, let sceneTransition = nextConfiguration.sceneTransition {
+            applySceneTransition(sceneTransition, configuration: nextConfiguration)
+        }
         lastRejectedRenderGraphUpdateKey = nil
+        rejectedRenderGraphUpdatedAt = 0
+        liveRenderGraphUpdateFailure = ""
+        if let requestID = nextConfiguration.qualityUpdateRequestID {
+            qualityUpdateEvidence = .applied(
+                requestID: requestID,
+                targetKbps: appliedVideoBitrateKbps ?? nextConfiguration.videoBitrateKbps
+            )
+        }
         if let appliedVideoBitrateKbps {
             logger.info("Applied live VideoToolbox bitrate target \(appliedVideoBitrateKbps) kbps")
+        }
+        saveRuntimeState()
+    }
+
+    private func recordRejectedLiveConfigurationUpdate(
+        _ nextConfiguration: BroadcastUploadConfiguration,
+        updateKey: String,
+        appliedTargetKbps: Int,
+        failure: String
+    ) {
+        let safeFailure = sanitizeError(failure)
+        if lastRejectedRenderGraphUpdateKey != updateKey {
+            liveRenderGraphRejectedUpdateCount += 1
+        }
+        lastRejectedRenderGraphUpdateKey = updateKey
+        rejectedRenderGraphUpdatedAt = nextConfiguration.renderGraphUpdatedAt
+        liveRenderGraphUpdateFailure = safeFailure
+        if let requestID = nextConfiguration.qualityUpdateRequestID {
+            qualityUpdateEvidence = .failed(
+                requestID: requestID,
+                appliedTargetKbps: appliedTargetKbps,
+                failure: safeFailure
+            )
         }
         saveRuntimeState()
     }
@@ -7473,6 +12646,87 @@ final class BroadcastUploadPipeline {
 
     private static func normalizedRenderGraphJSON(_ value: String?) -> String {
         value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func normalizedTransitionJSON(_ value: String?) -> String {
+        value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func liveProcessingUpdateKey(
+        micEffects: BroadcastMicEffectsConfiguration,
+        broadcastMixer: BroadcastMixerConfiguration
+    ) -> String {
+        let payload: [String: Any] = [
+            "micEffects": micEffects.asDictionary(),
+            "broadcastMixer": broadcastMixer.asDictionary()
+        ]
+        guard
+            let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        else {
+            return "invalid-live-processing-configuration"
+        }
+        return data.base64EncodedString()
+    }
+
+    private func applySceneTransition(
+        _ transition: BroadcastSceneTransition,
+        configuration: BroadcastUploadConfiguration
+    ) {
+        let acceptance = sceneTransitionLock.performLocked {
+            sceneTransitionState.accept(
+                transition,
+                completedAtMillis: Date().timeIntervalSince1970 * 1_000
+            )
+        }
+        switch acceptance {
+        case .ignored:
+            return
+        case .cut:
+            outgoingSceneCompositor = nil
+            sceneTransitionLock.performLocked {
+                lastTransitionTelemetryProgressBucket = -1
+            }
+            logger.info("Applied immediate native scene cut id=\(transition.transitionID, privacy: .public)")
+        case .fade:
+            outgoingSceneCompositor = BroadcastSceneCompositor(
+                width: configuration.width,
+                height: configuration.height,
+                renderGraphJSON: transition.outgoingRenderGraphJSON,
+                pixelBufferPool: scenePixelBufferPool,
+                vrmRenderer: vrmRenderer
+            )
+            sceneTransitionLock.performLocked {
+                lastTransitionTelemetryProgressBucket = -1
+            }
+            logger.info(
+                "Started native scene fade id=\(transition.transitionID, privacy: .public) durationMs=\(transition.effectiveDurationMs)"
+            )
+        }
+    }
+
+    private func transitionFrame(for sampleBuffer: CMSampleBuffer) -> BroadcastSceneTransitionFrame? {
+        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let presentationTimeSeconds = presentationTime.isValid && presentationTime.timescale != 0
+            ? CMTimeGetSeconds(presentationTime)
+            : .nan
+        return sceneTransitionLock.performLocked {
+            sceneTransitionState.frame(
+                presentationTimeSeconds: presentationTimeSeconds,
+                fallbackTimeSeconds: ProcessInfo.processInfo.systemUptime,
+                completedAtMillis: Date().timeIntervalSince1970 * 1_000
+            )
+        }
+    }
+
+    private func recordTransitionTelemetryProgress(_ frame: BroadcastSceneTransitionFrame) -> Bool {
+        sceneTransitionLock.performLocked {
+            let progressBucket = min(max(Int((frame.progress * 10).rounded(.down)), 0), 10)
+            guard frame.completed || progressBucket != lastTransitionTelemetryProgressBucket else {
+                return false
+            }
+            lastTransitionTelemetryProgressBucket = progressBucket
+            return true
+        }
     }
 
     private static func renderGraphUpdateKey(updatedAt: Double, json: String) -> String {
@@ -7508,14 +12762,34 @@ final class BroadcastUploadPipeline {
     }
 
     private func encodeAudio(_ sampleBuffer: CMSampleBuffer, source: BroadcastAudioSource) {
+        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard presentationTime.isValid, presentationTime.isNumeric else {
+            stats.dropSample()
+            logger.error("Dropping audio sample with a non-numeric presentation timestamp source=\(source.rawValue, privacy: .public)")
+            _ = handleAudioEncoderFailure(.invalidPresentationTime)
+            return
+        }
+        let presentationTimeSeconds = CMTimeGetSeconds(presentationTime)
+        guard presentationTimeSeconds.isFinite else {
+            stats.dropSample()
+            logger.error("Dropping audio sample with a non-finite presentation timestamp source=\(source.rawValue, privacy: .public)")
+            _ = handleAudioEncoderFailure(.invalidPresentationTime)
+            return
+        }
         do {
-            try audioEncoder?.encode(sampleBuffer, source: source)
+            guard let audioEncoder else {
+                _ = handleAudioEncoderFailure(.propertySetFailed("EncoderInstance", kAudio_ParamError))
+                return
+            }
+            try audioEncoder.encode(sampleBuffer, source: source)
         } catch let error as BroadcastAudioEncoderError {
-            stats.recordAudioEncodeFailure(error)
-            logger.error("Audio encode failed source=\(source.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            if handleAudioEncoderFailure(error) {
+                return
+            }
         } catch {
-            stats.recordAudioEncodeFailure(.encodeFailed(-1))
-            logger.error("Audio encode failed source=\(source.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            if handleAudioEncoderFailure(.encodeFailed(-1), fallbackReason: error.localizedDescription) {
+                return
+            }
         }
 
         let audioBuffers = stats.appAudioBuffers + stats.microphoneBuffers

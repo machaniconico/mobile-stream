@@ -1,0 +1,908 @@
+#import "BroadcastVrmRendererBridge.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <backend/PixelBufferDescriptor.h>
+#include <filament/Camera.h>
+#include <filament/Engine.h>
+#include <filament/LightManager.h>
+#include <filament/RenderableManager.h>
+#include <filament/Renderer.h>
+#include <filament/Scene.h>
+#include <filament/SwapChain.h>
+#include <filament/TransformManager.h>
+#include <filament/View.h>
+#include <filament/Viewport.h>
+#include <gltfio/Animator.h>
+#include <gltfio/AssetLoader.h>
+#include <gltfio/FilamentAsset.h>
+#include <gltfio/FilamentInstance.h>
+#include <gltfio/MaterialProvider.h>
+#include <gltfio/ResourceLoader.h>
+#include <gltfio/TextureProvider.h>
+#include <gltfio/materials/uberarchive.h>
+#include <math/mat4.h>
+#include <math/vec3.h>
+#include <utils/EntityManager.h>
+#include <utils/NameComponentManager.h>
+
+using filament::Camera;
+using filament::Engine;
+using filament::LightManager;
+using filament::RenderableManager;
+using filament::Renderer;
+using filament::Scene;
+using filament::SwapChain;
+using filament::TransformManager;
+using filament::View;
+using filament::Viewport;
+using filament::backend::PixelBufferDescriptor;
+using filament::backend::PixelDataFormat;
+using filament::backend::PixelDataType;
+using filament::gltfio::AssetConfiguration;
+using filament::gltfio::AssetLoader;
+using filament::gltfio::FilamentAsset;
+using filament::gltfio::MaterialProvider;
+using filament::gltfio::ResourceConfiguration;
+using filament::gltfio::ResourceLoader;
+using filament::gltfio::TextureProvider;
+using filament::math::double3;
+using filament::math::float3;
+using filament::math::mat4f;
+using utils::Entity;
+using utils::EntityManager;
+using utils::NameComponentManager;
+
+namespace {
+
+constexpr uint32_t kRenderWidth = 512;
+constexpr uint32_t kRenderHeight = 768;
+constexpr uint64_t kMaximumModelBytes = 80ull * 1024ull * 1024ull;
+constexpr uint32_t kMaximumJsonBytes = 16u * 1024u * 1024u;
+constexpr uint32_t kMaximumPoseBytes = 256u * 1024u;
+constexpr uint32_t kGlbHeaderBytes = 20;
+constexpr uint32_t kGlbMagic = 0x46546c67;
+constexpr uint32_t kGlbVersion = 2;
+constexpr uint32_t kJsonChunkType = 0x4e4f534a;
+constexpr double kCameraVerticalFovDegrees = 32.0;
+constexpr float kPi = 3.14159265358979323846f;
+NSString *const kRendererErrorDomain = @"MobileLiveCaster.BroadcastVrmRenderer";
+
+struct MorphBind {
+    uint32_t nodeIndex = 0;
+    uint32_t targetIndex = 0;
+    float weight = 0;
+};
+
+struct VrmDescriptor {
+    std::unordered_map<std::string, uint32_t> bones;
+    std::unordered_map<std::string, std::vector<MorphBind>> expressions;
+    std::unordered_set<uint32_t> referencedNodes;
+    double cameraZSign = 1.0;
+    bool requiresMtoonFallback = false;
+    bool requiresExpressionFallback = false;
+};
+
+struct PreparedModel {
+    NSData *data = nil;
+    VrmDescriptor descriptor;
+    std::unordered_map<uint32_t, std::string> lookupNames;
+};
+
+struct PoseRotation {
+    float x = 0;
+    float y = 0;
+    float z = 0;
+};
+
+struct VrmPose {
+    std::unordered_map<std::string, PoseRotation> rotations;
+    std::unordered_map<std::string, float> expressions;
+    float rootX = 0;
+    float rootY = 0;
+    float rootZ = 0;
+};
+
+static uint32_t readLittleEndianUInt32(const uint8_t *bytes) {
+    uint32_t value = 0;
+    memcpy(&value, bytes, sizeof(value));
+    return CFSwapInt32LittleToHost(value);
+}
+
+static void writeLittleEndianUInt32(uint8_t *bytes, uint32_t value) {
+    const uint32_t littleEndian = CFSwapInt32HostToLittle(value);
+    memcpy(bytes, &littleEndian, sizeof(littleEndian));
+}
+
+static NSNumber *numberValue(id value) {
+    return [value isKindOfClass:NSNumber.class] ? (NSNumber *)value : nil;
+}
+
+static NSDictionary *dictionaryValue(id value) {
+    return [value isKindOfClass:NSDictionary.class] ? (NSDictionary *)value : nil;
+}
+
+static NSArray *arrayValue(id value) {
+    return [value isKindOfClass:NSArray.class] ? (NSArray *)value : nil;
+}
+
+static std::string utf8String(NSString *value) {
+    return value.length > 0 ? std::string(value.UTF8String ?: "") : std::string();
+}
+
+static std::string normalizeExpressionName(NSString *rawName) {
+    NSString *name = [rawName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *lower = name.lowercaseString;
+    if ([lower isEqualToString:@"neutral"]) return "neutral";
+    if ([lower isEqualToString:@"a"] || [lower isEqualToString:@"aa"]) return "aa";
+    if ([lower isEqualToString:@"i"] || [lower isEqualToString:@"ih"]) return "ih";
+    if ([lower isEqualToString:@"u"] || [lower isEqualToString:@"ou"]) return "ou";
+    if ([lower isEqualToString:@"e"] || [lower isEqualToString:@"ee"]) return "ee";
+    if ([lower isEqualToString:@"o"] || [lower isEqualToString:@"oh"]) return "oh";
+    if ([lower isEqualToString:@"joy"] || [lower isEqualToString:@"happy"]) return "happy";
+    if ([lower isEqualToString:@"angry"]) return "angry";
+    if ([lower isEqualToString:@"fun"] || [lower isEqualToString:@"surprise"] || [lower isEqualToString:@"surprised"]) return "surprised";
+    if ([lower isEqualToString:@"blink"]) return "blink";
+    if ([lower isEqualToString:@"lookleft"]) return "lookLeft";
+    if ([lower isEqualToString:@"lookright"]) return "lookRight";
+    if ([lower isEqualToString:@"lookup"]) return "lookUp";
+    if ([lower isEqualToString:@"lookdown"]) return "lookDown";
+    return utf8String(name);
+}
+
+static bool appendVrm1Binds(
+        std::vector<MorphBind> &target, NSArray *binds, NSUInteger nodeCount) {
+    for (id value in binds) {
+        NSDictionary *bind = dictionaryValue(value);
+        NSNumber *node = numberValue(bind[@"node"]);
+        NSNumber *index = numberValue(bind[@"index"]);
+        if (!bind || !node || !index || node.integerValue < 0 || index.integerValue < 0 ||
+                node.unsignedIntegerValue >= nodeCount) {
+            continue;
+        }
+        NSNumber *weightNumber = numberValue(bind[@"weight"]);
+        const float weight = std::clamp(weightNumber ? weightNumber.floatValue : 1.0f, 0.0f, 1.0f);
+        target.push_back({
+                static_cast<uint32_t>(node.unsignedIntegerValue),
+                static_cast<uint32_t>(index.unsignedIntegerValue),
+                weight});
+    }
+    return true;
+}
+
+static bool parseVrmDescriptor(
+        NSMutableDictionary *root, VrmDescriptor &descriptor, NSString **errorMessage) {
+    NSDictionary *extensions = dictionaryValue(root[@"extensions"]);
+    NSMutableArray *nodes = [root[@"nodes"] isKindOfClass:NSMutableArray.class]
+            ? (NSMutableArray *)root[@"nodes"]
+            : nil;
+    if (!extensions || !nodes || nodes.count == 0) {
+        if (errorMessage) *errorMessage = @"VRM extension or scene nodes are missing";
+        return false;
+    }
+
+    NSDictionary *vrm1 = dictionaryValue(extensions[@"VRMC_vrm"]);
+    NSDictionary *vrm0 = dictionaryValue(extensions[@"VRM"]);
+    if (vrm1) {
+        NSDictionary *humanoid = dictionaryValue(vrm1[@"humanoid"]);
+        NSDictionary *humanBones = dictionaryValue(humanoid[@"humanBones"]);
+        [humanBones enumerateKeysAndObjectsUsingBlock:^(id rawName, id rawBone, BOOL *) {
+            if (![rawName isKindOfClass:NSString.class]) return;
+            NSDictionary *bone = dictionaryValue(rawBone);
+            NSNumber *node = numberValue(bone[@"node"]);
+            if (node && node.integerValue >= 0 && node.unsignedIntegerValue < nodes.count) {
+                descriptor.bones[utf8String((NSString *)rawName)] = static_cast<uint32_t>(node.unsignedIntegerValue);
+            }
+        }];
+
+        NSDictionary *expressionRoot = dictionaryValue(vrm1[@"expressions"]);
+        for (NSString *groupName in @[@"preset", @"custom"]) {
+            NSDictionary *group = dictionaryValue(expressionRoot[groupName]);
+            [group enumerateKeysAndObjectsUsingBlock:^(id rawName, id rawExpression, BOOL *) {
+                if (![rawName isKindOfClass:NSString.class]) return;
+                NSDictionary *expression = dictionaryValue(rawExpression);
+                NSArray *binds = arrayValue(expression[@"morphTargetBinds"]);
+                if (numberValue(expression[@"isBinary"]).boolValue ||
+                        arrayValue(expression[@"materialColorBinds"]).count > 0 ||
+                        arrayValue(expression[@"textureTransformBinds"]).count > 0 ||
+                        ![expression[@"overrideBlink"] ?: @"none" isEqual:@"none"] ||
+                        ![expression[@"overrideLookAt"] ?: @"none" isEqual:@"none"] ||
+                        ![expression[@"overrideMouth"] ?: @"none" isEqual:@"none"]) {
+                    descriptor.requiresExpressionFallback = true;
+                }
+                if (!binds) return;
+                auto &target = descriptor.expressions[normalizeExpressionName((NSString *)rawName)];
+                appendVrm1Binds(target, binds, nodes.count);
+            }];
+        }
+        descriptor.cameraZSign = 1.0;
+    } else if (vrm0) {
+        NSDictionary *humanoid = dictionaryValue(vrm0[@"humanoid"]);
+        for (id rawBone in arrayValue(humanoid[@"humanBones"]) ?: @[]) {
+            NSDictionary *bone = dictionaryValue(rawBone);
+            NSString *name = [bone[@"bone"] isKindOfClass:NSString.class] ? bone[@"bone"] : nil;
+            NSNumber *node = numberValue(bone[@"node"]);
+            if (name.length > 0 && node && node.integerValue >= 0 && node.unsignedIntegerValue < nodes.count) {
+                descriptor.bones[utf8String(name)] = static_cast<uint32_t>(node.unsignedIntegerValue);
+            }
+        }
+
+        std::unordered_map<uint32_t, std::vector<uint32_t>> nodesByMesh;
+        for (NSUInteger nodeIndex = 0; nodeIndex < nodes.count; nodeIndex++) {
+            NSDictionary *node = dictionaryValue(nodes[nodeIndex]);
+            NSNumber *mesh = numberValue(node[@"mesh"]);
+            if (mesh && mesh.integerValue >= 0) {
+                nodesByMesh[static_cast<uint32_t>(mesh.unsignedIntegerValue)].push_back(static_cast<uint32_t>(nodeIndex));
+            }
+        }
+        NSDictionary *blendShapeMaster = dictionaryValue(vrm0[@"blendShapeMaster"]);
+        for (id rawGroup in arrayValue(blendShapeMaster[@"blendShapeGroups"]) ?: @[]) {
+            NSDictionary *group = dictionaryValue(rawGroup);
+            NSString *preset = [group[@"presetName"] isKindOfClass:NSString.class] ? group[@"presetName"] : @"";
+            NSString *customName = [group[@"name"] isKindOfClass:NSString.class] ? group[@"name"] : @"";
+            std::string expressionName = normalizeExpressionName(preset);
+            if (expressionName.empty() || expressionName == "unknown") {
+                expressionName = normalizeExpressionName(customName);
+            }
+            if (expressionName.empty() || expressionName == "unknown") continue;
+            if (numberValue(group[@"isBinary"]).boolValue || arrayValue(group[@"materialValues"]).count > 0) {
+                descriptor.requiresExpressionFallback = true;
+            }
+            auto &target = descriptor.expressions[expressionName];
+            for (id rawBind in arrayValue(group[@"binds"]) ?: @[]) {
+                NSDictionary *bind = dictionaryValue(rawBind);
+                NSNumber *mesh = numberValue(bind[@"mesh"]);
+                NSNumber *index = numberValue(bind[@"index"]);
+                if (!mesh || !index || mesh.integerValue < 0 || index.integerValue < 0) continue;
+                NSNumber *weightNumber = numberValue(bind[@"weight"]);
+                const float weight = std::clamp((weightNumber ? weightNumber.floatValue : 100.0f) / 100.0f, 0.0f, 1.0f);
+                const auto found = nodesByMesh.find(static_cast<uint32_t>(mesh.unsignedIntegerValue));
+                if (found == nodesByMesh.end()) continue;
+                for (uint32_t nodeIndex : found->second) {
+                    target.push_back({nodeIndex, static_cast<uint32_t>(index.unsignedIntegerValue), weight});
+                }
+            }
+        }
+        descriptor.cameraZSign = -1.0;
+    } else {
+        if (errorMessage) *errorMessage = @"VRM 0.x or VRM 1.0 extension is required";
+        return false;
+    }
+
+    for (const auto &entry : descriptor.bones) descriptor.referencedNodes.insert(entry.second);
+    for (const auto &entry : descriptor.expressions) {
+        for (const MorphBind &bind : entry.second) descriptor.referencedNodes.insert(bind.nodeIndex);
+    }
+
+    NSArray *extensionsUsed = arrayValue(root[@"extensionsUsed"]);
+    descriptor.requiresMtoonFallback = [extensionsUsed containsObject:@"VRMC_materials_mtoon"] ||
+            arrayValue(vrm0[@"materialProperties"]).count > 0;
+    return true;
+}
+
+static bool prepareModel(NSData *source, PreparedModel &prepared, NSString **errorMessage) {
+    if (source.length < kGlbHeaderBytes || source.length > kMaximumModelBytes) {
+        if (errorMessage) *errorMessage = @"VRM model size is outside the mobile render limit";
+        return false;
+    }
+    const uint8_t *bytes = static_cast<const uint8_t *>(source.bytes);
+    const uint32_t declaredLength = readLittleEndianUInt32(bytes + 8);
+    const uint32_t jsonLength = readLittleEndianUInt32(bytes + 12);
+    if (readLittleEndianUInt32(bytes) != kGlbMagic || readLittleEndianUInt32(bytes + 4) != kGlbVersion ||
+            readLittleEndianUInt32(bytes + 16) != kJsonChunkType || declaredLength > source.length ||
+            declaredLength < kGlbHeaderBytes || jsonLength == 0 || jsonLength > kMaximumJsonBytes ||
+            static_cast<uint64_t>(kGlbHeaderBytes) + jsonLength > declaredLength) {
+        if (errorMessage) *errorMessage = @"VRM model is not a valid GLB 2.0 file";
+        return false;
+    }
+
+    NSUInteger trimmedJsonLength = jsonLength;
+    const uint8_t *jsonBytes = bytes + kGlbHeaderBytes;
+    while (trimmedJsonLength > 0) {
+        const uint8_t value = jsonBytes[trimmedJsonLength - 1];
+        if (value != 0 && value != ' ' && value != '\n' && value != '\r' && value != '\t') break;
+        --trimmedJsonLength;
+    }
+    NSData *jsonData = [NSData dataWithBytes:jsonBytes length:trimmedJsonLength];
+    NSError *jsonError = nil;
+    NSMutableDictionary *root = [NSJSONSerialization JSONObjectWithData:jsonData
+                                                                 options:NSJSONReadingMutableContainers
+                                                                   error:&jsonError];
+    if (![root isKindOfClass:NSMutableDictionary.class]) {
+        if (errorMessage) *errorMessage = @"VRM GLB JSON is invalid";
+        return false;
+    }
+    if (!parseVrmDescriptor(root, prepared.descriptor, errorMessage)) return false;
+
+    NSMutableArray *nodes = root[@"nodes"];
+    std::unordered_set<std::string> existingNames;
+    for (id rawNode in nodes) {
+        NSDictionary *node = dictionaryValue(rawNode);
+        NSString *name = [node[@"name"] isKindOfClass:NSString.class] ? node[@"name"] : nil;
+        if (name.length > 0) existingNames.insert(utf8String(name));
+    }
+    uint32_t namespaceIndex = 0;
+    std::string prefix;
+    do {
+        prefix = "__mobile_live_vrm_" + std::to_string(namespaceIndex++) + "_";
+    } while ([&] {
+        for (uint32_t nodeIndex : prepared.descriptor.referencedNodes) {
+            if (existingNames.count(prefix + std::to_string(nodeIndex)) > 0) return true;
+        }
+        return false;
+    }());
+
+    for (uint32_t nodeIndex : prepared.descriptor.referencedNodes) {
+        if (nodeIndex >= nodes.count || ![nodes[nodeIndex] isKindOfClass:NSMutableDictionary.class]) {
+            if (errorMessage) *errorMessage = @"VRM extension references an invalid scene node";
+            return false;
+        }
+        const std::string lookupName = prefix + std::to_string(nodeIndex);
+        ((NSMutableDictionary *)nodes[nodeIndex])[@"name"] = [NSString stringWithUTF8String:lookupName.c_str()];
+        prepared.lookupNames[nodeIndex] = lookupName;
+    }
+
+    if (prepared.lookupNames.empty()) {
+        prepared.data = source;
+        return true;
+    }
+    NSData *serializedJson = [NSJSONSerialization dataWithJSONObject:root options:0 error:&jsonError];
+    if (!serializedJson || serializedJson.length > kMaximumJsonBytes) {
+        if (errorMessage) *errorMessage = @"Prepared VRM metadata exceeds the mobile render limit";
+        return false;
+    }
+    const uint32_t paddedJsonLength = static_cast<uint32_t>((serializedJson.length + 3u) & ~3u);
+    const uint32_t oldRemainderOffset = kGlbHeaderBytes + jsonLength;
+    const uint32_t remainderLength = declaredLength - oldRemainderOffset;
+    const uint64_t nextLength64 = static_cast<uint64_t>(kGlbHeaderBytes) + paddedJsonLength + remainderLength;
+    if (nextLength64 > kMaximumModelBytes || nextLength64 > UINT32_MAX) {
+        if (errorMessage) *errorMessage = @"Prepared VRM model exceeds the mobile render limit";
+        return false;
+    }
+    const uint32_t nextLength = static_cast<uint32_t>(nextLength64);
+    NSMutableData *nextData = [NSMutableData dataWithLength:nextLength];
+    uint8_t *nextBytes = static_cast<uint8_t *>(nextData.mutableBytes);
+    memcpy(nextBytes, bytes, 12);
+    writeLittleEndianUInt32(nextBytes + 8, nextLength);
+    writeLittleEndianUInt32(nextBytes + 12, paddedJsonLength);
+    writeLittleEndianUInt32(nextBytes + 16, kJsonChunkType);
+    memset(nextBytes + kGlbHeaderBytes, ' ', paddedJsonLength);
+    memcpy(nextBytes + kGlbHeaderBytes, serializedJson.bytes, serializedJson.length);
+    memcpy(nextBytes + kGlbHeaderBytes + paddedJsonLength, bytes + oldRemainderOffset, remainderLength);
+    prepared.data = nextData;
+    return true;
+}
+
+static bool parsePose(NSString *poseJSON, VrmPose &pose, NSString **errorMessage) {
+    NSString *trimmed = [poseJSON stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) return true;
+    NSData *data = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length > kMaximumPoseBytes) {
+        if (errorMessage) *errorMessage = @"VRM pose payload exceeds the mobile render limit";
+        return false;
+    }
+    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![root isKindOfClass:NSDictionary.class] ||
+            (numberValue(root[@"schemaVersion"]) && [numberValue(root[@"schemaVersion"]) integerValue] != 1) ||
+            (root[@"rotationUnit"] && ![root[@"rotationUnit"] isEqual:@"degrees"]) ||
+            (root[@"rotationOrder"] && ![root[@"rotationOrder"] isEqual:@"XYZ"]) ||
+            (root[@"rootOffsetUnit"] && ![root[@"rootOffsetUnit"] isEqual:@"model-height"])) {
+        if (errorMessage) *errorMessage = @"VRM pose payload uses an unsupported schema";
+        return false;
+    }
+    for (id rawRotation in arrayValue(root[@"humanoidRotations"]) ?: @[]) {
+        NSDictionary *rotation = dictionaryValue(rawRotation);
+        NSString *bone = [rotation[@"bone"] isKindOfClass:NSString.class] ? rotation[@"bone"] : nil;
+        if (bone.length == 0) continue;
+        pose.rotations[utf8String(bone)] = {
+                std::clamp(numberValue(rotation[@"x"]).floatValue, -180.0f, 180.0f),
+                std::clamp(numberValue(rotation[@"y"]).floatValue, -180.0f, 180.0f),
+                std::clamp(numberValue(rotation[@"z"]).floatValue, -180.0f, 180.0f)};
+    }
+    NSDictionary *expressions = dictionaryValue(root[@"expressions"]);
+    [expressions enumerateKeysAndObjectsUsingBlock:^(id rawName, id rawWeight, BOOL *) {
+        if (![rawName isKindOfClass:NSString.class] || !numberValue(rawWeight)) return;
+        pose.expressions[normalizeExpressionName((NSString *)rawName)] =
+                std::clamp(((NSNumber *)rawWeight).floatValue, 0.0f, 1.0f);
+    }];
+    NSDictionary *rootOffset = dictionaryValue(root[@"rootOffset"]);
+    pose.rootX = std::clamp(numberValue(rootOffset[@"x"]).floatValue, -0.25f, 0.25f);
+    pose.rootY = std::clamp(numberValue(rootOffset[@"y"]).floatValue, -0.25f, 0.25f);
+    pose.rootZ = std::clamp(numberValue(rootOffset[@"z"]).floatValue, -0.25f, 0.25f);
+    return true;
+}
+
+static mat4f rotationMatrix(const PoseRotation &rotation) {
+    const float x = rotation.x * kPi / 180.0f;
+    const float y = rotation.y * kPi / 180.0f;
+    const float z = rotation.z * kPi / 180.0f;
+    return mat4f::rotation(z, float3{0, 0, 1}) *
+            mat4f::rotation(y, float3{0, 1, 0}) *
+            mat4f::rotation(x, float3{1, 0, 0});
+}
+
+static CGImageRef createImage(const std::vector<uint8_t> &pixels) {
+    if (pixels.size() != static_cast<size_t>(kRenderWidth) * kRenderHeight * 4) return nullptr;
+    const size_t rowBytes = static_cast<size_t>(kRenderWidth) * 4;
+    NSMutableData *flipped = [NSMutableData dataWithLength:pixels.size()];
+    uint8_t *destination = static_cast<uint8_t *>(flipped.mutableBytes);
+    for (uint32_t row = 0; row < kRenderHeight; ++row) {
+        memcpy(destination + static_cast<size_t>(row) * rowBytes,
+                pixels.data() + static_cast<size_t>(kRenderHeight - row - 1) * rowBytes,
+                rowBytes);
+    }
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)flipped);
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef image = CGImageCreate(
+            kRenderWidth,
+            kRenderHeight,
+            8,
+            32,
+            rowBytes,
+            colorSpace,
+            static_cast<CGBitmapInfo>(
+                    static_cast<uint32_t>(kCGBitmapByteOrder32Big) |
+                    static_cast<uint32_t>(kCGImageAlphaLast)),
+            provider,
+            nullptr,
+            false,
+            kCGRenderingIntentDefault);
+    CGColorSpaceRelease(colorSpace);
+    CGDataProviderRelease(provider);
+    return image;
+}
+
+class FilamentSession {
+public:
+    FilamentSession() {
+        _entityManager = &EntityManager::get();
+        _engine = Engine::create(Engine::Backend::METAL);
+        if (!_engine) return;
+        _renderer = _engine->createRenderer();
+        _scene = _engine->createScene();
+        _cameraEntity = _entityManager->create();
+        _camera = _engine->createCamera(_cameraEntity);
+        _view = _engine->createView();
+        _swapChain = _engine->createSwapChain(
+                kRenderWidth,
+                kRenderHeight,
+                SwapChain::CONFIG_TRANSPARENT | SwapChain::CONFIG_READABLE);
+        if (!_renderer || !_scene || !_camera || !_view || !_swapChain) return;
+
+        _camera->setExposure(16.0f, 1.0f / 125.0f, 100.0f);
+        _view->setScene(_scene);
+        _view->setCamera(_camera);
+        _view->setViewport({0, 0, kRenderWidth, kRenderHeight});
+        _view->setBlendMode(View::BlendMode::TRANSLUCENT);
+        _view->setPostProcessingEnabled(false);
+        Renderer::ClearOptions clearOptions;
+        clearOptions.clearColor = {0.0, 0.0, 0.0, 0.0};
+        clearOptions.clear = true;
+        clearOptions.discard = true;
+        _renderer->setClearOptions(clearOptions);
+
+        _materialProvider = filament::gltfio::createUbershaderProvider(
+                _engine, UBERARCHIVE_DEFAULT_DATA, UBERARCHIVE_DEFAULT_SIZE);
+        _nameManager = new NameComponentManager(*_entityManager);
+        AssetConfiguration assetConfig{};
+        assetConfig.engine = _engine;
+        assetConfig.materials = _materialProvider;
+        assetConfig.names = _nameManager;
+        assetConfig.entities = _entityManager;
+        _assetLoader = AssetLoader::create(assetConfig);
+        ResourceConfiguration resourceConfig{};
+        resourceConfig.engine = _engine;
+        resourceConfig.gltfPath = nullptr;
+        resourceConfig.normalizeSkinningWeights = true;
+        _resourceLoader = new ResourceLoader(resourceConfig);
+        _stbDecoder = filament::gltfio::createStbProvider(_engine);
+        if (_resourceLoader && _stbDecoder) {
+            _resourceLoader->addTextureProvider("image/png", _stbDecoder);
+            _resourceLoader->addTextureProvider("image/jpeg", _stbDecoder);
+        }
+        addDirectionalLight(75000.0f, {-0.35f, -0.85f, -0.45f});
+        addDirectionalLight(28000.0f, {0.55f, -0.35f, 0.35f});
+    }
+
+    ~FilamentSession() {
+        destroyModel();
+        if (!_engine) return;
+        _engine->flushAndWait();
+        if (_resourceLoader) delete _resourceLoader;
+        if (_assetLoader) AssetLoader::destroy(&_assetLoader);
+        if (_nameManager) delete _nameManager;
+        if (_stbDecoder) delete _stbDecoder;
+        if (_materialProvider) {
+            _materialProvider->destroyMaterials();
+            delete _materialProvider;
+        }
+        for (Entity light : _lights) {
+            _engine->destroy(light);
+            _entityManager->destroy(light);
+        }
+        if (_swapChain) _engine->destroy(_swapChain);
+        if (_view) _engine->destroy(_view);
+        if (_camera) _engine->destroyCameraComponent(_cameraEntity);
+        if (_cameraEntity) _entityManager->destroy(_cameraEntity);
+        if (_scene) _engine->destroy(_scene);
+        if (_renderer) _engine->destroy(_renderer);
+        Engine::destroy(&_engine);
+    }
+
+    bool ready() const {
+        return _engine && _renderer && _scene && _camera && _view && _swapChain &&
+                _materialProvider && _assetLoader && _resourceLoader && _stbDecoder;
+    }
+
+    CGImageRef render(
+            NSURL *modelURL,
+            NSString *poseJSON,
+            NSInteger &appliedBoneCount,
+            NSInteger &appliedExpressionCount,
+            bool &productionCompatible,
+            NSString **errorMessage) {
+        if (!ready()) {
+            if (errorMessage) *errorMessage = @"Filament Metal renderer could not be initialized";
+            return nullptr;
+        }
+        const std::string modelKey = utf8String(modelURL.path);
+        if (!_asset || _loadedModelKey != modelKey) {
+            if (!loadModel(modelURL, errorMessage)) return nullptr;
+        }
+        VrmPose pose;
+        if (!parsePose(poseJSON, pose, errorMessage)) return nullptr;
+        applyPose(pose, appliedBoneCount, appliedExpressionCount);
+        productionCompatible = !_descriptor.requiresMtoonFallback && !_descriptor.requiresExpressionFallback;
+        return renderImage(errorMessage);
+    }
+
+private:
+    void addDirectionalLight(float intensity, float3 direction) {
+        if (!_engine || !_scene) return;
+        Entity light = _entityManager->create();
+        LightManager::Builder(LightManager::Type::DIRECTIONAL)
+                .color({1.0f, 1.0f, 1.0f})
+                .intensity(intensity)
+                .direction(direction)
+                .castShadows(false)
+                .build(*_engine, light);
+        _scene->addEntity(light);
+        _lights.push_back(light);
+    }
+
+    bool loadModel(NSURL *modelURL, NSString **errorMessage) {
+        destroyModel();
+        NSNumber *fileSize = nil;
+        [modelURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
+        if (!fileSize || fileSize.unsignedLongLongValue == 0 || fileSize.unsignedLongLongValue > kMaximumModelBytes) {
+            if (errorMessage) *errorMessage = @"VRM model file is missing or exceeds the mobile render limit";
+            return false;
+        }
+        NSData *source = [NSData dataWithContentsOfURL:modelURL options:NSDataReadingMappedIfSafe error:nil];
+        PreparedModel prepared;
+        if (!source || !prepareModel(source, prepared, errorMessage)) return false;
+        FilamentAsset *nextAsset = _assetLoader->createAsset(
+                static_cast<const uint8_t *>(prepared.data.bytes),
+                static_cast<uint32_t>(prepared.data.length));
+        if (!nextAsset) {
+            if (errorMessage) *errorMessage = @"Filament could not create the VRM asset";
+            return false;
+        }
+        if (nextAsset->getResourceUriCount() > 0 || !_resourceLoader->loadResources(nextAsset)) {
+            _assetLoader->destroyAsset(nextAsset);
+            if (errorMessage) *errorMessage = @"VRM model must embed all buffers and supported textures";
+            return false;
+        }
+        _resourceLoader->evictResourceData();
+
+        std::unordered_map<uint32_t, Entity> resolvedEntities;
+        for (const auto &entry : prepared.lookupNames) {
+            Entity entity;
+            const size_t count = nextAsset->getEntitiesByName(entry.second.c_str(), &entity, 1);
+            if (count != 1 || !entity) {
+                _assetLoader->destroyAsset(nextAsset);
+                if (errorMessage) *errorMessage = @"VRM rig node could not be mapped to a unique scene entity";
+                return false;
+            }
+            resolvedEntities[entry.first] = entity;
+        }
+
+        _scene->addEntities(nextAsset->getRenderableEntities(), nextAsset->getRenderableEntityCount());
+        _scene->addEntities(nextAsset->getLightEntities(), nextAsset->getLightEntityCount());
+        _descriptor = std::move(prepared.descriptor);
+        _entitiesByNode = std::move(resolvedEntities);
+        _asset = nextAsset;
+        _loadedModelKey = utf8String(modelURL.path);
+        cacheRestTransforms();
+        configureCamera();
+        if (_asset->getInstance() && _asset->getInstance()->getAnimator()) {
+            _asset->getInstance()->getAnimator()->updateBoneMatrices();
+        }
+        _asset->releaseSourceData();
+        return true;
+    }
+
+    void destroyModel() {
+        if (_asset && _scene && _assetLoader) {
+            _scene->removeEntities(_asset->getRenderableEntities(), _asset->getRenderableEntityCount());
+            _scene->removeEntities(_asset->getLightEntities(), _asset->getLightEntityCount());
+            _assetLoader->destroyAsset(_asset);
+        }
+        _asset = nullptr;
+        _loadedModelKey.clear();
+        _descriptor = {};
+        _entitiesByNode.clear();
+        _restTransforms.clear();
+        _rootEntity = {};
+        _rootRestTransform = {};
+        _modelHeight = 1.0f;
+    }
+
+    void cacheRestTransforms() {
+        TransformManager &manager = _engine->getTransformManager();
+        _restTransforms.clear();
+        for (const auto &entry : _entitiesByNode) {
+            TransformManager::Instance instance = manager.getInstance(entry.second);
+            if (instance) _restTransforms[entry.first] = manager.getTransform(instance);
+        }
+        _rootEntity = _asset->getRoot();
+        TransformManager::Instance rootInstance = manager.getInstance(_rootEntity);
+        _rootRestTransform = rootInstance ? manager.getTransform(rootInstance) : mat4f{};
+    }
+
+    void configureCamera() {
+        const filament::Aabb bounds = _asset->getBoundingBox();
+        const float3 center = bounds.center();
+        const float3 halfExtent = bounds.extent();
+        _modelHeight = std::max(halfExtent.y * 2.0f, 0.01f);
+        const double aspect = static_cast<double>(kRenderWidth) / kRenderHeight;
+        const double halfHeight = std::max(static_cast<double>(halfExtent.y), static_cast<double>(halfExtent.x) / aspect) * 1.12;
+        const double distance = halfHeight / std::tan(kCameraVerticalFovDegrees * M_PI / 360.0) + halfExtent.z;
+        const double maximumExtent = std::max({halfExtent.x, halfExtent.y, halfExtent.z, 0.01f});
+        const double nearPlane = std::max(0.01, distance - maximumExtent * 2.5);
+        const double farPlane = std::max(nearPlane + 1.0, distance + maximumExtent * 4.0);
+        _camera->setProjection(kCameraVerticalFovDegrees, aspect, nearPlane, farPlane, Camera::Fov::VERTICAL);
+        _camera->lookAt(
+                double3{center.x, center.y, center.z + distance * _descriptor.cameraZSign},
+                double3{center.x, center.y, center.z},
+                double3{0.0, 1.0, 0.0});
+    }
+
+    void applyPose(const VrmPose &pose, NSInteger &boneCount, NSInteger &expressionCount) {
+        boneCount = 0;
+        expressionCount = 0;
+        TransformManager &transformManager = _engine->getTransformManager();
+        TransformManager::Instance rootInstance = transformManager.getInstance(_rootEntity);
+        if (rootInstance) {
+            mat4f root = _rootRestTransform;
+            root[3].x += pose.rootX * _modelHeight;
+            root[3].y += pose.rootY * _modelHeight;
+            root[3].z += pose.rootZ * _modelHeight;
+            transformManager.setTransform(rootInstance, root);
+        }
+        transformManager.openLocalTransformTransaction();
+        for (const auto &entry : _restTransforms) {
+            const auto entity = _entitiesByNode.find(entry.first);
+            if (entity == _entitiesByNode.end()) continue;
+            TransformManager::Instance instance = transformManager.getInstance(entity->second);
+            if (instance) transformManager.setTransform(instance, entry.second);
+        }
+        for (const auto &entry : _descriptor.bones) {
+            const auto rotation = pose.rotations.find(entry.first);
+            const auto entity = _entitiesByNode.find(entry.second);
+            const auto rest = _restTransforms.find(entry.second);
+            if (rotation == pose.rotations.end() || entity == _entitiesByNode.end() || rest == _restTransforms.end()) continue;
+            TransformManager::Instance instance = transformManager.getInstance(entity->second);
+            if (!instance) continue;
+            transformManager.setTransform(instance, rest->second * rotationMatrix(rotation->second));
+            ++boneCount;
+        }
+        transformManager.commitLocalTransformTransaction();
+
+        RenderableManager &renderableManager = _engine->getRenderableManager();
+        std::unordered_map<uint32_t, std::vector<float>> weightsByNode;
+        for (const auto &expression : _descriptor.expressions) {
+            for (const MorphBind &bind : expression.second) {
+                if (weightsByNode.count(bind.nodeIndex) > 0) continue;
+                const auto entity = _entitiesByNode.find(bind.nodeIndex);
+                if (entity == _entitiesByNode.end()) continue;
+                RenderableManager::Instance instance = renderableManager.getInstance(entity->second);
+                const size_t count = instance ? renderableManager.getMorphTargetCount(instance) : 0;
+                if (count > 0) weightsByNode[bind.nodeIndex] = std::vector<float>(count, 0.0f);
+            }
+        }
+        for (const auto &poseExpression : pose.expressions) {
+            if (poseExpression.second <= 0.001f || poseExpression.first == "neutral") continue;
+            const auto descriptorExpression = _descriptor.expressions.find(poseExpression.first);
+            if (descriptorExpression == _descriptor.expressions.end()) continue;
+            bool applied = false;
+            for (const MorphBind &bind : descriptorExpression->second) {
+                auto weights = weightsByNode.find(bind.nodeIndex);
+                if (weights == weightsByNode.end() || bind.targetIndex >= weights->second.size()) continue;
+                weights->second[bind.targetIndex] = std::clamp(
+                        weights->second[bind.targetIndex] + poseExpression.second * bind.weight,
+                        0.0f,
+                        1.0f);
+                applied = true;
+            }
+            if (applied) ++expressionCount;
+        }
+        for (auto &entry : weightsByNode) {
+            const auto entity = _entitiesByNode.find(entry.first);
+            if (entity == _entitiesByNode.end()) continue;
+            RenderableManager::Instance instance = renderableManager.getInstance(entity->second);
+            if (instance) renderableManager.setMorphWeights(instance, entry.second.data(), entry.second.size(), 0);
+        }
+        if (_asset->getInstance() && _asset->getInstance()->getAnimator()) {
+            _asset->getInstance()->getAnimator()->updateBoneMatrices();
+        }
+    }
+
+    CGImageRef renderImage(NSString **errorMessage) {
+        bool beganFrame = false;
+        for (int attempt = 0; attempt < 3 && !beganFrame; ++attempt) {
+            beganFrame = _renderer->beginFrame(_swapChain);
+            if (!beganFrame) _engine->flushAndWait();
+        }
+        if (!beganFrame) {
+            if (errorMessage) *errorMessage = @"Filament rejected the offscreen VRM frame";
+            return nullptr;
+        }
+        _readback.assign(static_cast<size_t>(kRenderWidth) * kRenderHeight * 4, 0);
+        _renderer->render(_view);
+        _renderer->readPixels(
+                0,
+                0,
+                kRenderWidth,
+                kRenderHeight,
+                PixelBufferDescriptor(
+                        _readback.data(),
+                        _readback.size(),
+                        PixelDataFormat::RGBA,
+                        PixelDataType::UBYTE,
+                        1));
+        _renderer->endFrame();
+        _engine->flushAndWait();
+
+        size_t visibleSamples = 0;
+        for (size_t index = 3; index < _readback.size(); index += 4 * 16) {
+            if (_readback[index] > 8 && ++visibleSamples >= 16) break;
+        }
+        const size_t rowBytes = static_cast<size_t>(kRenderWidth) * 4;
+        const size_t lastRow = static_cast<size_t>(kRenderHeight - 1) * rowBytes;
+        const bool transparentCorner = _readback[3] < 32 &&
+                _readback[rowBytes - 1] < 32 &&
+                _readback[lastRow + 3] < 32 &&
+                _readback[lastRow + rowBytes - 1] < 32;
+        if (visibleSamples < 16 || !transparentCorner) {
+            if (errorMessage) *errorMessage = visibleSamples < 16
+                    ? @"Filament produced an empty VRM frame"
+                    : @"Filament VRM frame did not preserve a transparent background";
+            return nullptr;
+        }
+        CGImageRef image = createImage(_readback);
+        if (!image && errorMessage) *errorMessage = @"VRM readback could not be converted to a compositing image";
+        return image;
+    }
+
+    EntityManager *_entityManager = nullptr;
+    Engine *_engine = nullptr;
+    Renderer *_renderer = nullptr;
+    Scene *_scene = nullptr;
+    View *_view = nullptr;
+    Entity _cameraEntity{};
+    Camera *_camera = nullptr;
+    SwapChain *_swapChain = nullptr;
+    MaterialProvider *_materialProvider = nullptr;
+    NameComponentManager *_nameManager = nullptr;
+    AssetLoader *_assetLoader = nullptr;
+    ResourceLoader *_resourceLoader = nullptr;
+    TextureProvider *_stbDecoder = nullptr;
+    std::vector<Entity> _lights;
+    FilamentAsset *_asset = nullptr;
+    std::string _loadedModelKey;
+    VrmDescriptor _descriptor;
+    std::unordered_map<uint32_t, Entity> _entitiesByNode;
+    std::unordered_map<uint32_t, mat4f> _restTransforms;
+    Entity _rootEntity{};
+    mat4f _rootRestTransform{};
+    float _modelHeight = 1.0f;
+    std::vector<uint8_t> _readback;
+};
+
+} // namespace
+
+@interface BroadcastVrmRendererResult ()
+
+- (instancetype)initWithImage:(CGImageRef)image
+                   modelLoaded:(BOOL)modelLoaded
+               appliedBoneCount:(NSInteger)appliedBoneCount
+         appliedExpressionCount:(NSInteger)appliedExpressionCount
+          productionCompatible:(BOOL)productionCompatible;
+
+@end
+
+@implementation BroadcastVrmRendererResult {
+    CGImageRef _image;
+}
+
+@synthesize image = _image;
+
+- (instancetype)initWithImage:(CGImageRef)image
+                   modelLoaded:(BOOL)modelLoaded
+              appliedBoneCount:(NSInteger)appliedBoneCount
+        appliedExpressionCount:(NSInteger)appliedExpressionCount
+         productionCompatible:(BOOL)productionCompatible {
+    self = [super init];
+    if (self) {
+        _image = CGImageRetain(image);
+        _modelLoaded = modelLoaded;
+        _appliedBoneCount = appliedBoneCount;
+        _appliedExpressionCount = appliedExpressionCount;
+        _productionCompatible = productionCompatible;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_image) CGImageRelease(_image);
+}
+
+@end
+
+@implementation BroadcastVrmRendererBridge {
+    std::unique_ptr<FilamentSession> _session;
+}
+
+- (nullable BroadcastVrmRendererResult *)renderModelAtURL:(NSURL *)modelURL
+                                                  poseJSON:(NSString *)poseJSON
+                                                     error:(NSError **)error {
+    if (!modelURL.isFileURL) {
+        if (error) *error = [NSError errorWithDomain:kRendererErrorDomain code:1 userInfo:@{
+            NSLocalizedDescriptionKey: @"VRM renderer accepts extension-accessible local files only"
+        }];
+        return nil;
+    }
+    if (!_session) _session = std::make_unique<FilamentSession>();
+    NSInteger appliedBoneCount = 0;
+    NSInteger appliedExpressionCount = 0;
+    bool productionCompatible = false;
+    NSString *message = nil;
+    CGImageRef image = _session->render(
+            modelURL,
+            poseJSON,
+            appliedBoneCount,
+            appliedExpressionCount,
+            productionCompatible,
+            &message);
+    if (!image) {
+        if (error) *error = [NSError errorWithDomain:kRendererErrorDomain code:2 userInfo:@{
+            NSLocalizedDescriptionKey: message ?: @"VRM render failed"
+        }];
+        return nil;
+    }
+    BroadcastVrmRendererResult *result = [[BroadcastVrmRendererResult alloc]
+            initWithImage:image
+            modelLoaded:YES
+            appliedBoneCount:appliedBoneCount
+            appliedExpressionCount:appliedExpressionCount
+            productionCompatible:productionCompatible];
+    CGImageRelease(image);
+    return result;
+}
+
+- (void)releaseResources {
+    _session.reset();
+}
+
+@end
