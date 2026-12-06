@@ -1,0 +1,214 @@
+# Native Live2D Integration
+
+## Current production boundary
+
+MobileLiveCaster transports a validated Cubism `model3.json` URI and the current
+face-tracking pose through the render graph. Android and iOS can import an entire
+model folder into private native storage so that `.moc3`, textures, expressions,
+motions, physics, and pose files retain their package-relative paths.
+
+Native Cubism pixel rendering is still release-blocked until a licensed official
+Cubism Core distribution and Live2D publication approval are supplied, Core and
+Framework are linked, the renderer reports decoded and composited frame evidence,
+and physical iOS and Android streams pass validation. Pose-payload presence alone
+is not renderer proof.
+
+## Official SDK boundary
+
+Cubism SDK for Native has three relevant parts:
+
+- Cubism Core: proprietary native model and vertex-calculation library.
+- Cubism Native Framework: model control, motion, physics, effects, and renderers.
+- Samples: official platform integration examples.
+
+Cubism Core is not available from the public GitHub repositories. Download the
+official Cubism SDK for Native package only after reviewing and accepting both
+Live2D software license agreements. Keep the extracted SDK outside this Git
+repository.
+
+Expected local environment:
+
+```sh
+export MLC_LIVE2D_SDK_ROOT=/absolute/path/to/CubismSdkForNative
+export MLC_LIVE2D_SDK_LICENSE_ACCEPTED=1
+npm run verify:live2d-native-sdk
+npm run configure:live2d-native-sdk
+```
+
+The verifier structurally checks the Core header, OpenGL and Metal Framework
+sources, every regular file under `Framework` and `Core/include` that can affect
+the native build, Core libraries for the app's supported Android `arm64-v8a`,
+`x86`, and `x86_64` builds, iOS device and Apple-silicon simulator libraries,
+path ownership, symlinks, bounded file sizes, and SHA-256 fingerprints. Unlisted
+or uncommitted Framework changes therefore change the release fingerprint. Android
+Core selection is limited to those three verified ABIs; the generated binding records
+the exact selected relative path, size, and SHA-256 instead of searching arbitrary ABI
+directories at CMake time. It does not
+download, copy, or publish the SDK, establish license entitlement, or grant
+publication approval.
+
+After that verification succeeds, the configuration command verifies the same
+SDK a second time at its resolved package root and atomically generates these
+local-only files:
+
+- `.artifacts/live2d-native-sdk/manifest.json`
+- `.artifacts/live2d-native-sdk/live2d-native-sdk.cmake`
+- `.artifacts/live2d-native-sdk/live2d-native-sdk.xcconfig`
+- `.artifacts/live2d-native-sdk/ready.json`
+
+The CMake include and xcconfig expose
+`MLC_LIVE2D_NATIVE_SDK_VERIFIED`, `MLC_LIVE2D_NATIVE_SDK_ROOT`, and
+`MLC_LIVE2D_NATIVE_SDK_FINGERPRINT`, plus verification mode and release-trust
+state. The manifest also records the resolved
+absolute package root. `ready.json` is written last and intentionally contains
+no absolute path; schema 3 retains the mode, fingerprint, SDK basename,
+release-trust status, a one-way SDK-root hash, the linked-source tree hash/count/size,
+and hashes of the generated
+manifest, CMake include, and xcconfig. A failed verification or write removes the
+ready marker, so partial, mixed-generation, or old files cannot be treated as a
+complete configuration.
+
+Generation accepts only the fixed `.artifacts/live2d-native-sdk` output,
+rejects symbolic links and path traversal, writes files with mode `0600` where
+the platform supports it, and never prints the absolute SDK root or publication
+approval identifier. `.artifacts` remains Git-ignored. Normal web and native
+build commands do not invoke this generator unless Live2D is explicitly enabled.
+Set `MLC_LIVE2D_NATIVE_REQUIRED=1` to make Gradle rerun the verifier/generator
+before every Android CMake configuration and enable the SDK. Android then
+consumes the generated CMake include only when both it and `ready.json` exist,
+hashes the CMake include before loading it, then requires matching schema,
+configuration hash, SDK-root hash, fingerprint, mode, and trust state before
+linking Core/Framework. The shared CMake validator checks SHA-256 length and alphabet,
+re-fingerprints every regular `Core/include` and `Framework` input during configuration
+and again through an always-run dependency before every native build, and rechecks the
+selected ABI Core file's path, size, and hash. A same-root mutation after generation or
+after CMake configuration therefore fails before compilation/linking. Unsupported ABIs fail instead of searching for an
+unattested Core binary. Gradle detects release work from the resolved task graph,
+including abbreviated task selectors, runs the release verifier, and requires a
+release-mode, release-trusted configuration. Runtime evidence separately retains
+the SDK mode and release-trust result.
+Without the flag, ignored configuration files are not consumed. The generated iOS
+xcconfig is not yet attached to the Broadcast Upload Extension target because
+the Metal renderer bridge is still pending.
+
+The current official Native Core redistribution list does not include an
+Android `armeabi-v7a` artifact. The app therefore excludes that ABI instead of
+shipping an Android variant that could silently lose Native Live2D support.
+
+Before a release build that includes Native Live2D, record the approval or
+agreement identifier supplied through the Live2D publication process. Release
+mode also requires a reviewed, committed trust attestation; an arbitrary
+environment value cannot make structural test fixtures pass the production
+gate.
+
+```sh
+export MLC_LIVE2D_PUBLICATION_LICENSE_ID=your-issued-reference
+npm run verify:live2d-native-sdk
+node -e 'const {createHash}=require("node:crypto"); const value=process.env.MLC_LIVE2D_PUBLICATION_LICENSE_ID?.trim(); if(!value) process.exit(1); console.log(createHash("sha256").update(value).digest("hex"))'
+npm run verify:live2d-native-sdk:release
+npm run configure:live2d-native-sdk:release
+```
+
+Use the development verifier's SDK fingerprint and the approval-reference hash
+to create `config/live2d-release-trust.json` from
+`config/live2d-release-trust.example.json`, then commit that hash-only file
+through the release approval review. Release mode requires the working file to
+exactly match the version tracked in the repository root's current Git `HEAD`,
+then requires exact matches for both values. An untracked, modified, or merely
+generated local attestation is rejected. The raw identifier, SDK path, and
+approval reference are never printed or committed by the verifier.
+Release configuration generation calls that same release verifier and will not
+write `ready.json` unless the committed fingerprint attestation and approval
+reference both match.
+
+## Model package import
+
+The mobile picker accepts a Cubism model folder, not an isolated
+`model3.json`. Both platforms copy it into a private transaction directory and
+inspect the completed copy before publication. iOS publishes with an exclusive
+directory rename followed by a durable commit marker. Android reserves the
+final package name with an exclusive `mkdirat`; an exact commit marker is the
+publication point and normal success additionally synchronizes the package and
+storage directories. If a later durability confirmation reports an error, the
+native store revalidates the parent, storage, and transaction identities, exact
+markers, cleanup state, and every sealed file before the importer returns the
+already-published URI instead of leaking an unreachable quota entry.
+
+The import fails closed for:
+
+- missing or ambiguous `*.model3.json` manifests;
+- missing `FileReferences.Moc` or textures;
+- absolute, remote, parent-directory, or otherwise escaping references;
+- referenced files that are absent from the copied package;
+- malformed UTF-8 in `model3.json`;
+- symbolic links;
+- more than 16 directory levels, 1,024 total entries, or 512 files;
+- a file over 64 MiB, a manifest over 2 MiB, or a package over 256 MiB.
+
+Committed package retention is separately bounded to 64 imported packages and
+512 MiB total per platform. An import that would exceed either retained quota is
+rejected; the importer does not silently evict another model. The native discard
+API only removes a package-prefixed directory beneath app-owned scene storage
+when given its contained `model3.json` URI.
+
+Imports run on one bounded native I/O lane per platform, reject overlapping
+package imports, retain iOS security-scoped access for the complete copy, and
+stream files through size-checked staging rather than copying an unbounded file
+on the picker callback thread. Motion sound references are validated together
+with model, texture, expression, motion, physics, pose, user-data, and display
+information files. iOS also coordinates the selected folder read with
+`NSFileCoordinator` using `.withoutChanges` and accepts only an active
+security-scoped URL or an app-owned source. iOS pins the selected root directory
+with a descriptor and opens every descendant component with `openat` and
+`O_NOFOLLOW`; file descriptor identity, type, size, modification time, and
+change time must remain stable through the read. Android accepts Live2D folders
+only as `content://` document trees returned by the system folder picker;
+manually entered `file://` URIs and absolute paths are rejected. Its API-24
+POSIX store holds a bounded advisory `flock` on the opened app-files parent
+directory, pins the parent, scene-storage, and transaction device/inode
+identities, and revalidates those mappings around every mutation. Destination
+components are created or opened relative to held descriptors with
+`mkdirat`/`openat`, `O_NOFOLLOW`, and exclusive file creation. Every copied file
+is identity-checked, size-checked, sealed, and synchronized before validation;
+format and commit markers are reserved from source input and written through
+the transaction descriptor. Retained quota scans count only exact committed
+packages. Recovery quarantines and resumes deletion only for identity-matched,
+ownership-marked incomplete transactions; unknown, substituted, symlinked, or
+markerless non-empty package entries fail closed. Discard follows the same
+commit-marker, manifest, identity, quarantine, and descriptor-relative deletion
+rules instead of recursively deleting a mutable path. The custom Android CMake
+entry point retains React Native New Architecture `appmodules` and autolinking
+while packaging the package store as a separate JNI shared library.
+
+Cancellation leaves the existing scene unchanged. Async results are also
+discarded if the scene, source type, or original model URI changes while the
+native copy is running. If native invalidation prevents a completed import from
+settling, the bridge durably records the package URI before discard; a failed
+discard remains queued in private preferences and is retried on the next scene
+store start. The TypeScript workflow also performs best-effort cleanup for stale
+or invalid prepared results and for a superseded imported package once no other
+Live2D source references it.
+
+## Renderer completion criteria
+
+Native Live2D is complete only when all of the following are true:
+
+1. Android renders with the official Cubism Core and Framework into transparent
+   premultiplied pixels consumed by both publisher compositor paths.
+2. The iOS Broadcast Upload Extension renders with the official Core and a
+   supported Native renderer without depending on the host process.
+3. Runtime pose parameters, expression buttons, lip sync, blink, physics, and
+   package texture loading affect the encoded output.
+4. Runtime evidence reports model loaded, pose applied, pixel output produced,
+   composited source count, failures, render latency, and backend identity.
+5. Release preflight requires that evidence rather than pose delivery alone.
+6. Physical iOS and Android private streams prove stable output, memory,
+   thermals, reconnect behavior, and visual fidelity on YouTube Live and Twitch.
+
+Until those conditions are met, platform-visible Live2D scenes remain blocked
+from public Go Live and PNGTuber is the production fallback. The immediate SDK
+and release-authorization blocker is external to this repository: the licensed
+Cubism Core binaries and Live2D publication approval/reference must be supplied
+through Live2D's licensing and publication process. Repository verification can
+validate their structure after they are supplied, but cannot create or approve
+them.
