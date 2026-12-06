@@ -11,6 +11,9 @@ describe("ChatSpeechEngine helpers", () => {
     expect(formatChatSpeechFailureLogMessage(new Error("Native chat speech timed out."))).toBe(
       "Native chat speech timed out."
     );
+    expect(formatChatSpeechFailureLogMessage(new Error("Text-to-speech queue is full"))).toBe(
+      "Text-to-speech queue is full"
+    );
 
     const unsafe = formatChatSpeechFailureLogMessage(
       new Error("viewer said private comment and Authorization: Bearer body-secret-token-12345")

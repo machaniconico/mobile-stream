@@ -1,45 +1,90 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { StreamQualityAdvisorTarget } from "../domain/streamQualityAdvisor";
 import {
   createAppliedStreamQualityAutomationDecision,
+  describeRetainedStreamQualityTarget,
+  describeUnarmedStreamQualityDecision,
   type StreamQualityAutomationDecision
 } from "../domain/streamQualityAutomation";
+import type { QualityProfileOwner, QualityProfileWriteReceipt } from "../domain/streamQualityProfileOwner";
 import type { StreamStatus } from "../domain/streamState";
 
 interface StreamQualityAutomationOptions {
   decision: StreamQualityAutomationDecision;
+  decisionOwner: QualityProfileOwner | null;
+  owner: QualityProfileOwner | null;
+  operatorRevision: number;
+  receipt: QualityProfileWriteReceipt | null;
   streamStatus: StreamStatus;
   onDecision?(decision: StreamQualityAutomationDecision): void;
   onApplyLiveTarget?(target: StreamQualityAdvisorTarget): void;
-  onApplyNextTarget?(target: StreamQualityAdvisorTarget): void;
+  onApplyNextTarget?(write: QualityProfileWriteReceipt): void;
 }
 
 export const useStreamQualityAutomation = ({
   decision,
+  decisionOwner,
+  owner,
+  operatorRevision,
+  receipt,
   streamStatus,
   onDecision,
   onApplyLiveTarget,
   onApplyNextTarget
-}: StreamQualityAutomationOptions): void => {
+}: StreamQualityAutomationOptions): StreamQualityAutomationDecision => {
   const lastDecisionKey = useRef<string | null>(null);
-  const appliedNextTargetThisSession = useRef(false);
-  const pendingNextTarget = useRef<StreamQualityAdvisorTarget | null>(null);
+  const dispatchedTargetThisSession = useRef(false);
   const pendingDecision = useRef<StreamQualityAutomationDecision | null>(null);
+  const activeOwner = useRef<QualityProfileOwner | null>(null);
+  const reportedReceipt = useRef<QualityProfileWriteReceipt | null>(null);
+  const [closedOwner, setClosedOwner] = useState<QualityProfileOwner | null>(null);
+  const [queuedTarget, setQueuedTarget] = useState<{
+    owner: QualityProfileOwner;
+    target: StreamQualityAdvisorTarget;
+  } | null>(null);
+  const isTerminal = streamStatus === "idle" || streamStatus === "failed";
+  const committedDecision = receipt && receipt.owner === owner && receipt.owner.operatorRevision === operatorRevision
+    ? receipt.decision
+    : null;
 
   useEffect(() => {
+    if (receipt && receipt !== reportedReceipt.current) {
+      reportedReceipt.current = receipt;
+      if (committedDecision) onDecision?.(committedDecision);
+    }
+  }, [committedDecision, onDecision, receipt]);
+
+  useEffect(() => {
+    const updatePendingDecision = (next: StreamQualityAutomationDecision | null) => {
+      if (pendingDecision.current === next) return;
+      pendingDecision.current = next;
+      setQueuedTarget(owner && next?.suggestedTarget ? { owner, target: next.suggestedTarget } : null);
+    };
+
+    if (activeOwner.current !== owner) {
+      activeOwner.current = owner;
+      lastDecisionKey.current = null;
+      dispatchedTargetThisSession.current = false;
+      updatePendingDecision(null);
+    }
+
     if (streamStatus === "preparing") {
       lastDecisionKey.current = null;
-      appliedNextTargetThisSession.current = false;
-      pendingNextTarget.current = null;
-      pendingDecision.current = null;
+      updatePendingDecision(null);
+      return;
     }
-  }, [streamStatus]);
 
-  useEffect(() => {
-    if (decision.command === "none") {
+    // Stopping is a transport transition, not a healthy observation.
+    if (streamStatus === "stopping") return;
+
+    const ownsSession = owner !== null && owner.operatorRevision === operatorRevision;
+    if (!ownsSession) updatePendingDecision(null);
+    const decisionIsCurrent = decisionOwner?.session === owner?.session &&
+      (decisionOwner === null || decisionOwner.operatorRevision === operatorRevision);
+
+    if (decision.command === "none" && !isTerminal) {
       lastDecisionKey.current = null;
-      pendingNextTarget.current = null;
-      pendingDecision.current = null;
+      if (decisionIsCurrent) updatePendingDecision(null);
       return;
     }
 
@@ -48,55 +93,59 @@ export const useStreamQualityAutomation = ({
         return;
       }
       lastDecisionKey.current = decision.key;
-      appliedNextTargetThisSession.current = true;
-      pendingNextTarget.current = null;
-      pendingDecision.current = null;
+      dispatchedTargetThisSession.current = true;
+      setClosedOwner(owner);
+      updatePendingDecision(null);
       onDecision?.(decision);
       onApplyLiveTarget?.(decision.suggestedTarget);
       return;
     }
 
     if (
+      ownsSession && decisionIsCurrent && !dispatchedTargetThisSession.current &&
       decision.command === "alert" &&
+      decision.deferredArm &&
       decision.suggestedTarget &&
       (streamStatus === "live" || streamStatus === "reconnecting")
     ) {
-      pendingNextTarget.current = decision.suggestedTarget;
-      pendingDecision.current = decision;
+      updatePendingDecision(decision);
     }
 
     if (
-      (streamStatus === "idle" || streamStatus === "failed") &&
-      pendingNextTarget.current &&
-      pendingDecision.current &&
-      !appliedNextTargetThisSession.current
+      isTerminal &&
+      ownsSession && owner &&
+      pendingDecision.current?.suggestedTarget &&
+      !dispatchedTargetThisSession.current
     ) {
-      const appliedDecision = createAppliedStreamQualityAutomationDecision(pendingDecision.current, pendingNextTarget.current);
+      const appliedDecision = createAppliedStreamQualityAutomationDecision(
+        pendingDecision.current,
+        pendingDecision.current.suggestedTarget
+      );
       lastDecisionKey.current = appliedDecision.key;
-      appliedNextTargetThisSession.current = true;
-      pendingNextTarget.current = null;
-      pendingDecision.current = null;
-      onDecision?.(appliedDecision);
-      if (appliedDecision.suggestedTarget) {
-        onApplyNextTarget?.(appliedDecision.suggestedTarget);
-      }
+      dispatchedTargetThisSession.current = true;
+      setClosedOwner(owner);
+      updatePendingDecision(null);
+      onApplyNextTarget?.({ owner, decision: appliedDecision });
       return;
     }
 
-    if (decision.key === null || lastDecisionKey.current === decision.key) {
+    // Terminal telemetry can keep suggesting changes using the previous run's samples.
+    const reportedDecision = dispatchedTargetThisSession.current ? describeUnarmedStreamQualityDecision(decision) : decision;
+    if (reportedDecision.command === "apply-next-target" || reportedDecision.key === null || lastDecisionKey.current === reportedDecision.key) {
       return;
     }
 
-    if (decision.command === "apply-next-target" && appliedNextTargetThisSession.current) {
-      return;
-    }
+    lastDecisionKey.current = reportedDecision.key;
+    onDecision?.(reportedDecision);
+  }, [decision, decisionOwner, isTerminal, onApplyLiveTarget, onApplyNextTarget, onDecision, operatorRevision, owner, streamStatus]);
 
-    lastDecisionKey.current = decision.key;
-    onDecision?.(decision);
-
-    if (decision.command === "apply-next-target" && decision.suggestedTarget) {
-      appliedNextTargetThisSession.current = true;
-      onApplyNextTarget?.(decision.suggestedTarget);
-    }
-  }, [decision, onApplyLiveTarget, onApplyNextTarget, onDecision, streamStatus]);
+  const presentation = owner !== null && owner === closedOwner ? describeUnarmedStreamQualityDecision(decision) : decision;
+  if (
+    (streamStatus === "live" || streamStatus === "reconnecting") &&
+    presentation.command === "alert" && !decision.deferredArm &&
+    queuedTarget && queuedTarget.owner === owner && owner !== closedOwner && owner.operatorRevision === operatorRevision
+  ) {
+    return describeRetainedStreamQualityTarget(presentation, queuedTarget.target);
+  }
+  return isTerminal ? committedDecision ?? presentation : presentation;
 };

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ChatMessage } from "../domain/chatReader";
 import { errorToSafeMessage } from "../domain/sensitiveText";
 import {
@@ -44,13 +44,35 @@ interface PlatformChatSocket {
 
 type PlatformChatSocketConstructor = new (url: string) => PlatformChatSocket;
 
+interface PlatformChatInputs {
+  settings: PlatformChatSettings;
+  auth: PlatformChatAuthSession;
+}
+
+interface PlatformChatSnapshot {
+  connection: PlatformChatConnectionState;
+  twitchAttemptId: number | null;
+}
+
 export const TWITCH_CHAT_CONNECTION_LOST_MESSAGE = "Twitch chat connection lost.";
 
 export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReconnect }: PlatformChatConnectionOptions) => {
-  const [connection, setConnection] = useState<PlatformChatConnectionState>(() => createPlatformChatConnectionState());
+  const [{ connection, twitchAttemptId }, setSnapshot] = useState<PlatformChatSnapshot>(() => ({
+    connection: createPlatformChatConnectionState(),
+    twitchAttemptId: null
+  }));
+  const setConnection = useCallback((
+    update: PlatformChatConnectionState | ((current: PlatformChatConnectionState) => PlatformChatConnectionState),
+    twitchAttemptId: number | null = null
+  ) => {
+    setSnapshot((current) => ({
+      connection: typeof update === "function" ? update(current.connection) : update,
+      twitchAttemptId
+    }));
+  }, []);
   const connectionRef = useRef(connection);
-  const settingsRef = useRef(settings);
-  const authRef = useRef(auth);
+  const pollingInputsRef = useRef<PlatformChatInputs>({ settings, auth });
+  const committedInputsRef = useRef<PlatformChatInputs>({ settings, auth });
   const onMessagesRef = useRef(onMessages);
   const autoReconnectRef = useRef(autoReconnect);
   const reconnectDecisionRef = useRef(autoReconnect?.onDecision);
@@ -58,6 +80,7 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
   const activeRef = useRef(false);
   const connectionIdRef = useRef(0);
   const connectionKeyRef = useRef(createPlatformChatConnectionKey(settings, auth));
+  const twitchAttemptKeyRef = useRef<string | null>(null);
   const youtubeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimerKeyRef = useRef<string | null>(null);
@@ -68,12 +91,8 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
   }, [connection]);
 
   useEffect(() => {
-    settingsRef.current = settings;
-  }, [settings]);
-
-  useEffect(() => {
-    authRef.current = auth;
-  }, [auth]);
+    pollingInputsRef.current = { settings, auth };
+  }, [auth, settings]);
 
   useEffect(() => {
     onMessagesRef.current = onMessages;
@@ -103,20 +122,37 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
     activeRef.current = false;
     connectionIdRef.current += 1;
     clearYoutubeTimer();
-    if (socketRef.current) {
-      socketRef.current.close();
-      socketRef.current = null;
-    }
+    twitchAttemptKeyRef.current = null;
+    const socket = socketRef.current;
+    socketRef.current = null;
+    if (socket) closePlatformChatSocket(socket);
   }, [clearYoutubeTimer]);
 
   const disconnect = useCallback(() => {
     closeConnection();
     clearReconnectTimer();
     setConnection(createPlatformChatConnectionState("idle", "Not connected."));
+  }, [clearReconnectTimer, closeConnection, setConnection]);
+
+  useLayoutEffect(() => {
+    committedInputsRef.current = { settings, auth };
+    const attemptKey = twitchAttemptKeyRef.current;
+    if (attemptKey === null) return;
+    const nextKey = createPlatformChatConnectionKey(settings, auth);
+    if (attemptKey !== nextKey) {
+      connectionKeyRef.current = nextKey;
+      reconnectStateRef.current = createInitialPlatformChatReconnectState();
+      disconnect();
+    }
+  }, [auth, disconnect, settings]);
+
+  useLayoutEffect(() => () => {
+    closeConnection();
+    clearReconnectTimer();
   }, [clearReconnectTimer, closeConnection]);
 
   const pollYouTube = useCallback(
-    async (connectionId: number, cursor: string | null) => {
+    async (connectionId: number, cursor: string | null, initialInputs?: PlatformChatInputs) => {
       if (!isCurrentConnection(activeRef, connectionIdRef, connectionId)) {
         return;
       }
@@ -130,7 +166,8 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
       }));
 
       try {
-        const page = await fetchYouTubeLiveChatPage(settingsRef.current, authRef.current, cursor, fetch);
+        const inputs = initialInputs ?? pollingInputsRef.current;
+        const page = await fetchYouTubeLiveChatPage(inputs.settings, inputs.auth, cursor, fetch);
         if (!isCurrentConnection(activeRef, connectionIdRef, connectionId)) {
           return;
         }
@@ -157,35 +194,40 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
         setConnection(createPlatformChatConnectionState("failed", toSafeErrorMessage(error)));
       }
     },
-    []
+    [setConnection]
   );
 
-  const connectTwitch = useCallback((connectionId: number) => {
+  const connectTwitch = useCallback((connectionId: number, inputs: PlatformChatInputs) => {
     const SocketCtor = (globalThis as unknown as { WebSocket?: PlatformChatSocketConstructor }).WebSocket;
     if (!SocketCtor) {
-      setConnection(createPlatformChatConnectionState("failed", "WebSocket is not available in this runtime."));
+      setConnection(createPlatformChatConnectionState("failed", "WebSocket is not available in this runtime."), connectionId);
       return;
     }
 
     const socket = new SocketCtor(TWITCH_IRC_WEBSOCKET_URL);
     socketRef.current = socket;
-    setConnection(createPlatformChatConnectionState("connecting", "Connecting to Twitch chat."));
+    setConnection(createPlatformChatConnectionState("connecting", "Connecting to Twitch chat."), connectionId);
     const isCurrentSocket = () =>
       isCurrentConnection(activeRef, connectionIdRef, connectionId) && socketRef.current === socket;
+    const failSocket = (message: string) => {
+      if (!isCurrentSocket()) return;
+      activeRef.current = false;
+      socketRef.current = null;
+      setConnection(createPlatformChatConnectionState("failed", message), connectionId);
+      closePlatformChatSocket(socket);
+    };
 
     socket.onopen = () => {
       if (!isCurrentSocket()) {
         return;
       }
       try {
-        for (const command of createTwitchIrcAuthenticationCommands(settingsRef.current, authRef.current)) {
+        for (const command of createTwitchIrcAuthenticationCommands(inputs.settings, inputs.auth)) {
+          if (!isCurrentSocket()) return;
           socket.send(command);
         }
       } catch (error) {
-        if (isCurrentSocket()) {
-          setConnection(createPlatformChatConnectionState("failed", toSafeErrorMessage(error)));
-        }
-        socket.close();
+        failSocket(toSafeErrorMessage(error));
       }
     };
 
@@ -199,22 +241,20 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
 
       const result = parseTwitchIrcPayload(event.data);
       for (const pong of result.pongResponses) {
+        if (!isCurrentSocket()) return;
         socket.send(pong);
       }
+      if (!isCurrentSocket()) return;
 
       if (result.notices.some((notice) => /authentication failed|improperly formatted auth/i.test(notice))) {
-        if (!isCurrentSocket()) {
-          return;
-        }
-        activeRef.current = false;
-        setConnection(createPlatformChatConnectionState("failed", "Twitch authentication failed."));
-        socket.close();
+        failSocket("Twitch authentication failed.");
         return;
       }
 
       if (result.messages.length > 0) {
         onMessagesRef.current(result.messages);
       }
+      if (!isCurrentSocket()) return;
 
       setConnection((current) => ({
         phase: "connected",
@@ -222,22 +262,23 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
         message: "Twitch IRC chat is connected.",
         lastReceivedAt: result.messages.at(-1)?.receivedAt ?? current.lastReceivedAt,
         nextPollAt: null
-      }));
+      }), connectionId);
     };
 
     socket.onerror = () => {
       if (isCurrentSocket()) {
-        setConnection(createPlatformChatConnectionState("failed", TWITCH_CHAT_CONNECTION_LOST_MESSAGE));
+        setConnection(createPlatformChatConnectionState("failed", TWITCH_CHAT_CONNECTION_LOST_MESSAGE), connectionId);
       }
     };
 
     socket.onclose = () => {
       if (isCurrentSocket()) {
         activeRef.current = false;
-        setConnection(createPlatformChatConnectionState("failed", TWITCH_CHAT_CONNECTION_LOST_MESSAGE));
+        socketRef.current = null;
+        setConnection(createPlatformChatConnectionState("failed", TWITCH_CHAT_CONNECTION_LOST_MESSAGE), connectionId);
       }
     };
-  }, []);
+  }, [setConnection]);
 
   const connect = useCallback(() => {
     closeConnection();
@@ -246,8 +287,11 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
       ...reconnectStateRef.current,
       scheduledKey: null
     };
-    const normalizedAuth = normalizePlatformChatAuthSession(authRef.current);
-    const readiness = getPlatformChatNetworkReadiness(settingsRef.current, normalizedAuth);
+    const inputs = committedInputsRef.current;
+    const key = createPlatformChatConnectionKey(inputs.settings, inputs.auth);
+    connectionKeyRef.current = key;
+    const normalizedAuth = normalizePlatformChatAuthSession(inputs.auth);
+    const readiness = getPlatformChatNetworkReadiness(inputs.settings, normalizedAuth);
 
     if (readiness.status !== "ready") {
       setConnection(createPlatformChatConnectionState(readiness.status, readiness.message));
@@ -257,19 +301,21 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
     connectionIdRef.current += 1;
     const connectionId = connectionIdRef.current;
     activeRef.current = true;
-    if (settingsRef.current.platform === "youtube") {
-      void pollYouTube(connectionId, null);
+    if (inputs.settings.platform === "youtube") {
+      void pollYouTube(connectionId, null, inputs);
       return;
     }
 
-    connectTwitch(connectionId);
-  }, [clearReconnectTimer, closeConnection, connectTwitch, pollYouTube]);
+    twitchAttemptKeyRef.current = key;
+    connectTwitch(connectionId, inputs);
+  }, [clearReconnectTimer, closeConnection, connectTwitch, pollYouTube, setConnection]);
 
   const ensureConnected = useCallback(
     (chatReaderEnabled = true): PlatformChatAutoConnectPlan => {
+      const inputs = committedInputsRef.current;
       const plan = createPlatformChatAutoConnectPlan(
-        settingsRef.current,
-        normalizePlatformChatAuthSession(authRef.current),
+        inputs.settings,
+        normalizePlatformChatAuthSession(inputs.auth),
         chatReaderEnabled,
         connectionRef.current
       );
@@ -284,6 +330,9 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
   );
 
   useEffect(() => {
+    // React can flush a retired attempt's status after a replacement has already connected.
+    if (twitchAttemptId !== null && twitchAttemptId !== connectionIdRef.current) return;
+
     const decision = createPlatformChatReconnectDecision({
       settings,
       auth,
@@ -315,9 +364,10 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
     }
 
     clearReconnectTimer();
-    reconnectDecisionRef.current?.(decision);
+    const connectionId = connectionIdRef.current;
     reconnectTimerKeyRef.current = decision.key;
-    reconnectTimerRef.current = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (reconnectTimerRef.current !== timer || connectionIdRef.current !== connectionId) return;
       reconnectTimerRef.current = null;
       reconnectTimerKeyRef.current = null;
       reconnectStateRef.current = {
@@ -325,9 +375,10 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
         scheduledKey: null
       };
       const reconnectOptions = autoReconnectRef.current;
+      const inputs = committedInputsRef.current;
       const reconnectPlan = createPlatformChatAutoConnectPlan(
-        settingsRef.current,
-        normalizePlatformChatAuthSession(authRef.current),
+        inputs.settings,
+        normalizePlatformChatAuthSession(inputs.auth),
         reconnectOptions?.chatReaderEnabled === true,
         connectionRef.current
       );
@@ -336,6 +387,8 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
         connect();
       }
     }, Math.max(0, decision.delayMs ?? 0));
+    reconnectTimerRef.current = timer;
+    reconnectDecisionRef.current?.(decision);
   }, [
     auth,
     autoReconnect?.chatReaderEnabled,
@@ -348,7 +401,8 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
     clearReconnectTimer,
     connect,
     connection,
-    settings
+    settings,
+    twitchAttemptId
   ]);
 
   useEffect(() => {
@@ -368,8 +422,6 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
     }
   }, [disconnect, settings.enabled]);
 
-  useEffect(() => disconnect, [disconnect]);
-
   return {
     connection,
     connect,
@@ -380,6 +432,14 @@ export const usePlatformChatConnection = ({ settings, auth, onMessages, autoReco
 
 const toSafeErrorMessage = (error: unknown): string => {
   return errorToSafeMessage(error, "Platform chat connection failed.");
+};
+
+const closePlatformChatSocket = (socket: PlatformChatSocket): void => {
+  try {
+    socket.close();
+  } catch {
+    // The attempt was already invalidated, even when native close fails.
+  }
 };
 
 const isCurrentConnection = (

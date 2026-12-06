@@ -1,10 +1,14 @@
 import { NativeModules } from "react-native";
 import {
+  createAvatarIllustrationLandmarkAnalysisFromDetector,
   normalizeSceneCollection,
   normalizeSceneDocument,
   selectActiveScene,
+  selectAvatarIllustrationLandmarkAnalysis,
   stripTransientSceneCollectionRuntime,
   stripTransientSceneRuntime,
+  type AvatarIllustrationDetectorFace,
+  type AvatarIllustrationDetectorInput,
   type AvatarIllustrationRigInferenceInput,
   type SceneCollection,
   type SceneDocument
@@ -17,6 +21,9 @@ interface MobileSceneStoreModule {
   prepareStillImageAsset?(sourceUri: string, filenameHint: string): Promise<string>;
   pickStillImageAsset?(filenameHint: string): Promise<string | null>;
   analyzeStillImageAsset?(sourceUri: string): Promise<string | null>;
+  prepareLive2DModelAsset?(sourceUri: string, filenameHint: string): Promise<string>;
+  pickLive2DModelAsset?(filenameHint: string): Promise<string | null>;
+  discardLive2DModelAsset?(modelJsonUri: string): Promise<boolean>;
   prepareVrmModelAsset?(sourceUri: string, filenameHint: string): Promise<string>;
   pickVrmModelAsset?(filenameHint: string): Promise<string | null>;
 }
@@ -116,6 +123,35 @@ export const analyzeStillImageAsset = async (
   }
 };
 
+export const prepareLive2DModelAsset = async (
+  sourceUri: string,
+  filenameHint = "live2d-model"
+): Promise<string> => {
+  const trimmedUri = sourceUri.trim();
+  if (!trimmedUri) {
+    return "";
+  }
+  if (!canUseMobileSceneStore() || !nativeStore?.prepareLive2DModelAsset) {
+    throw new Error("Native Live2D model package preparation is unavailable");
+  }
+  return nativeStore.prepareLive2DModelAsset(trimmedUri, filenameHint);
+};
+
+export const pickLive2DModelAsset = async (filenameHint = "live2d-model"): Promise<string | null> => {
+  if (!canUseMobileSceneStore() || !nativeStore?.pickLive2DModelAsset) {
+    throw new Error("Native Live2D model package picker is unavailable");
+  }
+  return nativeStore.pickLive2DModelAsset(filenameHint);
+};
+
+export const discardLive2DModelAsset = async (modelJsonUri: string): Promise<boolean> => {
+  const trimmedUri = modelJsonUri.trim();
+  if (!trimmedUri || !canUseMobileSceneStore() || !nativeStore?.discardLive2DModelAsset) {
+    return false;
+  }
+  return nativeStore.discardLive2DModelAsset(trimmedUri);
+};
+
 export const prepareVrmModelAsset = async (sourceUri: string, filenameHint = "avatar.vrm"): Promise<string> => {
   const trimmedUri = sourceUri.trim();
   if (!trimmedUri) {
@@ -134,7 +170,7 @@ export const pickVrmModelAsset = async (filenameHint = "avatar.vrm"): Promise<st
   return nativeStore.pickVrmModelAsset(filenameHint);
 };
 
-const normalizeNativeStillImageAnalysis = (
+export const normalizeNativeStillImageAnalysis = (
   value: string | null
 ): Pick<AvatarIllustrationRigInferenceInput, "imageAspectRatio" | "imageAnalysis" | "landmarkAnalysis"> => {
   if (!value) {
@@ -144,7 +180,15 @@ const normalizeNativeStillImageAnalysis = (
     const parsed = JSON.parse(value) as Record<string, unknown>;
     const imageAspectRatio = normalizedPositiveNumber(parsed.imageAspectRatio);
     const imageAnalysis = normalizeNativeImageAnalysis(parsed.imageAnalysis);
-    const landmarkAnalysis = normalizeNativeLandmarkAnalysis(parsed.landmarkAnalysis);
+    const pixelLandmarkAnalysis = normalizeNativeLandmarkAnalysis(parsed.landmarkAnalysis);
+    const detectorInput = normalizeNativeDetectorInput(parsed.detectorInput);
+    const detectorLandmarkAnalysis = detectorInput
+      ? createAvatarIllustrationLandmarkAnalysisFromDetector(detectorInput)
+      : null;
+    const landmarkAnalysis = selectAvatarIllustrationLandmarkAnalysis(
+      detectorLandmarkAnalysis,
+      pixelLandmarkAnalysis
+    );
     return {
       ...(imageAspectRatio === null ? {} : { imageAspectRatio }),
       ...(imageAnalysis ? { imageAnalysis } : {}),
@@ -203,6 +247,7 @@ const normalizeNativeLandmarkAnalysis = (
   }
   return {
     confidence,
+    ...(value.source === "semantic-detector" || value.source === "pixel-features" ? { source: value.source } : {}),
     faceCenter: normalizeNativeLandmarkPoint(value.faceCenter),
     leftEye: normalizeNativeLandmarkPoint(value.leftEye),
     rightEye: normalizeNativeLandmarkPoint(value.rightEye),
@@ -210,6 +255,85 @@ const normalizeNativeLandmarkAnalysis = (
     hairLineY: normalizedUnitNumber(value.hairLineY),
     shoulderLineY: normalizedUnitNumber(value.shoulderLineY)
   };
+};
+
+const normalizeNativeDetectorInput = (value: unknown): AvatarIllustrationDetectorInput | null => {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const width = normalizedPositiveNumber(value.width);
+  const height = normalizedPositiveNumber(value.height);
+  if (width === null || height === null || !Array.isArray(value.faces)) {
+    return null;
+  }
+  const faces = value.faces
+    .slice(0, 8)
+    .map((face) => normalizeNativeDetectorFace(face, width, height))
+    .filter((face): face is AvatarIllustrationDetectorFace => face !== null);
+  return faces.length > 0 ? { width, height, faces } : null;
+};
+
+const normalizeNativeDetectorFace = (
+  value: unknown,
+  frameWidth: number,
+  frameHeight: number
+): AvatarIllustrationDetectorFace | null => {
+  if (!isRecord(value) || !isRecord(value.boundingBox)) {
+    return null;
+  }
+  const x = finiteNumber(value.boundingBox.x);
+  const y = finiteNumber(value.boundingBox.y);
+  const width = normalizedPositiveNumber(value.boundingBox.width);
+  const height = normalizedPositiveNumber(value.boundingBox.height);
+  if (x === null || y === null || width === null || height === null) {
+    return null;
+  }
+  const confidence = normalizedUnitNumber(value.confidence);
+  const landmarks = Array.isArray(value.landmarks)
+    ? value.landmarks
+        .slice(0, 16)
+        .map((landmark) => normalizeNativeDetectorLandmark(landmark, frameWidth, frameHeight))
+        .filter((landmark): landmark is NonNullable<AvatarIllustrationDetectorFace["landmarks"]>[number] => landmark !== null)
+    : [];
+  return {
+    boundingBox: { x, y, width, height },
+    ...(confidence === null ? {} : { confidence }),
+    ...(landmarks.length > 0 ? { landmarks } : {})
+  };
+};
+
+const normalizeNativeDetectorLandmark = (
+  value: unknown,
+  frameWidth: number,
+  frameHeight: number
+): NonNullable<AvatarIllustrationDetectorFace["landmarks"]>[number] | null => {
+  if (!isRecord(value) || typeof value.type !== "string" || !Array.isArray(value.locations)) {
+    return null;
+  }
+  const type = value.type.replace(/[\r\n\t]+/g, " ").trim().slice(0, 32);
+  if (!type) {
+    return null;
+  }
+  const locations = value.locations
+    .slice(0, 64)
+    .map((point) => {
+      if (!isRecord(point)) {
+        return null;
+      }
+      const x = finiteNumber(point.x);
+      const y = finiteNumber(point.y);
+      if (x === null || y === null || x < 0 || x > frameWidth || y < 0 || y > frameHeight) {
+        return null;
+      }
+      const confidence = normalizedUnitNumber(point.confidence);
+      return { x, y, ...(confidence === null ? {} : { confidence }) };
+    })
+    .filter((point): point is { x: number; y: number; confidence?: number } => point !== null);
+  if (locations.length === 0) {
+    return null;
+  }
+  const confidence = normalizedUnitNumber(value.confidence);
+  return { type, locations, ...(confidence === null ? {} : { confidence }) };
 };
 
 const normalizeNativeLandmarkPoint = (
@@ -229,6 +353,9 @@ const normalizeNativeLandmarkPoint = (
 
 const normalizedPositiveNumber = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+
+const finiteNumber = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
 
 const normalizedUnitNumber = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null;

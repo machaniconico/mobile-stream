@@ -52,8 +52,8 @@ export class NativeLiveCaptionEngine implements LiveCaptionRecognitionEngine {
       })
     ];
 
+    // Native status events describe recognition; the command promise only acknowledges the request.
     await nativeSpeechRecognition.start(request.language, request.interimResults);
-    request.onStatus?.("listening");
   }
 
   async stop(): Promise<void> {

@@ -5,8 +5,8 @@ import { createDefaultScene, createDefaultSceneCollection, selectActiveScene } f
 import { streamAnnouncementTemplateMaxLength } from "../domain/streamAnnouncement";
 import { type StreamHealthSample } from "../domain/streamHealthHistory";
 import { createStreamDiagnostics } from "../domain/streamDiagnostics";
-import { createStreamSessionSummary } from "../domain/streamSessionSummary";
-import { createStreamValidationRun } from "../domain/streamValidationEvidence";
+import { createStreamSessionSummary, type StreamSessionSummary } from "../domain/streamSessionSummary";
+import { createStreamValidationRun, type StreamValidationRun } from "../domain/streamValidationEvidence";
 import { initialStreamState } from "../domain/streamState";
 import {
   clearStreamSessionSummaries,
@@ -55,6 +55,19 @@ const sample = (elapsedSeconds: number): StreamHealthSample => ({
   reconnectAttempts: 0
 });
 
+const retainedNetworkEvidence = {
+  status: "limited" as const,
+  transport: "cellular" as const,
+  constrained: true,
+  metered: true,
+  expensive: true,
+  downstreamKbps: 7_500,
+  upstreamKbps: 1_800,
+  changeCount: 2,
+  changedAt: Date.parse("2026-06-23T00:00:03.000Z"),
+  sampledAt: Date.parse("2026-06-23T00:00:04.000Z")
+};
+
 describe("local stream session summary store", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -74,9 +87,22 @@ describe("local stream session summary store", () => {
       throw new Error("Expected session summary.");
     }
 
-    saveStreamSessionSummaries([summary]);
+    const summaryWithNetwork = {
+      ...summary,
+      nativeRuntime: {
+        platform: "android",
+        status: "pass",
+        compositionStatus: "screen-only",
+        network: retainedNetworkEvidence
+      }
+    } as unknown as StreamSessionSummary;
 
-    expect(loadStreamSessionSummaries()).toHaveLength(1);
+    saveStreamSessionSummaries([summaryWithNetwork]);
+
+    const loaded = loadStreamSessionSummaries();
+
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.nativeRuntime?.network).toEqual(retainedNetworkEvidence);
     expect(storage.getItem(sessionSummaryStorageKey)).toContain(summary.id);
 
     clearStreamSessionSummaries();
@@ -242,13 +268,22 @@ describe("local stream session summary store", () => {
       deviceName: `Pixel ${profile.destination.streamKey}`,
       summary: `Summary ${profile.destination.streamKey}`,
       recommendation: `Retest ${profile.destination.streamKey}`,
+      nativeRuntime: {
+        platform: "android",
+        status: "pass",
+        compositionStatus: "screen-only",
+        network: retainedNetworkEvidence
+      },
       networkProfile:
         "Authorization: Bearer validation-oauth-token mobilelivecaster://oauth/youtube?code=validation-code www.example.org/room example.tv/show"
-    };
+    } as unknown as StreamValidationRun;
 
     saveStreamValidationRuns([unsafeRun], [profile.destination.streamKey]);
 
-    expect(loadStreamValidationRuns()).toHaveLength(1);
+    const loaded = loadStreamValidationRuns();
+
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.nativeRuntime?.network).toEqual(retainedNetworkEvidence);
     expect(storage.getItem(validationRunsStorageKey)).toContain(run.id);
     expect(storage.getItem(validationRunsStorageKey)).not.toContain(profile.destination.streamKey);
     expect(storage.getItem(validationRunsStorageKey)).not.toContain("validation-oauth-token");

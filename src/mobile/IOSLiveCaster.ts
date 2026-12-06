@@ -1,24 +1,36 @@
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
+import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import { toRenderGraph } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
+import { serializeNativeSceneTransition, type NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
 import { initialStreamState, type StreamHealth } from "../domain/streamState";
 import {
   normalizeNativeRuntimeAudioProcessing,
   normalizeNativeRuntimeAvSync,
   normalizeNativeRuntimeBitrateAdaptation,
   normalizeNativeRuntimeContinuity,
-  normalizeNativeRuntimeDevice
+  normalizeNativeRuntimeDevice,
+  normalizeNativeRuntimeEncoderFailurePolicy,
+  normalizeNativeRuntimeEncoderProbe,
+  normalizeNativeRuntimePublishSessionId,
+  normalizeNativeVrmRenderFailureCode
 } from "../domain/nativeRuntime";
+import {
+  normalizeNativeEncoderCompatibilityReport,
+  type NativeEncoderCompatibilityReport
+} from "../domain/encoderCompatibility";
 import type { LiveCasterNative, NativeEngineSnapshot, NativeRuntimeTelemetry } from "../native/LiveCasterNative";
 
 interface IOSLiveCasterModule {
   getSnapshot(): Promise<NativeEngineSnapshot>;
-  prepare(renderGraphJson: string, profileJson: string): Promise<NativeEngineSnapshot>;
+  inspectEncoder(profileJson: string): Promise<unknown>;
+  prepare(renderGraphJson: string, profileJson: string, preparationId: string): Promise<NativeEngineSnapshot>;
+  cancelPrepare(preparationId: string): Promise<NativeEngineSnapshot>;
   start(): Promise<NativeEngineSnapshot>;
   stop(): Promise<NativeEngineSnapshot>;
   reconnect(): Promise<NativeEngineSnapshot>;
-  updateScene(renderGraphJson: string): Promise<NativeEngineSnapshot>;
+  updateScene(renderGraphJson: string, transitionJson: string): Promise<NativeEngineSnapshot>;
   updateQuality(profileJson: string): Promise<NativeEngineSnapshot>;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
@@ -59,48 +71,78 @@ export class IOSLiveCaster implements LiveCasterNative {
     };
   }
 
-  async prepare(scene: SceneDocument, profile: StudioProfile, runtime?: RenderGraphRuntime): Promise<void> {
+  async inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport> {
+    const payload = await requireNativeModule().inspectEncoder(JSON.stringify({ quality: profile.quality }));
+    return normalizeNativeEncoderCompatibilityReport(profile, payload);
+  }
+
+  async prepare(
+    scene: SceneDocument,
+    profile: StudioProfile,
+    preparationId: string,
+    runtime?: RenderGraphRuntime
+  ): Promise<void> {
     const module = requireNativeModule();
-    this.snapshot = normalizeSnapshot(await module.prepare(JSON.stringify(toRenderGraph(scene, runtime)), JSON.stringify(profile)));
-    this.emit();
+    this.acceptSnapshot(
+      await module.prepare(JSON.stringify(toRenderGraph(scene, runtime)), JSON.stringify(profile), preparationId)
+    );
+  }
+
+  async cancelPrepare(preparationId: string): Promise<void> {
+    const module = requireNativeModule();
+    this.acceptSnapshot(await module.cancelPrepare(preparationId));
   }
 
   async start(): Promise<void> {
     const module = requireNativeModule();
-    this.snapshot = normalizeSnapshot(await module.start());
-    this.emit();
+    this.acceptSnapshot(await module.start());
   }
 
   async stop(): Promise<void> {
     const module = requireNativeModule();
-    this.snapshot = normalizeSnapshot(await module.stop());
-    this.emit();
+    this.acceptSnapshot(await module.stop());
   }
 
   async reconnect(): Promise<void> {
     const module = requireNativeModule();
-    this.snapshot = normalizeSnapshot(await module.reconnect());
-    this.emit();
+    this.acceptSnapshot(await module.reconnect());
   }
 
-  async updateScene(scene: SceneDocument, runtime?: RenderGraphRuntime): Promise<void> {
+  async updateScene(
+    scene: SceneDocument,
+    runtime: RenderGraphRuntime = {},
+    transition?: NativeSceneTransitionRequest | null
+  ): Promise<void> {
     const module = requireNativeModule();
-    this.snapshot = normalizeSnapshot(await module.updateScene(JSON.stringify(toRenderGraph(scene, runtime))));
-    this.emit();
+    this.acceptSnapshot(
+      await module.updateScene(
+        JSON.stringify(toRenderGraph(scene, runtime)),
+        serializeNativeSceneTransition(transition, runtime)
+      )
+    );
   }
 
   async updateQuality(profile: StudioProfile): Promise<void> {
     const module = requireNativeModule();
-    this.snapshot = normalizeSnapshot(await module.updateQuality(JSON.stringify(profile)));
-    this.emit();
+    this.acceptSnapshot(await module.updateQuality(JSON.stringify(profile)));
   }
 
   private async refreshSnapshot() {
     if (!nativeModule) {
       return;
     }
-    this.snapshot = normalizeSnapshot(await nativeModule.getSnapshot());
-    this.emit();
+    const snapshotAtRequest = this.snapshot;
+    let response: NativeEngineSnapshot;
+    try {
+      response = await nativeModule.getSnapshot();
+    } catch {
+      // Events and later refreshes can still update the current state.
+      return;
+    }
+    if (!snapshotSequence(response) && this.snapshot !== snapshotAtRequest) {
+      return;
+    }
+    this.acceptSnapshot(response);
   }
 
   private ensureEventSubscription() {
@@ -108,9 +150,16 @@ export class IOSLiveCaster implements LiveCasterNative {
       return;
     }
     this.eventSubscription = this.eventEmitter.addListener("LiveCasterSnapshot", (snapshot: NativeEngineSnapshot) => {
-      this.snapshot = normalizeSnapshot(snapshot);
-      this.emit();
+      this.acceptSnapshot(snapshot);
     });
+  }
+
+  private acceptSnapshot(snapshot: NativeEngineSnapshot) {
+    if (!isNewNativeSnapshot(this.snapshot, snapshot)) {
+      return;
+    }
+    this.snapshot = normalizeSnapshot(snapshot);
+    this.emit();
   }
 
   private emit() {
@@ -143,6 +192,9 @@ const normalizeHealth = (health: Partial<StreamHealth> | undefined): StreamHealt
   reconnectAttempts: health?.reconnectAttempts ?? 0
 });
 
+const normalizeTransitionProgress = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+
 const normalizeNativeRuntime = (
   runtime: Partial<NativeRuntimeTelemetry> | null | undefined,
   platform: "ios" | "android"
@@ -160,6 +212,7 @@ const normalizeNativeRuntime = (
         device: normalizeNativeRuntimeDevice(runtime.device),
         publisher: {
           state: runtime.publisher?.state ?? "",
+          publishSessionId: normalizeNativeRuntimePublishSessionId(runtime.publisher?.publishSessionId),
           publishGeneration: runtime.publisher?.publishGeneration ?? 0,
           currentPublishVideoFrames: runtime.publisher?.currentPublishVideoFrames ?? 0,
           currentPublishAudioFrames: runtime.publisher?.currentPublishAudioFrames ?? 0,
@@ -175,14 +228,23 @@ const normalizeNativeRuntime = (
           videoFrameIntervalAverageMs: runtime.publisher?.videoFrameIntervalAverageMs ?? 0,
           videoFrameIntervalMaxMs: runtime.publisher?.videoFrameIntervalMaxMs ?? 0,
           videoFrameIntervalJitterMs: runtime.publisher?.videoFrameIntervalJitterMs ?? 0,
+          ingressDroppedVideoSamples: runtime.publisher?.ingressDroppedVideoSamples ?? 0,
+          ingressDroppedAudioSamples: runtime.publisher?.ingressDroppedAudioSamples ?? 0,
+          ingressCopyFailureCount: runtime.publisher?.ingressCopyFailureCount ?? 0,
+          ingressPendingVideoSamples: runtime.publisher?.ingressPendingVideoSamples ?? 0,
+          ingressPendingAudioSamples: runtime.publisher?.ingressPendingAudioSamples ?? 0,
+          ingressMaxPendingAudioSamples: runtime.publisher?.ingressMaxPendingAudioSamples ?? 0,
           cacheSize: runtime.publisher?.cacheSize ?? 0,
           itemsInCache: runtime.publisher?.itemsInCache ?? 0,
           congested: runtime.publisher?.congested ?? false,
           bitrateAdaptation: normalizeNativeRuntimeBitrateAdaptation(runtime.publisher?.bitrateAdaptation),
+          encoderFailurePolicy: normalizeNativeRuntimeEncoderFailurePolicy(
+            runtime.publisher?.encoderFailurePolicy
+          ),
           lastError: runtime.publisher?.lastError ?? ""
         },
-        encoderProbe: runtime.encoderProbe ?? null,
-        lastActiveEncoderProbe: runtime.lastActiveEncoderProbe ?? null,
+        encoderProbe: normalizeNativeRuntimeEncoderProbe(runtime.encoderProbe),
+        lastActiveEncoderProbe: normalizeNativeRuntimeEncoderProbe(runtime.lastActiveEncoderProbe),
         composition: {
           status: runtime.composition?.status ?? "unknown",
           appliedCount: runtime.composition?.appliedCount ?? 0,
@@ -201,6 +263,20 @@ const normalizeNativeRuntime = (
           runtimeCompositedFrameCount: runtime.composition?.runtimeCompositedFrameCount ?? 0,
           runtimeDroppedFrameCount: runtime.composition?.runtimeDroppedFrameCount ?? 0,
           runtimeCompositionFailureCount: runtime.composition?.runtimeCompositionFailureCount ?? 0,
+          liveRenderGraphReloadCount: runtime.composition?.liveRenderGraphReloadCount ?? 0,
+          liveRenderGraphRejectedUpdateCount: runtime.composition?.liveRenderGraphRejectedUpdateCount ?? 0,
+          activeRenderGraphUpdatedAt: runtime.composition?.activeRenderGraphUpdatedAt ?? 0,
+          rejectedRenderGraphUpdatedAt: runtime.composition?.rejectedRenderGraphUpdatedAt ?? 0,
+          liveRenderGraphUpdateFailure: runtime.composition?.liveRenderGraphUpdateFailure ?? "",
+          transitionStatus: runtime.composition?.transitionStatus ?? "idle",
+          transitionId: runtime.composition?.transitionId ?? "",
+          transitionKind: runtime.composition?.transitionKind === "fade" ? "fade" : "cut",
+          transitionDurationMs: runtime.composition?.transitionDurationMs ?? 0,
+          transitionProgress: normalizeTransitionProgress(runtime.composition?.transitionProgress),
+          transitionCompletedCount: runtime.composition?.transitionCompletedCount ?? 0,
+          transitionInterruptedCount: runtime.composition?.transitionInterruptedCount ?? 0,
+          transitionDowngradedCount: runtime.composition?.transitionDowngradedCount ?? 0,
+          transitionLastCompletedAt: runtime.composition?.transitionLastCompletedAt ?? 0,
           stillImageAssetAppGroupCount: runtime.composition?.stillImageAssetAppGroupCount ?? 0,
           stillImageAssetAppGroupLoadedCount: runtime.composition?.stillImageAssetAppGroupLoadedCount ?? 0,
           stillImageAssetAppGroupDecodedCount: runtime.composition?.stillImageAssetAppGroupDecodedCount ?? 0,
@@ -212,6 +288,22 @@ const normalizeNativeRuntime = (
           live2dActivePoseCount: runtime.composition?.live2dActivePoseCount ?? 0,
           live2dMissingPoseCount: runtime.composition?.live2dMissingPoseCount ?? 0,
           live2dRuntimeStatuses: runtime.composition?.live2dRuntimeStatuses ?? [],
+          live2dRendererStatus: runtime.composition?.live2dRendererStatus ?? ((runtime.composition?.live2dSourceCount ?? 0) > 0 ? "unavailable" : "not-required"),
+          live2dRendererBackend: runtime.composition?.live2dRendererBackend ?? "none",
+          live2dSdkAvailable: runtime.composition?.live2dSdkAvailable === true,
+          live2dSdkCoreVersion: runtime.composition?.live2dSdkCoreVersion ?? 0,
+          live2dSdkFingerprintVerified: runtime.composition?.live2dSdkFingerprintVerified === true,
+          live2dSdkMode: runtime.composition?.live2dSdkMode ?? "none",
+          live2dSdkReleaseTrustVerified:
+            runtime.composition?.live2dSdkReleaseTrustVerified === true,
+          live2dModelLoadedCount: runtime.composition?.live2dModelLoadedCount ?? 0,
+          live2dRenderedSourceCount: runtime.composition?.live2dRenderedSourceCount ?? 0,
+          live2dRenderMissingCount: runtime.composition?.live2dRenderMissingCount ?? runtime.composition?.live2dSourceCount ?? 0,
+          live2dRenderFailureCount: runtime.composition?.live2dRenderFailureCount ?? 0,
+          live2dRenderAttemptCount: runtime.composition?.live2dRenderAttemptCount ?? 0,
+          live2dRenderSuccessCount: runtime.composition?.live2dRenderSuccessCount ?? 0,
+          live2dRenderedPixelCount: runtime.composition?.live2dRenderedPixelCount ?? 0,
+          live2dPoseAppliedSourceCount: runtime.composition?.live2dPoseAppliedSourceCount ?? 0,
           vrmSourceCount: runtime.composition?.vrmSourceCount ?? 0,
           vrmPosePayloadCount: runtime.composition?.vrmPosePayloadCount ?? 0,
           vrmActivePoseCount: runtime.composition?.vrmActivePoseCount ?? 0,
@@ -253,6 +345,15 @@ const normalizeNativeRuntime = (
           vrmRenderedSourceCount: runtime.composition?.vrmRenderedSourceCount ?? 0,
           vrmRenderMissingCount: runtime.composition?.vrmRenderMissingCount ?? 0,
           vrmRenderFailureCount: runtime.composition?.vrmRenderFailureCount ?? 0,
+          vrmRenderAttemptCount: runtime.composition?.vrmRenderAttemptCount ?? 0,
+          vrmRenderSuccessCount: runtime.composition?.vrmRenderSuccessCount ?? 0,
+          vrmRenderFailureAttemptCount: runtime.composition?.vrmRenderFailureAttemptCount ?? 0,
+          vrmRenderCoalescedRequestCount: runtime.composition?.vrmRenderCoalescedRequestCount ?? 0,
+          vrmLastRenderDurationMs: runtime.composition?.vrmLastRenderDurationMs ?? 0,
+          vrmMaxRenderDurationMs: runtime.composition?.vrmMaxRenderDurationMs ?? 0,
+          vrmLastRenderFailureCode: normalizeNativeVrmRenderFailureCode(
+            runtime.composition?.vrmLastRenderFailureCode
+          ),
           message: runtime.composition?.message ?? ""
         },
         audioProcessing: normalizeNativeRuntimeAudioProcessing(runtime.audioProcessing),
