@@ -7,6 +7,7 @@ import { createLive2DModelAssetReport } from "./live2dModel";
 import { createVrmModelAssetReport } from "./vrmModel";
 import { redactSecretsFromText } from "./persistencePrivacy";
 import { redactSensitiveText } from "./sensitiveText";
+import { createPlatformQualitySafetyIssues } from "./platformQualityRecommendation";
 
 type SceneSource = SceneDocument["sources"][number];
 type AvatarSceneSource = Extract<SceneSource, { kind: "pngtuber" | "live2d" | "vrm" }>;
@@ -279,14 +280,23 @@ const validateQuality = (profile: StudioProfile): ReadinessIssue[] => {
     });
   }
 
-  if (quality.fps === 60 && quality.videoBitrateKbps < 4500) {
+  if (quality.fps > 30 && quality.videoBitrateKbps < 4500) {
     issues.push({
-      code: "quality-60fps-bitrate",
+      code: "quality-high-frame-rate-bitrate",
       severity: "warning",
       field: "quality",
-      message: "60 fps streams usually need at least 4500 kbps."
+      message: "50/60 fps streams usually need at least 4500 kbps."
     });
   }
+
+  issues.push(
+    ...createPlatformQualitySafetyIssues(profile).map(
+      (issue): ReadinessIssue => ({
+        ...issue,
+        field: "quality"
+      })
+    )
+  );
 
   return issues;
 };

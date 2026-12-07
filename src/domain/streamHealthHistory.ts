@@ -2,6 +2,20 @@ import type { StreamHealth, StreamStatus } from "./streamState";
 
 export type StreamHealthHistoryStability = "unknown" | "stable" | "watch" | "unstable";
 
+export interface StreamHealthCumulativeHistory {
+  startedAt: string;
+  startElapsedSeconds: number;
+  sampleCount: number;
+  bitrateKbpsTotal: number;
+  fpsTotal: number;
+  minimumBitrateKbps: number;
+  maximumBitrateKbps: number;
+  minimumFps: number;
+  droppedFrameIncrease: number;
+  observedDroppedFrames: number;
+  observedReconnectAttempts: number;
+}
+
 export interface StreamHealthSample {
   at: string;
   status: "live" | "reconnecting";
@@ -10,6 +24,7 @@ export interface StreamHealthSample {
   fps: number;
   droppedFrames: number;
   reconnectAttempts: number;
+  cumulativeHistory?: StreamHealthCumulativeHistory;
 }
 
 export interface StreamHealthHistorySummary {
@@ -69,8 +84,15 @@ export const appendStreamHealthSample = (
     return samples;
   }
 
-  return [...samples, sample].slice(-Math.max(1, maxSamples));
+  const cumulativeHistory = previous
+    ? advanceCumulativeHistory(resolveCumulativeHistory(samples), previous, sample)
+    : createInitialCumulativeHistory(sample);
+  const retainedLimit = Number.isFinite(maxSamples) ? Math.max(1, Math.floor(maxSamples)) : maxStreamHealthSamples;
+  return [...samples, { ...sample, cumulativeHistory }].slice(-retainedLimit);
 };
+
+export const streamHealthHistoryStartedAt = (samples: StreamHealthSample[]): string | null =>
+  samples.length > 0 ? resolveCumulativeHistory(samples).startedAt : null;
 
 export const summarizeStreamHealthHistory = (
   samples: StreamHealthSample[],
@@ -93,19 +115,18 @@ export const summarizeStreamHealthHistory = (
     };
   }
 
-  const first = samples[0];
   const last = samples[samples.length - 1];
-  const bitrateValues = samples.map((sample) => sample.bitrateKbps);
-  const fpsValues = samples.map((sample) => sample.fps);
-  const observedDroppedFrames = Math.max(...samples.map((sample) => sample.droppedFrames));
-  const observedReconnectAttempts = Math.max(...samples.map((sample) => sample.reconnectAttempts));
-  const droppedFrameIncrease = Math.max(0, last.droppedFrames - first.droppedFrames);
-  const averageBitrateKbps = Math.round(average(bitrateValues));
-  const averageFps = roundOneDecimal(average(fpsValues));
-  const minimumBitrateKbps = Math.min(...bitrateValues);
-  const minimumFps = Math.min(...fpsValues);
+  const cumulativeHistory = resolveCumulativeHistory(samples);
+  const sampleCount = cumulativeHistory.sampleCount;
+  const observedDroppedFrames = cumulativeHistory.observedDroppedFrames;
+  const observedReconnectAttempts = cumulativeHistory.observedReconnectAttempts;
+  const droppedFrameIncrease = cumulativeHistory.droppedFrameIncrease;
+  const averageBitrateKbps = Math.round(cumulativeHistory.bitrateKbpsTotal / Math.max(1, sampleCount));
+  const averageFps = roundOneDecimal(cumulativeHistory.fpsTotal / Math.max(1, sampleCount));
+  const minimumBitrateKbps = cumulativeHistory.minimumBitrateKbps;
+  const minimumFps = cumulativeHistory.minimumFps;
   const stability = summarizeStability({
-    sampleCount: samples.length,
+    sampleCount,
     averageBitrateKbps,
     minimumBitrateKbps,
     averageFps,
@@ -116,11 +137,11 @@ export const summarizeStreamHealthHistory = (
   });
 
   return {
-    sampleCount: samples.length,
-    durationSeconds: Math.max(0, last.elapsedSeconds - first.elapsedSeconds),
+    sampleCount,
+    durationSeconds: Math.max(0, last.elapsedSeconds - cumulativeHistory.startElapsedSeconds),
     averageBitrateKbps,
     minimumBitrateKbps,
-    maximumBitrateKbps: Math.max(...bitrateValues),
+    maximumBitrateKbps: cumulativeHistory.maximumBitrateKbps,
     averageFps,
     minimumFps,
     droppedFrameIncrease,
@@ -139,7 +160,109 @@ const isDuplicateSample = (previous: StreamHealthSample, sample: StreamHealthSam
   previous.droppedFrames === sample.droppedFrames &&
   previous.reconnectAttempts === sample.reconnectAttempts;
 
-const average = (values: number[]): number => values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
+const resolveCumulativeHistory = (samples: StreamHealthSample[]): StreamHealthCumulativeHistory => {
+  const retained = samples.at(-1)?.cumulativeHistory;
+  if (retained && isValidCumulativeHistory(retained, samples)) {
+    return retained;
+  }
+
+  const [first, ...remaining] = samples;
+  return remaining.reduce(
+    (history, current, index) => advanceCumulativeHistory(history, samples[index], current),
+    createInitialCumulativeHistory(first)
+  );
+};
+
+const createInitialCumulativeHistory = (sample: StreamHealthSample): StreamHealthCumulativeHistory => ({
+  startedAt: sample.at,
+  startElapsedSeconds: sample.elapsedSeconds,
+  sampleCount: 1,
+  bitrateKbpsTotal: sample.bitrateKbps,
+  fpsTotal: sample.fps,
+  minimumBitrateKbps: sample.bitrateKbps,
+  maximumBitrateKbps: sample.bitrateKbps,
+  minimumFps: sample.fps,
+  droppedFrameIncrease: sample.droppedFrames,
+  observedDroppedFrames: sample.droppedFrames,
+  observedReconnectAttempts: sample.reconnectAttempts
+});
+
+const counterIncrease = (previous: number, current: number): number =>
+  current >= previous ? current - previous : current;
+
+const advanceCumulativeHistory = (
+  history: StreamHealthCumulativeHistory,
+  previous: StreamHealthSample,
+  current: StreamHealthSample
+): StreamHealthCumulativeHistory => ({
+  ...history,
+  sampleCount: history.sampleCount + 1,
+  bitrateKbpsTotal: history.bitrateKbpsTotal + current.bitrateKbps,
+  fpsTotal: history.fpsTotal + current.fps,
+  minimumBitrateKbps: Math.min(history.minimumBitrateKbps, current.bitrateKbps),
+  maximumBitrateKbps: Math.max(history.maximumBitrateKbps, current.bitrateKbps),
+  minimumFps: Math.min(history.minimumFps, current.fps),
+  droppedFrameIncrease:
+    history.droppedFrameIncrease + counterIncrease(previous.droppedFrames, current.droppedFrames),
+  observedDroppedFrames: Math.max(history.observedDroppedFrames, current.droppedFrames),
+  observedReconnectAttempts:
+    history.observedReconnectAttempts + counterIncrease(previous.reconnectAttempts, current.reconnectAttempts)
+});
+
+const isValidCumulativeHistory = (
+  history: StreamHealthCumulativeHistory,
+  samples: StreamHealthSample[]
+): boolean => {
+  const last = samples.at(-1);
+  if (!last) {
+    return false;
+  }
+  const retainedMaximumDroppedFrames = Math.max(...samples.map((sample) => sample.droppedFrames));
+  const retainedMaximumReconnectAttempts = Math.max(...samples.map((sample) => sample.reconnectAttempts));
+  const retainedDroppedFrameIncrease = samples.reduce(
+    (total, sample, index) =>
+      index === 0
+        ? sample.droppedFrames
+        : total + counterIncrease(samples[index - 1].droppedFrames, sample.droppedFrames),
+    0
+  );
+  const retainedReconnectAttemptIncrease = samples.reduce(
+    (total, sample, index) =>
+      index === 0
+        ? sample.reconnectAttempts
+        : total + counterIncrease(samples[index - 1].reconnectAttempts, sample.reconnectAttempts),
+    0
+  );
+  return (
+    typeof history.startedAt === "string" &&
+    Number.isFinite(Date.parse(history.startedAt)) &&
+    Number.isFinite(history.startElapsedSeconds) &&
+    history.startElapsedSeconds >= 0 &&
+    history.startElapsedSeconds <= last.elapsedSeconds &&
+    Number.isSafeInteger(history.sampleCount) &&
+    history.sampleCount >= samples.length &&
+    history.sampleCount > 0 &&
+    [
+      history.bitrateKbpsTotal,
+      history.fpsTotal,
+      history.minimumBitrateKbps,
+      history.maximumBitrateKbps,
+      history.minimumFps,
+      history.droppedFrameIncrease,
+      history.observedDroppedFrames,
+      history.observedReconnectAttempts
+    ].every((value) => Number.isFinite(value) && value >= 0) &&
+    history.minimumBitrateKbps <= history.maximumBitrateKbps &&
+    history.bitrateKbpsTotal >= history.minimumBitrateKbps * history.sampleCount &&
+    history.bitrateKbpsTotal <= history.maximumBitrateKbps * history.sampleCount &&
+    history.fpsTotal >= history.minimumFps * history.sampleCount &&
+    history.droppedFrameIncrease >= retainedDroppedFrameIncrease &&
+    history.droppedFrameIncrease >= history.observedDroppedFrames &&
+    history.observedDroppedFrames >= retainedMaximumDroppedFrames &&
+    history.observedReconnectAttempts >= retainedReconnectAttemptIncrease &&
+    history.observedReconnectAttempts >= retainedMaximumReconnectAttempts
+  );
+};
 
 const roundOneDecimal = (value: number): number => Math.round(value * 10) / 10;
 

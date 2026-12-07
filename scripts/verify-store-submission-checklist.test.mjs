@@ -104,6 +104,84 @@ describe("store submission checklist verifier", () => {
     expect(result.stderr).toContain("Store submission metadata contains possible OAuth/access/refresh/client secret");
   });
 
+  it("rejects unredacted credential headers and camelCase token fields in store metadata", () => {
+    writeStoreSubmissionFiles({
+      playStore: {
+        dataSafetyNotes:
+          "No sale of data. Remove authToken=token-token-1234, bearer_token=token-token-1234, and X-API-Key: token-token-1234 before review."
+      }
+    });
+
+    const result = runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Store submission metadata contains possible OAuth/access/refresh/client secret");
+    expect(result.stderr).toContain("Store submission metadata contains possible credential header");
+  });
+
+  it("rejects structured credential headers in store metadata", () => {
+    writeStoreSubmissionFiles({
+      playStore: {
+        dataSafetyNotes:
+          'No sale of data. Remove {"X-API-Key":"alpha-alpha-alpha-1234"} and headers["Client-Secret"] = "bravo-bravo-bravo-1234" before review.'
+      }
+    });
+
+    const result = runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Store submission metadata contains possible structured credential header");
+  });
+
+  it("rejects OAuth authorization URLs and Discord webhooks in store metadata", () => {
+    writeStoreSubmissionFiles({
+      playStore: {
+        dataSafetyNotes:
+          "No sale of data. Remove https://accounts.google.com/o/oauth2/v2/auth?client_id=yt-client&state=oauth-state-1234&code_challenge=pkce-challenge-1234 and https://discord.com/api/webhooks/123456789012345678/alpha-alpha-alpha-alpha-alpha before review."
+      }
+    });
+
+    const result = runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Store submission metadata contains possible OAuth authorization URL");
+    expect(result.stderr).toContain("Store submission metadata contains possible Discord webhook URL");
+  });
+
+  it("rejects API keys and JWT tokens in store metadata", () => {
+    const googleApiKey = ["AI", "za", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000"].join("");
+    const jwtToken = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJzdG9yZS1zdWJtaXNzaW9uIn0",
+      "c2lnbmF0dXJlMTIzNDU2Nzg5MA"
+    ].join(".");
+    writeStoreSubmissionFiles({
+      playStore: {
+        dataSafetyNotes: `No sale of data. Remove ${googleApiKey} and ${jwtToken} before review.`
+      }
+    });
+
+    const result = runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Store submission metadata contains possible Google API key");
+    expect(result.stderr).toContain("Store submission metadata contains possible JWT token");
+  });
+
+  it("rejects OpenAI API keys in store metadata", () => {
+    const openAiKey = ["sk", "-proj-", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"].join("");
+    writeStoreSubmissionFiles({
+      playStore: {
+        dataSafetyNotes: `No sale of data. Remove ${openAiKey} before review.`
+      }
+    });
+
+    const result = runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Store submission metadata contains possible OpenAI API key");
+  });
+
   it("rejects personal contact details and protocol-less links in public store metadata copy", () => {
     writeStoreSubmissionFiles({
       appStore: {
@@ -193,6 +271,67 @@ describe("store submission checklist verifier", () => {
     expect(result.stderr).toContain("Store submission metadata contains possible phone number");
     expect(result.stderr).toContain("Store submission metadata contains possible invite link");
     expect(result.stderr).toContain("Store submission metadata contains possible protocol-less private link");
+  });
+
+  it("rejects structured credential headers added to review documents", () => {
+    writeStoreSubmissionFiles();
+    expect(runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]).status).toBe(0);
+
+    writeFileSync(
+      reviewDocument,
+      'Updated review: {"Authorization":"Bearer charlie-charlie-1234"} headers["X-API-Key"] = "delta-delta-delta-1234";'
+    );
+    const result = runVerifier(["--verify", "--allow-dirty", "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`Store submission review document metadata mismatch for ${reviewDocument}.`);
+    expect(result.stderr).toContain("Store submission metadata contains possible structured credential header");
+  });
+
+  it("rejects OAuth callback and device activation URLs added to review documents", () => {
+    writeStoreSubmissionFiles();
+    expect(runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]).status).toBe(0);
+
+    writeFileSync(
+      reviewDocument,
+      "Updated review: mobilelivecaster://oauth/youtube?code=oauth-code-1234&state=oauth-state-1234 https://www.twitch.tv/activate?device-code=ABCD-EFGH."
+    );
+    const result = runVerifier(["--verify", "--allow-dirty", "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`Store submission review document metadata mismatch for ${reviewDocument}.`);
+    expect(result.stderr).toContain("Store submission metadata contains possible OAuth callback URL");
+    expect(result.stderr).toContain("Store submission metadata contains possible OAuth device activation URL");
+  });
+
+  it("rejects private key blocks added to review documents", () => {
+    writeStoreSubmissionFiles();
+    expect(runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]).status).toBe(0);
+
+    const privateKeyBlock = [
+      ["-----BEGIN ", "PRIVATE KEY-----"].join(""),
+      "not-a-real-key",
+      ["-----END ", "PRIVATE KEY-----"].join("")
+    ].join("\n");
+    writeFileSync(reviewDocument, `Updated review:\n${privateKeyBlock}\n`);
+    const result = runVerifier(["--verify", "--allow-dirty", "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`Store submission review document metadata mismatch for ${reviewDocument}.`);
+    expect(result.stderr).toContain("Store submission metadata contains possible private key block");
+  });
+
+  it("rejects GitHub tokens added to review documents", () => {
+    writeStoreSubmissionFiles();
+    expect(runVerifier(["--write", "--allow-dirty", "--metadata", metadataPath, "--manifest", manifestPath]).status).toBe(0);
+
+    const githubToken = ["gh", "p_", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000"].join("");
+    writeFileSync(reviewDocument, `Updated review: remove ${githubToken} before submission.`);
+    const result = runVerifier(["--verify", "--allow-dirty", "--manifest", manifestPath]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`Store submission review document metadata mismatch for ${reviewDocument}.`);
+    expect(result.stderr).toContain("Store submission metadata contains possible GitHub token");
   });
 
   it("rejects verification when git commit provenance is missing", () => {

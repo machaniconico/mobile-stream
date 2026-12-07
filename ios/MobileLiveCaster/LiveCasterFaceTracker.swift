@@ -5,21 +5,29 @@ import React
 import Vision
 
 @objc(LiveCasterFaceTracker)
-final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, ARSessionDelegate {
-    private let arSession = ARSession()
-    private let session = AVCaptureSession()
+final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, ARSessionDelegate, RCTInvalidating {
+    private typealias Coordinator = FaceTrackerSessionCoordinator<[String: Any]>
     private let sessionQueue = DispatchQueue(label: "MobileLiveCaster.faceTracker.session")
     private let visionQueue = DispatchQueue(label: "MobileLiveCaster.faceTracker.vision")
-    private let frameQueue = DispatchQueue(label: "MobileLiveCaster.faceTracker.frame")
-    private var configured = false
-    private var processingFrame = false
-    private var usingARKit = false
-    private var latestFrame: [String: Any]?
+    private var coordinator: Coordinator!
 
     override init() {
         super.init()
-        arSession.delegate = self
-        arSession.delegateQueue = sessionQueue
+        coordinator = Coordinator(
+            queue: sessionQueue,
+            permission: {
+                switch AVCaptureDevice.authorizationStatus(for: .video) {
+                case .authorized: return .authorized
+                case .notDetermined: return .notDetermined
+                default: return .denied
+                }
+            },
+            requestPermission: { AVCaptureDevice.requestAccess(for: .video, completionHandler: $0) },
+            openCapture: { [weak self] in
+                guard let self else { throw FaceTrackerError.trackerUnavailable }
+                return try self.openCapture()
+            }
+        )
     }
 
     @objc
@@ -33,19 +41,21 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         resolver resolve: @escaping RCTPromiseResolveBlock,
         rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            startAuthorized(resolve: resolve, reject: reject)
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard granted else {
-                    reject("camera_permission_denied", "Camera permission is required for face tracking", nil)
-                    return
+        coordinator.start { result in
+            switch result {
+            case .started:
+                resolve(true)
+            case .cancelled:
+                resolve(false)
+            case .permissionDenied:
+                reject("camera_permission_denied", "Camera permission is required for face tracking", nil)
+            case .failed(let error):
+                if case .trackerUnavailable? = error as? FaceTrackerError {
+                    reject("face_tracker_unavailable", "Face tracker is unavailable", nil)
+                } else {
+                    reject("face_tracker_start_failed", error.localizedDescription, error)
                 }
-                self?.startAuthorized(resolve: resolve, reject: reject)
             }
-        default:
-            reject("camera_permission_denied", "Camera permission is required for face tracking", nil)
         }
     }
 
@@ -54,13 +64,7 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         _ resolve: @escaping RCTPromiseResolveBlock,
         rejecter reject: RCTPromiseRejectBlock
     ) {
-        sessionQueue.async { [weak self] in
-            self?.arSession.pause()
-            self?.session.stopRunning()
-            self?.usingARKit = false
-            self?.setLatestFrame(nil)
-            resolve(true)
-        }
+        coordinator.stop { resolve(true) }
     }
 
     @objc(getLatestFrame:rejecter:)
@@ -68,60 +72,57 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         _ resolve: @escaping RCTPromiseResolveBlock,
         rejecter reject: RCTPromiseRejectBlock
     ) {
-        frameQueue.async { [weak self] in
-            resolve(self?.latestFrame)
+        resolve(coordinator.readFrame())
+    }
+
+    func invalidate() {
+        coordinator.stop {}
+    }
+
+    private func openCapture() throws -> Coordinator.Capture {
+        if ARFaceTrackingConfiguration.isSupported {
+            let arSession = ARSession()
+            arSession.delegate = self
+            arSession.delegateQueue = sessionQueue
+            let configuration = ARFaceTrackingConfiguration()
+            configuration.isLightEstimationEnabled = false
+            arSession.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+            return Coordinator.Capture(source: arSession, started: true) {
+                arSession.delegate = nil
+                arSession.pause()
+            }
+        }
+
+        let session = AVCaptureSession()
+        let output = try configureSession(session)
+        let errorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
+        ) { [weak self, weak output] _ in
+            guard let output else { return }
+            self?.coordinator.fail(source: output)
+        }
+        session.startRunning()
+        return Coordinator.Capture(source: output, started: session.isRunning) {
+            NotificationCenter.default.removeObserver(errorObserver)
+            output.setSampleBufferDelegate(nil, queue: nil)
+            session.stopRunning()
         }
     }
 
-    private func startAuthorized(
-        resolve: @escaping RCTPromiseResolveBlock,
-        reject: @escaping RCTPromiseRejectBlock
-    ) {
-        sessionQueue.async { [weak self] in
-            guard let self else {
-                reject("face_tracker_unavailable", "Face tracker is unavailable", nil)
-                return
-            }
-
-            do {
-                if ARFaceTrackingConfiguration.isSupported {
-                    startARKit()
-                } else if !configured {
-                    try configureSession()
-                }
-                if !usingARKit && !session.isRunning {
-                    session.startRunning()
-                }
-                resolve(true)
-            } catch {
-                reject("face_tracker_start_failed", error.localizedDescription, error)
-            }
-        }
-    }
-
-    private func startARKit() {
-        let configuration = ARFaceTrackingConfiguration()
-        configuration.isLightEstimationEnabled = false
-        session.stopRunning()
-        arSession.run(configuration, options: [.resetTracking, .removeExistingAnchors])
-        usingARKit = true
-    }
-
-    private func configureSession() throws {
+    private func configureSession(_ session: AVCaptureSession) throws -> AVCaptureVideoDataOutput {
         session.beginConfiguration()
+        defer { session.commitConfiguration() }
         session.sessionPreset = .vga640x480
 
         guard
             let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
                 ?? AVCaptureDevice.default(for: .video)
         else {
-            session.commitConfiguration()
             throw FaceTrackerError.cameraUnavailable
         }
 
         let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input) else {
-            session.commitConfiguration()
             throw FaceTrackerError.cameraInputUnavailable
         }
         session.addInput(input)
@@ -131,17 +132,15 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         output.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         ]
-        output.setSampleBufferDelegate(self, queue: visionQueue)
         guard session.canAddOutput(output) else {
-            session.commitConfiguration()
             throw FaceTrackerError.cameraOutputUnavailable
         }
         session.addOutput(output)
+        output.setSampleBufferDelegate(self, queue: visionQueue)
         output.connection(with: .video)?.videoOrientation = .portrait
         output.connection(with: .video)?.isVideoMirrored = true
 
-        configured = true
-        session.commitConfiguration()
+        return output
     }
 
     func captureOutput(
@@ -149,47 +148,34 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard !processingFrame else {
-            return
-        }
-        processingFrame = true
-
-        let request = VNDetectFaceLandmarksRequest { [weak self] request, _ in
-            defer { self?.processingFrame = false }
-            guard let observation = request.results?.compactMap({ $0 as? VNFaceObservation }).first else {
-                self?.setLatestFrame(Self.lostFrame())
-                return
-            }
-            self?.setLatestFrame(Self.frame(from: observation))
-        }
-
+        guard let generation = coordinator.generation(for: output) else { return }
+        let observedAt = (Date().timeIntervalSince1970 * 1000).rounded(.down)
+        let request = VNDetectFaceLandmarksRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .leftMirrored)
+        let frame: [String: Any]
         do {
             try handler.perform([request])
+            frame = request.results?.first.map { Self.frame(from: $0, observedAt: observedAt) }
+                ?? Self.lostFrame(observedAt: observedAt)
         } catch {
-            setLatestFrame(Self.lostFrame())
-            processingFrame = false
+            frame = Self.lostFrame(observedAt: observedAt)
         }
+        coordinator.publish(frame, generation: generation)
     }
 
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
-        guard usingARKit else {
-            return
-        }
-        guard let faceAnchor = anchors.compactMap({ $0 as? ARFaceAnchor }).first else {
-            setLatestFrame(Self.lostFrame())
-            return
-        }
-        setLatestFrame(Self.frame(from: faceAnchor))
+        guard let generation = coordinator.generation(for: session) else { return }
+        let observedAt = (Date().timeIntervalSince1970 * 1000).rounded(.down)
+        let frame = anchors.compactMap { $0 as? ARFaceAnchor }.first.map { Self.frame(from: $0, observedAt: observedAt) }
+            ?? Self.lostFrame(observedAt: observedAt)
+        coordinator.publish(frame, generation: generation)
     }
 
-    private func setLatestFrame(_ frame: [String: Any]?) {
-        frameQueue.async { [weak self] in
-            self?.latestFrame = frame
-        }
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        coordinator.fail(source: session)
     }
 
-    private static func frame(from anchor: ARFaceAnchor) -> [String: Any] {
+    private static func frame(from anchor: ARFaceAnchor, observedAt: Double) -> [String: Any] {
         let pose = eulerAngles(from: anchor.transform)
         let leftBlink = blend(anchor, .eyeBlinkLeft)
         let rightBlink = blend(anchor, .eyeBlinkRight)
@@ -217,11 +203,11 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
             "smile": clamp(smile, min: 0, max: 1),
             "browRaise": clamp(browRaise, min: 0, max: 1),
             "confidence": 0.98,
-            "timestamp": Date().timeIntervalSince1970 * 1000
+            "timestamp": observedAt
         ]
     }
 
-    private static func frame(from observation: VNFaceObservation) -> [String: Any] {
+    private static func frame(from observation: VNFaceObservation, observedAt: Double) -> [String: Any] {
         let yaw = clamp(observation.yaw?.doubleValue ?? centerOffset(observation.boundingBox.midX), min: -1, max: 1)
         let roll = clamp((observation.roll?.doubleValue ?? 0) / .pi, min: -1, max: 1)
         let pitch = estimatedPitch(observation)
@@ -241,7 +227,7 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
             "smile": smile,
             "browRaise": browRaise,
             "confidence": Double(observation.confidence),
-            "timestamp": Date().timeIntervalSince1970 * 1000
+            "timestamp": observedAt
         ]
         if let landmarkAnalysis = landmarkAnalysis(from: observation) {
             frame["faceLandmarkAnalysis"] = landmarkAnalysis
@@ -360,7 +346,7 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
         return (yaw: yaw, pitch: pitch, roll: roll)
     }
 
-    private static func lostFrame() -> [String: Any] {
+    private static func lostFrame(observedAt: Double) -> [String: Any] {
         [
             "yaw": 0,
             "pitch": 0,
@@ -371,7 +357,7 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
             "smile": 0,
             "browRaise": 0,
             "confidence": 0,
-            "timestamp": Date().timeIntervalSince1970 * 1000
+            "timestamp": observedAt
         ]
     }
 
@@ -380,12 +366,15 @@ final class LiveCasterFaceTracker: NSObject, AVCaptureVideoDataOutputSampleBuffe
     }
 
     private enum FaceTrackerError: LocalizedError {
+        case trackerUnavailable
         case cameraUnavailable
         case cameraInputUnavailable
         case cameraOutputUnavailable
 
         var errorDescription: String? {
             switch self {
+            case .trackerUnavailable:
+                return "Face tracker is unavailable"
             case .cameraUnavailable:
                 return "Front camera is unavailable"
             case .cameraInputUnavailable:

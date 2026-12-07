@@ -1,19 +1,32 @@
-import { Megaphone, Settings, ShieldCheck, Trash2 } from "lucide-react";
+import { Gauge, Megaphone, RectangleHorizontal, RectangleVertical, Settings, ShieldCheck, Trash2 } from "lucide-react";
 import { createDiagnosticRedactionSecrets } from "../domain/diagnosticSecrets";
 import {
+  applyCustomQualitySettings,
   applyDestinationPreset,
+  applyQualityOrientation,
   destinationPresets,
   getDestinationPreset,
+  getQualityOrientation,
+  getQualityResolutionOptions,
   markDestinationCustom,
+  matchesQualityPreset,
+  qualityFrameRateOptions,
   qualityProfiles,
+  qualitySettingsLimits,
   redactStreamKey,
+  selectQualityPresetPreservingOrientation,
   serverUrlWithProtocol,
   type AndroidPublisherMode,
   type DestinationPresetId,
+  type QualityOrientation,
   type StudioProfile,
   type StreamProtocol
 } from "../domain/profiles";
 import type { YouTubeBroadcastTransitionStatus } from "../domain/platformPublishing";
+import {
+  applyPlatformQualityRecommendation,
+  createPlatformQualityRecommendation
+} from "../domain/platformQualityRecommendation";
 import type { PlatformChatOAuthCredentialStore } from "../domain/platformChatOAuth";
 import {
   createYouTubeBroadcastTransitionPreflightReport,
@@ -79,6 +92,17 @@ export const LiveSetupScreen = ({
   });
   const webhookUrlPresent = Boolean(profile.streamAnnouncement.discordWebhookUrl.trim());
   const webhookUrlValid = isValidDiscordWebhookUrl(profile.streamAnnouncement.discordWebhookUrl);
+  const activeQualityPreset = qualityProfiles.find((quality) => matchesQualityPreset(profile.quality, quality));
+  const qualityOrientation = getQualityOrientation(profile.quality);
+  const orientedQualityResolutionOptions = getQualityResolutionOptions(qualityOrientation);
+  const activeQualityResolution = orientedQualityResolutionOptions.find(
+    (resolution) => resolution.width === profile.quality.width && resolution.height === profile.quality.height
+  );
+  const estimatedUploadKbps = Math.round(
+    (profile.quality.videoBitrateKbps + profile.quality.audioBitrateKbps) * 1.25
+  );
+  const platformQualityRecommendation = createPlatformQualityRecommendation(profile);
+  const platformQualityTarget = platformQualityRecommendation.target;
   const youtubeTransitionReport = (transitionStatus: YouTubeBroadcastTransitionStatus) =>
     createYouTubeBroadcastTransitionPreflightReport({
       profile,
@@ -141,6 +165,22 @@ export const LiveSetupScreen = ({
         ...update
       }
     });
+  };
+  const updateQuality = (
+    update: Partial<
+      Pick<StudioProfile["quality"], "width" | "height" | "fps" | "videoBitrateKbps" | "audioBitrateKbps">
+    >
+  ) => {
+    if (locked) {
+      return;
+    }
+    onProfileChange(applyCustomQualitySettings(profile, update));
+  };
+  const updateQualityOrientation = (orientation: QualityOrientation) => {
+    if (locked) {
+      return;
+    }
+    onProfileChange(applyQualityOrientation(profile, orientation));
   };
   const updateAndroidPublisherMode = (androidPublisherMode: AndroidPublisherMode) => {
     if (locked) {
@@ -309,6 +349,9 @@ export const LiveSetupScreen = ({
         <p>{streamAnnouncementPreview.text}</p>
         {streamAnnouncementPreview.sensitiveValueRemoved ? (
           <strong>sensitive value removed</strong>
+        ) : null}
+        {streamAnnouncementPreview.truncated ? (
+          <strong>announcement shortened to Discord limit</strong>
         ) : null}
       </div>
 
@@ -501,28 +544,194 @@ export const LiveSetupScreen = ({
       </div>
 
       <label className="field">
-        <span>Quality</span>
+        <span>Quality preset</span>
         <select
-          value={profile.quality.id}
+          value={activeQualityPreset?.id ?? "quality-custom"}
           disabled={locked}
           onChange={(event) => {
-            const quality = qualityProfiles.find((item) => item.id === event.target.value) ?? qualityProfiles[0];
-            onProfileChange({ ...profile, quality });
+            const quality = qualityProfiles.find((item) => item.id === event.target.value);
+            if (quality) {
+              onProfileChange({
+                ...profile,
+                quality: selectQualityPresetPreservingOrientation(profile.quality, quality)
+              });
+            }
           }}
         >
-          {qualityProfiles.map((quality) => (
-            <option key={quality.id} value={quality.id}>
-              {quality.name}
-            </option>
-          ))}
+          {!activeQualityPreset ? <option value="quality-custom">Custom</option> : null}
+          {qualityProfiles.map((quality) => {
+            const appliedQuality = selectQualityPresetPreservingOrientation(profile.quality, quality);
+            return (
+              <option key={quality.id} value={quality.id}>
+                {quality.name} ({appliedQuality.width}x{appliedQuality.height})
+              </option>
+            );
+          })}
         </select>
       </label>
 
-      <div className="quality-readout">
-        <span>{profile.quality.width}x{profile.quality.height}</span>
-        <span>{profile.quality.fps}fps</span>
-        <span>{profile.quality.videoBitrateKbps} kbps</span>
+      <fieldset className="quality-custom-settings" disabled={locked}>
+        <legend>Custom quality</legend>
+        <div className="quality-orientation-control">
+          <span>Orientation</span>
+          <div className="quality-orientation-buttons" role="radiogroup" aria-label="stream orientation">
+            <button
+              className={`segmented-button ${qualityOrientation === "landscape" ? "active" : ""}`}
+              type="button"
+              role="radio"
+              aria-checked={qualityOrientation === "landscape"}
+              onClick={() => updateQualityOrientation("landscape")}
+            >
+              <RectangleHorizontal size={16} />
+              Landscape
+            </button>
+            <button
+              className={`segmented-button ${qualityOrientation === "portrait" ? "active" : ""}`}
+              type="button"
+              role="radio"
+              aria-checked={qualityOrientation === "portrait"}
+              onClick={() => updateQualityOrientation("portrait")}
+            >
+              <RectangleVertical size={16} />
+              Portrait
+            </button>
+          </div>
+        </div>
+        <div className="quality-custom-grid">
+          <label className="field">
+            <span>Resolution</span>
+            <select
+              value={activeQualityResolution?.id ?? "current"}
+              onChange={(event) => {
+                const resolution = orientedQualityResolutionOptions.find((item) => item.id === event.target.value);
+                if (resolution) {
+                  updateQuality({ width: resolution.width, height: resolution.height });
+                }
+              }}
+            >
+              {!activeQualityResolution ? (
+                <option value="current">
+                  {profile.quality.width}x{profile.quality.height}
+                </option>
+              ) : null}
+              {orientedQualityResolutionOptions.map((resolution) => (
+                <option key={resolution.id} value={resolution.id}>
+                  {resolution.label} ({resolution.width}x{resolution.height})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="field">
+            <span>Frame rate</span>
+            <select
+              value={profile.quality.fps}
+              onChange={(event) =>
+                updateQuality({ fps: Number(event.target.value) as StudioProfile["quality"]["fps"] })
+              }
+            >
+              {qualityFrameRateOptions.map((fps) => (
+                <option key={fps} value={fps}>
+                  {fps} fps
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="field quality-range-field">
+            <span>
+              Video bitrate
+              <output>{profile.quality.videoBitrateKbps} kbps</output>
+            </span>
+            <input
+              type="range"
+              min={qualitySettingsLimits.videoBitrateKbps.min}
+              max={qualitySettingsLimits.videoBitrateKbps.max}
+              step={qualitySettingsLimits.videoBitrateKbps.step}
+              value={profile.quality.videoBitrateKbps}
+              onChange={(event) => updateQuality({ videoBitrateKbps: Number(event.target.value) })}
+            />
+          </label>
+
+          <label className="field quality-range-field">
+            <span>
+              Audio bitrate
+              <output>{profile.quality.audioBitrateKbps} kbps</output>
+            </span>
+            <input
+              type="range"
+              min={qualitySettingsLimits.audioBitrateKbps.min}
+              max={qualitySettingsLimits.audioBitrateKbps.max}
+              step={qualitySettingsLimits.audioBitrateKbps.step}
+              value={profile.quality.audioBitrateKbps}
+              onChange={(event) => updateQuality({ audioBitrateKbps: Number(event.target.value) })}
+            />
+          </label>
+        </div>
+      </fieldset>
+
+      <div className="quality-readout" aria-live="polite">
+        <span>
+          <small>Output</small>
+          <strong>{profile.quality.width}x{profile.quality.height}</strong>
+        </span>
+        <span>
+          <small>Frame rate</small>
+          <strong>{profile.quality.fps} fps</strong>
+        </span>
+        <span>
+          <small>Video</small>
+          <strong>{profile.quality.videoBitrateKbps} kbps</strong>
+        </span>
+        <span>
+          <small>Audio</small>
+          <strong>{profile.quality.audioBitrateKbps} kbps</strong>
+        </span>
+        <span>
+          <small>Upload target</small>
+          <strong>{estimatedUploadKbps} kbps</strong>
+        </span>
       </div>
+
+      {platformQualityTarget ? (
+        <section
+          className={`platform-quality-recommendation ${platformQualityRecommendation.status}`}
+          aria-label={`${platformQualityRecommendation.platformLabel} quality recommendation`}
+          aria-live="polite"
+        >
+          <div className="platform-quality-header">
+            <span>{platformQualityRecommendation.platformLabel} target</span>
+            <strong>{platformQualityRecommendation.status === "matched" ? "MATCHED" : "TUNE"}</strong>
+          </div>
+          <div className="platform-quality-target">
+            <span>{platformQualityTarget.width}x{platformQualityTarget.height}</span>
+            <span>{platformQualityTarget.fps} fps</span>
+            <span>Video {platformQualityTarget.videoBitrateKbps} kbps</span>
+            <span>Audio {platformQualityTarget.audioBitrateKbps} kbps</span>
+            <span>Upload {platformQualityRecommendation.estimatedUploadKbps} kbps</span>
+          </div>
+          <small>{platformQualityRecommendation.sourceLabel}</small>
+          <p>{platformQualityRecommendation.summary}</p>
+          {platformQualityRecommendation.changes.length > 0 ? (
+            <div className="platform-quality-changes">
+              {platformQualityRecommendation.changes.map((change) => (
+                <span key={change}>{change}</span>
+              ))}
+            </div>
+          ) : null}
+          <button
+            className="secondary-action platform-quality-action"
+            type="button"
+            disabled={locked || platformQualityRecommendation.status === "matched"}
+            onClick={() => onProfileChange(applyPlatformQualityRecommendation(profile))}
+          >
+            <Gauge size={15} />
+            {platformQualityRecommendation.status === "matched"
+              ? `${platformQualityRecommendation.platformLabel} target matched`
+              : `Apply ${platformQualityRecommendation.platformLabel} target`}
+          </button>
+        </section>
+      ) : null}
 
       <div className="segmented-control">
         <button

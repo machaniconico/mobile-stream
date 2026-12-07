@@ -13,6 +13,12 @@ export default defineConfig({
           if (id.includes("/src/domain/vrmRuntime")) {
             return "vrm-runtime";
           }
+          if (id.includes("/src/domain/streamSessionSummary")) {
+            return "stream-session-summary";
+          }
+          if (id.includes("/src/domain/streamValidationEvidence")) {
+            return "stream-validation-evidence";
+          }
           return undefined;
         }
       }

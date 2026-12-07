@@ -3,12 +3,22 @@ package com.mobilelivecaster.streaming
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ComposeShader
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.provider.OpenableColumns
+import androidx.exifinterface.media.ExifInterface
 import com.pedro.encoder.input.gl.render.filters.`object`.BaseObjectFilterRender
 import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.library.generic.GenericStream
@@ -19,6 +29,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -61,7 +72,14 @@ data class AndroidVrmPoseSummary(
     val modelLoadedCount: Int = 0,
     val renderedSourceCount: Int = 0,
     val renderMissingCount: Int = 0,
-    val renderFailureCount: Int = 0
+    val renderFailureCount: Int = 0,
+    val renderAttemptCount: Long = 0L,
+    val renderSuccessCount: Long = 0L,
+    val renderFailureAttemptCount: Long = 0L,
+    val renderCoalescedRequestCount: Long = 0L,
+    val lastRenderDurationMs: Long = 0L,
+    val maxRenderDurationMs: Long = 0L,
+    val lastRenderFailureCode: String = "none"
 )
 
 data class AndroidLive2DPoseSummary(
@@ -69,7 +87,22 @@ data class AndroidLive2DPoseSummary(
     val posePayloadCount: Int = 0,
     val activePoseCount: Int = 0,
     val missingPoseCount: Int = 0,
-    val runtimeStatuses: Set<String> = emptySet()
+    val runtimeStatuses: Set<String> = emptySet(),
+    val rendererStatus: String = "not-required",
+    val rendererBackend: String = "none",
+    val sdkAvailable: Boolean = false,
+    val sdkCoreVersion: Long = 0L,
+    val sdkFingerprintVerified: Boolean = false,
+    val sdkMode: String = "none",
+    val sdkReleaseTrustVerified: Boolean = false,
+    val modelLoadedCount: Int = 0,
+    val renderedSourceCount: Int = 0,
+    val renderMissingCount: Int = 0,
+    val renderFailureCount: Int = 0,
+    val renderAttemptCount: Long = 0L,
+    val renderSuccessCount: Long = 0L,
+    val renderedPixelCount: Long = 0L,
+    val poseAppliedSourceCount: Int = 0
 )
 
 data class AndroidStillImageAssetEvidence(
@@ -119,16 +152,34 @@ data class AndroidCompositionResult(
                 } else {
                     ", statuses ${live2dPoseSummary.runtimeStatuses.joinToString("/")}"
                 }
-                evidenceMessages.add("Live2D poses ${live2dPoseSummary.activePoseCount}/${live2dPoseSummary.sourceCount} active, payloads ${live2dPoseSummary.posePayloadCount}, missing ${live2dPoseSummary.missingPoseCount}$statusSuffix")
+                evidenceMessages.add("Live2D poses ${live2dPoseSummary.activePoseCount}/${live2dPoseSummary.sourceCount} active, payloads ${live2dPoseSummary.posePayloadCount}, missing ${live2dPoseSummary.missingPoseCount}$statusSuffix; renderer ${live2dPoseSummary.rendererStatus} ${live2dPoseSummary.rendererBackend}, SDK ${if (live2dPoseSummary.sdkAvailable) "verified" else "unavailable"}, models ${live2dPoseSummary.modelLoadedCount}, rendered ${live2dPoseSummary.renderedSourceCount}/${live2dPoseSummary.sourceCount}, pixels ${live2dPoseSummary.renderedPixelCount}, pose applied ${live2dPoseSummary.poseAppliedSourceCount}/${live2dPoseSummary.sourceCount}")
             }
             if (vrmPoseSummary.sourceCount > 0) {
-                evidenceMessages.add("VRM poses ${vrmPoseSummary.activePoseCount}/${vrmPoseSummary.sourceCount} active, payloads ${vrmPoseSummary.posePayloadCount}, missing ${vrmPoseSummary.missingPoseCount}; VRM renderer ${vrmPoseSummary.rendererStatus} ${vrmPoseSummary.rendererBackend}, rendered ${vrmPoseSummary.renderedSourceCount}/${vrmPoseSummary.sourceCount}, models ${vrmPoseSummary.modelLoadedCount}/${vrmPoseSummary.modelUriCount}, bones ${vrmPoseSummary.humanoidBoneCount}, expressions ${vrmPoseSummary.expressionCount}, primitives ${vrmPoseSummary.meshPrimitiveCount}, triangles ${vrmPoseSummary.trianglePrimitiveCount}, unsupported modes ${vrmPoseSummary.unsupportedPrimitiveModeCount}, skinned ${vrmPoseSummary.skinnedMeshPrimitiveCount}, joints ${vrmPoseSummary.skinJointCount}, position accessors ${vrmPoseSummary.positionAccessorCount}, normals ${vrmPoseSummary.normalAccessorCount}, uvs ${vrmPoseSummary.texcoordAccessorCount}, vertices ${vrmPoseSummary.vertexCount}, indices ${vrmPoseSummary.indexCount}, bounds ${vrmPoseSummary.boundsAccessorCount}, skin attrs ${vrmPoseSummary.skinningAttributePrimitiveCount}, morphs ${vrmPoseSummary.morphTargetCount}, materials ${vrmPoseSummary.materialCount}, transparent materials ${vrmPoseSummary.transparentMaterialCount}, textures ${vrmPoseSummary.textureCount}, images ${vrmPoseSummary.imageCount}, unsupported image mimes ${vrmPoseSummary.unsupportedImageMimeCount}, pose bones ${vrmPoseSummary.poseBoneAppliedCount}/${vrmPoseSummary.poseBoneCount}, pose expressions ${vrmPoseSummary.poseExpressionAppliedCount}/${vrmPoseSummary.poseExpressionCount}, failed ${vrmPoseSummary.renderFailureCount}")
+                evidenceMessages.add("VRM poses ${vrmPoseSummary.activePoseCount}/${vrmPoseSummary.sourceCount} active, payloads ${vrmPoseSummary.posePayloadCount}, missing ${vrmPoseSummary.missingPoseCount}; VRM renderer ${vrmPoseSummary.rendererStatus} ${vrmPoseSummary.rendererBackend}, rendered ${vrmPoseSummary.renderedSourceCount}/${vrmPoseSummary.sourceCount}, models ${vrmPoseSummary.modelLoadedCount}/${vrmPoseSummary.modelUriCount}, bones ${vrmPoseSummary.humanoidBoneCount}, expressions ${vrmPoseSummary.expressionCount}, primitives ${vrmPoseSummary.meshPrimitiveCount}, triangles ${vrmPoseSummary.trianglePrimitiveCount}, unsupported modes ${vrmPoseSummary.unsupportedPrimitiveModeCount}, skinned ${vrmPoseSummary.skinnedMeshPrimitiveCount}, joints ${vrmPoseSummary.skinJointCount}, position accessors ${vrmPoseSummary.positionAccessorCount}, normals ${vrmPoseSummary.normalAccessorCount}, uvs ${vrmPoseSummary.texcoordAccessorCount}, vertices ${vrmPoseSummary.vertexCount}, indices ${vrmPoseSummary.indexCount}, bounds ${vrmPoseSummary.boundsAccessorCount}, skin attrs ${vrmPoseSummary.skinningAttributePrimitiveCount}, morphs ${vrmPoseSummary.morphTargetCount}, materials ${vrmPoseSummary.materialCount}, transparent materials ${vrmPoseSummary.transparentMaterialCount}, textures ${vrmPoseSummary.textureCount}, images ${vrmPoseSummary.imageCount}, unsupported image mimes ${vrmPoseSummary.unsupportedImageMimeCount}, pose bones ${vrmPoseSummary.poseBoneAppliedCount}/${vrmPoseSummary.poseBoneCount}, pose expressions ${vrmPoseSummary.poseExpressionAppliedCount}/${vrmPoseSummary.poseExpressionCount}, failed ${vrmPoseSummary.renderFailureCount}, render attempts ${vrmPoseSummary.renderAttemptCount}, successes ${vrmPoseSummary.renderSuccessCount}, failed attempts ${vrmPoseSummary.renderFailureAttemptCount}, coalesced ${vrmPoseSummary.renderCoalescedRequestCount}, last/max ${vrmPoseSummary.lastRenderDurationMs}/${vrmPoseSummary.maxRenderDurationMs}ms, last failure ${vrmPoseSummary.lastRenderFailureCode}")
             }
             return if (evidenceMessages.isEmpty()) base else "$base; ${evidenceMessages.joinToString("; ")}"
         }
 }
 
 object AndroidSceneCompositor {
+    private const val STILL_IMAGE_CACHE_MAX_BYTES = 32L * 1024L * 1024L
+
+    private val vrmMetadataCache = ConcurrentHashMap<String, AndroidVrmMetadataCacheEntry>()
+    private val stillImageBitmapCache = SynchronizedByteLruCache<StillImageCacheKey, Bitmap>(
+        maxBytes = STILL_IMAGE_CACHE_MAX_BYTES,
+        sizeOfBytes = ::bitmapByteSize
+    )
+
+    fun setVrmFrameReadyListener(listener: (() -> Unit)?) {
+        AndroidVrmRenderer.setFrameReadyListener(listener)
+    }
+
+    fun release() {
+        stillImageBitmapCache.clear()
+        vrmMetadataCache.clear()
+        AndroidVrmRenderer.release()
+    }
+
     fun prepareCanvas(context: Context, renderGraphJson: String): CanvasComposition {
         val renderNodes = parseRenderGraph(renderGraphJson)
             ?: return CanvasComposition(
@@ -136,7 +187,6 @@ object AndroidSceneCompositor {
                 overlays = emptyList()
             )
         val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
-        val vrmPoseSummary = summarizeVrmPosePayloads(context, renderNodes)
 
         val primaryScreenOrder = renderNodes
             .filter { node -> node.kind == "screen" }
@@ -156,21 +206,26 @@ object AndroidSceneCompositor {
         val canvasOverlays = mutableListOf<CanvasOverlayItem>()
 
         overlays.forEach { node ->
-            val bitmap = createCanvasBitmap(context, node, stillImageEvidence)
-            if (bitmap == null) {
+            val overlay = createCanvasOverlay(context, node, stillImageEvidence)
+            if (overlay == null) {
                 skippedCount += 1
                 skippedKinds.add(node.kind)
                 return@forEach
             }
 
             recordStillImageAssetComposited(stillImageEvidence, node)
-            canvasOverlays.add(CanvasOverlayItem(bitmap, resolveOverlayTransform(node)))
+            canvasOverlays.add(overlay)
             appliedCount += 1
             appliedKinds.add(resolveAppliedKind(node))
         }
         val missingStillImageNodes = stillImageNodes.filter { node ->
             stillImageEvidence[assetEvidenceKey(node)]?.loaded != true
         }
+        val vrmPoseSummary = summarizeVrmPosePayloads(
+            context,
+            renderNodes,
+            AndroidVrmRenderer.evidenceFor(vrmSourceReferences(renderNodes))
+        )
 
         return CanvasComposition(
             result = AndroidCompositionResult(
@@ -193,11 +248,16 @@ object AndroidSceneCompositor {
         )
     }
 
-    fun apply(context: Context, stream: GenericStream, renderGraphJson: String): AndroidCompositionResult {
+    fun apply(
+        context: Context,
+        stream: GenericStream,
+        renderGraphJson: String,
+        outputWidth: Int,
+        outputHeight: Int
+    ): AndroidCompositionResult {
         val renderNodes = parseRenderGraph(renderGraphJson)
             ?: return AndroidCompositionResult(appliedCount = 0, skippedCount = 0, skippedKinds = emptySet(), parseFailed = true)
         val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
-        val vrmPoseSummary = summarizeVrmPosePayloads(context, renderNodes)
 
         val primaryScreenOrder = renderNodes
             .filter { node -> node.kind == "screen" }
@@ -218,15 +278,16 @@ object AndroidSceneCompositor {
         val stillImageEvidence = linkedMapOf<String, AndroidStillImageAssetEvidence>()
 
         overlays.forEach { node ->
-            val filter = createFilter(context, node, stillImageEvidence)
-            if (filter == null) {
+            val pngTuberMotion = if (node.kind == "pngtuber") parsePngTuberMotion(node) else null
+            val filterItem = createFilter(context, node, stillImageEvidence, pngTuberMotion)
+            if (filterItem == null) {
                 skippedCount += 1
                 skippedKinds.add(node.kind)
                 return@forEach
             }
 
-            applyTransform(filter, node)
-            stream.getGlInterface().addFilter(filter)
+            applyTransform(filterItem, node, pngTuberMotion, outputWidth, outputHeight)
+            stream.getGlInterface().addFilter(filterItem.filter)
             recordStillImageAssetComposited(stillImageEvidence, node)
             appliedCount += 1
             appliedKinds.add(resolveAppliedKind(node))
@@ -234,6 +295,11 @@ object AndroidSceneCompositor {
         val missingStillImageNodes = stillImageNodes.filter { node ->
             stillImageEvidence[assetEvidenceKey(node)]?.loaded != true
         }
+        val vrmPoseSummary = summarizeVrmPosePayloads(
+            context,
+            renderNodes,
+            AndroidVrmRenderer.evidenceFor(vrmSourceReferences(renderNodes))
+        )
 
         return AndroidCompositionResult(
             appliedCount = appliedCount,
@@ -256,47 +322,82 @@ object AndroidSceneCompositor {
     private fun createFilter(
         context: Context,
         node: RenderGraphNode,
-        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
-    ): BaseObjectFilterRender? {
+        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>,
+        pngTuberMotion: PngTuberMotion?
+    ): RootEncoderFilterItem? {
         return when (node.kind) {
-            "pngtuber" -> createPngTuberFilter(context, node, stillImageEvidence)
-            "text" -> createTextFilter(node)
-            "chat" -> createChatFilter(node)
-            "solid" -> createSolidFilter(node)
-            "image" -> createImageFilter(context, node, stillImageEvidence)
+            "pngtuber" -> createPngTuberFilter(context, node, stillImageEvidence, requireNotNull(pngTuberMotion))
+            "vrm" -> createVrmFilter(context, node)?.let { filter -> RootEncoderFilterItem(filter) }
+            "text" -> createTextFilter(node)?.let { filter -> RootEncoderFilterItem(filter) }
+            "chat" -> createChatFilter(node)?.let { filter -> RootEncoderFilterItem(filter) }
+            "solid" -> RootEncoderFilterItem(createSolidFilter(node))
+            "image" -> createImageFilter(context, node, stillImageEvidence)?.let { filter -> RootEncoderFilterItem(filter) }
             else -> null
         }
     }
 
-    private fun createPngTuberFilter(
-        context: Context,
-        node: RenderGraphNode,
-        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
-    ): ImageObjectFilterRender {
-        val bitmap = createPngTuberBitmap(context, node, stillImageEvidence)
+    private fun createVrmFilter(context: Context, node: RenderGraphNode): ImageObjectFilterRender? {
+        val bitmap = createVrmBitmap(context, node) ?: return null
         return ImageObjectFilterRender().apply {
             setImage(bitmap)
         }
     }
 
+    private fun createVrmBitmap(context: Context, node: RenderGraphNode): Bitmap? =
+        AndroidVrmRenderer.frameFor(
+            context = context,
+            sourceId = node.id,
+            modelUri = node.payload.optString("modelUri"),
+            poseJson = node.payload.optString("vrmRuntimePoseJson")
+        )
+
+    private fun createPngTuberFilter(
+        context: Context,
+        node: RenderGraphNode,
+        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>,
+        motion: PngTuberMotion
+    ): RootEncoderFilterItem {
+        val bitmap = createPngTuberBitmap(context, node, stillImageEvidence, motion)
+        val filter = ImageObjectFilterRender().apply {
+            setImage(bitmap)
+        }
+        return RootEncoderFilterItem(
+            filter = filter,
+            aspectFitSourceWidth = bitmap.width,
+            aspectFitSourceHeight = bitmap.height
+        )
+    }
+
     private fun createPngTuberBitmap(
         context: Context,
         node: RenderGraphNode,
-        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
+        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>,
+        motion: PngTuberMotion
     ): Bitmap {
+        val sourceBitmap = createPngTuberSourceBitmap(context, node, stillImageEvidence)
+            ?: createFallbackPngTuberBitmap(node, motion)
+        return createIllustrationRigBitmap(sourceBitmap, motion)
+    }
+
+    private fun createPngTuberSourceBitmap(
+        context: Context,
+        node: RenderGraphNode,
+        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
+    ): Bitmap? {
         val imageUri = node.payload.optString("imageUri").trim()
-        val motion = parsePngTuberMotion(node)
         val loadedBitmap = if (imageUri.isNotEmpty()) {
             loadBitmap(context, imageUri)
         } else {
             null
         }
         recordStillImageAssetEvidence(stillImageEvidence, node, loadedBitmap)
-        val sourceBitmap = loadedBitmap ?: createFallbackPngTuberBitmap(node)
-        return createIllustrationRigBitmap(sourceBitmap, motion)
+        return loadedBitmap
     }
 
     private fun createTextFilter(node: RenderGraphNode): ImageObjectFilterRender? {
+        createCaptionPlayback(node)?.let { playback ->
+            return if (playback.firstAvailableFrame != null) AndroidCaptionImageFilter(playback) else null
+        }
         val bitmap = createTextBitmap(node) ?: return null
         return ImageObjectFilterRender().apply {
             setImage(bitmap)
@@ -392,8 +493,26 @@ object AndroidSceneCompositor {
         return bitmap
     }
 
-    private fun applyTransform(filter: BaseObjectFilterRender, node: RenderGraphNode) {
-        val resolved = resolveOverlayTransform(node)
+    private fun applyTransform(
+        filterItem: RootEncoderFilterItem,
+        node: RenderGraphNode,
+        pngTuberMotion: PngTuberMotion?,
+        outputWidth: Int,
+        outputHeight: Int
+    ) {
+        val baseTransform = resolveOverlayTransform(node, pngTuberMotion)
+        val resolved = if (filterItem.aspectFitSourceWidth > 0 && filterItem.aspectFitSourceHeight > 0) {
+            AvatarIllustrationCanvasGeometry.aspectFitOverlayTransform(
+                sourceWidth = filterItem.aspectFitSourceWidth,
+                sourceHeight = filterItem.aspectFitSourceHeight,
+                outputWidth = outputWidth,
+                outputHeight = outputHeight,
+                transform = baseTransform
+            ) ?: baseTransform
+        } else {
+            baseTransform
+        }
+        val filter = filterItem.filter
         filter.setScale(
             resolved.width * 100f,
             resolved.height * 100f
@@ -406,13 +525,37 @@ object AndroidSceneCompositor {
         filter.setAlpha(resolved.opacity)
     }
 
+    private fun createCanvasOverlay(
+        context: Context,
+        node: RenderGraphNode,
+        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
+    ): CanvasOverlayItem? {
+        val pngTuberMotion = if (node.kind == "pngtuber") parsePngTuberMotion(node) else null
+        val transform = resolveOverlayTransform(node, pngTuberMotion)
+        if (node.kind == "pngtuber") {
+            val motion = requireNotNull(pngTuberMotion)
+            val bitmap = createPngTuberSourceBitmap(context, node, stillImageEvidence)
+                ?: createFallbackPngTuberBitmap(node, motion)
+            val deformation = createCanvasPngTuberDeformation(bitmap, motion)
+            return CanvasOverlayItem(bitmap, transform, deformation, fitBitmapToDestination = true)
+        }
+        if (node.kind == "text") {
+            createCaptionPlayback(node)?.let { playback ->
+                val bitmap = playback.firstAvailableFrame ?: return null
+                return CanvasOverlayItem(bitmap, transform, captionPlayback = playback)
+            }
+        }
+        val bitmap = createCanvasBitmap(context, node, stillImageEvidence) ?: return null
+        return CanvasOverlayItem(bitmap, transform)
+    }
+
     private fun createCanvasBitmap(
         context: Context,
         node: RenderGraphNode,
         stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
     ): Bitmap? =
         when (node.kind) {
-            "pngtuber" -> createPngTuberBitmap(context, node, stillImageEvidence)
+            "vrm" -> createVrmBitmap(context, node)
             "text" -> createTextBitmap(node)
             "chat" -> createChatBitmap(node)
             "solid" -> createSolidBitmap(node)
@@ -420,8 +563,35 @@ object AndroidSceneCompositor {
             else -> null
         }
 
-    private fun createTextBitmap(node: RenderGraphNode): Bitmap? {
-        val text = node.payload.optString("text").trim()
+    private fun createCaptionPlayback(node: RenderGraphNode): AndroidCaptionPlayback<Bitmap>? {
+        if (node.payload.optString("contentSource") != "runtime-caption") return null
+        val json = node.payload.optString("captionPlaybackJson")
+        if (json.isEmpty()) return null
+        val timing = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        val stages = timing.optJSONArray("stages") ?: return null
+        if (stages.length() !in 1..4) return null
+        val wallMillis = System.currentTimeMillis()
+        val elapsedMillis = SystemClock.elapsedRealtime()
+        val frames = mutableListOf<AndroidCaptionPlayback.Stage<Bitmap>>()
+        var previousDeadline = 0L
+        for (index in 0 until stages.length()) {
+            val stage = stages.optJSONObject(index) ?: return null
+            val deadline = stage.optLong("expiresAtMs", 0L)
+            if (deadline <= previousDeadline || !stage.has("text")) return null
+            previousDeadline = deadline
+            if (deadline > wallMillis) {
+                val remaining = (deadline - wallMillis).coerceAtMost(30_000L)
+                frames.add(AndroidCaptionPlayback.Stage(
+                    elapsedMillis + remaining,
+                    createTextBitmap(node, stage.optString("text"))
+                ))
+            }
+        }
+        return AndroidCaptionPlayback(frames, createTextBitmap(node, timing.optString("finalText")))
+    }
+
+    private fun createTextBitmap(node: RenderGraphNode, value: String = node.payload.optString("text")): Bitmap? {
+        val text = value.trim()
         if (text.isEmpty()) {
             return null
         }
@@ -489,10 +659,13 @@ object AndroidSceneCompositor {
         return bitmap
     }
 
-    private fun resolveOverlayTransform(node: RenderGraphNode): ResolvedOverlayTransform {
+    private fun resolveOverlayTransform(
+        node: RenderGraphNode,
+        pngTuberMotion: PngTuberMotion?
+    ): ResolvedOverlayTransform {
         val transform = node.transform
         val isPngTuber = node.kind == "pngtuber"
-        val motion = if (isPngTuber) parsePngTuberMotion(node) else PngTuberMotion()
+        val motion = if (isPngTuber) requireNotNull(pngTuberMotion) else PngTuberMotion()
         val width = transform.width.coerceIn(0.01f, 1f)
         val height = transform.height.coerceIn(0.01f, 1f)
         val scaledWidth = (width * motion.scaleX).coerceIn(0.01f, 1f)
@@ -522,33 +695,180 @@ object AndroidSceneCompositor {
             screenBitmap: Bitmap?,
             screenSource: Rect?,
             targetWidth: Int,
-            targetHeight: Int
+            targetHeight: Int,
+            globalAlpha: Float = 1f
         ) {
-            canvas.drawColor(Color.BLACK)
-            if (screenBitmap != null) {
-                val source = screenSource ?: Rect(0, 0, screenBitmap.width, screenBitmap.height)
-                canvas.drawBitmap(
-                    screenBitmap,
-                    source,
-                    RectF(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat()),
-                    screenPaint
+            val normalizedAlpha = globalAlpha.coerceIn(0f, 1f)
+            if (normalizedAlpha <= 0f) return
+            val alphaLayer = if (normalizedAlpha < 1f) {
+                canvas.saveLayerAlpha(
+                    0f,
+                    0f,
+                    targetWidth.toFloat(),
+                    targetHeight.toFloat(),
+                    (normalizedAlpha * 255f).roundToInt().coerceIn(0, 255)
                 )
+            } else {
+                null
             }
+            try {
+                canvas.drawColor(Color.BLACK)
+                if (screenBitmap != null) {
+                    val source = screenSource ?: Rect(0, 0, screenBitmap.width, screenBitmap.height)
+                    AndroidVideoAspectFit.destinationRect(
+                        sourceWidth = source.width(),
+                        sourceHeight = source.height(),
+                        targetWidth = targetWidth,
+                        targetHeight = targetHeight
+                    )?.let { destination ->
+                        canvas.drawBitmap(
+                            screenBitmap,
+                            source,
+                            RectF(
+                                destination.left,
+                                destination.top,
+                                destination.right,
+                                destination.bottom
+                            ),
+                            screenPaint
+                        )
+                    }
+                }
 
-            overlays.forEach { overlay ->
-                val transform = overlay.transform
-                val left = transform.x * targetWidth
-                val top = transform.y * targetHeight
-                val right = left + transform.width * targetWidth
-                val bottom = top + transform.height * targetHeight
-                val destination = RectF(left, top, right, bottom)
-                overlayPaint.alpha = (transform.opacity * 255f).roundToInt().coerceIn(0, 255)
-                canvas.save()
-                canvas.rotate(transform.rotation, destination.centerX(), destination.centerY())
-                canvas.drawBitmap(overlay.bitmap, null, destination, overlayPaint)
-                canvas.restore()
+                val frameTime = SystemClock.elapsedRealtime()
+                overlays.forEach { overlay ->
+                    val playback = overlay.captionPlayback
+                    val bitmap = if (playback == null) overlay.bitmap else playback.frameAt(frameTime) ?: return@forEach
+                    val transform = overlay.transform
+                    val left = transform.x * targetWidth
+                    val top = transform.y * targetHeight
+                    val right = left + transform.width * targetWidth
+                    val bottom = top + transform.height * targetHeight
+                    val destination = overlay.destinationRect
+                    destination.set(left, top, right, bottom)
+                    val contentDestination = if (overlay.fitBitmapToDestination) {
+                        val fitted = AvatarIllustrationCanvasGeometry.aspectFitContentRect(
+                            sourceWidth = overlay.bitmap.width,
+                            sourceHeight = overlay.bitmap.height,
+                            destinationLeft = destination.left,
+                            destinationTop = destination.top,
+                            destinationRight = destination.right,
+                            destinationBottom = destination.bottom
+                        ) ?: return@forEach
+                        overlay.contentDestinationRect.apply {
+                            set(fitted.left, fitted.top, fitted.right, fitted.bottom)
+                        }
+                    } else {
+                        destination
+                    }
+                    overlayPaint.alpha = (transform.opacity * 255f).roundToInt().coerceIn(0, 255)
+                    val saveCount = canvas.save()
+                    try {
+                        canvas.rotate(transform.rotation, destination.centerX(), destination.centerY())
+                        drawCanvasOverlay(canvas, overlay, bitmap, contentDestination)
+                    } finally {
+                        canvas.restoreToCount(saveCount)
+                    }
+                }
+            } finally {
+                overlayPaint.alpha = 255
+                alphaLayer?.let(canvas::restoreToCount)
             }
-            overlayPaint.alpha = 255
+        }
+
+        private fun drawCanvasOverlay(canvas: Canvas, overlay: CanvasOverlayItem, bitmap: Bitmap, destination: RectF) {
+            when (val deformation = overlay.pngTuberDeformation) {
+                is CanvasPngTuberMeshDeformation -> drawMeshOverlay(canvas, overlay.bitmap, destination, deformation)
+                is CanvasPngTuberSliceDeformation -> drawSliceOverlay(
+                    canvas,
+                    overlay.bitmap,
+                    destination,
+                    deformation,
+                    overlay.sliceShader ?: deformation.bitmapShader
+                )
+                null -> canvas.drawBitmap(bitmap, null, destination, overlayPaint)
+            }
+        }
+
+        private fun drawMeshOverlay(
+            canvas: Canvas,
+            bitmap: Bitmap,
+            destination: RectF,
+            deformation: CanvasPngTuberMeshDeformation
+        ) {
+            val mapped = AvatarIllustrationCanvasGeometry.mapMeshVertices(
+                normalizedVertices = deformation.normalizedVertices,
+                meshColumns = deformation.columns,
+                meshRows = deformation.rows,
+                destinationLeft = destination.left,
+                destinationTop = destination.top,
+                destinationRight = destination.right,
+                destinationBottom = destination.bottom,
+                outputVertices = deformation.canvasVertices
+            )
+            if (!mapped) {
+                canvas.drawBitmap(bitmap, null, destination, overlayPaint)
+                return
+            }
+            canvas.clipRect(destination)
+            canvas.drawBitmapMesh(
+                bitmap,
+                deformation.columns,
+                deformation.rows,
+                deformation.canvasVertices,
+                0,
+                null,
+                0,
+                overlayPaint
+            )
+        }
+
+        private fun drawSliceOverlay(
+            canvas: Canvas,
+            bitmap: Bitmap,
+            destination: RectF,
+            deformation: CanvasPngTuberSliceDeformation,
+            shader: Shader
+        ) {
+            val destinationWidth = destination.width()
+            val destinationHeight = destination.height()
+            if (destinationWidth <= 0f || destinationHeight <= 0f) return
+            val mapped = AvatarIllustrationCanvasGeometry.mapSliceVertices(
+                normalizedVertices = deformation.normalizedDestinationVertices,
+                destinationLeft = destination.left,
+                destinationTop = destination.top,
+                destinationRight = destination.right,
+                destinationBottom = destination.bottom,
+                outputVertices = deformation.canvasVertices
+            )
+            if (!mapped) {
+                canvas.drawBitmap(bitmap, null, destination, overlayPaint)
+                return
+            }
+            canvas.clipRect(destination)
+            val previousShader = overlayPaint.shader
+            val previousAlpha = overlayPaint.alpha
+            try {
+                overlayPaint.shader = shader
+                overlayPaint.alpha = 255
+                canvas.drawVertices(
+                    Canvas.VertexMode.TRIANGLES,
+                    deformation.canvasVertices.size,
+                    deformation.canvasVertices,
+                    0,
+                    deformation.sourceTextureVertices,
+                    0,
+                    null,
+                    0,
+                    null,
+                    0,
+                    0,
+                    overlayPaint
+                )
+            } finally {
+                overlayPaint.shader = previousShader
+                overlayPaint.alpha = previousAlpha
+            }
         }
     }
 
@@ -561,8 +881,25 @@ object AndroidSceneCompositor {
         val bodyBounce = node.payload.optDouble("bodyBounce", 0.0).toFloat().coerceIn(-1f, 1f)
         val depthTilt = node.payload.optDouble("depthTilt", 0.0).toFloat().coerceIn(0f, 1f)
         val meshWarp = node.payload.optDouble("meshWarp", 0.0).toFloat().coerceIn(-1f, 1f)
+        val blink = node.payload.optDouble("blink", 0.0).toFloat().coerceIn(0f, 1f)
         val eyeSquint = node.payload.optDouble("eyeSquint", 0.0).toFloat().coerceIn(0f, 1f)
+        val leftEyeSquint = node.payload.optDouble("leftEyeSquint", eyeSquint.toDouble()).toFloat().coerceIn(0f, 1f)
+        val rightEyeSquint = node.payload.optDouble("rightEyeSquint", eyeSquint.toDouble()).toFloat().coerceIn(0f, 1f)
+        val sliceEyeSquint = if (node.payload.has("eyeSquint")) {
+            eyeSquint
+        } else {
+            (leftEyeSquint + rightEyeSquint) * 0.5f
+        }
+        val mouthOpen = node.payload.optDouble("mouthOpen", 0.0).toFloat().coerceIn(0f, 1f)
         val mouthDeform = node.payload.optDouble("mouthDeform", 0.0).toFloat().coerceIn(0f, 1f)
+        val expressions = AvatarIllustrationCanvasGeometry.resolveEffectiveExpressions(
+            blink = blink,
+            eyeSquint = sliceEyeSquint,
+            leftEyeSquint = leftEyeSquint,
+            rightEyeSquint = rightEyeSquint,
+            mouthOpen = mouthOpen,
+            mouthDeform = mouthDeform
+        )
         val hairSway = node.payload.optDouble("hairSway", 0.0).toFloat().coerceIn(-1f, 1f)
         val shoulderSway = node.payload.optDouble("shoulderSway", 0.0).toFloat().coerceIn(-1f, 1f)
         val rig = parsePngTuberRig(node)
@@ -571,11 +908,13 @@ object AndroidSceneCompositor {
             offsetY = (node.payload.optDouble("headY", 0.0).toFloat().coerceIn(-1f, 1f) + breathing - bodyBounce) * 0.025f,
             rotation = bodyLean * 10f + headRoll * 10f + headYaw * 4f,
             scaleX = (1f - abs(headYaw) * 0.08f - depthTilt * 0.04f).coerceIn(0.84f, 1.02f),
-            scaleY = (1f - abs(headPitch) * 0.04f + breathing * 0.5f + mouthDeform * 0.014f).coerceIn(0.9f, 1.05f),
+            scaleY = (1f - abs(headPitch) * 0.04f + breathing * 0.5f + expressions.mouthDeform * 0.014f).coerceIn(0.9f, 1.05f),
             depthTilt = depthTilt,
             meshWarp = meshWarp,
-            eyeSquint = eyeSquint,
-            mouthDeform = mouthDeform,
+            eyeSquint = expressions.eyeSquint,
+            leftEyeSquint = expressions.leftEyeSquint,
+            rightEyeSquint = expressions.rightEyeSquint,
+            mouthDeform = expressions.mouthDeform,
             hairSway = hairSway,
             shoulderSway = shoulderSway,
             rig = rig
@@ -584,6 +923,13 @@ object AndroidSceneCompositor {
 
     private fun parsePngTuberRig(node: RenderGraphNode): PngTuberRig =
         PngTuberRig(
+            deformationMode = if (node.payload.optString("rigDeformationMode", "slices-v1") == "mesh-v1") {
+                "mesh-v1"
+            } else {
+                "slices-v1"
+            },
+            meshColumns = node.payload.optInt("rigMeshColumns", 8).coerceIn(4, 16),
+            meshRows = node.payload.optInt("rigMeshRows", 16).coerceIn(8, 32),
             faceCenterX = node.payload.optDouble("rigFaceCenterX", 0.5).toFloat().coerceIn(0.05f, 0.95f),
             faceCenterY = node.payload.optDouble("rigFaceCenterY", 0.42).toFloat().coerceIn(0.15f, 0.85f),
             faceRange = node.payload.optDouble("rigFaceRange", 0.34).toFloat().coerceIn(0.08f, 0.6f),
@@ -597,15 +943,11 @@ object AndroidSceneCompositor {
             sliceCount = node.payload.optInt("rigSliceCount", 24).coerceIn(12, 40)
         )
 
-    private fun createFallbackPngTuberBitmap(node: RenderGraphNode): Bitmap {
+    private fun createFallbackPngTuberBitmap(node: RenderGraphNode, motion: PngTuberMotion): Bitmap {
         val bitmap = Bitmap.createBitmap(720, 960, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         val expression = node.payload.optString("expression", "neutral")
-        val mouthOpen = node.payload.optDouble("mouthOpen", 0.0).toFloat().coerceIn(0f, 1f)
-        val blink = node.payload.optDouble("blink", 0.0).toFloat().coerceIn(0f, 1f)
-        val eyeSquint = node.payload.optDouble("eyeSquint", 0.0).toFloat().coerceIn(0f, 1f)
-        val mouthDeform = node.payload.optDouble("mouthDeform", 0.0).toFloat().coerceIn(0f, 1f)
         val bodyColor = when (expression) {
             "happy" -> Color.rgb(34, 197, 94)
             "angry" -> Color.rgb(251, 113, 133)
@@ -624,9 +966,9 @@ object AndroidSceneCompositor {
         paint.style = Paint.Style.FILL
 
         paint.color = Color.rgb(248, 250, 252)
-        val eyeClose = if (blink > eyeSquint) blink else eyeSquint
+        val eyeClose = motion.eyeSquint
         val eyeHeight = (42f * (1f - eyeClose)).coerceAtLeast(5f)
-        val rig = parsePngTuberRig(node)
+        val rig = motion.rig
         val leftEyeCenterX = 720f * rig.leftEyeX
         val rightEyeCenterX = 720f * rig.rightEyeX
         val eyeCenterY = 960f * rig.eyeLineY
@@ -634,7 +976,7 @@ object AndroidSceneCompositor {
         canvas.drawOval(RectF(rightEyeCenterX - 25f, eyeCenterY - eyeHeight / 2f, rightEyeCenterX + 25f, eyeCenterY + eyeHeight / 2f), paint)
 
         paint.color = Color.rgb(24, 24, 31)
-        val mouthLevel = if (mouthOpen > mouthDeform) mouthOpen else mouthDeform
+        val mouthLevel = motion.mouthDeform
         val mouthHeight = 18f + mouthLevel * 86f
         val mouthCenterX = 720f * rig.mouthCenterX
         val mouthCenterY = 960f * rig.mouthLineY
@@ -649,19 +991,123 @@ object AndroidSceneCompositor {
     }
 
     private fun createIllustrationRigBitmap(bitmap: Bitmap, motion: PngTuberMotion): Bitmap {
-        val intensity = abs(motion.meshWarp) + motion.depthTilt + abs(motion.hairSway) + abs(motion.shoulderSway)
-        if (intensity < 0.01f) {
+        if (illustrationRigIntensity(motion) < 0.01f) {
             return bitmap
         }
 
+        return if (motion.rig.deformationMode == "mesh-v1") {
+            createIllustrationMeshBitmap(bitmap, motion)
+        } else {
+            createIllustrationSliceBitmap(bitmap, motion)
+        }
+    }
+
+    private fun createCanvasPngTuberDeformation(
+        bitmap: Bitmap,
+        motion: PngTuberMotion
+    ): CanvasPngTuberDeformation? {
+        if (illustrationRigIntensity(motion) < 0.01f) {
+            return null
+        }
+        val useHardwareCanvasCompatibleMesh =
+            motion.rig.deformationMode == "mesh-v1" ||
+                !AndroidMediaCodecHardwareCanvasPolicy.supportsDrawVertices(Build.VERSION.SDK_INT)
+        if (useHardwareCanvasCompatibleMesh) {
+            val mesh = createIllustrationMesh(motion)
+            return CanvasPngTuberMeshDeformation(
+                columns = mesh.columns,
+                rows = mesh.rows,
+                normalizedVertices = mesh.normalizedVertices,
+                canvasVertices = FloatArray(mesh.normalizedVertices.size)
+            )
+        }
+        val rig = motion.rig
+        val mappings = AvatarIllustrationCanvasGeometry.createSliceMappings(
+            sourceHeight = bitmap.height,
+            sliceCount = rig.sliceCount,
+            parameters = AvatarIllustrationSliceParameters(
+                faceCenterX = rig.faceCenterX,
+                faceCenterY = rig.faceCenterY,
+                faceRange = rig.faceRange,
+                hairLineY = rig.hairLineY,
+                shoulderLineY = rig.shoulderLineY,
+                leftEyeX = rig.leftEyeX,
+                rightEyeX = rig.rightEyeX,
+                eyeLineY = rig.eyeLineY,
+                mouthCenterX = rig.mouthCenterX,
+                mouthLineY = rig.mouthLineY,
+                meshWarp = motion.meshWarp,
+                depthTilt = motion.depthTilt,
+                eyeSquint = motion.eyeSquint,
+                mouthDeform = motion.mouthDeform,
+                hairSway = motion.hairSway,
+                shoulderSway = motion.shoulderSway
+            )
+        )
+        val vertexBatch = AvatarIllustrationCanvasGeometry.createSliceVertexBatch(
+            sourceWidth = bitmap.width,
+            sourceHeight = bitmap.height,
+            mappings = mappings
+        ) ?: return null
+        return CanvasPngTuberSliceDeformation(bitmap, vertexBatch)
+    }
+
+    private fun illustrationRigIntensity(motion: PngTuberMotion): Float =
+        abs(motion.meshWarp) + motion.depthTilt + motion.eyeSquint + motion.leftEyeSquint +
+            motion.rightEyeSquint + motion.mouthDeform + abs(motion.hairSway) + abs(motion.shoulderSway)
+
+    private fun createIllustrationMeshBitmap(bitmap: Bitmap, motion: PngTuberMotion): Bitmap {
+        val mesh = createIllustrationMesh(motion)
+        val pixelVertices = mesh.normalizedVertices.copyOf()
+        for (offset in pixelVertices.indices step 2) {
+            pixelVertices[offset] *= bitmap.width.toFloat()
+            pixelVertices[offset + 1] *= bitmap.height.toFloat()
+        }
+        val output = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        canvas.drawBitmapMesh(bitmap, mesh.columns, mesh.rows, pixelVertices, 0, null, 0, paint)
+        return output
+    }
+
+    private fun createIllustrationMesh(motion: PngTuberMotion): AvatarIllustrationMeshResult {
+        val rig = motion.rig
+        return AvatarIllustrationMesh.generate(
+            AvatarIllustrationMeshRig(
+                columns = rig.meshColumns,
+                rows = rig.meshRows,
+                faceCenterX = rig.faceCenterX,
+                faceCenterY = rig.faceCenterY,
+                faceRange = rig.faceRange,
+                hairLineY = rig.hairLineY,
+                shoulderLineY = rig.shoulderLineY,
+                leftEyeX = rig.leftEyeX,
+                rightEyeX = rig.rightEyeX,
+                eyeLineY = rig.eyeLineY,
+                mouthCenterX = rig.mouthCenterX,
+                mouthLineY = rig.mouthLineY
+            ),
+            AvatarIllustrationMeshMotion(
+                meshWarp = motion.meshWarp,
+                depthTilt = motion.depthTilt,
+                leftEyeSquint = motion.leftEyeSquint,
+                rightEyeSquint = motion.rightEyeSquint,
+                mouthDeform = motion.mouthDeform,
+                hairSway = motion.hairSway,
+                shoulderSway = motion.shoulderSway
+            )
+        )
+    }
+
+    internal fun createIllustrationSliceBitmap(bitmap: Bitmap, motion: PngTuberMotion): Bitmap {
         val output = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         val rig = motion.rig
-        val sliceCount = rig.sliceCount
+        val sliceCount = rig.sliceCount.coerceAtMost(bitmap.height)
         for (index in 0 until sliceCount) {
             val top = index * bitmap.height / sliceCount
-            val bottom = ((index + 1) * bitmap.height / sliceCount + 1).coerceAtMost(bitmap.height)
+            val bottom = ((index + 1) * bitmap.height / sliceCount).coerceAtMost(bitmap.height)
             val centerY = (top + bottom) * 0.5f / bitmap.height.coerceAtLeast(1)
             val faceFalloff = (1f - abs(centerY - rig.faceCenterY) / rig.faceRange).coerceIn(0f, 1f)
             val hairFalloff = if (centerY < rig.hairLineY) (1f - centerY / rig.hairLineY).coerceIn(0f, 1f) else 0f
@@ -764,26 +1210,57 @@ object AndroidSceneCompositor {
         if (missingPoseCount > 0) {
             runtimeStatuses.add("missing")
         }
+        val sdkStatus = runCatching(::live2DNativeSdkStatus).getOrElse {
+            Live2DNativeSdkStatus(
+                available = false,
+                coreVersion = 0L,
+                fingerprint = "",
+                mode = "none",
+                releaseTrustVerified = false
+            )
+        }
+        val sdkFingerprintVerified = sdkStatus.fingerprint.matches(Regex("^[0-9a-f]{64}$"))
 
         return AndroidLive2DPoseSummary(
             sourceCount = live2dNodes.size,
             posePayloadCount = posePayloadCount,
             activePoseCount = activePoseCount,
             missingPoseCount = missingPoseCount,
-            runtimeStatuses = runtimeStatuses
+            runtimeStatuses = runtimeStatuses,
+            rendererStatus = if (sdkStatus.available) "sdk-bound-renderer-missing" else "unavailable",
+            rendererBackend = if (sdkStatus.available) "cubism-native-opengles-binding" else "none",
+            sdkAvailable = sdkStatus.available,
+            sdkCoreVersion = sdkStatus.coreVersion,
+            sdkFingerprintVerified = sdkFingerprintVerified,
+            sdkMode = sdkStatus.mode,
+            sdkReleaseTrustVerified = sdkStatus.releaseTrustVerified,
+            renderMissingCount = live2dNodes.size
         )
     }
 
-    private fun summarizeVrmPosePayloads(context: Context, renderNodes: List<RenderGraphNode>): AndroidVrmPoseSummary {
+    private fun summarizeVrmPosePayloads(
+        context: Context,
+        renderNodes: List<RenderGraphNode>,
+        rendererEvidence: AndroidVrmRendererEvidence
+    ): AndroidVrmPoseSummary {
         val vrmNodes = renderNodes.filter { node -> node.kind == "vrm" }
         if (vrmNodes.isEmpty()) {
-            return AndroidVrmPoseSummary()
+            return AndroidVrmPoseSummary(
+                rendererStatus = rendererEvidence.status,
+                rendererBackend = rendererEvidence.backend,
+                renderAttemptCount = rendererEvidence.renderAttemptCount,
+                renderSuccessCount = rendererEvidence.renderSuccessCount,
+                renderFailureAttemptCount = rendererEvidence.renderFailureAttemptCount,
+                renderCoalescedRequestCount = rendererEvidence.coalescedRequestCount,
+                lastRenderDurationMs = rendererEvidence.lastRenderDurationMs,
+                maxRenderDurationMs = rendererEvidence.maxRenderDurationMs,
+                lastRenderFailureCode = rendererEvidence.lastFailureCode
+            )
         }
 
         var posePayloadCount = 0
         var activePoseCount = 0
         var modelUriCount = 0
-        var modelLoadedCount = 0
         var modelLoadFailureCount = 0
         val modelVersions = linkedSetOf<String>()
         var humanoidBoneCount = 0
@@ -807,20 +1284,15 @@ object AndroidSceneCompositor {
         var unsupportedImageMimeCount = 0
         var transparentMaterialCount = 0
         var poseBoneCount = 0
-        var poseBoneAppliedCount = 0
         var poseExpressionCount = 0
-        var poseExpressionAppliedCount = 0
         val runtimeStatuses = linkedSetOf<String>()
 
         vrmNodes.forEach { node ->
             val modelUri = node.payload.optString("modelUri").trim()
-            var modelMetadata: AndroidVrmModelMetadata? = null
             if (modelUri.isNotEmpty()) {
                 modelUriCount += 1
                 val metadata = loadVrmModelMetadata(context, modelUri)
                 if (metadata != null) {
-                    modelMetadata = metadata
-                    modelLoadedCount += 1
                     modelVersions.add(metadata.version)
                     humanoidBoneCount += metadata.humanoidBoneNames.size
                     expressionCount += metadata.expressionNames.size
@@ -857,14 +1329,8 @@ object AndroidSceneCompositor {
                     poseStatus = normalizeVrmRuntimeStatus(pose.optString("status", directStatus))
                     val poseBones = extractVrmPoseBoneNames(pose)
                     val poseExpressions = extractActiveVrmPoseExpressionNames(pose)
-                    val appliedBones = modelMetadata?.let { metadata -> poseBones.count { metadata.humanoidBoneNames.contains(it) } } ?: 0
-                    val appliedExpressions = modelMetadata?.let { metadata ->
-                        poseExpressions.count { metadata.expressionNames.contains(it) }
-                    } ?: 0
                     poseBoneCount += poseBones.size
-                    poseBoneAppliedCount += appliedBones
                     poseExpressionCount += poseExpressions.size
-                    poseExpressionAppliedCount += appliedExpressions
                 } catch (_: Throwable) {
                     runtimeStatuses.add("invalid")
                 }
@@ -881,6 +1347,9 @@ object AndroidSceneCompositor {
         if (missingPoseCount > 0) {
             runtimeStatuses.add("missing")
         }
+
+        val effectivePoseBoneAppliedCount = rendererEvidence.appliedBoneCount.coerceAtMost(poseBoneCount)
+        val effectivePoseExpressionAppliedCount = rendererEvidence.appliedExpressionCount.coerceAtMost(poseExpressionCount)
 
         return AndroidVrmPoseSummary(
             sourceCount = vrmNodes.size,
@@ -910,29 +1379,53 @@ object AndroidSceneCompositor {
             unsupportedImageMimeCount = unsupportedImageMimeCount,
             transparentMaterialCount = transparentMaterialCount,
             poseBoneCount = poseBoneCount,
-            poseBoneAppliedCount = poseBoneAppliedCount,
-            poseBoneUnsupportedCount = (poseBoneCount - poseBoneAppliedCount).coerceAtLeast(0),
+            poseBoneAppliedCount = effectivePoseBoneAppliedCount,
+            poseBoneUnsupportedCount = (poseBoneCount - effectivePoseBoneAppliedCount).coerceAtLeast(0),
             poseExpressionCount = poseExpressionCount,
-            poseExpressionAppliedCount = poseExpressionAppliedCount,
-            poseExpressionUnsupportedCount = (poseExpressionCount - poseExpressionAppliedCount).coerceAtLeast(0),
+            poseExpressionAppliedCount = effectivePoseExpressionAppliedCount,
+            poseExpressionUnsupportedCount = (poseExpressionCount - effectivePoseExpressionAppliedCount).coerceAtLeast(0),
             runtimeStatuses = runtimeStatuses,
-            rendererStatus = "unavailable",
-            rendererBackend = if (modelUriCount > 0) "native-vrm-glb-loader" else "none",
-            modelLoadedCount = modelLoadedCount,
-            renderedSourceCount = 0,
-            renderMissingCount = vrmNodes.size,
-            renderFailureCount = modelLoadFailureCount
+            rendererStatus = rendererEvidence.status,
+            rendererBackend = rendererEvidence.backend,
+            modelLoadedCount = rendererEvidence.modelLoadedCount,
+            renderedSourceCount = rendererEvidence.renderedSourceCount,
+            renderMissingCount = rendererEvidence.renderMissingCount,
+            renderFailureCount = maxOf(modelLoadFailureCount, rendererEvidence.renderFailureCount),
+            renderAttemptCount = rendererEvidence.renderAttemptCount,
+            renderSuccessCount = rendererEvidence.renderSuccessCount,
+            renderFailureAttemptCount = rendererEvidence.renderFailureAttemptCount,
+            renderCoalescedRequestCount = rendererEvidence.coalescedRequestCount,
+            lastRenderDurationMs = rendererEvidence.lastRenderDurationMs,
+            maxRenderDurationMs = rendererEvidence.maxRenderDurationMs,
+            lastRenderFailureCode = rendererEvidence.lastFailureCode
         )
     }
 
+    private fun vrmSourceReferences(renderNodes: List<RenderGraphNode>): List<AndroidVrmSourceReference> =
+        renderNodes
+            .filter { node -> node.kind == "vrm" }
+            .map { node -> AndroidVrmSourceReference(node.id, node.payload.optString("modelUri")) }
+
     private fun loadVrmModelMetadata(context: Context, rawUri: String): AndroidVrmModelMetadata? {
-        return try {
-            openModelInputStream(context, rawUri).use { input ->
+        val normalizedUri = rawUri.trim()
+        if (normalizedUri.isEmpty()) {
+            return null
+        }
+        val now = System.currentTimeMillis()
+        val cached = vrmMetadataCache[normalizedUri]
+        if (cached != null && (cached.metadata != null || now - cached.attemptedAtMs < VRM_METADATA_FAILURE_RETRY_MS)) {
+            return cached.metadata
+        }
+
+        val metadata = try {
+            openModelInputStream(context, normalizedUri).use { input ->
                 readVrmGlbMetadata(input)
             }
         } catch (_: Throwable) {
             null
         }
+        vrmMetadataCache[normalizedUri] = AndroidVrmMetadataCacheEntry(metadata, now)
+        return metadata
     }
 
     private fun openModelInputStream(context: Context, rawUri: String): InputStream {
@@ -1234,13 +1727,21 @@ object AndroidSceneCompositor {
 
     private fun normalizeVrmExpressionName(rawName: String): String {
         return when (rawName.trim().lowercase(Locale.US)) {
+            "neutral" -> "neutral"
             "a", "aa" -> "aa"
             "i", "ih" -> "ih"
             "u", "ou" -> "ou"
             "e", "ee" -> "ee"
             "o", "oh" -> "oh"
             "joy", "happy" -> "happy"
+            "angry" -> "angry"
             "fun", "surprise", "surprised" -> "surprised"
+            "blink" -> "blink"
+            "lookleft" -> "lookLeft"
+            "lookright" -> "lookRight"
+            "lookup" -> "lookUp"
+            "lookdown" -> "lookDown"
+            "unknown" -> "unknown"
             else -> rawName.trim()
         }
     }
@@ -1303,13 +1804,14 @@ object AndroidSceneCompositor {
 
     private fun loadBitmap(context: Context, rawUri: String): Bitmap? {
         return try {
-            val uri = Uri.parse(rawUri)
-            when (uri.scheme?.lowercase()) {
-                "content", "file" -> context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
+            val source = resolveStillImageSource(context, rawUri) ?: return null
+            val cacheKey = source.cacheKey
+            if (cacheKey == null) {
+                decodeStillImageBitmap(context, source)
+            } else {
+                stillImageBitmapCache.getOrPut(cacheKey) {
+                    decodeStillImageBitmap(context, source)
                 }
-                null, "" -> BitmapFactory.decodeFile(rawUri)
-                else -> null
             }
         } catch (_: Throwable) {
             null
@@ -1318,6 +1820,206 @@ object AndroidSceneCompositor {
 
     private fun requiresStillImageAsset(node: RenderGraphNode): Boolean =
         node.kind == "pngtuber" || node.kind == "image"
+
+    private data class StillImageSource(
+        val rawUri: String,
+        val uri: Uri,
+        val cacheKey: StillImageCacheKey?
+    )
+
+    private data class ContentSourceMetadata(
+        val byteSize: Long? = null,
+        val lastModifiedMillis: Long? = null
+    )
+
+    private fun resolveStillImageSource(context: Context, rawUri: String): StillImageSource? {
+        val uri = Uri.parse(rawUri)
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        return when (scheme) {
+            "content" -> {
+                val metadata = queryContentSourceMetadata(context, uri)
+                StillImageSource(
+                    rawUri = rawUri,
+                    uri = uri,
+                    cacheKey = metadata.lastModifiedMillis?.let { lastModifiedMillis ->
+                        StillImageCacheKey(rawUri, metadata.byteSize, lastModifiedMillis)
+                    }
+                )
+            }
+            "file" -> {
+                val file = uri.path?.let(::File) ?: return null
+                StillImageSource(
+                    rawUri = rawUri,
+                    uri = uri,
+                    cacheKey = file.lastModified().takeIf { file.isFile && it > 0L }?.let { lastModifiedMillis ->
+                        StillImageCacheKey(rawUri, file.length(), lastModifiedMillis)
+                    }
+                )
+            }
+            null, "" -> {
+                val file = File(rawUri)
+                StillImageSource(
+                    rawUri = rawUri,
+                    uri = uri,
+                    cacheKey = file.lastModified().takeIf { file.isFile && it > 0L }?.let { lastModifiedMillis ->
+                        StillImageCacheKey(rawUri, file.length(), lastModifiedMillis)
+                    }
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun queryContentSourceMetadata(context: Context, uri: Uri): ContentSourceMetadata {
+        var byteSize: Long? = null
+        var lastModifiedMillis: Long? = null
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                null,
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        byteSize = cursor.getLong(sizeIndex).takeIf { it >= 0L }
+                    }
+                    val lastModifiedIndex = cursor.getColumnIndex("last_modified")
+                    if (lastModifiedIndex >= 0 && !cursor.isNull(lastModifiedIndex)) {
+                        lastModifiedMillis = normalizeTimestampMillis(cursor.getLong(lastModifiedIndex))
+                    }
+                    if (lastModifiedMillis == null) {
+                        val dateModifiedIndex = cursor.getColumnIndex("date_modified")
+                        if (dateModifiedIndex >= 0 && !cursor.isNull(dateModifiedIndex)) {
+                            lastModifiedMillis = normalizeTimestampMillis(cursor.getLong(dateModifiedIndex))
+                        }
+                    }
+                }
+            }
+        }
+        if (byteSize == null) {
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                            byteSize = cursor.getLong(sizeIndex).takeIf { it >= 0L }
+                        }
+                    }
+                }
+            }
+        }
+        return ContentSourceMetadata(byteSize = byteSize, lastModifiedMillis = lastModifiedMillis)
+    }
+
+    private fun normalizeTimestampMillis(value: Long): Long? {
+        if (value <= 0L) {
+            return null
+        }
+        return if (value < 10_000_000_000L) value * 1000L else value
+    }
+
+    private fun decodeStillImageBitmap(context: Context, source: StillImageSource): Bitmap? {
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        openStillImageInputStream(context, source.uri, source.rawUri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, bounds)
+        } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return null
+        }
+        val orientation = readStillImageExifOrientation(context, source.uri, source.rawUri)
+        val plan = StillImageAssetPolicy.decodePlan(
+            sourceWidth = bounds.outWidth,
+            sourceHeight = bounds.outHeight,
+            orientation = orientation
+        )
+        val decodeOptions = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = plan.inSampleSize
+        }
+        val decoded = openStillImageInputStream(context, source.uri, source.rawUri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, decodeOptions)
+        } ?: return null
+        val oriented = applyExifOrientation(decoded, orientation)
+        return scaleBitmapExactly(oriented, plan.targetWidth, plan.targetHeight)
+    }
+
+    private fun openStillImageInputStream(context: Context, uri: Uri, rawUri: String): InputStream? =
+        when (uri.scheme?.lowercase(Locale.US)) {
+            "content", "file" -> context.contentResolver.openInputStream(uri)
+            null, "" -> FileInputStream(File(rawUri))
+            else -> null
+        }
+
+    private fun readStillImageExifOrientation(context: Context, uri: Uri, rawUri: String): Int = runCatching {
+        openStillImageInputStream(context, uri, rawUri)?.use { input ->
+            ExifInterface(input).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (StillImageAssetPolicy.orientationOperation(orientation)) {
+            StillImageOrientationOperation.FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            StillImageOrientationOperation.ROTATE_180 -> matrix.postRotate(180f)
+            StillImageOrientationOperation.FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            StillImageOrientationOperation.TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            StillImageOrientationOperation.ROTATE_90 -> matrix.postRotate(90f)
+            StillImageOrientationOperation.TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            StillImageOrientationOperation.ROTATE_270 -> matrix.postRotate(270f)
+            StillImageOrientationOperation.NONE -> return bitmap
+        }
+        return runCatching {
+            val oriented = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (oriented !== bitmap) {
+                bitmap.recycle()
+            }
+            oriented
+        }.getOrDefault(bitmap)
+    }
+
+    private fun scaleBitmapExactly(bitmap: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap {
+        if (targetWidth <= 0 || targetHeight <= 0) {
+            return bitmap
+        }
+        if (bitmap.width == targetWidth && bitmap.height == targetHeight) {
+            return bitmap
+        }
+        val scaled = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+        scaled.setHasAlpha(true)
+        val canvas = Canvas(scaled)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            isFilterBitmap = true
+        }
+        canvas.drawBitmap(bitmap, null, Rect(0, 0, targetWidth, targetHeight), paint)
+        // This bitmap has not entered the cache or render graph; published bitmaps are never recycled here.
+        bitmap.recycle()
+        return scaled
+    }
+
+    private fun bitmapByteSize(bitmap: Bitmap): Long =
+        runCatching { bitmap.allocationByteCount.toLong() }
+            .getOrDefault(bitmap.byteCount.toLong())
+            .coerceAtLeast(bitmap.byteCount.toLong())
 
     private fun assetEvidenceKey(node: RenderGraphNode): String = "${node.kind}:${node.id}"
 
@@ -1416,7 +2118,13 @@ object AndroidSceneCompositor {
     }
 }
 
-private const val MAX_VRM_JSON_CHUNK_BYTES = 2 * 1024 * 1024
+private const val MAX_VRM_JSON_CHUNK_BYTES = 16 * 1024 * 1024
+private const val VRM_METADATA_FAILURE_RETRY_MS = 3_000L
+
+private data class AndroidVrmMetadataCacheEntry(
+    val metadata: AndroidVrmModelMetadata?,
+    val attemptedAtMs: Long
+)
 
 private data class AndroidVrmModelMetadata(
     val version: String,
@@ -1480,10 +2188,79 @@ private data class RenderTransform(
     val opacity: Float = 1f
 )
 
-internal data class CanvasOverlayItem(
-    val bitmap: Bitmap,
-    val transform: ResolvedOverlayTransform
+private data class RootEncoderFilterItem(
+    val filter: BaseObjectFilterRender,
+    val aspectFitSourceWidth: Int = 0,
+    val aspectFitSourceHeight: Int = 0
 )
+
+internal class CanvasOverlayItem(
+    val bitmap: Bitmap,
+    val transform: ResolvedOverlayTransform,
+    val pngTuberDeformation: CanvasPngTuberDeformation? = null,
+    val fitBitmapToDestination: Boolean = false,
+    val captionPlayback: AndroidCaptionPlayback<Bitmap>? = null
+) {
+    val destinationRect = RectF()
+    val contentDestinationRect = RectF()
+    val sliceShader = (pngTuberDeformation as? CanvasPngTuberSliceDeformation)
+        ?.shaderForOpacity(transform.opacity)
+}
+
+private class AndroidCaptionImageFilter(
+    private val playback: AndroidCaptionPlayback<Bitmap>
+) : ImageObjectFilterRender() {
+    private var imageSet = false
+    private var currentFrame: Bitmap? = null
+
+    override fun drawFilter() {
+        val frame = playback.frameAt(SystemClock.elapsedRealtime())
+        if (!imageSet || currentFrame !== frame) {
+            currentFrame = frame
+            imageSet = true
+            // RootEncoder owns and recycles each bitmap on its first texture upload.
+            setImage(frame ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+        }
+        super.drawFilter()
+    }
+}
+
+internal sealed interface CanvasPngTuberDeformation
+
+internal class CanvasPngTuberMeshDeformation(
+    val columns: Int,
+    val rows: Int,
+    val normalizedVertices: FloatArray,
+    val canvasVertices: FloatArray
+) : CanvasPngTuberDeformation
+
+internal class CanvasPngTuberSliceDeformation(
+    bitmap: Bitmap,
+    vertexBatch: AvatarIllustrationSliceVertexBatch
+) : CanvasPngTuberDeformation {
+    val normalizedDestinationVertices = vertexBatch.normalizedDestinationVertices
+    val sourceTextureVertices = vertexBatch.sourceTextureVertices
+    val canvasVertices = FloatArray(vertexBatch.normalizedDestinationVertices.size)
+    val bitmapShader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+
+    fun shaderForOpacity(opacity: Float): Shader {
+        val alpha = (opacity.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+        if (alpha >= 255) return bitmapShader
+        return ComposeShader(
+            bitmapShader,
+            LinearGradient(
+                0f,
+                0f,
+                1f,
+                0f,
+                Color.argb(alpha, 255, 255, 255),
+                Color.argb(alpha, 255, 255, 255),
+                Shader.TileMode.CLAMP
+            ),
+            PorterDuff.Mode.DST_IN
+        )
+    }
+}
 
 internal data class ResolvedOverlayTransform(
     val x: Float,
@@ -1494,7 +2271,7 @@ internal data class ResolvedOverlayTransform(
     val opacity: Float
 )
 
-private data class PngTuberMotion(
+internal data class PngTuberMotion(
     val offsetX: Float = 0f,
     val offsetY: Float = 0f,
     val rotation: Float = 0f,
@@ -1503,13 +2280,18 @@ private data class PngTuberMotion(
     val depthTilt: Float = 0f,
     val meshWarp: Float = 0f,
     val eyeSquint: Float = 0f,
+    val leftEyeSquint: Float = 0f,
+    val rightEyeSquint: Float = 0f,
     val mouthDeform: Float = 0f,
     val hairSway: Float = 0f,
     val shoulderSway: Float = 0f,
     val rig: PngTuberRig = PngTuberRig()
 )
 
-private data class PngTuberRig(
+internal data class PngTuberRig(
+    val deformationMode: String = "slices-v1",
+    val meshColumns: Int = 8,
+    val meshRows: Int = 16,
     val faceCenterX: Float = 0.5f,
     val faceCenterY: Float = 0.42f,
     val faceRange: Float = 0.34f,

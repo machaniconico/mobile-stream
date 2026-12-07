@@ -2,9 +2,12 @@ import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
 import type { StreamHealth, StreamState } from "../domain/streamState";
 import type { NativeRuntimeTelemetry } from "../domain/nativeRuntime";
+import type { NativeEncoderCompatibilityReport } from "../domain/encoderCompatibility";
+import type { NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
 export type { NativeRuntimeTelemetry } from "../domain/nativeRuntime";
 
 export interface NativeEngineSnapshot {
+  snapshotSequence?: number;
   state: StreamState;
   platform: "mock" | "ios" | "android";
   health: StreamHealth;
@@ -14,13 +17,31 @@ export interface NativeEngineSnapshot {
 export interface LiveCasterNative {
   getSnapshot(): NativeEngineSnapshot;
   subscribe(listener: (snapshot: NativeEngineSnapshot) => void): () => void;
-  prepare(scene: SceneDocument, profile: StudioProfile, runtime?: RenderGraphRuntime): Promise<void>;
+  inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport>;
+  prepare(
+    scene: SceneDocument,
+    profile: StudioProfile,
+    preparationId: string,
+    runtime?: RenderGraphRuntime
+  ): Promise<void>;
+  cancelPrepare(preparationId: string): Promise<void>;
   start(): Promise<void>;
   stop(): Promise<void>;
   reconnect(): Promise<void>;
-  updateScene(scene: SceneDocument, runtime?: RenderGraphRuntime): Promise<void>;
+  updateScene(
+    scene: SceneDocument,
+    runtime?: RenderGraphRuntime,
+    transition?: NativeSceneTransitionRequest | null
+  ): Promise<void>;
   updateQuality(profile: StudioProfile): Promise<void>;
 }
+
+let nativePreparationSequence = 0;
+
+export const createNativePreparationId = (now = Date.now()): string => {
+  nativePreparationSequence = nativePreparationSequence >= Number.MAX_SAFE_INTEGER ? 1 : nativePreparationSequence + 1;
+  return `native-prepare-${Math.max(0, Math.round(now)).toString(36)}-${nativePreparationSequence.toString(36)}`;
+};
 
 export class NativeNotLinkedError extends Error {
   constructor(method: string) {

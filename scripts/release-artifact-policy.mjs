@@ -3,12 +3,15 @@ import { join, relative, resolve, sep } from "node:path";
 import { cwd } from "node:process";
 
 const staticReleaseConfigArtifactPaths = [
+  ".gitleaks.toml",
+  ".gitleaks-baseline.json",
   "package.json",
   "package-lock.json",
   "vite.config.ts",
   ".github/workflows/ci.yml",
   ".github/workflows/auto-merge.yml",
   "scripts/release-artifact-policy.mjs",
+  "scripts/verify-gitleaks-history.mjs",
   "scripts/release-store-build.mjs",
   "scripts/archive-ios-release.mjs",
   "scripts/create-store-submission-draft.mjs",
@@ -18,7 +21,10 @@ const staticReleaseConfigArtifactPaths = [
   "scripts/export-ios-release.mjs",
   "scripts/ios-release-config.mjs",
   "scripts/verify-release-candidate.mjs",
+  "scripts/verify-android-native.mjs",
+  "scripts/verify-ios-native.mjs",
   "scripts/verify-release-config.mjs",
+  "scripts/verify-source-secrets.mjs",
   "scripts/verify-commercial-release-bundle.mjs",
   "scripts/verify-physical-devices.mjs",
   "scripts/verify-store-release-env.mjs",
@@ -54,8 +60,18 @@ export const releaseConfigArtifactPaths = [...new Set([...staticReleaseConfigArt
   (left, right) => left.localeCompare(right)
 );
 
+export const androidNativeDebugArtifactPath = "android/app/build/outputs/apk/debug/app-debug.apk";
+export const androidNativeVerificationArtifactPath = ".artifacts/android-native-verification.json";
+export const iosNativeVerificationArtifactPath = ".artifacts/ios-native-verification.json";
+export const sourceSecretScanArtifactGroup = "security";
+export const sourceSecretScanArtifactPath = ".artifacts/source-secret-scan.json";
+export const gitleaksHistoryBaselinePath = ".gitleaks-baseline.json";
+export const gitleaksHistoryScanArtifactPath = ".artifacts/gitleaks-history-scan.json";
+export const gitleaksHistoryRawReportPath = ".artifacts/gitleaks-history-raw.json";
+
 export const requiredReleaseGateLabels = [
   "Verify clean git worktree",
+  "Verify existing release artifact path safety",
   "Verify release automation scripts",
   "Verify repository automation safety",
   "Verify native release configuration",
@@ -64,10 +80,14 @@ export const requiredReleaseGateLabels = [
   "Build web prototype",
   "Verify web bundle size",
   "Bundle React Native JavaScript",
+  "Verify gitleaks history scan",
+  "Verify source and bundle secret scan",
+  "Build Android native debug app",
+  "Build iOS native simulator app",
   "Verify commercial release support bundle"
 ];
 
-export const requiredReleaseArtifactGroups = ["release-config", "web", "react-native", "ui"];
+export const requiredReleaseArtifactGroups = ["release-config", "web", "react-native", "security", "android", "ios", "ui"];
 
 export function collectReleaseSourceFiles(relativePath, extensions) {
   const absoluteDirectory = join(cwd(), relativePath);

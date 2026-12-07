@@ -9,6 +9,7 @@ import {
   createStreamQualityAutomationEvent,
   createStreamRecoveryEvent,
   createStreamSafetyEvent,
+  createStreamSceneUpdateFailureEvent,
   createStreamStatusEvent,
   maxStreamSessionEvents,
   type StreamSessionEvent,
@@ -123,7 +124,7 @@ describe("stream session log", () => {
     const posted = createStreamAnnouncementAutoPostEvent(
       {
         phase: "posted",
-        message: "Discord announcement posted. Content: Live now!"
+        message: "Discord announcement posted. Content length: 9 chars. Sensitive values removed: no. Shortened: no."
       },
       new Date("2026-06-23T00:00:00.000Z")
     );
@@ -140,11 +141,61 @@ describe("stream session log", () => {
       severity: "info",
       title: "Discord announcement posted"
     });
+    expect(posted.message).not.toContain("Live now");
     expect(failed).toMatchObject({
       kind: "announcement",
       severity: "warn",
       title: "Discord announcement failed"
     });
+  });
+
+  it("redacts sensitive values from retained session event text", () => {
+    const oauthUrl =
+      "mobilelivecaster://oauth/youtube?code=oauthcodeabcdefghijklmnopqrstuvwxyz&state=stateabcdefghijklmnopqrstuvwxyz";
+    const bearer = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234567890";
+    const webhook = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDE";
+    const streamKey = "plain-session-stream-key-12345";
+    const events = [
+      createStreamStatusEvent(null, snapshot("failed", { message: `Failed callback ${oauthUrl}` }), new Date("2026-06-23T00:00:00.000Z"))!,
+      createStreamOperationEvent("start", "failed", `Start failed: ${bearer}`, new Date("2026-06-23T00:00:01.000Z")),
+      createStreamChatEvent("auto-connect-skipped", `Chat skipped after ${oauthUrl}`, "warn", new Date("2026-06-23T00:00:02.000Z")),
+      createStreamPlatformApiOperationEvent(
+        {
+          label: `OAuth callback ${webhook}`,
+          phase: "failed",
+          message: `Callback failed ${oauthUrl}`,
+          retryDelayLabel: `30s ${bearer}`
+        },
+        new Date("2026-06-23T00:00:03.000Z")
+      ),
+      createStreamAnnouncementAutoPostEvent(
+        {
+          phase: "failed",
+          message: `Announcement webhook failed ${webhook}`
+        },
+        new Date("2026-06-23T00:00:04.000Z")
+      )
+    ];
+    const appended = appendStreamSessionEvent([], {
+      id: `raw-event:${webhook}:${streamKey}`,
+      at: "2026-06-23T00:00:05.000Z",
+      kind: "operation",
+      severity: "warn",
+      title: `Raw title ${webhook} ${streamKey}`,
+      message: `Raw message ${oauthUrl} ${bearer} ${streamKey}`
+    }, { redactionSecrets: [streamKey] });
+    const retainedText = [...events, ...appended].flatMap((event) => [event.id, event.title, event.message]).join(" ");
+
+    expect(retainedText).toContain("[oauth callback redacted]");
+    expect(retainedText).toContain("Bearer [redacted]");
+    expect(retainedText).toContain("[discord webhook redacted]");
+    expect(retainedText).not.toContain("oauthcodeabcdefghijklmnopqrstuvwxyz");
+    expect(retainedText).not.toContain("abcdefghijklmnopqrstuvwxyz1234567890");
+    expect(retainedText).not.toContain("abcdefghijklmnopqrstuvwxyzABCDE");
+    expect(retainedText).not.toContain(streamKey);
+    expect(events[3].title).toContain("[discord webhook redacted]");
+    expect(appended[0].id).toContain("[discord webhook redacted]");
+    expect(appended[0].title).toContain("[discord webhook redacted]");
   });
 
   it("creates privacy shield safety events", () => {
@@ -172,6 +223,21 @@ describe("stream session log", () => {
     });
   });
 
+  it("creates sanitized native scene update failure events", () => {
+    const event = createStreamSceneUpdateFailureEvent(
+      "Update failed Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
+      new Date("2026-06-23T00:00:02.000Z")
+    );
+
+    expect(event).toMatchObject({
+      kind: "operation",
+      severity: "warn",
+      title: "Scene update failed"
+    });
+    expect(event.message).toContain("Bearer [redacted]");
+    expect(event.message).not.toContain("abcdefghijklmnopqrstuvwxyz");
+  });
+
   it("creates public launch safety confirmation events", () => {
     const confirmed = createStreamSafetyEvent(
       "public-launch-confirmed",
@@ -194,6 +260,26 @@ describe("stream session log", () => {
       severity: "warn",
       title: "Public launch cancelled"
     });
+  });
+
+  it("redacts sensitive values from safety event messages", () => {
+    const event = createStreamSafetyEvent(
+      "public-launch-confirmed",
+      [
+        "Accepted mobilelivecaster://oauth/youtube?code=oauthcodeabcdefghijklmnopqrstuvwxyz&state=stateabcdefghijklmnopqrstuvwxyz",
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234567890",
+        "Webhook https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDE"
+      ].join("\n"),
+      new Date("2026-06-23T00:00:00.000Z")
+    );
+
+    expect(event.message).toContain("[oauth callback redacted]");
+    expect(event.message).toContain("Authorization: Bearer [redacted]");
+    expect(event.message).toContain("[discord webhook redacted]");
+    expect(event.message).not.toContain("oauthcodeabcdefghijklmnopqrstuvwxyz");
+    expect(event.message).not.toContain("abcdefghijklmnopqrstuvwxyz1234567890");
+    expect(event.message).not.toContain("abcdefghijklmnopqrstuvwxyzABCDE");
+    expect(event.message).not.toContain("\n");
   });
 
   it("creates chat auto-connect events", () => {

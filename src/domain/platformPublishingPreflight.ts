@@ -7,7 +7,11 @@ import {
   type PlatformChatOAuthCredentialStore
 } from "./platformChatOAuth";
 import type { StudioProfile } from "./profiles";
-import type { PublicLaunchChecklist } from "./publicLaunchChecklist";
+import {
+  isYouTubeTransitionEngineStateIssueCode,
+  type PublicLaunchChecklist,
+  type PublicLaunchChecklistItem
+} from "./publicLaunchChecklist";
 import type { StreamStatus } from "./streamState";
 import type { StreamValidationChecklist } from "./streamValidationChecklist";
 
@@ -443,8 +447,6 @@ const createLiveTransitionIssues = (
   return issues;
 };
 
-const publicVisibilityIgnoredItemIds = new Set(["engine"]);
-
 const createPublicVisibilityChecklistIssues = (
   publicLaunchChecklist: YouTubeBroadcastTransitionPreflightInput["publicLaunchChecklist"]
 ): PlatformPublishingPreflightIssue[] => {
@@ -460,24 +462,30 @@ const createPublicVisibilityChecklistIssues = (
     ];
   }
 
-  const failures = publicLaunchChecklist.items.filter(
-    (item) => item.status === "fail" && !publicVisibilityIgnoredItemIds.has(item.id)
+  const blockers = publicLaunchChecklist.items.filter(
+    (item) => item.status !== "pass" && !isRedundantYouTubeTransitionEngineItem(item)
   );
-  if (failures.length === 0) {
+  if (blockers.length === 0) {
     return [];
   }
 
-  const firstFailure = failures[0];
+  const firstBlocker = blockers[0];
   return [
     {
       code: "youtube-transition-live-public-checklist-blocked",
       severity: "block",
       label: "Public checklist",
-      message: `Public launch checklist still has ${failures.length} public visibility blocker${failures.length === 1 ? "" : "s"}: ${firstFailure.label}: ${firstFailure.detail}`,
-      recommendation: firstFailure.action
+      message: `Public launch checklist still has ${blockers.length} public visibility blocker${blockers.length === 1 ? "" : "s"}: ${firstBlocker.label}: ${firstBlocker.detail}`,
+      recommendation: firstBlocker.action
     }
   ];
 };
+
+const isRedundantYouTubeTransitionEngineItem = (item: PublicLaunchChecklistItem): boolean =>
+  item.id === "engine" &&
+  item.status === "fail" &&
+  typeof item.sourceIssueCode === "string" &&
+  isYouTubeTransitionEngineStateIssueCode(item.sourceIssueCode);
 
 const createCompleteTransitionIssues = (broadcastStatus: string, streamStatus: StreamStatus): PlatformPublishingPreflightIssue[] => {
   const issues: PlatformPublishingPreflightIssue[] = [];

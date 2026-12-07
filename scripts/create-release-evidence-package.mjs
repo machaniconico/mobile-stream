@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import {
   distributionArtifactGroup,
   distributionArtifactManifestPath,
+  inspectAndroidDebugApkFile,
   inspectDistributionArtifactContent
 } from "./verify-distribution-artifacts.mjs";
 import {
@@ -13,7 +14,7 @@ import {
   dashboardEvidenceManifestPath,
   dashboardScreenshotStatusMaxSkewMinutes
 } from "./verify-platform-dashboard-evidence.mjs";
-import { validateReport } from "./verify-release-report.mjs";
+import { validatePhysicalDevicePreflightGateEvidence, validateReport } from "./verify-release-report.mjs";
 import { storeReleaseReportArtifactGroup, storeReleaseReportType } from "./release-store-build.mjs";
 import {
   storeSubmissionArtifactGroup,
@@ -27,6 +28,28 @@ import { isLoopbackHttpUrl } from "./release-url-policy.mjs";
 import { readPngEvidence } from "./png-evidence.mjs";
 import { validateManifestGitProvenance } from "./release-git-provenance.mjs";
 import { requiredBrowserUiTextChecks } from "./browser-ui-required-text.mjs";
+import {
+  androidNativeDebugArtifactPath,
+  androidNativeVerificationArtifactPath,
+  gitleaksHistoryBaselinePath,
+  gitleaksHistoryScanArtifactPath,
+  iosNativeVerificationArtifactPath,
+  requiredReleaseArtifactGroups,
+  requiredReleaseGateLabels,
+  sourceSecretScanArtifactGroup,
+  sourceSecretScanArtifactPath
+} from "./release-artifact-policy.mjs";
+import {
+  iosNativeVerificationArtifactGroup,
+  iosNativeVerificationRecordedFiles,
+  validateIosNativeArtifactContents,
+  validateIosNativeVerificationReport
+} from "./verify-ios-native.mjs";
+import {
+  androidNativeVerificationArtifactGroup,
+  validateAndroidNativeVerificationReport
+} from "./verify-android-native.mjs";
+import { validateGitleaksHistoryScanReport } from "./verify-gitleaks-history.mjs";
 
 export const releaseEvidencePackageManifestName = "release-evidence-package.json";
 export const releaseEvidencePackageType = "release-evidence-package-manifest";
@@ -273,10 +296,8 @@ function validatePackagedReport(manifest, packageDir, failures, { maxAgeHours })
     failures.push("Packaged release report must be a passed MobileLiveCaster release-candidate-verification report.");
   }
   validatePackageManifestGeneratedAfterReport(manifest, report, failures);
+  validatePackageManifestGitAgainstReport(manifest, report, failures);
   failures.push(...validateCommercialPackageableReleaseReport(report, "Packaged release report"));
-  if (report?.git?.commit && manifest.git?.commit && report.git.commit !== manifest.git.commit) {
-    failures.push(`Packaged release report commit ${report.git.commit} does not match package commit ${manifest.git.commit}.`);
-  }
   if (report?.supportBundle?.sha256 && report.supportBundle.sha256 !== manifest.supportBundle.sha256) {
     failures.push("Packaged support bundle SHA-256 does not match the release report support bundle SHA-256.");
   }
@@ -298,6 +319,10 @@ function validatePackagedReport(manifest, packageDir, failures, { maxAgeHours })
   const packagedArtifacts = new Map(
     (manifest.artifacts || []).map((artifact) => [`${artifact.group}:${artifact.sourcePath}`, artifact])
   );
+  validatePackagedCoreReleaseEvidence(report, failures);
+  validatePackagedSourceSecretScanArtifact(report, packagedArtifacts, packageDir, failures);
+  validatePackagedGitleaksHistoryScanArtifact(report, packagedArtifacts, packageDir, failures);
+  validatePackagedNativeBuildArtifacts(report, packagedArtifacts, packageDir, failures, { maxAgeHours });
   validatePackagedUiEvidence(manifest, report, packagedArtifacts, packageDir, failures, { maxAgeHours });
   validateRequiredCommercialPackageArtifacts(report, manifest, reportArtifacts, packagedArtifacts, failures);
   validatePackagedCommercialManifests(packageDir, packagedArtifacts, failures, { releaseReport: report, maxAgeHours, supportBundle });
@@ -319,6 +344,207 @@ function validatePackagedReport(manifest, packageDir, failures, { maxAgeHours })
       failures.push(`Packaged artifact metadata mismatch for ${reportArtifact.path}.`);
     }
   }
+}
+
+function validatePackagedCoreReleaseEvidence(report, failures) {
+  const gates = Array.isArray(report?.gates) ? report.gates : [];
+  for (const label of requiredReleaseGateLabels) {
+    const gate = gates.find((entry) => entry?.label === label);
+    if (!gate) {
+      failures.push(`Packaged release report is missing required gate ${label}.`);
+    } else if (gate.status !== "passed") {
+      failures.push(`Packaged release report required gate ${label} must be passed.`);
+    }
+  }
+
+  const artifacts = Array.isArray(report?.artifacts?.files) ? report.artifacts.files : [];
+  for (const group of requiredReleaseArtifactGroups) {
+    if (!artifacts.some((artifact) => artifact?.group === group)) {
+      failures.push(`Packaged release report is missing required artifact group ${group}.`);
+    }
+  }
+}
+
+function validatePackagedGitleaksHistoryScanArtifact(report, packagedArtifacts, packageDir, failures) {
+  const artifact = packagedArtifactFor(packagedArtifacts, sourceSecretScanArtifactGroup, gitleaksHistoryScanArtifactPath);
+  if (!artifact) {
+    failures.push(`Package is missing gitleaks history scan artifact ${gitleaksHistoryScanArtifactPath}.`);
+    return;
+  }
+  const baselineArtifact = packagedArtifactFor(packagedArtifacts, "release-config", gitleaksHistoryBaselinePath);
+  const baselineContent = baselineArtifact ? readPackagedArtifactContent(baselineArtifact, packageDir) : null;
+  if (!baselineContent) {
+    failures.push(`Package is missing gitleaks baseline artifact ${gitleaksHistoryBaselinePath}.`);
+  }
+
+  const scan = readPackagedJsonEntry(artifact, packageDir, "gitleaks history scan", failures);
+  if (!scan) {
+    return;
+  }
+  failures.push(
+    ...validateGitleaksHistoryScanReport(scan, {
+      expectedBaselineSha256: baselineContent ? createHash("sha256").update(baselineContent).digest("hex") : "",
+      expectedGitCommit: report?.git?.commit || "",
+      allowDirty: false,
+      allowCommitMismatch: false,
+      releaseStartedAt: report?.startedAt || "",
+      releaseFinishedAt: report?.finishedAt || ""
+    }).map((failure) => `Package ${failure}`)
+  );
+}
+
+function validatePackagedSourceSecretScanArtifact(report, packagedArtifacts, packageDir, failures) {
+  const artifact = packagedArtifactFor(packagedArtifacts, sourceSecretScanArtifactGroup, sourceSecretScanArtifactPath);
+  if (!artifact) {
+    failures.push(`Package is missing source secret scan artifact ${sourceSecretScanArtifactPath}.`);
+    return;
+  }
+
+  const scan = readPackagedJsonEntry(artifact, packageDir, "source secret scan", failures);
+  if (!scan) {
+    return;
+  }
+  if (scan?.app !== "MobileLiveCaster" || scan?.type !== "source-secret-scan" || scan?.reportVersion !== 1) {
+    failures.push("Package source secret scan is not a MobileLiveCaster source-secret-scan reportVersion 1 file.");
+  }
+  if (scan?.status !== "passed") {
+    failures.push(`Package source secret scan must be passed, got ${JSON.stringify(scan?.status)}.`);
+  }
+  if (!Number.isInteger(scan?.findingCount) || scan.findingCount !== 0 || (Array.isArray(scan?.findings) && scan.findings.length > 0)) {
+    failures.push("Package source secret scan artifact must report zero findings.");
+  }
+  if (!Array.isArray(scan?.scannedFiles) || scan.scannedFiles.length === 0 || !Number.isInteger(scan?.scannedBytes) || scan.scannedBytes <= 0) {
+    failures.push("Package source secret scan artifact is missing scanned file and byte evidence.");
+  }
+  validateManifestGitProvenance(
+    scan?.git,
+    {
+      label: "Package source secret scan",
+      currentCommit: String(report?.git?.commit || ""),
+      allowDirty: false,
+      allowCommitMismatch: false
+    },
+    failures
+  );
+  if (!Number.isFinite(Date.parse(String(scan?.generatedAt || "")))) {
+    failures.push("Package source secret scan generatedAt timestamp is missing or invalid.");
+  }
+  const reportStartedAt = Date.parse(String(report?.startedAt || ""));
+  const reportFinishedAt = Date.parse(String(report?.finishedAt || ""));
+  const scanGeneratedAt = Date.parse(String(scan?.generatedAt || ""));
+  if (Number.isFinite(reportStartedAt) && Number.isFinite(scanGeneratedAt) && scanGeneratedAt < reportStartedAt) {
+    failures.push("Package source secret scan generatedAt is before the release report startedAt.");
+  }
+  if (Number.isFinite(reportFinishedAt) && Number.isFinite(scanGeneratedAt) && scanGeneratedAt > reportFinishedAt) {
+    failures.push("Package source secret scan generatedAt is after the release report finishedAt.");
+  }
+}
+
+function validatePackagedNativeBuildArtifacts(report, packagedArtifacts, packageDir, failures, { maxAgeHours }) {
+  const androidReportArtifact = packagedArtifactFor(
+    packagedArtifacts,
+    androidNativeVerificationArtifactGroup,
+    androidNativeVerificationArtifactPath
+  );
+  if (!androidReportArtifact) {
+    failures.push(`Package is missing Android native verification artifact ${androidNativeVerificationArtifactPath}.`);
+  }
+  const androidReport = androidReportArtifact
+    ? readPackagedJsonEntry(androidReportArtifact, packageDir, "Android native verification report", failures)
+    : null;
+  if (androidReport) {
+    failures.push(
+      ...validateAndroidNativeVerificationReport(androidReport, {
+        reportPath: androidNativeVerificationArtifactPath,
+        releaseFinishedAt: report?.finishedAt || "",
+        releaseGitCommit: report?.git?.commit || "",
+        maxAgeHours
+      }).map((failure) => `Package ${failure}`)
+    );
+  }
+
+  const androidArtifact = packagedArtifactFor(
+    packagedArtifacts,
+    androidNativeVerificationArtifactGroup,
+    androidNativeDebugArtifactPath
+  );
+  if (!androidArtifact) {
+    failures.push(`Package is missing Android native debug artifact ${androidNativeDebugArtifactPath}.`);
+  } else {
+    const content = readPackagedArtifactContent(androidArtifact, packageDir);
+    if (content && safeRelativePath(androidArtifact.packagedPath)) {
+      const packagedPath = resolve(packageDir, androidArtifact.packagedPath);
+      const inspection = inspectAndroidDebugApkFile(packagedPath, { displayPath: androidNativeDebugArtifactPath });
+      failures.push(
+        ...inspection.failures.map((failure) =>
+          failure.replace("Android native debug artifact", "Package Android native debug artifact")
+        )
+      );
+      if (
+        androidReport &&
+        (androidArtifact.bytes !== androidReport.apk?.bytes ||
+          androidArtifact.sha256 !== androidReport.apk?.sha256 ||
+          inspection.zipEntryCount !== androidReport.apk?.zipEntryCount ||
+          JSON.stringify(inspection.requiredZipEntries) !== JSON.stringify(androidReport.apk?.requiredZipEntries) ||
+          JSON.stringify(inspection.signature) !== JSON.stringify(androidReport.apk?.signature))
+      ) {
+        failures.push("Package Android native debug APK metadata does not match the native verification report.");
+      }
+    }
+  }
+
+  const iosArtifact = packagedArtifactFor(
+    packagedArtifacts,
+    iosNativeVerificationArtifactGroup,
+    iosNativeVerificationArtifactPath
+  );
+  if (!iosArtifact) {
+    failures.push(`Package is missing iOS native verification artifact ${iosNativeVerificationArtifactPath}.`);
+    return;
+  }
+  const iosReport = readPackagedJsonEntry(iosArtifact, packageDir, "iOS native verification report", failures);
+  if (!iosReport) {
+    return;
+  }
+  failures.push(
+    ...validateIosNativeVerificationReport(iosReport, {
+      reportPath: iosNativeVerificationArtifactPath,
+      releaseFinishedAt: report?.finishedAt || "",
+      releaseGitCommit: report?.git?.commit || "",
+      maxAgeHours
+    }).map((failure) => `Package ${failure}`)
+  );
+
+  for (const { label, record } of iosNativeVerificationRecordedFiles(iosReport)) {
+    const recordPath = workspaceRecordPath(record?.path || "");
+    if (!recordPath) {
+      failures.push(`Package iOS native ${label} artifact path must be canonical and workspace-relative.`);
+      continue;
+    }
+    const packagedArtifact = packagedArtifactFor(packagedArtifacts, iosNativeVerificationArtifactGroup, recordPath);
+    if (!packagedArtifact) {
+      failures.push(`Package is missing iOS native ${label} artifact ${recordPath}.`);
+    } else if (packagedArtifact.bytes !== record.bytes || packagedArtifact.sha256 !== record.sha256) {
+      failures.push(`Package iOS native ${label} metadata does not match the native verification report.`);
+    }
+  }
+  failures.push(
+    ...validateIosNativeArtifactContents(iosReport, (sourcePath) => {
+      const artifact = packagedArtifactFor(packagedArtifacts, iosNativeVerificationArtifactGroup, sourcePath);
+      return artifact ? readPackagedArtifactContent(artifact, packageDir) : null;
+    }).map((failure) => `Package ${failure}`)
+  );
+}
+
+function readPackagedArtifactContent(artifact, packageDir) {
+  if (!artifact?.packagedPath || !safeRelativePath(artifact.packagedPath)) {
+    return null;
+  }
+  const path = resolve(packageDir, artifact.packagedPath);
+  if (!isInsideDirectory(path, packageDir) || !existsSync(path) || !lstatSync(path).isFile()) {
+    return null;
+  }
+  return readFileSync(path);
 }
 
 function validatePackageManifestGeneratedAt(manifest, failures) {
@@ -343,8 +569,29 @@ function validatePackageManifestGeneratedAfterReport(manifest, report, failures)
   }
 }
 
+function validatePackageManifestGitAgainstReport(manifest, report, failures) {
+  const provenanceFailures = [];
+  validateManifestGitProvenance(
+    manifest?.git,
+    {
+      label: "Package manifest",
+      currentCommit: String(report?.git?.commit || ""),
+      allowDirty: false,
+      allowCommitMismatch: false
+    },
+    provenanceFailures
+  );
+  for (const failure of provenanceFailures) {
+    if (!failures.includes(failure)) {
+      failures.push(failure);
+    }
+  }
+}
+
 function validateCommercialPackageableReleaseReport(report, label = "Release report") {
   const failures = [];
+  validateCommercialReleaseReportTiming(report, label, failures);
+  validateCommercialReleaseReportGateTiming(report, label, failures);
   validateManifestGitProvenance(
     report?.git,
     { label, currentCommit: "", allowDirty: false, allowCommitMismatch: true },
@@ -371,6 +618,62 @@ function validateCommercialPackageableReleaseReport(report, label = "Release rep
     failures.push(`${label} clean git worktree gate must be passed for commercial package evidence.`);
   }
   return failures;
+}
+
+function validateCommercialReleaseReportGateTiming(report, label, failures) {
+  const gates = Array.isArray(report?.gates) ? report.gates : [];
+  for (const gate of gates) {
+    const gateLabel = JSON.stringify(gate?.label || "-");
+    const startedAt = timestampMs(gate?.startedAt);
+    const finishedAt = timestampMs(gate?.finishedAt);
+    if (startedAt === null) {
+      failures.push(`${label} gate ${gateLabel} startedAt timestamp is missing or invalid.`);
+    }
+    if (finishedAt === null) {
+      failures.push(`${label} gate ${gateLabel} finishedAt timestamp is missing or invalid.`);
+      continue;
+    }
+    if (startedAt !== null && finishedAt < startedAt) {
+      failures.push(`${label} gate ${gateLabel} finishedAt timestamp is before startedAt.`);
+    }
+    if (!Number.isFinite(gate?.durationMs) || gate.durationMs < 0) {
+      failures.push(`${label} gate ${gateLabel} durationMs is missing or invalid.`);
+      continue;
+    }
+    if (startedAt === null || finishedAt < startedAt) {
+      continue;
+    }
+    const observedDurationMs = finishedAt - startedAt;
+    if (Math.abs(observedDurationMs - gate.durationMs) > 1_000) {
+      failures.push(`${label} gate ${gateLabel} durationMs does not match startedAt/finishedAt.`);
+    }
+  }
+}
+
+function validateCommercialReleaseReportTiming(report, label, failures) {
+  const startedAt = timestampMs(report?.startedAt);
+  const finishedAt = timestampMs(report?.finishedAt);
+  if (startedAt === null) {
+    failures.push(`${label} startedAt timestamp is missing or invalid.`);
+  }
+  if (finishedAt === null) {
+    failures.push(`${label} finishedAt timestamp is missing or invalid.`);
+    return;
+  }
+  if (startedAt !== null && finishedAt < startedAt) {
+    failures.push(`${label} finishedAt timestamp is before startedAt.`);
+  }
+  if (!Number.isFinite(report?.durationMs) || report.durationMs < 0) {
+    failures.push(`${label} durationMs is missing or invalid.`);
+    return;
+  }
+  if (startedAt === null || finishedAt < startedAt) {
+    return;
+  }
+  const observedDurationMs = finishedAt - startedAt;
+  if (Math.abs(observedDurationMs - report.durationMs) > 1_000) {
+    failures.push(`${label} durationMs does not match startedAt/finishedAt.`);
+  }
 }
 
 function readPackagedSupportBundle(manifest, packageDir, failures) {
@@ -450,7 +753,7 @@ function validatePackagedCommercialManifests(packageDir, packagedArtifacts, fail
     failures
   });
   if (distributionManifest) {
-    validatePackagedDistributionManifest(distributionManifest, packagedArtifacts, packageDir, failures);
+    validatePackagedDistributionManifest(distributionManifest, packagedArtifacts, packageDir, failures, { releaseReport });
   }
 
   const dashboardManifest = readPackagedJsonArtifact({
@@ -495,12 +798,39 @@ function validatePackagedCommercialManifests(packageDir, packagedArtifacts, fail
   }
   const preflight = readPackagedJsonEntry(preflightArtifact, packageDir, "physical device preflight", failures);
   if (preflight) {
+    validatePackagedPhysicalDevicePreflightArtifactPath(preflight, preflightArtifact, failures);
+    failures.push(
+      ...validatePhysicalDevicePreflightGateEvidence(
+        releaseReport,
+        { path: preflightArtifact.sourcePath, sha256: preflightArtifact.sha256 },
+        preflight
+      ).map((failure) => `Package ${failure}`)
+    );
     failures.push(
       ...validatePhysicalDevicePreflightReport(preflight, {
         currentCommit: String(releaseReport.git?.commit || ""),
         allowDirty: Boolean(releaseReport.options?.allowDirty),
         maxAgeHours
       }).map((failure) => `Package ${failure}`)
+    );
+  }
+}
+
+function validatePackagedPhysicalDevicePreflightArtifactPath(preflight, preflightArtifact, failures) {
+  const expectedPath = workspaceRecordPath(preflightArtifact?.sourcePath || "");
+  const declaredPath =
+    typeof preflight?.artifactPath === "string" && !isAbsolute(preflight.artifactPath)
+      ? workspaceRelativePath(preflight.artifactPath)
+      : "";
+  if (!expectedPath) {
+    failures.push("Package physical device preflight artifact source path must be workspace-relative.");
+    return;
+  }
+  if (declaredPath !== expectedPath) {
+    failures.push(
+      `Package physical device preflight artifactPath must match packaged source path ${expectedPath}, got ${String(
+        preflight?.artifactPath || "-"
+      )}.`
     );
   }
 }
@@ -590,16 +920,12 @@ function validatePackagedUiEvidenceFreshness(evidence, releaseReport, maxAgeHour
 }
 
 function validatePackagedUiEvidenceGit(evidence, releaseReport, failures) {
-  const evidenceCommit = String(evidence?.git?.commit || "");
   const reportCommit = String(releaseReport?.git?.commit || "");
   validateManifestGitProvenance(
     evidence?.git,
-    { label: "Package browser UI evidence", currentCommit: "", allowDirty: false, allowCommitMismatch: true },
+    { label: "Package browser UI evidence", currentCommit: reportCommit, allowDirty: false, allowCommitMismatch: false },
     failures
   );
-  if (evidenceCommit && reportCommit && evidenceCommit !== reportCommit) {
-    failures.push(`Package browser UI evidence commit ${evidenceCommit} does not match release report commit ${reportCommit}.`);
-  }
 }
 
 function validatePackagedUiEvidenceViewports(evidence, packagedArtifacts, packageDir, failures) {
@@ -671,7 +997,7 @@ function validatePackagedUiEvidenceScreenshot(viewport, packagedArtifacts, packa
   }
 }
 
-function validatePackagedDistributionManifest(distributionManifest, packagedArtifacts, packageDir, failures) {
+function validatePackagedDistributionManifest(distributionManifest, packagedArtifacts, packageDir, failures, { releaseReport }) {
   if (
     distributionManifest?.app !== "MobileLiveCaster" ||
     distributionManifest?.type !== "distribution-artifact-manifest" ||
@@ -686,6 +1012,16 @@ function validatePackagedDistributionManifest(distributionManifest, packagedArti
     failures.push("Package distribution manifest has no artifacts.");
     return;
   }
+  validateManifestGitProvenance(
+    distributionManifest.git,
+    {
+      label: "Package distribution manifest",
+      currentCommit: releaseReport?.git?.commit || "",
+      allowDirty: false,
+      allowCommitMismatch: false
+    },
+    failures
+  );
   validateRequiredRecordKinds(
     records,
     [
@@ -752,6 +1088,16 @@ function validatePackagedDashboardEvidenceManifest(
     failures.push("Package dashboard evidence manifest has no artifacts.");
     return;
   }
+  validateManifestGitProvenance(
+    dashboardManifest.git,
+    {
+      label: "Package dashboard evidence manifest",
+      currentCommit: releaseReport?.git?.commit || "",
+      allowDirty: false,
+      allowCommitMismatch: false
+    },
+    failures
+  );
   validateRequiredRecordKinds(
     records,
     [
@@ -979,6 +1325,16 @@ function validatePackagedStoreSubmissionChecklist(
   if (!Array.isArray(storeSubmissionChecklist.reviewDocuments) || storeSubmissionChecklist.reviewDocuments.length === 0) {
     failures.push("Package store submission checklist has no review documents.");
   }
+  validateManifestGitProvenance(
+    storeSubmissionChecklist.git,
+    {
+      label: "Package store submission checklist",
+      currentCommit: releaseReport?.git?.commit || "",
+      allowDirty: false,
+      allowCommitMismatch: false
+    },
+    failures
+  );
   validateRequiredRecordKinds(
     records,
     [
@@ -1264,19 +1620,13 @@ function validatePackagedStoreReleaseReportContent(storeReport, releaseReport, p
     failures.push("Package store release report durationMs is missing or invalid.");
   }
 
-  const reportCommit = String(storeReport.git?.commit || "");
   const expectedCommit = String(releaseReport.git?.commit || "");
-  const allowDirty = Boolean(releaseReport.options?.allowDirty);
-  const allowCommitMismatch = Boolean(releaseReport.options?.allowCommitMismatch);
   validateManifestGitProvenance(
     storeReport?.git,
-    { label: "Package store release report", currentCommit: "", allowDirty, allowCommitMismatch: true },
+    { label: "Package store release report", currentCommit: expectedCommit, allowDirty: false, allowCommitMismatch: false },
     failures
   );
-  if (expectedCommit && reportCommit && expectedCommit !== reportCommit && !allowCommitMismatch) {
-    failures.push(`Package store release report commit ${reportCommit} does not match release report commit ${expectedCommit}.`);
-  }
-  if (storeReport.options?.allowDirty && !allowDirty) {
+  if (storeReport.options?.allowDirty) {
     failures.push("Package store release report was generated with --allow-dirty.");
   }
   if (storeReport.options?.skipEnv) {
@@ -1549,11 +1899,27 @@ const textEvidenceExtensions = new Set([
   ".yml"
 ]);
 const sensitiveAssignmentPattern =
-  /\b([A-Za-z0-9_.-]*(?:access_token|refresh_token|id_token|code_verifier|device_code|client_secret|stream_key|accessToken|refreshToken|idToken|codeVerifier|deviceCode|clientSecret|streamKey|oauthToken|authToken|bearerToken|apiKey|secret))=([^&#\s"']+)/gi;
+  /\b([A-Za-z0-9_.-]*(?:access_token|refresh_token|id_token|code_verifier|device_code|user_code|verification_uri|verification_uri_complete|client_secret|stream_key|api_key|oauth_token|auth_token|bearer_token|accessToken|refreshToken|idToken|codeVerifier|deviceCode|userCode|verificationUri|verificationUriComplete|clientSecret|streamKey|oauthToken|authToken|bearerToken|apiKey|secret))=([^&#\s"']+)/gi;
 const sensitiveJsonPattern =
-  /["']([A-Za-z0-9_.-]*(?:access_token|refresh_token|id_token|code_verifier|device_code|client_secret|stream_key|accessToken|refreshToken|idToken|codeVerifier|deviceCode|clientSecret|streamKey|oauthToken|authToken|bearerToken|apiKey|authorization|secret))["']\s*:\s*["']([^"']+)["']/gi;
+  /["']([A-Za-z0-9_.-]*(?:access_token|refresh_token|id_token|code_verifier|device_code|user_code|verification_uri|verification_uri_complete|client_secret|stream_key|api_key|oauth_token|auth_token|bearer_token|accessToken|refreshToken|idToken|codeVerifier|deviceCode|userCode|verificationUri|verificationUriComplete|clientSecret|streamKey|oauthToken|authToken|bearerToken|apiKey|authorization|secret))["']\s*:\s*["']([^"']+)["']/gi;
 const oauthCallbackCodePattern = /[?&#]code=([^&#\s"']+)/gi;
+const oauthCallbackUrlPattern =
+  /(\b(?:mobilelivecaster:\/\/oauth\/|com\.mobilelivecaster\.app:\/oauth\/)[^\s<>"']*[?#][^\s<>"']+)/gi;
+const oauthAuthorizationUrlPattern =
+  /(\bhttps:\/\/(?:accounts\.google\.com\/o\/oauth2\/v2\/auth|id\.twitch\.tv\/oauth2\/authorize)\?[^\s<>"']+)/gi;
+const oauthDeviceActivationUrlPattern = /(\bhttps:\/\/(?:www\.)?twitch\.tv\/activate\?[^\s<>"']+)/gi;
+const discordWebhookUrlPattern =
+  /(\bhttps:\/\/(?:discord(?:app)?\.com)\/api\/webhooks\/\d{5,32}\/[A-Za-z0-9._-]{20,})/gi;
+const googleApiKeyPattern = /\b(AIza[0-9A-Za-z_-]{30,})\b/g;
+const openAiApiKeyPattern = /\b(sk-(?:proj-)?[A-Za-z0-9_-]{32,})\b/g;
+const githubTokenPattern = /\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{30,})\b/g;
+const jwtTokenPattern = /\b(eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})\b/g;
+const privateKeyBlockPattern = /(-----BEGIN (?:RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----)/gi;
 const authorizationHeaderPattern = /\bAuthorization\s*:\s*(Bearer|OAuth)\s+([^\s,;]+)/gi;
+const sensitiveHeaderPattern =
+  /\b(x-api-key|api-key|client-secret|stream-key|oauth-token|auth-token|bearer-token|access-token|refresh-token|id-token|device-code|user-code)\s*:\s*([^\s,;"']+)/gi;
+const sensitiveStructuredHeaderPattern =
+  /((?:\b|["'])(?:Authorization|x-api-key|api-key|client-secret|stream-key|oauth-token|auth-token|bearer-token|access-token|refresh-token|id-token|device-code|user-code)(?:\b|["'])\s*\]?\s*[:=]\s*["'](?:(?:Bearer|OAuth)\s+)?)([A-Za-z0-9._~+/=-]{12,})(["'])/gi;
 const bearerTokenPattern = /\b(Bearer|OAuth)\s+([A-Za-z0-9._~+/=-]{12,})/g;
 const twitchIrcOauthPattern = /\boauth:([A-Za-z0-9._~+/=-]{12,})/gi;
 const rtmpPublishUrlPattern = /\brtmps?:\/\/[^\s"'<>]+\/(?:app|live|live2)\/([A-Za-z0-9._~+/=-]{12,}(?:[/?#][^\s"'<>]*)?)/gi;
@@ -1576,8 +1942,19 @@ function findSensitiveTextFindings(value, path) {
   for (const { pattern, reason, requireTokenShape } of [
     { pattern: sensitiveAssignmentPattern, reason: "contains a sensitive assignment", requireTokenShape: true },
     { pattern: sensitiveJsonPattern, reason: "contains a sensitive JSON value", requireTokenShape: true },
+    { pattern: oauthCallbackUrlPattern, reason: "contains an OAuth callback URL", requireTokenShape: false },
+    { pattern: oauthAuthorizationUrlPattern, reason: "contains an OAuth authorization URL", requireTokenShape: false },
+    { pattern: oauthDeviceActivationUrlPattern, reason: "contains an OAuth device activation URL", requireTokenShape: false },
+    { pattern: discordWebhookUrlPattern, reason: "contains a Discord webhook URL", requireTokenShape: false },
+    { pattern: googleApiKeyPattern, reason: "contains a Google API key", requireTokenShape: true },
+    { pattern: openAiApiKeyPattern, reason: "contains an OpenAI API key", requireTokenShape: true },
+    { pattern: githubTokenPattern, reason: "contains a GitHub token", requireTokenShape: true },
+    { pattern: jwtTokenPattern, reason: "contains a JWT token", requireTokenShape: true },
+    { pattern: privateKeyBlockPattern, reason: "contains private key material", requireTokenShape: false },
     { pattern: oauthCallbackCodePattern, reason: "contains an OAuth authorization code", requireTokenShape: true },
     { pattern: authorizationHeaderPattern, reason: "contains an Authorization header", requireTokenShape: true },
+    { pattern: sensitiveHeaderPattern, reason: "contains a sensitive header value", requireTokenShape: true },
+    { pattern: sensitiveStructuredHeaderPattern, reason: "contains a structured sensitive header value", requireTokenShape: true },
     { pattern: bearerTokenPattern, reason: "contains a bearer/OAuth token", requireTokenShape: true },
     { pattern: twitchIrcOauthPattern, reason: "contains a Twitch IRC oauth token", requireTokenShape: true },
     { pattern: rtmpPublishUrlPattern, reason: "contains a stream key in an RTMP URL", requireTokenShape: true }
@@ -1601,7 +1978,11 @@ function findSensitiveTextFindings(value, path) {
     if (hasUnredactedPhoneMatch(value)) {
       findings.push({ path, reason: "contains a phone number" });
     }
-    if (isProtocolLessLinkEvidencePath(path) && hasUnredactedProtocolLessLink(value)) {
+    if (
+      isProtocolLessLinkEvidencePath(path) &&
+      !isIosNativeBuildMetadataPath(path) &&
+      hasUnredactedProtocolLessLink(value)
+    ) {
       findings.push({ path, reason: "contains a protocol-less link" });
     }
   }
@@ -1624,6 +2005,14 @@ function isGeneratedReactNativeBundlePath(path) {
   );
 }
 
+function isIosNativeBuildMetadataPath(path) {
+  const normalized = String(path || "").replaceAll("\\", "/");
+  return (
+    normalized === `artifacts/${iosNativeVerificationArtifactPath}` ||
+    (normalized.includes("/Build/Products/Debug-iphonesimulator/") && normalized.endsWith("/Info.plist"))
+  );
+}
+
 function hasPatternMatch(value, pattern) {
   pattern.lastIndex = 0;
   return pattern.test(value);
@@ -1632,11 +2021,30 @@ function hasPatternMatch(value, pattern) {
 function hasUnredactedPhoneMatch(value) {
   phoneLikePattern.lastIndex = 0;
   for (const match of value.matchAll(phoneLikePattern)) {
-    if (isUnredactedPhoneCandidate(match[2] ?? "")) {
+    const candidate = match[2] ?? "";
+    if (
+      isUnredactedPhoneCandidate(candidate) &&
+      !isJsonEpochTimestampCandidate(value, match.index ?? 0, match[0], candidate)
+    ) {
       return true;
     }
   }
   return false;
+}
+
+function isJsonEpochTimestampCandidate(source, matchIndex, matchText, candidate) {
+  const normalized = candidate.trim();
+  if (!/^\d{13}$/.test(normalized)) {
+    return false;
+  }
+  const epochMilliseconds = Number(normalized);
+  if (epochMilliseconds < Date.UTC(2000, 0, 1) || epochMilliseconds > Date.UTC(2100, 0, 1)) {
+    return false;
+  }
+  const candidateOffset = matchText.indexOf(candidate);
+  const candidateIndex = matchIndex + Math.max(0, candidateOffset);
+  const prefix = source.slice(Math.max(0, candidateIndex - 96), candidateIndex);
+  return /"[A-Za-z0-9_]*(?:At|Timestamp(?:Ms)?)"\s*:\s*$/.test(prefix);
 }
 
 function hasUnredactedProtocolLessLink(value) {
@@ -1714,7 +2122,8 @@ function copyEvidenceFile({
   const sourceStat = lstatSync(resolvedSourcePath);
   const sourceBytes = sourceStat.size;
   const sourceSha256 = fileSha256(resolvedSourcePath);
-  if (sourceBytes <= 0) {
+  const allowsEmptyIosBundleFile = role === "artifact" && group === iosNativeVerificationArtifactGroup;
+  if (sourceBytes <= 0 && !allowsEmptyIosBundleFile) {
     throw new Error(`${role} source file is empty: ${sourcePath}.`);
   }
   if (Number.isFinite(expectedBytes) && expectedBytes !== sourceBytes) {
@@ -1791,7 +2200,8 @@ function validatePackageEntry(entry, packageDir, failures) {
   }
   const bytes = packagedFileStat.size;
   const sha256 = fileSha256(resolvedPath);
-  if (bytes <= 0 || bytes !== entry.bytes || sha256 !== entry.sha256) {
+  const allowsEmptyIosBundleFile = entry.role === "artifact" && entry.group === iosNativeVerificationArtifactGroup;
+  if ((!allowsEmptyIosBundleFile && bytes <= 0) || bytes !== entry.bytes || sha256 !== entry.sha256) {
     failures.push(`Release evidence package file metadata mismatch for ${entry.packagedPath}.`);
   }
 }
@@ -1952,6 +2362,11 @@ function isSha256(value) {
 
 function validTimestamp(value) {
   return typeof value === "string" && value.trim() && Number.isFinite(Date.parse(value));
+}
+
+function timestampMs(value) {
+  const timestamp = Date.parse(String(value ?? ""));
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
 function stringValue(value) {

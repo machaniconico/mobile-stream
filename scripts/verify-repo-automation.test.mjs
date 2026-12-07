@@ -7,6 +7,8 @@ const fixtureRoot = ".artifacts/verify-repo-automation-test";
 const ciPath = `${fixtureRoot}/ci.yml`;
 const iosNativePath = `${fixtureRoot}/ios-native.yml`;
 const autoMergePath = `${fixtureRoot}/auto-merge.yml`;
+const iosSwiftBehavioralTestCommand =
+  "npm test -- scripts/native-ios-audio-pcm-queue.test.mjs scripts/native-audio-monitor-backpressure.test.mjs scripts/native-audio-monitor-recovery.test.mjs scripts/native-microphone-limiter.test.mjs scripts/native-microphone-noise-gate.test.mjs scripts/native-microphone-noise-gate-parity.test.mjs scripts/native-microphone-effects.test.mjs";
 
 describe("repository automation verifier", () => {
   afterEach(() => {
@@ -19,7 +21,7 @@ describe("repository automation verifier", () => {
     const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
 
     expect(result.failures).toEqual([]);
-    expect(result.checks).toHaveLength(14);
+    expect(result.checks).toHaveLength(18);
   });
 
   it("rejects CI fixtures that drop Android native build coverage", () => {
@@ -32,6 +34,46 @@ describe("repository automation verifier", () => {
     );
   });
 
+  it("rejects CI fixtures that drop source and bundle secret scanning", () => {
+    writeWorkflowFixtures({ ci: ciFixture().replace("  - run: npm run verify:source-secrets", "") });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      'CI runs unit tests, typecheck, web build, bundle size, RN bundles, and secret scan: missing "npm run verify:source-secrets"'
+    );
+  });
+
+  it("rejects CI fixtures that use a shallow checkout for history scanning", () => {
+    writeWorkflowFixtures({ ci: ciFixture().replace("      fetch-depth: 0", "      fetch-depth: 1") });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      'CI checks out full git history for secret history scanning: missing "fetch-depth: 0"'
+    );
+  });
+
+  it("rejects CI fixtures that drop Gitleaks history scanning", () => {
+    writeWorkflowFixtures({ ci: ciFixture().replace("  - run: npm run verify:gitleaks-history", "") });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      'CI runs Gitleaks history scanning before source and bundle secret scanning: missing "npm run verify:gitleaks-history"'
+    );
+  });
+
+  it("rejects CI fixtures that drop the pinned Gitleaks install", () => {
+    writeWorkflowFixtures({ ci: ciFixture().replace("  - uses: actions/setup-go@v5", "  - uses: actions/setup-go@v4") });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      'CI installs the pinned Gitleaks CLI: missing "actions/setup-go@v5"'
+    );
+  });
+
   it("rejects iOS native workflow fixtures that drop simulator build coverage", () => {
     writeWorkflowFixtures({ iosNative: iosNativeFixture().replace("      - run: npm run verify:ios-native", "") });
 
@@ -39,6 +81,57 @@ describe("repository automation verifier", () => {
 
     expect(result.failures).toContain(
       'iOS native workflow installs pods and builds the simulator app: missing "npm run verify:ios-native"'
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip Swift behavioral tests", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(
+        `      - run: ${iosSwiftBehavioralTestCommand}\n`,
+        "",
+      ),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip microphone gate behavior", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(" scripts/native-microphone-noise-gate.test.mjs", ""),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip monitor backpressure behavior", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(" scripts/native-audio-monitor-backpressure.test.mjs", ""),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
+    );
+  });
+
+  it("rejects iOS native workflow fixtures that skip monitor recovery behavior", () => {
+    writeWorkflowFixtures({
+      iosNative: iosNativeFixture().replace(" scripts/native-audio-monitor-recovery.test.mjs", ""),
+    });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      `iOS native workflow runs Swift behavioral tests on macOS: missing "${iosSwiftBehavioralTestCommand}"`,
     );
   });
 
@@ -107,6 +200,14 @@ function ciFixture() {
     "name: test",
     "timeout-minutes: 40",
     "steps:",
+    "  - uses: actions/checkout@v4",
+    "    with:",
+    "      fetch-depth: 0",
+    "  - uses: actions/setup-go@v5",
+    "    with:",
+    "      go-version: 1.24.x",
+    '  - run: go install -ldflags "-X github.com/zricethezav/gitleaks/v8/version.Version=8.30.1" github.com/zricethezav/gitleaks/v8@v8.30.1',
+    '  - run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"',
     "  - uses: actions/setup-java@v4",
     "    with:",
     "      java-version: 17",
@@ -115,11 +216,13 @@ function ciFixture() {
     "  - run: npm run verify:repo-automation",
     "  - run: npm run verify:scripts",
     "  - run: npm run verify:release-config",
+    "  - run: npm run verify:gitleaks-history",
     "  - run: npm test",
     "  - run: npm run typecheck",
     "  - run: npm run build",
     "  - run: npm run verify:web-bundle-size",
     "  - run: npm run verify:rn",
+    "  - run: npm run verify:source-secrets",
     "  - run: npm run verify:android-native"
   ].join("\n");
 }
@@ -141,6 +244,7 @@ function iosNativeFixture() {
     "        with:",
     "          bundler-cache: true",
     "      - run: npm ci",
+    `      - run: ${iosSwiftBehavioralTestCommand}`,
     "      - run: bundle exec pod install --project-directory=ios",
     "      - run: npm run verify:ios-native"
   ].join("\n");

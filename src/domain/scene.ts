@@ -1,4 +1,6 @@
+import { breakDisplayToken, normalizeCaptionDisplayWhitespace, truncateDisplayText } from "./captionDisplayText";
 import { normalizeLive2DModelJsonUri } from "./live2dModel";
+import { parseLiveCaptionLanguage } from "./liveCaption";
 import { createLive2DRuntimePose, serializeLive2DRuntimePose } from "./live2dRuntime";
 import { normalizeVrmModelUri } from "./vrmModel";
 import { createVrmRuntimePose, serializeVrmRuntimePose } from "./vrmRuntime";
@@ -29,13 +31,20 @@ export interface AvatarMotion {
   depthTilt: number;
   meshWarp: number;
   eyeSquint: number;
+  leftEyeSquint?: number;
+  rightEyeSquint?: number;
   mouthDeform: number;
   hairSway: number;
   shoulderSway: number;
   confidence: number;
 }
 
+export type AvatarIllustrationDeformationMode = "slices-v1" | "mesh-v1";
+
 export interface AvatarIllustrationRig {
+  deformationMode: AvatarIllustrationDeformationMode;
+  meshColumns: number;
+  meshRows: number;
   faceCenterX: number;
   faceCenterY: number;
   faceRange: number;
@@ -75,6 +84,7 @@ export interface AvatarIllustrationLandmarkPoint {
 
 export interface AvatarIllustrationLandmarkAnalysis {
   confidence: number;
+  source?: "semantic-detector" | "pixel-features";
   faceCenter?: AvatarIllustrationLandmarkPoint | null;
   leftEye?: AvatarIllustrationLandmarkPoint | null;
   rightEye?: AvatarIllustrationLandmarkPoint | null;
@@ -266,6 +276,7 @@ export interface RenderGraphRuntime {
   chatMessages?: ChatOverlayMessage[];
   captions?: CaptionOverlayCue[];
   captionsEnabled?: boolean;
+  captionHoldMillis?: number;
   nowMs?: number;
   streamStartedAtMs?: number;
 }
@@ -336,6 +347,20 @@ export interface QuickTextOverlayPresetActionOption {
   label: string;
 }
 
+export interface QuickTextOverlayDeckCue {
+  id: string;
+  label: string;
+  text: string;
+  presetId: ManualTextOverlayPresetId;
+  durationMs: number;
+}
+
+export interface QuickTextOverlayDeckOptions {
+  defaultPresetId?: ManualTextOverlayPresetId;
+  defaultDurationMs?: number;
+  maxCueCount?: number;
+}
+
 export interface TextOverlayRuntimeStatus {
   sourceCount: number;
   visibleSourceCount: number;
@@ -348,12 +373,16 @@ export interface TextOverlayRuntimeStatus {
   nextExpirationMs: number | null;
   remainingMs: number;
   previewText: string;
+  nextQueuedStartMs: number | null;
+  nextQueuedRemainingMs: number;
+  queuedPreviewText: string;
 }
 
 export interface SceneDocument {
   version: 1;
   id: string;
   name: string;
+  quickTextOverlayDeckInput?: string;
   canvas: {
     width: number;
     height: number;
@@ -420,6 +449,9 @@ const defaultUptimePrefixText = "経過";
 const quickSubtitleSourceName = "Quick Subtitle";
 const queuedSubtitleSourceName = "Queued Subtitle";
 const pinnedTextSourceName = "Pinned Text";
+const quickTextOverlayDeckDefaultMaxCueCount = 12;
+const quickTextOverlayDeckLabelMaxLength = 20;
+const quickTextOverlayDeckInputMaxLength = 1200;
 
 const normalizeTextOverlayDisplayDurationMs = (durationMs: number | undefined): number =>
   Math.round(
@@ -610,6 +642,80 @@ export const quickTextOverlayPresetGroups: readonly QuickTextOverlayPresetGroup[
   })
 );
 
+export const defaultQuickTextOverlayDeckInput = [
+  "[subtitle] 初見さん歓迎です",
+  "[notice] 少しお待ちください",
+  "[ticker] フォロー・高評価お願いします",
+  "[badge] ネタバレ注意",
+  "[lower-third] 固定コメントを確認してください"
+].join("\n");
+
+const quickTextOverlayDeckPresetAliases: Readonly<Record<string, ManualTextOverlayPresetId>> = {
+  subtitle: "subtitle",
+  captions: "subtitle",
+  caption: "subtitle",
+  "字幕": "subtitle",
+  "テロップ": "subtitle",
+  notice: "notice",
+  alert: "notice",
+  "告知": "notice",
+  "通知": "notice",
+  ticker: "ticker",
+  crawl: "ticker",
+  "帯": "ticker",
+  "ニュース": "ticker",
+  badge: "badge",
+  live: "badge",
+  "バッジ": "badge",
+  "注意": "badge",
+  "lower-third": "lower-third",
+  lowerthird: "lower-third",
+  lower: "lower-third",
+  third: "lower-third",
+  "肩書き": "lower-third",
+  "左下": "lower-third",
+  title: "title",
+  "タイトル": "title",
+  countdown: "starting-soon-countdown",
+  "カウントダウン": "starting-soon-countdown",
+  uptime: "uptime-badge",
+  "経過": "uptime-badge"
+};
+
+export const createQuickTextOverlayDeck = (
+  input: string,
+  options: QuickTextOverlayDeckOptions = {}
+): QuickTextOverlayDeckCue[] => {
+  const defaultPresetId = normalizeManualTextOverlayPresetId(options.defaultPresetId, "subtitle");
+  const defaultDurationMs = normalizeTextOverlayDisplayDurationMs(options.defaultDurationMs);
+  const maxCueCount = Math.round(
+    clampRange(finiteNumber(options.maxCueCount, quickTextOverlayDeckDefaultMaxCueCount), 1, quickTextOverlayDeckDefaultMaxCueCount)
+  );
+
+  return normalizeQuickTextOverlayDeckInput(input)
+    .split(/\r?\n/)
+    .flatMap((line, index) =>
+      createQuickTextOverlayDeckCue(line, index, {
+        defaultPresetId,
+        defaultDurationMs
+      })
+    )
+    .slice(0, maxCueCount);
+};
+
+export const normalizeQuickTextOverlayDeckInput = (input: unknown, fallback = ""): string => {
+  const raw = typeof input === "string" ? input : fallback;
+  const lines = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => normalizeCaptionOverlayText(line))
+    .filter((line) => line.length > 0)
+    .slice(0, quickTextOverlayDeckDefaultMaxCueCount)
+    .join("\n");
+  // Truncation can leave a joiner without the following character that made it valid.
+  return truncateDisplayText(lines, quickTextOverlayDeckInputMaxLength).replace(/[\u200c\u200d]$/, "");
+};
+
 export const manualTextOverlayPresets: readonly ManualTextOverlayPreset[] = [
   { presetId: "subtitle", label: "Subtitle", description: "Bottom subtitles for spoken copy or short reactions." },
   { presetId: "lower-third", label: "Lower Third", description: "Left-aligned lower-third title or announcement." },
@@ -620,6 +726,65 @@ export const manualTextOverlayPresets: readonly ManualTextOverlayPreset[] = [
   { presetId: "starting-soon-countdown", label: "Starting Soon countdown", description: "Countdown text for pre-stream scenes." },
   { presetId: "uptime-badge", label: "Uptime badge", description: "Elapsed-stream timer badge." }
 ];
+
+const createQuickTextOverlayDeckCue = (
+  rawLine: string,
+  index: number,
+  options: Required<Pick<QuickTextOverlayDeckOptions, "defaultPresetId" | "defaultDurationMs">>
+): QuickTextOverlayDeckCue[] => {
+  const parsed = parseQuickTextOverlayDeckLine(rawLine, options.defaultPresetId);
+  const text = serializeTextOverlayLines(parsed.text, 4).join("\n");
+  if (!text) {
+    return [];
+  }
+
+  return [
+    {
+      id: `deck-cue-${index + 1}-${createStableOverlayCueSlug(text)}`,
+      label: createQuickTextOverlayDeckCueLabel(text),
+      text,
+      presetId: parsed.presetId,
+      durationMs: options.defaultDurationMs
+    }
+  ];
+};
+
+const parseQuickTextOverlayDeckLine = (
+  rawLine: string,
+  defaultPresetId: ManualTextOverlayPresetId
+): { text: string; presetId: ManualTextOverlayPresetId } => {
+  const line = rawLine.trim();
+  const match = line.match(/^\[([^\]]+)\]\s*(.*)$/u);
+  if (!match) {
+    return { text: line, presetId: defaultPresetId };
+  }
+
+  const alias = normalizeOverlayText(match[1] ?? "").toLowerCase();
+  return {
+    text: match[2] ?? "",
+    presetId: quickTextOverlayDeckPresetAliases[alias] ?? defaultPresetId
+  };
+};
+
+const createQuickTextOverlayDeckCueLabel = (text: string): string => {
+  const singleLine = normalizeCaptionOverlayText(text.replace(/\n+/g, " "));
+  return truncateDisplayText(singleLine, quickTextOverlayDeckLabelMaxLength, "\u2026");
+};
+
+const createStableOverlayCueSlug = (text: string): string => {
+  const slug = normalizeOverlayText(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9ぁ-んァ-ン一-龯]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  return slug || "text";
+};
+
+const normalizeManualTextOverlayPresetId = (
+  presetId: ManualTextOverlayPresetId | undefined,
+  fallback: ManualTextOverlayPresetId
+): ManualTextOverlayPresetId =>
+  presetId && manualTextOverlayPresets.some((preset) => preset.presetId === presetId) ? presetId : fallback;
 
 const clampTransform = (transform: Transform): Transform => ({
   x: clamp01(transform.x),
@@ -639,24 +804,39 @@ export const defaultSceneTransitionSettings = (
   durationMs: Math.round(clampRange(overrides.durationMs ?? 300, 0, 2000))
 });
 
-export const defaultAvatarMotion = (overrides: Partial<AvatarMotion> = {}): AvatarMotion => ({
-  headYaw: 0,
-  headPitch: 0,
-  headRoll: 0,
-  headX: 0,
-  headY: 0,
-  bodyLean: 0,
-  bodyBounce: 0,
-  breathing: 0,
-  depthTilt: 0,
-  meshWarp: 0,
-  eyeSquint: 0,
-  mouthDeform: 0,
-  hairSway: 0,
-  shoulderSway: 0,
-  confidence: 0,
-  ...overrides
-});
+export const defaultAvatarMotion = (overrides: Partial<AvatarMotion> = {}): AvatarMotion => {
+  const legacyEyeSquint = clampRange(Number.isFinite(overrides.eyeSquint) ? (overrides.eyeSquint as number) : 0, 0, 1);
+  const leftEyeSquint = clampRange(
+    Number.isFinite(overrides.leftEyeSquint) ? (overrides.leftEyeSquint as number) : legacyEyeSquint,
+    0,
+    1
+  );
+  const rightEyeSquint = clampRange(
+    Number.isFinite(overrides.rightEyeSquint) ? (overrides.rightEyeSquint as number) : legacyEyeSquint,
+    0,
+    1
+  );
+  return {
+    headYaw: 0,
+    headPitch: 0,
+    headRoll: 0,
+    headX: 0,
+    headY: 0,
+    bodyLean: 0,
+    bodyBounce: 0,
+    breathing: 0,
+    depthTilt: 0,
+    meshWarp: 0,
+    mouthDeform: 0,
+    hairSway: 0,
+    shoulderSway: 0,
+    confidence: 0,
+    ...overrides,
+    eyeSquint: (leftEyeSquint + rightEyeSquint) / 2,
+    leftEyeSquint,
+    rightEyeSquint
+  };
+};
 
 export const defaultAvatarIllustrationRig = (overrides: Partial<AvatarIllustrationRig> = {}): AvatarIllustrationRig => {
   const rawLeftEyeX = clampRange(overrides.leftEyeX ?? 0.42, 0.05, 0.95);
@@ -665,6 +845,9 @@ export const defaultAvatarIllustrationRig = (overrides: Partial<AvatarIllustrati
   const leftEyeX = rawRightEyeX - rawLeftEyeX >= 0.02 ? rawLeftEyeX : Math.max(0.05, eyeCenterX - 0.01);
   const rightEyeX = rawRightEyeX - rawLeftEyeX >= 0.02 ? rawRightEyeX : Math.min(0.95, eyeCenterX + 0.01);
   return {
+    deformationMode: overrides.deformationMode === "slices-v1" ? "slices-v1" : "mesh-v1",
+    meshColumns: Math.round(clampRange(overrides.meshColumns ?? 8, 4, 16)),
+    meshRows: Math.round(clampRange(overrides.meshRows ?? 16, 8, 32)),
     faceCenterX: clampRange(overrides.faceCenterX ?? 0.5, 0.05, 0.95),
     faceCenterY: clampRange(overrides.faceCenterY ?? 0.42, 0.15, 0.85),
     faceRange: clampRange(overrides.faceRange ?? 0.34, 0.08, 0.6),
@@ -780,7 +963,7 @@ export const createAvatarIllustrationLandmarkAnalysisFromPixelFeatures = (
     return null;
   }
 
-  const candidates: AvatarIllustrationPixelFeatureCandidate[] = [];
+  let candidates: AvatarIllustrationPixelFeatureCandidate[] = [];
   const minX = Math.max(0, Math.floor(bounds.left * width));
   const maxX = Math.min(width - 1, Math.ceil(bounds.right * width));
   const minY = Math.max(0, Math.floor((bounds.top + bounds.height * 0.12) * height));
@@ -815,7 +998,48 @@ export const createAvatarIllustrationLandmarkAnalysisFromPixelFeatures = (
     }
   }
 
-  if (foregroundSamples === 0 || candidates.length < 8 || darkSamples / foregroundSamples > 0.42) {
+  if (foregroundSamples === 0 || candidates.length < 8) {
+    return null;
+  }
+  const centerX = bounds.left + bounds.width / 2;
+  const useLocalContrast = darkSamples / foregroundSamples > 0.42;
+  const filterCentralStrokes = (points: AvatarIllustrationPixelFeatureCandidate[], heightFraction: number) => {
+    const radius = bounds.width * 0.16;
+    const distance = Math.max(1, Math.round(bounds.height * height * heightFraction));
+    const opaqueLuma = (x: number, y: number) => {
+      const offset = (y * width + x) * pixelStride;
+      if ((input.data[offset + alphaOffset] ?? 0) <= alphaThreshold) return -255;
+      const red = input.data[offset] ?? 0;
+      return 0.2126 * red + 0.7152 * (input.data[offset + 1] ?? red) + 0.0722 * (input.data[offset + 2] ?? red);
+    };
+    return points.filter((point) => {
+      if (Math.abs(point.x - centerX) > radius) return false;
+      const x = Math.round(point.x * width - sampleStep / 2);
+      const y = Math.round(point.y * height - sampleStep / 2);
+      return x >= 0 && x < width && y >= distance && y + distance < height &&
+        Math.min(opaqueLuma(x, y - distance), opaqueLuma(x, y + distance)) - opaqueLuma(x, y) >= 35;
+    });
+  };
+  const hasGapBetweenEyes = (points: AvatarIllustrationPixelFeatureCandidate[], leftX: number, rightX: number) => {
+    // A continuous stripe has at most one sample step between occupied columns.
+    const sampleWidth = sampleStep / width;
+    const midpoint = (leftX + rightX) / 2;
+    const radius = Math.max((rightX - leftX) * 0.15, sampleWidth);
+    const start = midpoint - radius;
+    const end = midpoint + radius;
+    const columns = points.map(({ x }) => x).filter((x) => x > start && x < end).sort((a, b) => a - b);
+    let previous = start;
+    for (const x of columns) {
+      if (x - previous >= sampleWidth * 1.5) return true;
+      previous = x;
+    }
+    return end - previous >= sampleWidth * 1.5;
+  };
+  if (useLocalContrast) {
+    // A dark costume can dominate the silhouette. Keep short strokes surrounded by lighter opaque pixels.
+    candidates = filterCentralStrokes(candidates, 0.012);
+  }
+  if (candidates.length < 8) {
     return null;
   }
 
@@ -827,38 +1051,71 @@ export const createAvatarIllustrationLandmarkAnalysisFromPixelFeatures = (
   }
   const mouthSearchTop = Math.max(bounds.top + bounds.height * 0.36, eyeLine.y + Math.max(0.08, bounds.height * 0.12));
   const mouthSearchBottom = bounds.top + bounds.height * 0.76;
-  const mouthLine = findAvatarIllustrationFeatureLine(candidates, mouthSearchTop, mouthSearchBottom, height, sampleStep);
-  if (!mouthLine) {
-    return null;
-  }
-
-  const eyeMouthGap = mouthLine.y - eyeLine.y;
-  if (eyeMouthGap < 0.1 || eyeMouthGap > 0.34) {
-    return null;
-  }
-
-  const centerX = bounds.left + bounds.width / 2;
+  const minMouthY = eyeLine.y + 0.1;
+  const maxMouthY = eyeLine.y + 0.34;
   const leftEye = createFeaturePoint(eyeLine.candidates.filter((candidate) => candidate.x <= centerX));
   const rightEye = createFeaturePoint(eyeLine.candidates.filter((candidate) => candidate.x > centerX));
+  let mouthLine = findAvatarIllustrationFeatureLine(candidates, mouthSearchTop, mouthSearchBottom, height, sampleStep);
+  let eyeMouthGap = mouthLine ? mouthLine.y - eyeLine.y : 0;
+  if ((eyeMouthGap < 0.1 || eyeMouthGap > 0.34) && leftEye && rightEye) {
+    // A strong clothing or hair stroke can win the broad search. Retry under the eye midpoint.
+    const midpoint = (leftEye.x + rightEye.x) / 2;
+    const radius = (rightEye.x - leftEye.x) / 5;
+    const minY = Math.max(mouthSearchTop, minMouthY);
+    const maxY = Math.min(mouthSearchBottom, maxMouthY);
+    const mouthCandidates = candidates.filter(({ x, y }) => Math.abs(x - midpoint) <= radius && y >= minY && y <= maxY);
+    mouthLine = findAvatarIllustrationFeatureLine(mouthCandidates, minY, maxY, height, sampleStep);
+    eyeMouthGap = mouthLine ? mouthLine.y - eyeLine.y : 0;
+  }
+  if (!mouthLine || eyeMouthGap < 0.1 || eyeMouthGap > 0.34) {
+    return null;
+  }
   const mouthCenter = createFeaturePoint(mouthLine.candidates);
   if (!mouthCenter || (!leftEye && !rightEye)) {
     return null;
+  }
+  if (useLocalContrast) {
+    if (!leftEye || !rightEye) return null;
+    const spread = rightEye.x - leftEye.x;
+    const midpoint = (leftEye.x + rightEye.x) / 2;
+    if (spread < bounds.width * 0.08 || Math.abs(mouthCenter.x - midpoint) > spread / 3) return null;
+    if (!hasGapBetweenEyes(eyeLine.candidates, leftEye.x, rightEye.x)) return null;
   }
 
   const eyePairSpread =
     leftEye && rightEye ? clamp01((rightEye.x - leftEye.x) / Math.max(bounds.width * 0.28, Number.EPSILON)) : 0.45;
   const lineStrength = clamp01((eyeLine.weight + mouthLine.weight) / Math.max(candidates.length * 0.34, 1));
-  const confidence = clamp01(0.56 + lineStrength * 0.24 + eyePairSpread * 0.12 + clamp01(eyeMouthGap / 0.2) * 0.08);
+  const score = 0.56 + lineStrength * 0.24 + eyePairSpread * 0.12 + clamp01(eyeMouthGap / 0.2) * 0.08;
+  const confidence = Math.min(useLocalContrast ? 0.8 : 1, clamp01(score));
+  let outputLeftEye = leftEye;
+  let outputRightEye = rightEye;
+  if (!useLocalContrast && leftEye && rightEye && Math.abs(mouthCenter.x - centerX) <= bounds.width * 0.08) {
+    // Refine only horizontal placement: hair at the ends of the eye row can bias both averages outward.
+    const central = filterCentralStrokes(eyeLine.candidates, 0.008);
+    const leftStrokes = central.filter(({ x }) => x <= centerX);
+    const rightStrokes = central.filter(({ x }) => x > centerX);
+    const refinedLeft = leftStrokes.length >= 2 ? createFeaturePoint(leftStrokes) : null;
+    const refinedRight = rightStrokes.length >= 2 ? createFeaturePoint(rightStrokes) : null;
+    const stepWidth = sampleStep / width;
+    if (refinedLeft && refinedRight && refinedRight.x - refinedLeft.x >= bounds.width * 0.12 &&
+        refinedLeft.x - leftEye.x >= stepWidth && rightEye.x - refinedRight.x >= stepWidth &&
+        Math.abs(mouthCenter.x - (refinedLeft.x + refinedRight.x) / 2) <= (refinedRight.x - refinedLeft.x) / 4 &&
+        hasGapBetweenEyes(central, refinedLeft.x, refinedRight.x)) {
+      outputLeftEye = { ...leftEye, x: refinedLeft.x };
+      outputRightEye = { ...rightEye, x: refinedRight.x };
+    }
+  }
 
   return {
     confidence,
+    source: "pixel-features",
     faceCenter: {
       x: mouthCenter.x,
       y: clampRange(eyeLine.y + eyeMouthGap * 0.44, bounds.top + 0.08, bounds.bottom - 0.08),
       confidence
     },
-    leftEye: leftEye ? { ...leftEye, confidence } : null,
-    rightEye: rightEye ? { ...rightEye, confidence } : null,
+    leftEye: outputLeftEye ? { ...outputLeftEye, confidence } : null,
+    rightEye: outputRightEye ? { ...outputRightEye, confidence } : null,
     mouthCenter: { ...mouthCenter, confidence },
     hairLineY: clamp01(Math.max(bounds.top, eyeLine.y - eyeMouthGap * 0.85)),
     shoulderLineY: clamp01(Math.min(bounds.bottom, mouthLine.y + eyeMouthGap * 1.45))
@@ -896,24 +1153,36 @@ export const createAvatarIllustrationLandmarkAnalysisFromDetector = (
   const hasMouthLandmark = Boolean(mouth);
   const hasDetectorLandmarks = hasEyeLandmark || hasMouthLandmark;
   const fallbackConfidence = hasEyeLandmark && hasMouthLandmark ? 0.86 : hasDetectorLandmarks ? 0.78 : 0.62;
-  const confidence = clamp01(Math.max(fallbackConfidence, face.confidence));
+  const confidenceCap = hasEyeLandmark && hasMouthLandmark ? 0.98 : hasDetectorLandmarks ? 0.81 : 0.74;
+  const confidence = clamp01(Math.min(confidenceCap, Math.max(fallbackConfidence, face.confidence)));
   const eyeConfidence = hasDetectorLandmarks ? confidence : confidence * 0.72;
   const mouthConfidence = mouth ? (mouth.confidence ?? confidence) : confidence * 0.7;
   const box = face.boundingBox;
+  const boxCenterX = box.x + box.width / 2;
+  const singleEye = eyes.length === 1 ? eyes[0] : null;
+  const mirroredSingleEye = singleEye
+    ? {
+        x: clamp01(boxCenterX * 2 - singleEye.x),
+        y: singleEye.y,
+        confidence: clamp01((singleEye.confidence ?? eyeConfidence) * 0.72)
+      }
+    : null;
   const leftEye =
     eyes.length >= 2
       ? eyes[0]
-      : eyes[0] ?? {
-          x: clamp01(box.x + box.width * 0.34),
-          y: clamp01(box.y + box.height * 0.42),
-          confidence: eyeConfidence
-        };
+      : singleEye && singleEye.x <= boxCenterX
+        ? singleEye
+        : mirroredSingleEye ?? {
+            x: clamp01(box.x + box.width * 0.34),
+            y: clamp01(box.y + box.height * 0.42),
+            confidence: eyeConfidence
+          };
   const rightEye =
     eyes.length >= 2
       ? eyes[eyes.length - 1]
-      : eyes[0]
-        ? null
-        : {
+      : singleEye && singleEye.x > boxCenterX
+        ? singleEye
+        : mirroredSingleEye ?? {
             x: clamp01(box.x + box.width * 0.66),
             y: clamp01(box.y + box.height * 0.42),
             confidence: eyeConfidence
@@ -921,6 +1190,7 @@ export const createAvatarIllustrationLandmarkAnalysisFromDetector = (
 
   return {
     confidence,
+    source: "semantic-detector",
     faceCenter: {
       x: clamp01(box.x + box.width / 2),
       y: clamp01(box.y + box.height * 0.54),
@@ -936,6 +1206,19 @@ export const createAvatarIllustrationLandmarkAnalysisFromDetector = (
     hairLineY: clamp01(box.y - box.height * 0.18),
     shoulderLineY: clamp01(box.y + box.height * 1.58)
   };
+};
+
+export const selectAvatarIllustrationLandmarkAnalysis = (
+  detectorAnalysis: AvatarIllustrationLandmarkAnalysis | null | undefined,
+  pixelAnalysis: AvatarIllustrationLandmarkAnalysis | null | undefined
+): AvatarIllustrationLandmarkAnalysis | null => {
+  if (!detectorAnalysis) {
+    return pixelAnalysis ?? null;
+  }
+  if (!pixelAnalysis || detectorAnalysis.confidence >= 0.82) {
+    return detectorAnalysis;
+  }
+  return pixelAnalysis.confidence >= detectorAnalysis.confidence ? pixelAnalysis : detectorAnalysis;
 };
 
 export const inferAvatarIllustrationRig = (
@@ -997,8 +1280,11 @@ const inferAvatarIllustrationRigFromLandmarks = (
   if (!landmarks || clamp01(finiteNumber(landmarks.confidence, 0)) < 0.55) {
     return {};
   }
-  const leftEye = normalizedPoint(landmarks.leftEye);
-  const rightEye = normalizedPoint(landmarks.rightEye);
+  const eyePoints = [normalizedPoint(landmarks.leftEye), normalizedPoint(landmarks.rightEye)]
+    .filter((point): point is AvatarIllustrationLandmarkPoint => point !== null)
+    .sort((left, right) => left.x - right.x);
+  const leftEye = eyePoints[0] ?? null;
+  const rightEye = eyePoints.length > 1 ? eyePoints[eyePoints.length - 1] : null;
   const mouth = normalizedPoint(landmarks.mouthCenter);
   if (!mouth || (!leftEye && !rightEye)) {
     return {};
@@ -1047,9 +1333,10 @@ const normalizedPoint = (point: AvatarIllustrationLandmarkPoint | null | undefin
   if (!point) {
     return null;
   }
+  const x = normalizedY(point.x);
   const y = normalizedY(point.y);
   const confidence = point.confidence === undefined ? 1 : clamp01(finiteNumber(point.confidence, 0));
-  return y === null || confidence < 0.35 ? null : { x: clamp01(finiteNumber(point.x, 0.5)), y, confidence };
+  return x === null || y === null || confidence < 0.35 ? null : { x, y, confidence };
 };
 
 const normalizedY = (value: unknown): number | null =>
@@ -1172,26 +1459,30 @@ const normalizeDetectorFace = (
   frameWidth: number,
   frameHeight: number
 ): NormalizedDetectorFace | null => {
-  const x = finiteNumber(face.boundingBox.x, Number.NaN) / frameWidth;
-  const y = finiteNumber(face.boundingBox.y, Number.NaN) / frameHeight;
-  const width = finiteNumber(face.boundingBox.width, Number.NaN) / frameWidth;
-  const height = finiteNumber(face.boundingBox.height, Number.NaN) / frameHeight;
+  const x = finiteNumber(face.boundingBox.x, Number.NaN);
+  const y = finiteNumber(face.boundingBox.y, Number.NaN);
+  const width = finiteNumber(face.boundingBox.width, Number.NaN);
+  const height = finiteNumber(face.boundingBox.height, Number.NaN);
   if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
     return null;
   }
-  const left = clamp01(x);
-  const top = clamp01(y);
-  const right = clamp01(x + width);
-  const bottom = clamp01(y + height);
+  const left = clampRange(x, 0, frameWidth);
+  const top = clampRange(y, 0, frameHeight);
+  const right = clampRange(x + width, 0, frameWidth);
+  const bottom = clampRange(y + height, 0, frameHeight);
   const boundingBox = {
-    x: left,
-    y: top,
-    width: right - left,
-    height: bottom - top
+    x: left / frameWidth,
+    y: top / frameHeight,
+    width: (right - left) / frameWidth,
+    height: (bottom - top) / frameHeight
   };
   if (boundingBox.width <= 0 || boundingBox.height <= 0) {
     return null;
   }
+  // Compare in pixels, allowing a few rounding units at the inclusive edges.
+  const roundingUnits = 4 * Number.EPSILON;
+  const marginX = (right - left) / 10 + frameWidth * roundingUnits;
+  const marginY = (bottom - top) / 10 + frameHeight * roundingUnits;
   return {
     boundingBox,
     confidence: clamp01(finiteNumber(face.confidence, 0.74)),
@@ -1199,6 +1490,10 @@ const normalizeDetectorFace = (
       type: landmark.type,
       confidence: landmark.confidence,
       locations: landmark.locations
+        .filter((point) => (
+          point.x >= left - marginX && point.x <= right + marginX &&
+          point.y >= top - marginY && point.y <= bottom + marginY
+        ))
         .map((point) => ({
           x: finiteNumber(point.x, Number.NaN) / frameWidth,
           y: finiteNumber(point.y, Number.NaN) / frameHeight,
@@ -1220,10 +1515,16 @@ const averageLandmarkLocations = (
   if (points.length === 0) {
     return null;
   }
+  const aggregateConfidence = clamp01(
+    finiteNumber(confidence, averageNumbers(points.map((point) => point.confidence)) ?? 0.72)
+  );
+  if (aggregateConfidence < 0.55) {
+    return null;
+  }
   return {
     x: averageNumbers(points.map((point) => point.x)) ?? 0.5,
     y: averageNumbers(points.map((point) => point.y)) ?? 0.5,
-    confidence: clamp01(finiteNumber(confidence, averageNumbers(points.map((point) => point.confidence)) ?? 0.72))
+    confidence: aggregateConfidence
   };
 };
 
@@ -1310,6 +1611,7 @@ export const createDefaultScene = (): SceneDocument => {
     version: 1,
     id: "scene-main",
     name: "Main Scene",
+    quickTextOverlayDeckInput: defaultQuickTextOverlayDeckInput,
     canvas,
     sources: [
     {
@@ -1459,6 +1761,7 @@ export const createSceneFromTemplate = (templateId: SceneTemplateId): SceneDocum
       version: 1,
       id: privacyShieldSceneId,
       name: templateLabels[templateId],
+      quickTextOverlayDeckInput: defaultQuickTextOverlayDeckInput,
       canvas,
       sources: [
         {
@@ -1489,6 +1792,7 @@ export const createSceneFromTemplate = (templateId: SceneTemplateId): SceneDocum
     version: 1,
     id: `scene-${templateId}`,
     name: templateLabels[templateId],
+    quickTextOverlayDeckInput: defaultQuickTextOverlayDeckInput,
     canvas,
     sources: [
       {
@@ -1824,6 +2128,44 @@ export const createSubtitleTextSource = (): TextSource => createTextOverlayPrese
 
 export const createLiveCaptionTextSource = (): TextSource => createTextOverlayPresetSource("live-caption");
 
+export const placeLiveCaptionPreset = (
+  scene: SceneDocument,
+  source: TextSource,
+  output: Pick<SceneDocument["canvas"], "width" | "height"> = scene.canvas
+): TextSource => {
+  if (source.contentSource !== "runtime-caption") return source;
+
+  const { x, y, width, height } = source.transform;
+  const edge = 0.04;
+  const gap = 0.02;
+  const aspect = output.width / output.height;
+  const obstacles = scene.sources.flatMap((other) => {
+    if (other.id === source.id || !other.visible || other.transform.opacity === 0 ||
+        other.kind === "screen" || other.kind === "solid") return [];
+
+    const bounds = other.transform;
+    const radians = (bounds.rotation * Math.PI) / 180;
+    const cosine = Math.abs(Math.cos(radians));
+    const sine = Math.abs(Math.sin(radians));
+    const halfWidth = (bounds.width * cosine + (bounds.height * sine) / aspect) / 2;
+    const halfHeight = (bounds.height * cosine + bounds.width * sine * aspect) / 2;
+    const centerX = bounds.x + bounds.width / 2;
+    if (x >= centerX + halfWidth + gap || x + width <= centerX - halfWidth - gap) return [];
+    const centerY = bounds.y + bounds.height / 2;
+    return [{ top: centerY - halfHeight - gap, bottom: centerY + halfHeight + gap }];
+  });
+
+  const minY = edge;
+  const maxY = 1 - edge - height;
+  const positions = [y, minY, maxY, ...obstacles.flatMap(({ top, bottom }) => [top - height, bottom])];
+  const nextY = positions
+    .filter((candidate) => candidate >= minY && candidate <= maxY &&
+      obstacles.every(({ top, bottom }) => candidate >= bottom || candidate <= top - height))
+    .sort((a, b) => Math.abs(a - y) - Math.abs(b - y) || a - b)[0];
+  if (nextY === undefined || nextY === y) return source;
+  return { ...source, transform: { ...source.transform, y: nextY } };
+};
+
 export const showTimedTextOverlay = (
   scene: SceneDocument,
   request: TimedTextOverlayRequest
@@ -1908,7 +2250,8 @@ export const queueTimedTextOverlay = (
     return scene;
   }
 
-  const nowMs = Math.max(0, Math.round(finiteNumber(request.nowMs, Date.now())));
+  const observedNowMs = Math.max(0, finiteNumber(request.nowMs, Date.now()));
+  const nowMs = Math.round(observedNowMs);
   const displayDurationMs = normalizeTextOverlayDisplayDurationMs(request.durationMs);
   const requestedSource = request.sourceId
     ? scene.sources.find((source): source is TextSource => source.kind === "text" && source.id === request.sourceId)
@@ -1933,7 +2276,10 @@ export const queueTimedTextOverlay = (
     activatedAtMs
   };
 
-  return addSource(scene, source);
+  const retainedSources = scene.sources.filter(
+    (candidate) => candidate.id === request.sourceId || !isElapsedQueuedTextOverlaySource(candidate, observedNowMs)
+  );
+  return addSource({ ...scene, sources: retainedSources }, source);
 };
 
 export const queueQuickTextOverlayPreset = (
@@ -2037,6 +2383,42 @@ export const applyQuickTextOverlayPreset = (
   }
 };
 
+export const applyQuickTextOverlayDeckCue = (
+  scene: SceneDocument,
+  cue: QuickTextOverlayDeckCue,
+  action: QuickTextOverlayPresetAction,
+  request: Omit<Partial<TimedTextOverlayRequest>, "text" | "presetId"> = {}
+): SceneDocument => {
+  switch (action) {
+    case "queue":
+      return queueTimedTextOverlay(scene, {
+        ...request,
+        text: cue.text,
+        presetId: cue.presetId,
+        durationMs: request.durationMs ?? cue.durationMs
+      });
+    case "pin":
+      return showPersistentTextOverlay(scene, {
+        sourceId: request.sourceId,
+        nowMs: request.nowMs,
+        text: cue.text,
+        presetId: cue.presetId
+      });
+    case "show":
+      return showTimedTextOverlay(scene, {
+        ...request,
+        text: cue.text,
+        presetId: cue.presetId,
+        durationMs: request.durationMs ?? cue.durationMs
+      });
+  }
+};
+
+export const updateQuickTextOverlayDeckInput = (scene: SceneDocument, input: string): SceneDocument => ({
+  ...scene,
+  quickTextOverlayDeckInput: normalizeQuickTextOverlayDeckInput(input)
+});
+
 export const hideTextOverlays = (
   scene: SceneDocument,
   request: HideTextOverlayRequest = {}
@@ -2082,10 +2464,13 @@ export const selectLiveCaptionTextSource = (scene: SceneDocument): TextSource | 
       source.kind === "text" && source.contentSource === "runtime-caption"
   ) ?? null;
 
-export const ensureLiveCaptionTextSource = (scene: SceneDocument): SceneDocument => {
+export const ensureLiveCaptionTextSource = (
+  scene: SceneDocument,
+  output?: Pick<SceneDocument["canvas"], "width" | "height">
+): SceneDocument => {
   const liveCaptionSource = selectLiveCaptionTextSource(scene);
   if (!liveCaptionSource) {
-    return addSource(scene, createLiveCaptionTextSource());
+    return addSource(scene, placeLiveCaptionPreset(scene, createLiveCaptionTextSource(), output));
   }
   if (liveCaptionSource.visible) {
     return scene;
@@ -2109,9 +2494,12 @@ export const hideLiveCaptionTextSources = (scene: SceneDocument): SceneDocument 
 
 export const syncLiveCaptionTextSourceForSettings = (
   scene: SceneDocument,
-  settings: { enabled?: boolean } & Record<string, unknown>
+  settings: { enabled?: boolean } & Record<string, unknown>,
+  output?: Pick<SceneDocument["canvas"], "width" | "height">
 ): SceneDocument =>
-  settings.enabled === true ? ensureLiveCaptionTextSource(scene) : settings.enabled === false ? hideLiveCaptionTextSources(scene) : scene;
+  settings.enabled === true
+    ? ensureLiveCaptionTextSource(scene, output)
+    : settings.enabled === false ? hideLiveCaptionTextSources(scene) : scene;
 
 export const createTextOverlayRuntimeStatus = (
   scene: SceneDocument,
@@ -2138,6 +2526,9 @@ export const createTextOverlayRuntimeStatus = (
   }, null);
   const previewSource = selectTextOverlayRuntimePreviewSource(activeManualSources, activeCaptionSources);
   const previewText = previewSource ? resolveRuntimeTextOverlayPreview(previewSource, runtime) : "";
+  const nextQueuedSource = selectNextQueuedTextOverlaySource(queuedSources);
+  const nextQueuedStartMs = nextQueuedSource ? nextQueuedSource.activatedAtMs : null;
+  const queuedPreviewText = nextQueuedSource ? resolveRuntimeTextOverlayPreview(nextQueuedSource, runtime) : "";
 
   return {
     sourceCount: textSources.length,
@@ -2150,7 +2541,10 @@ export const createTextOverlayRuntimeStatus = (
     pinnedSourceCount: pinnedSources.length,
     nextExpirationMs,
     remainingMs: nextExpirationMs === null ? 0 : Math.max(0, nextExpirationMs - nowMs),
-    previewText
+    previewText,
+    nextQueuedStartMs,
+    nextQueuedRemainingMs: nextQueuedStartMs === null ? 0 : Math.max(0, nextQueuedStartMs - nowMs),
+    queuedPreviewText
   };
 };
 
@@ -2171,6 +2565,9 @@ const compareTextOverlayPreviewPriority = (left: TextSource, right: TextSource):
   return rightTimedPriority - leftTimedPriority;
 };
 
+const selectNextQueuedTextOverlaySource = (queuedSources: TextSource[]): TextSource | null =>
+  [...queuedSources].sort((left, right) => left.activatedAtMs - right.activatedAtMs)[0] ?? null;
+
 export const normalizeSceneDocument = (value: unknown): SceneDocument => {
   const fallback = createDefaultScene();
   if (!isRecord(value)) {
@@ -2190,6 +2587,10 @@ export const normalizeSceneDocument = (value: unknown): SceneDocument => {
     version: 1,
     id: stringValue(value.id, fallback.id),
     name: stringValue(value.name, fallback.name),
+    quickTextOverlayDeckInput: normalizeQuickTextOverlayDeckInput(
+      value.quickTextOverlayDeckInput,
+      fallback.quickTextOverlayDeckInput ?? defaultQuickTextOverlayDeckInput
+    ),
     canvas,
     sources: uniqueSources.length > 0 ? uniqueSources : fallback.sources
   };
@@ -2367,14 +2768,27 @@ export const applyInferredAvatarIllustrationRig = (
   overrides: Partial<AvatarIllustrationRig> = {},
   input: Pick<AvatarIllustrationRigInferenceInput, "imageAspectRatio" | "imageAnalysis" | "landmarkAnalysis"> = {}
 ): SceneDocument =>
-  updateSource(scene, sourceId, (source) =>
-    source.kind === "pngtuber"
-      ? {
-          ...source,
-          illustrationRig: inferAvatarIllustrationRig({ canvas: scene.canvas, transform: source.transform, ...input }, overrides)
+  updateSource(scene, sourceId, (source) => {
+    if (source.kind !== "pngtuber") {
+      return source;
+    }
+    const currentRig =
+      source.illustrationRig ??
+      inferAvatarIllustrationRig({ canvas: scene.canvas, transform: source.transform }, { deformationMode: "slices-v1" });
+    return {
+      ...source,
+      illustrationRig: inferAvatarIllustrationRig(
+        { canvas: scene.canvas, transform: source.transform, ...input },
+        {
+          deformationMode: currentRig.deformationMode,
+          meshColumns: currentRig.meshColumns,
+          meshRows: currentRig.meshRows,
+          sliceCount: currentRig.sliceCount,
+          ...overrides
         }
-      : source
-  );
+      )
+    };
+  });
 
 export const setVisibility = (scene: SceneDocument, sourceId: string, visible: boolean): SceneDocument =>
   updateSource(scene, sourceId, (source) => ({ ...source, visible }));
@@ -2395,6 +2809,12 @@ export const reorderSource = (scene: SceneDocument, sourceId: string, direction:
 };
 
 export const toRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime = {}): RenderNode[] =>
+  buildRenderGraph(scene, runtime, false);
+
+export const toAndroidRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime = {}): RenderNode[] =>
+  buildRenderGraph(scene, runtime, true);
+
+const buildRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime, nativeCaptionPlayback: boolean): RenderNode[] =>
   scene.sources
     .filter((source) => isRenderableSource(source, runtime))
     .map((source, order) => ({
@@ -2402,7 +2822,7 @@ export const toRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime 
       kind: source.kind,
       order,
       transform: source.transform,
-      payload: sourcePayload(source, runtime)
+      payload: sourcePayload(source, runtime, scene.canvas, nativeCaptionPlayback)
     }));
 
 const isRenderableSource = (source: SceneSource, runtime: RenderGraphRuntime): boolean => {
@@ -2415,16 +2835,34 @@ const isRenderableSource = (source: SceneSource, runtime: RenderGraphRuntime): b
   return !(source.kind === "text" && source.contentSource === "runtime-caption" && runtime.captionsEnabled === false);
 };
 
-const sourcePayload = (source: SceneSource, runtime: RenderGraphRuntime): Record<string, string | number | boolean> => {
+const resolveMotionEyeSquints = (motion: AvatarMotion): [number, number] => {
+  const legacyEyeSquint = clamp01(finiteNumber(motion.eyeSquint, 0));
+  const leftEyeSquint = clamp01(finiteNumber(motion.leftEyeSquint, legacyEyeSquint));
+  const rightEyeSquint = clamp01(finiteNumber(motion.rightEyeSquint, legacyEyeSquint));
+  return [leftEyeSquint, rightEyeSquint];
+};
+
+const sourcePayload = (
+  source: SceneSource,
+  runtime: RenderGraphRuntime,
+  canvas: SceneDocument["canvas"],
+  nativeCaptionPlayback: boolean
+): Record<string, string | number | boolean> => {
   switch (source.kind) {
     case "screen":
       return { captureMode: source.captureMode };
     case "pngtuber": {
       const pngMotion = source.motion ?? defaultAvatarMotion();
-      const rig = source.illustrationRig ?? defaultAvatarIllustrationRig();
+      const rig =
+        source.illustrationRig ??
+        inferAvatarIllustrationRig({ canvas, transform: source.transform }, { deformationMode: "slices-v1" });
+      const [leftEyeSquint, rightEyeSquint] = resolveMotionEyeSquints(pngMotion);
       return {
         avatarId: source.avatarId,
         imageUri: source.imageUri,
+        rigDeformationMode: rig.deformationMode === "mesh-v1" ? "mesh-v1" : "slices-v1",
+        rigMeshColumns: Math.round(clampRange(finiteNumber(rig.meshColumns, 8), 4, 16)),
+        rigMeshRows: Math.round(clampRange(finiteNumber(rig.meshRows, 16), 8, 32)),
         rigFaceCenterX: rig.faceCenterX,
         rigFaceCenterY: rig.faceCenterY,
         rigFaceRange: rig.faceRange,
@@ -2449,7 +2887,9 @@ const sourcePayload = (source: SceneSource, runtime: RenderGraphRuntime): Record
         breathing: pngMotion.breathing,
         depthTilt: pngMotion.depthTilt,
         meshWarp: pngMotion.meshWarp,
-        eyeSquint: pngMotion.eyeSquint,
+        eyeSquint: (leftEyeSquint + rightEyeSquint) / 2,
+        leftEyeSquint,
+        rightEyeSquint,
         mouthDeform: pngMotion.mouthDeform,
         hairSway: pngMotion.hairSway,
         shoulderSway: pngMotion.shoulderSway,
@@ -2539,6 +2979,9 @@ const sourcePayload = (source: SceneSource, runtime: RenderGraphRuntime): Record
         source.contentSource === "runtime-caption" ? serializeCaptionOverlayCues(runtime.captions ?? [], source) : [];
       const nowMs = runtime.nowMs ?? Date.now();
       const remainingMs = textSourceRemainingMs(source, nowMs);
+      const captionPlayback = nativeCaptionPlayback
+        ? createCaptionPlayback(source, captionCues, runtime.captionHoldMillis)
+        : undefined;
       return {
         text: resolveTextSourceText(source, captionCues, { ...runtime, nowMs }),
         mode: source.mode,
@@ -2553,6 +2996,7 @@ const sourcePayload = (source: SceneSource, runtime: RenderGraphRuntime): Record
         activatedAtMs: source.activatedAtMs,
         remainingMs,
         captionCuesJson: JSON.stringify(captionCues),
+        ...(captionPlayback && { captionPlaybackJson: JSON.stringify(captionPlayback) }),
         color: source.color,
         fontSize: source.fontSize,
         backgroundColor: source.backgroundColor,
@@ -2672,6 +3116,9 @@ const normalizeMotionValue = (value: unknown): AvatarMotion => {
   if (!isRecord(value)) {
     return defaultAvatarMotion();
   }
+  const legacyEyeSquint = clampedNumber(value.eyeSquint, 0, 0, 1);
+  const leftEyeSquint = clampedNumber(value.leftEyeSquint, legacyEyeSquint, 0, 1);
+  const rightEyeSquint = clampedNumber(value.rightEyeSquint, legacyEyeSquint, 0, 1);
   return defaultAvatarMotion({
     headYaw: clampedNumber(value.headYaw, 0, -1, 1),
     headPitch: clampedNumber(value.headPitch, 0, -1, 1),
@@ -2683,7 +3130,9 @@ const normalizeMotionValue = (value: unknown): AvatarMotion => {
     breathing: clampedNumber(value.breathing, 0, -1, 1),
     depthTilt: clampedNumber(value.depthTilt, 0, 0, 1),
     meshWarp: clampedNumber(value.meshWarp, 0, -1, 1),
-    eyeSquint: clampedNumber(value.eyeSquint, 0, 0, 1),
+    eyeSquint: (leftEyeSquint + rightEyeSquint) / 2,
+    leftEyeSquint,
+    rightEyeSquint,
     mouthDeform: clampedNumber(value.mouthDeform, 0, 0, 1),
     hairSway: clampedNumber(value.hairSway, 0, -1, 1),
     shoulderSway: clampedNumber(value.shoulderSway, 0, -1, 1),
@@ -2697,9 +3146,12 @@ const normalizeIllustrationRigValue = (
   canvas: SceneDocument["canvas"]
 ): AvatarIllustrationRig => {
   if (!isRecord(value)) {
-    return inferAvatarIllustrationRig({ canvas, transform });
+    return inferAvatarIllustrationRig({ canvas, transform }, { deformationMode: "slices-v1" });
   }
   return defaultAvatarIllustrationRig({
+    deformationMode: value.deformationMode === "mesh-v1" ? "mesh-v1" : "slices-v1",
+    meshColumns: Math.round(clampedNumber(value.meshColumns, 8, 4, 16)),
+    meshRows: Math.round(clampedNumber(value.meshRows, 16, 8, 32)),
     faceCenterX: clampedNumber(value.faceCenterX, 0.5, 0.05, 0.95),
     faceCenterY: clampedNumber(value.faceCenterY, 0.42, 0.15, 0.85),
     faceRange: clampedNumber(value.faceRange, 0.34, 0.08, 0.6),
@@ -2858,12 +3310,15 @@ const isAvatarSource = (source: SceneSource): source is PNGTuberSource | Live2DS
 
 const serializeChatOverlayMessages = (messages: ChatOverlayMessage[], source: ChatOverlaySource): ChatOverlayMessage[] =>
   messages
-    .map((message) => ({
-      author: normalizeOverlayText(message.author).slice(0, 48) || "viewer",
-      body: truncateOverlayText(source.redactUrls ? redactOverlayUrls(message.body) : message.body, source.maxMessageLength),
-      source: normalizeOverlayText(message.source ?? "").slice(0, 24),
-      pinned: message.pinned === true
-    }))
+    .map((message) => {
+      const author = normalizeOverlayText(message.author);
+      return {
+        author: (source.redactUrls ? redactOverlayUrls(author) : author).slice(0, 48) || "viewer",
+        body: truncateOverlayText(source.redactUrls ? redactOverlayUrls(message.body) : message.body, source.maxMessageLength),
+        source: normalizeOverlayText(message.source ?? "").slice(0, 24),
+        pinned: message.pinned === true
+      };
+    })
     .filter((message) => message.body.length > 0)
     .slice(0, source.maxMessages);
 
@@ -2873,9 +3328,9 @@ const formatChatOverlayLine = (message: ChatOverlayMessage, showAuthor: boolean)
 const serializeCaptionOverlayCues = (captions: CaptionOverlayCue[], source: TextSource): CaptionOverlayCue[] =>
   captions
     .map((cue) => ({
-      text: truncateOverlayText(redactOverlayUrls(cue.text), textOverlayLineMaxLength),
-      speaker: normalizeOverlayText(cue.speaker ?? "").slice(0, 48),
-      language: normalizeOverlayText(cue.language ?? "").slice(0, 16),
+      text: truncateOverlayText(redactOverlayUrls(cue.text), textOverlayLineMaxLength, normalizeCaptionOverlayText),
+      speaker: truncateDisplayText(normalizeCaptionOverlayText(cue.speaker ?? ""), 48),
+      language: parseLiveCaptionLanguage(cue.language ?? "") ?? "",
       confidence: clamp01(finiteNumber(cue.confidence, 1)),
       isFinal: cue.isFinal !== false,
       timestampMs: Math.max(0, Math.round(finiteNumber(cue.timestampMs, 0)))
@@ -2897,6 +3352,29 @@ const resolveTextSourceText = (source: TextSource, captionCues: CaptionOverlayCu
   return captionText || serializeTextOverlayLines(source.text, source.maxLines).join("\n");
 };
 
+const createCaptionPlayback = (source: TextSource, cues: CaptionOverlayCue[], holdMillis?: number) => {
+  if (holdMillis === undefined || !Number.isFinite(holdMillis) || holdMillis <= 0) {
+    return undefined;
+  }
+  const hold = Math.min(30_000, Math.round(holdMillis));
+  const expiryOf = (cue: CaptionOverlayCue) => {
+    const timestamp = cue.timestampMs ?? 0;
+    return timestamp > 0 && timestamp < Number.MAX_SAFE_INTEGER - hold ? timestamp + hold : Infinity;
+  };
+  const deadlines = [...new Set(cues.map(expiryOf).filter(Number.isFinite))].sort((a, b) => a - b);
+  if (deadlines.length === 0) {
+    return undefined;
+  }
+
+  let remaining = cues;
+  const stages = deadlines.map((expiresAtMs) => {
+    const text = resolveTextSourceText(source, remaining);
+    remaining = remaining.filter((cue) => expiryOf(cue) > expiresAtMs);
+    return { expiresAtMs, text };
+  });
+  return { stages, finalText: resolveTextSourceText(source, remaining) };
+};
+
 const resolveRuntimeTextOverlayPreview = (source: TextSource, runtime: RenderGraphRuntime): string => {
   const captionCues =
     source.contentSource === "runtime-caption" ? serializeCaptionOverlayCues(runtime.captions ?? [], source) : [];
@@ -2904,7 +3382,11 @@ const resolveRuntimeTextOverlayPreview = (source: TextSource, runtime: RenderGra
 };
 
 const formatCaptionOverlayLine = (cue: CaptionOverlayCue, showSpeaker: boolean): string =>
-  truncateOverlayText(showSpeaker && cue.speaker ? `${cue.speaker}: ${cue.text}` : cue.text, textOverlayLineMaxLength);
+  truncateOverlayText(
+    showSpeaker && cue.speaker ? `${cue.speaker}: ${cue.text}` : cue.text,
+    textOverlayLineMaxLength,
+    normalizeCaptionOverlayText
+  );
 
 const isTextSourceActiveAt = (source: TextSource, nowMs: number): boolean =>
   source.visibilityMode !== "timed" || textSourceRemainingMs(source, nowMs) > 0;
@@ -2938,11 +3420,21 @@ const selectNextQueuedTextOverlayStartMs = (scene: SceneDocument, nowMs: number)
 const isQueuedTextOverlaySource = (source: SceneSource): boolean =>
   source.kind === "text" && source.id.startsWith("source-queued-subtitle-");
 
+const isElapsedQueuedTextOverlaySource = (source: SceneSource, nowMs: number): boolean =>
+  source.kind === "text" &&
+  isQueuedTextOverlaySource(source) &&
+  source.visible &&
+  !source.locked &&
+  source.contentSource === "manual" &&
+  source.visibilityMode === "timed" &&
+  source.activatedAtMs > 0 &&
+  source.activatedAtMs + Math.max(0, source.displayDurationMs) <= nowMs;
+
 const serializeTextOverlayLines = (value: string, maxLines: number): string[] => {
   const lineLimit = Math.round(clampRange(finiteNumber(maxLines, 1), 1, 4));
   return value
     .split(/\r?\n/)
-    .map((line) => truncateOverlayText(line, textOverlayLineMaxLength))
+    .map((line) => truncateOverlayText(line, textOverlayLineMaxLength, normalizeCaptionOverlayText))
     .filter((line) => line.length > 0)
     .slice(0, lineLimit);
 };
@@ -2952,6 +3444,8 @@ const normalizeOverlayText = (value: string): string =>
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+
+const normalizeCaptionOverlayText = (value: string): string => normalizeCaptionDisplayWhitespace(redactSensitiveText(value));
 
 const redactOverlayUrls = (value: string): string =>
   value
@@ -2967,21 +3461,15 @@ const redactOverlayUrlToken = (token: string): string => {
   return `[link]${trailing}`;
 };
 
-const truncateOverlayText = (value: string, maxLength: number): string => {
-  const clean = breakLongOverlayTokens(normalizeOverlayText(value));
-  if (clean.length <= maxLength) {
-    return clean;
-  }
-  return `${clean.slice(0, Math.max(0, maxLength - 3)).trim()}...`;
-};
+const truncateOverlayText = (value: string, maxLength: number, normalize = normalizeOverlayText): string =>
+  truncateDisplayText(breakLongOverlayTokens(normalize(value)), maxLength, "...");
 
 const breakLongOverlayTokens = (value: string): string =>
   value
     .split(/(\s+)/)
     .map((part) => (part.trim().length === 0 ? part : breakLongOverlayToken(part)))
     .join("")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/\s+/g, " ");
 
 const breakLongOverlayToken = (value: string): string => {
   const redactedMarkerPattern = /(\[redacted\])/i;
@@ -2994,14 +3482,4 @@ const breakLongOverlayToken = (value: string): string => {
   return breakLongOverlayTokenSegment(value);
 };
 
-const breakLongOverlayTokenSegment = (value: string): string => {
-  const characters = Array.from(value);
-  if (characters.length <= textOverlayTokenMaxLength) {
-    return value;
-  }
-  const chunks: string[] = [];
-  for (let index = 0; index < characters.length; index += textOverlayTokenMaxLength) {
-    chunks.push(characters.slice(index, index + textOverlayTokenMaxLength).join(""));
-  }
-  return chunks.join(" ");
-};
+const breakLongOverlayTokenSegment = (value: string): string => breakDisplayToken(value, textOverlayTokenMaxLength);

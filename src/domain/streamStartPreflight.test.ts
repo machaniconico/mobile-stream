@@ -17,9 +17,26 @@ import {
   formatStreamStartPreflightBlockMessage
 } from "./streamStartPreflight";
 import type { StreamValidationEvidenceRunManifestItem } from "./streamValidationEvidence";
+import type { EncoderCompatibilityState } from "./encoderCompatibility";
+import {
+  createEvidenceHistoryPersistence,
+  createEvidencePersistenceSnapshot,
+  type EvidencePersistenceStatus
+} from "./evidencePersistence";
 
 const validReadiness = () =>
   createReadinessReport(createScreenOnlyScene(), validProfile());
+
+const twitchPresetProfile = (): StudioProfile => {
+  const presetProfile = applyDestinationPreset(validProfile(), "twitch-auto");
+  return {
+    ...presetProfile,
+    destination: {
+      ...presetProfile.destination,
+      streamKey: "live_user_123456"
+    }
+  };
+};
 
 const validProfile = (): StudioProfile => ({
   ...createDefaultStudioProfile(),
@@ -29,6 +46,23 @@ const validProfile = (): StudioProfile => ({
     serverUrl: "rtmps://live.example-stream.test/app",
     streamKey: "dummy-stream-value"
   }
+});
+
+const readyEvidencePersistence = () =>
+  createEvidencePersistenceSnapshot({
+    validationRuns: createEvidenceHistoryPersistence({ status: "ready" }),
+    sessionSummaries: createEvidenceHistoryPersistence({ status: "ready" })
+  });
+
+const encoderCompatibility = (
+  status: EncoderCompatibilityState["status"],
+  message = "Encoder result"
+): EncoderCompatibilityState => ({
+  status,
+  profileKey: "1280:720:30:3500:128",
+  checkedAt: Date.parse("2026-06-23T00:00:00.000Z"),
+  message,
+  report: null
 });
 
 const monitorProfile = (): StudioProfile => ({
@@ -206,10 +240,12 @@ const createShallowDepthTrackedAvatarScene = (): SceneDocument =>
           ...source,
           illustrationRig: {
             ...source.illustrationRig,
+            faceCenterY: 0.415,
+            faceRange: 0.254,
             hairLineY: 0.31,
             eyeLineY: 0.34,
             mouthLineY: 0.49,
-            shoulderLineY: 0.611,
+            shoulderLineY: 0.63,
             sliceCount: 24
           }
         }
@@ -217,6 +253,18 @@ const createShallowDepthTrackedAvatarScene = (): SceneDocument =>
   );
 
 describe("stream start preflight", () => {
+  it("does not carry a plaintext transport warning from the built-in Twitch preset", () => {
+    const profile = twitchPresetProfile();
+    const report = createStreamStartPreflightReport({
+      readiness: createReadinessReport(createScreenOnlyScene(), profile),
+      streamStatus: "idle"
+    });
+
+    expect(profile.destination.protocol).toBe("rtmps");
+    expect(profile.destination.serverUrl).toBe("rtmps://ingest.global-contribute.live-video.net/app");
+    expect(report.issues.map((issue) => issue.code)).not.toContain("readiness-rtmp-not-encrypted");
+  });
+
   it("blocks start when readiness has errors", () => {
     const report = createStreamStartPreflightReport({
       readiness: createReadinessReport(createDefaultScene(), createDefaultStudioProfile()),
@@ -680,6 +728,50 @@ describe("stream start preflight", () => {
     expect(report.warnings.map((issue) => issue.code)).toContain("broadcast-mixer-mic-muted");
   });
 
+  it("warns when auto duck cannot trigger or the Android backend cannot apply it", () => {
+    const profile: StudioProfile = {
+      ...validProfile(),
+      androidPublisherMode: "rootencoder",
+      micEffects: {
+        ...validProfile().micEffects,
+        duckingEnabled: true
+      },
+      broadcastMixer: {
+        ...validProfile().broadcastMixer,
+        mic: { volume: 0, muted: true }
+      }
+    };
+    const report = createStreamStartPreflightReport({
+      readiness: createReadinessReport(createScreenOnlyScene(), profile),
+      streamStatus: "idle",
+      enginePlatform: "android",
+      profile
+    });
+
+    expect(report.warnings.map((issue) => issue.code)).toEqual(
+      expect.arrayContaining(["audio-ducking-mic-silent", "audio-ducking-backend-unsupported"])
+    );
+  });
+
+  it("accepts auto duck on the iOS mixer when the mic channel is live", () => {
+    const profile: StudioProfile = {
+      ...validProfile(),
+      micEffects: {
+        ...validProfile().micEffects,
+        duckingEnabled: true
+      }
+    };
+    const report = createStreamStartPreflightReport({
+      readiness: createReadinessReport(createScreenOnlyScene(), profile),
+      streamStatus: "idle",
+      enginePlatform: "ios",
+      profile
+    });
+
+    expect(report.issues.map((issue) => issue.code)).not.toContain("audio-ducking-mic-silent");
+    expect(report.issues.map((issue) => issue.code)).not.toContain("audio-ducking-backend-unsupported");
+  });
+
   it("uses current face tracking diagnostics instead of stale readiness warnings", () => {
     const profile = {
       ...validProfile(),
@@ -847,6 +939,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -854,6 +947,122 @@ describe("stream start preflight", () => {
     expect(report.canStart).toBe(true);
     expect(report.status).toBe("ready");
     expect(report.issues.map((issue) => issue.code)).not.toContain("validation-youtube-public-not-ready");
+  });
+
+  it.each([
+    ["loading", 0, "validation-evidence-persistence-loading"],
+    ["unavailable", 0, "validation-evidence-persistence-unavailable"],
+    ["ready", 1, "validation-evidence-persistence-pending"]
+  ] as const)(
+    "blocks public YouTube while encrypted evidence is %s with %i pending records",
+    (status, pendingCount, expectedCode) => {
+      const profile = {
+        ...validProfile(),
+        platformPublishing: {
+          ...validProfile().platformPublishing,
+          privacyStatus: "public" as const
+        }
+      };
+      const persistence = createEvidencePersistenceSnapshot({
+        validationRuns: createEvidenceHistoryPersistence({
+          status: status as EvidencePersistenceStatus,
+          pendingCount
+        }),
+        sessionSummaries: createEvidenceHistoryPersistence({ status: "ready" })
+      });
+      const report = createStreamStartPreflightReport({
+        readiness: createReadinessReport(createScreenOnlyScene(), profile),
+        streamStatus: "idle",
+        profile,
+        validation: {
+          status: "ready",
+          recommendedNextStep: "Keep validation evidence fresh."
+        },
+        evidencePersistence: persistence
+      });
+
+      expect(report.canStart).toBe(false);
+      expect(report.blocks.map((issue) => issue.code)).toContain(expectedCode);
+    }
+  );
+
+  it.each([
+    [
+      "public YouTube",
+      () => ({
+        ...validProfile(),
+        platformPublishing: {
+          ...validProfile().platformPublishing,
+          privacyStatus: "public" as const
+        }
+      })
+    ],
+    ["Twitch", twitchPresetProfile]
+  ])("fails closed for %s when encrypted evidence state is omitted", (_label, createProfile) => {
+    const profile = createProfile();
+    const report = createStreamStartPreflightReport({
+      readiness: createReadinessReport(createScreenOnlyScene(), profile),
+      streamStatus: "idle",
+      profile,
+      validation: {
+        status: "ready",
+        recommendedNextStep: "Keep validation evidence fresh."
+      }
+    });
+
+    expect(report.canStart).toBe(false);
+    expect(report.blocks.map((issue) => issue.code)).toContain("validation-evidence-persistence-unavailable");
+  });
+
+  it.each([NaN, Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
+    "fails closed for public YouTube when encrypted evidence pending count is malformed: %s",
+    (pendingCount) => {
+      const profile = {
+        ...validProfile(),
+        platformPublishing: {
+          ...validProfile().platformPublishing,
+          privacyStatus: "public" as const
+        }
+      };
+      const report = createStreamStartPreflightReport({
+        readiness: createReadinessReport(createScreenOnlyScene(), profile),
+        streamStatus: "idle",
+        profile,
+        validation: {
+          status: "ready",
+          recommendedNextStep: "Keep validation evidence fresh."
+        },
+        evidencePersistence: {
+          status: "ready",
+          pendingCount,
+          summary: "Storage ready.",
+          action: "No action."
+        }
+      });
+
+      expect(report.canStart).toBe(false);
+      expect(report.blocks.map((issue) => issue.code)).toContain("validation-evidence-persistence-unavailable");
+    }
+  );
+
+  it("keeps private validation streams available while encrypted evidence storage is recovering", () => {
+    const persistence = createEvidencePersistenceSnapshot({
+      validationRuns: createEvidenceHistoryPersistence({ status: "unavailable" }),
+      sessionSummaries: createEvidenceHistoryPersistence({ status: "ready" })
+    });
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      profile: validProfile(),
+      validation: {
+        status: "needs-test",
+        recommendedNextStep: "Record private validation evidence."
+      },
+      evidencePersistence: persistence
+    });
+
+    expect(report.canStart).toBe(true);
+    expect(report.issues.map((issue) => issue.code)).not.toContain("validation-evidence-persistence-unavailable");
   });
 
   it("blocks Android public YouTube starts when direct MediaCodec publisher mode is not selected", () => {
@@ -881,6 +1090,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -940,6 +1150,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -992,6 +1203,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -1104,6 +1316,7 @@ describe("stream start preflight", () => {
         recommendedNextStep: "Keep validation evidence fresh."
       },
       validationEvidence: vrmRendererValidationEvidence(),
+      evidencePersistence: readyEvidencePersistence(),
       faceTracking: {
         status: "pass",
         enabled: true,
@@ -1210,6 +1423,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -1262,6 +1476,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -1298,6 +1513,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: twitchCredential([TWITCH_CHANNEL_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -1342,6 +1558,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: twitchCredential([TWITCH_CHANNEL_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -1676,6 +1893,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       platformChatOAuthCredential: twitchCredential([TWITCH_CHANNEL_MANAGE_SCOPE]),
       now: new Date("2026-06-23T00:05:00.000Z")
     });
@@ -2100,6 +2318,7 @@ describe("stream start preflight", () => {
         status: "ready",
         recommendedNextStep: "Keep validation evidence fresh."
       },
+      evidencePersistence: readyEvidencePersistence(),
       chatReader: { enabled: true },
       platformChatAuth: {
         youtubeAccessToken: "",
@@ -2193,6 +2412,37 @@ describe("stream start preflight", () => {
     expect(report.blocks.map((issue) => issue.code)).toContain("operation-stop-pending");
   });
 
+  it("blocks a new launch until a previously failed Stop is confirmed", () => {
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      operationStatus: {
+        kind: "error",
+        action: "stop",
+        message: "Stop failed: native shutdown is unconfirmed."
+      }
+    });
+
+    expect(report.canStart).toBe(false);
+    expect(report.blocks.map((issue) => issue.code)).toContain("operation-stop-failed");
+    expect(report.primaryAction).toContain("Retry Stop");
+  });
+
+  it("keeps a failed start retryable when no native Stop failure was reported", () => {
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      operationStatus: {
+        kind: "error",
+        action: "start",
+        message: "Start failed: profile changed."
+      }
+    });
+
+    expect(report.canStart).toBe(true);
+    expect(report.warnings.map((issue) => issue.code)).toContain("operation-start-failed");
+  });
+
   it("blocks headphone self-monitoring when the device route is speaker", () => {
     const profile = monitorProfile();
     const report = createStreamStartPreflightReport({
@@ -2245,5 +2495,59 @@ describe("stream start preflight", () => {
 
     expect(formatStreamStartPreflightBlockMessage(report)).toContain("Launch preflight blocked:");
     expect(formatStreamStartPreflightBlockMessage(report)).toContain("Stream key is required.");
+  });
+
+  it("blocks a quality profile rejected by the device encoder", () => {
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      encoderCompatibility: encoderCompatibility("unsupported", "1080p60 is unavailable")
+    });
+
+    expect(report.canStart).toBe(false);
+    expect(report.blocks).toContainEqual(
+      expect.objectContaining({
+        code: "quality-device-encoder-unsupported",
+        area: "quality",
+        message: "1080p60 is unavailable"
+      })
+    );
+  });
+
+  it("surfaces a failed device check as a public-launch warning", () => {
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      encoderCompatibility: encoderCompatibility("error", "Native check timed out")
+    });
+
+    expect(report.canStart).toBe(true);
+    expect(report.warnings).toContainEqual(
+      expect.objectContaining({ code: "quality-device-encoder-check-failed", area: "quality" })
+    );
+  });
+
+  it("preserves a configured encoder warning for public launch policy", () => {
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      encoderCompatibility: encoderCompatibility("warning", "Software-only H.264 encoder")
+    });
+
+    expect(report.canStart).toBe(true);
+    expect(report.warnings).toContainEqual(
+      expect.objectContaining({ code: "quality-device-encoder-warning", area: "quality" })
+    );
+  });
+
+  it("allows the automatic start-time check when no manual check has run", () => {
+    const report = createStreamStartPreflightReport({
+      readiness: validReadiness(),
+      streamStatus: "idle",
+      encoderCompatibility: encoderCompatibility("unchecked")
+    });
+
+    expect(report.issues.map((issue) => issue.code)).not.toContain("quality-device-encoder-unsupported");
+    expect(report.issues.map((issue) => issue.code)).not.toContain("quality-device-encoder-check-failed");
   });
 });

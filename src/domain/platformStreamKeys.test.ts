@@ -85,6 +85,11 @@ describe("platformStreamKeys", () => {
       },
       body: expect.stringContaining("\"isReusable\":true")
     });
+    expect(JSON.parse(fetcher.mock.calls[0][1].body ?? "{}").cdn).toEqual({
+      ingestionType: "rtmp",
+      frameRate: "variable",
+      resolution: "variable"
+    });
     expect(fetcher.mock.calls[0][0]).not.toContain("yt-access");
     expect(result.profile.destination).toMatchObject({
       platform: "youtube-live",
@@ -99,6 +104,52 @@ describe("platformStreamKeys", () => {
     expect(result.profile.platformPublishing.youtubeBroadcastStatus).toBe("");
     expect(result.profile.platformPublishing.youtubeStreamStatus).toBe("");
     expect(result.profile.platformPublishing.youtubeStatusCheckedAt).toBe("");
+  });
+
+  it.each([
+    ["720p landscape", 1280, 720, 30],
+    ["1080p landscape", 1920, 1080, 60],
+    ["540p landscape", 960, 540, 30],
+    ["720p portrait", 720, 1280, 30],
+    ["1080p portrait", 1080, 1920, 60],
+    ["custom landscape", 1600, 900, 60]
+  ] as const)("uses paired YouTube auto-detection for %s output", async (_label, width, height, fps) => {
+    const fetcher = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: "stream-variable",
+        cdn: {
+          ingestionInfo: {
+            streamName: "yt-variable-key",
+            rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2"
+          }
+        }
+      })
+    });
+    const baseProfile = createDefaultStudioProfile();
+
+    await rotateYouTubeStreamKey(
+      {
+        ...baseProfile,
+        quality: {
+          ...baseProfile.quality,
+          id: "quality-custom",
+          name: "Custom output",
+          width,
+          height,
+          fps
+        }
+      },
+      youtubeCredential(),
+      fetcher
+    );
+
+    expect(JSON.parse(fetcher.mock.calls[0][1].body ?? "{}").cdn).toEqual({
+      ingestionType: "rtmp",
+      frameRate: "variable",
+      resolution: "variable"
+    });
   });
 
   it("syncs Twitch stream keys through Helix and keeps the current Twitch ingest preset", async () => {

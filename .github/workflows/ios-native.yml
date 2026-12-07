@@ -37,6 +37,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run iOS Swift behavioral tests
+        run: npm test -- scripts/native-ios-audio-pcm-queue.test.mjs scripts/native-audio-monitor-backpressure.test.mjs scripts/native-audio-monitor-recovery.test.mjs scripts/native-microphone-limiter.test.mjs scripts/native-microphone-noise-gate.test.mjs scripts/native-microphone-noise-gate-parity.test.mjs scripts/native-microphone-effects.test.mjs
+
       - name: Install iOS pods
         run: bundle exec pod install --project-directory=ios
 

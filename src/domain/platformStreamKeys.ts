@@ -8,7 +8,6 @@ import {
   getDestinationPreset,
   type DestinationPresetId,
   type DestinationProfile,
-  type QualityProfile,
   type StudioProfile
 } from "./profiles";
 import {
@@ -148,8 +147,8 @@ export const rotateYouTubeStreamKey = async (
       },
       cdn: {
         ingestionType: "rtmp",
-        frameRate: qualityToYouTubeFrameRate(profile.quality),
-        resolution: qualityToYouTubeResolution(profile.quality)
+        resolution: "variable",
+        frameRate: "variable"
       },
       contentDetails: {
         isReusable: true
@@ -310,24 +309,6 @@ const readPlatformStreamKeyJson = async <T>(
       statusCode: response.status
     });
   }
-};
-
-const qualityToYouTubeFrameRate = (quality: QualityProfile): "30fps" | "60fps" => (quality.fps === 60 ? "60fps" : "30fps");
-
-const qualityToYouTubeResolution = (quality: QualityProfile): "720p" | "1080p" | "1440p" | "2160p" | "variable" => {
-  if (quality.height <= 720) {
-    return "720p";
-  }
-  if (quality.height <= 1080) {
-    return "1080p";
-  }
-  if (quality.height <= 1440) {
-    return "1440p";
-  }
-  if (quality.height <= 2160) {
-    return "2160p";
-  }
-  return "variable";
 };
 
 const normalizeSingleLine = (value: unknown): string => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");

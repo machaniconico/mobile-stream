@@ -5,10 +5,19 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { argv, cwd, exit } from "node:process";
 import { pathToFileURL } from "node:url";
 import {
+  androidNativeVerificationArtifactPath,
+  iosNativeVerificationArtifactPath,
+  gitleaksHistoryBaselinePath,
+  gitleaksHistoryScanArtifactPath,
   releaseConfigArtifactPaths,
   requiredReleaseArtifactGroups,
-  requiredReleaseGateLabels
+  requiredReleaseGateLabels,
+  sourceSecretScanArtifactGroup,
+  sourceSecretScanArtifactPath
 } from "./release-artifact-policy.mjs";
+import { validateGitleaksHistoryScanReport } from "./verify-gitleaks-history.mjs";
+import { validateIosNativeVerificationArtifacts } from "./verify-ios-native.mjs";
+import { validateAndroidNativeVerificationArtifacts } from "./verify-android-native.mjs";
 import { validateDistributionArtifactsInReport } from "./verify-distribution-artifacts.mjs";
 import { validateDashboardEvidenceInReport } from "./verify-platform-dashboard-evidence.mjs";
 import { storeSubmissionArtifactGroup, validateStoreSubmissionInReport } from "./verify-store-submission-checklist.mjs";
@@ -128,13 +137,40 @@ export function validateReport(report, options) {
 }
 
 function validateReportAge(report, options, fail) {
+  const startedAt = timestampMs(report?.startedAt);
+  const finishedAt = timestampMs(report?.finishedAt);
+  if (startedAt === null) {
+    fail("Report startedAt timestamp is missing or invalid.");
+  }
+  if (finishedAt === null) {
+    fail("Report finishedAt timestamp is missing or invalid.");
+    return;
+  }
+  if (startedAt !== null && finishedAt < startedAt) {
+    fail("Report finishedAt timestamp is before startedAt.");
+  }
+  validateReportDuration(report, startedAt, finishedAt, fail);
+
   const ageHours = ageInHours(report?.finishedAt, new Date());
   if (ageHours === null) {
-    fail("Report finishedAt timestamp is missing or invalid.");
     return;
   }
   if (ageHours > options.maxAgeHours) {
     fail(`Report is ${ageHours}h old, above the ${options.maxAgeHours}h release-report gate.`);
+  }
+}
+
+function validateReportDuration(report, startedAt, finishedAt, fail) {
+  if (!Number.isFinite(report?.durationMs) || report.durationMs < 0) {
+    fail("Report durationMs is missing or invalid.");
+    return;
+  }
+  if (startedAt === null || finishedAt === null || finishedAt < startedAt) {
+    return;
+  }
+  const observedDurationMs = finishedAt - startedAt;
+  if (Math.abs(observedDurationMs - report.durationMs) > 1_000) {
+    fail("Report durationMs does not match startedAt/finishedAt.");
   }
 }
 
@@ -179,9 +215,34 @@ function validateGates(report, options, fail) {
     if (gate?.status !== "passed" && !allowedDirtySkip) {
       fail(`Gate ${JSON.stringify(gate?.label || "-")} must be passed, got ${JSON.stringify(gate?.status)}.`);
     }
-    if (!Number.isFinite(gate?.durationMs) || gate.durationMs < 0) {
-      fail(`Gate ${JSON.stringify(gate?.label || "-")} is missing a valid durationMs.`);
-    }
+    validateGateTiming(gate, fail);
+  }
+}
+
+function validateGateTiming(gate, fail) {
+  const label = JSON.stringify(gate?.label || "-");
+  const startedAt = timestampMs(gate?.startedAt);
+  const finishedAt = timestampMs(gate?.finishedAt);
+  if (startedAt === null) {
+    fail(`Gate ${label} startedAt timestamp is missing or invalid.`);
+  }
+  if (finishedAt === null) {
+    fail(`Gate ${label} finishedAt timestamp is missing or invalid.`);
+    return;
+  }
+  if (startedAt !== null && finishedAt < startedAt) {
+    fail(`Gate ${label} finishedAt timestamp is before startedAt.`);
+  }
+  if (!Number.isFinite(gate?.durationMs) || gate.durationMs < 0) {
+    fail(`Gate ${label} is missing a valid durationMs.`);
+    return;
+  }
+  if (startedAt === null || finishedAt < startedAt) {
+    return;
+  }
+  const observedDurationMs = finishedAt - startedAt;
+  if (Math.abs(observedDurationMs - gate.durationMs) > 1_000) {
+    fail(`Gate ${label} durationMs does not match startedAt/finishedAt.`);
   }
 }
 
@@ -276,13 +337,22 @@ function validateArtifacts(report, options, fail) {
   if (!artifacts.some((artifact) => artifact?.group === "web" && /\.css$/.test(artifact.path))) {
     fail("Report is missing a web CSS asset artifact.");
   }
+  if (!artifactPaths.has(sourceSecretScanArtifactPath)) {
+    fail(`Report is missing source secret scan artifact ${sourceSecretScanArtifactPath}.`);
+  }
+  if (!artifactPaths.has(gitleaksHistoryScanArtifactPath)) {
+    fail(`Report is missing gitleaks history scan artifact ${gitleaksHistoryScanArtifactPath}.`);
+  }
 
   for (const artifact of artifacts) {
     validateArtifactRecord(artifact, fail);
   }
-  validateDistributionArtifactsInReport(artifacts, fail);
-  validateDashboardEvidenceInReport(artifacts, fail);
-  validateStoreSubmissionInReport(artifacts, fail);
+  validateGitleaksHistoryScanArtifactInReport(report, artifacts, options, fail);
+  validateSourceSecretScanArtifactInReport(report, artifacts, options, fail);
+  validateNativeBuildArtifactsInReport(report, artifacts, options, fail);
+  validateDistributionArtifactsInReport(report, artifacts, options, fail);
+  validateDashboardEvidenceInReport(report, artifacts, options, fail);
+  validateStoreSubmissionInReport(report, artifacts, options, fail);
   validateStoreReleaseReportInReleaseReport(artifacts, fail, {
     expectedCommit: report.git?.commit || "",
     allowDirty: options.allowDirty,
@@ -290,6 +360,103 @@ function validateArtifacts(report, options, fail) {
     maxAgeHours: options.maxAgeHours
   });
   validatePhysicalDevicePreflightInReport(report, artifacts, options, fail);
+}
+
+function validateGitleaksHistoryScanArtifactInReport(report, artifacts, options, fail) {
+  const artifact = artifacts.find(
+    (candidate) => candidate?.group === sourceSecretScanArtifactGroup && candidate?.path === gitleaksHistoryScanArtifactPath
+  );
+  if (!artifact) {
+    return;
+  }
+  let scan;
+  try {
+    scan = readJsonFile(artifact.path, "gitleaks history scan");
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  for (const failure of validateGitleaksHistoryScanReport(scan, {
+    expectedBaselineSha256: fileSha256(gitleaksHistoryBaselinePath),
+    expectedGitCommit: report?.git?.commit || "",
+    allowDirty: options.allowDirty,
+    allowCommitMismatch: options.allowCommitMismatch,
+    releaseStartedAt: report?.startedAt || "",
+    releaseFinishedAt: report?.finishedAt || ""
+  })) {
+    fail(failure);
+  }
+}
+
+function validateSourceSecretScanArtifactInReport(report, artifacts, options, fail) {
+  const artifact = artifacts.find(
+    (candidate) => candidate?.group === sourceSecretScanArtifactGroup && candidate?.path === sourceSecretScanArtifactPath
+  );
+  if (!artifact) {
+    return;
+  }
+  let scan;
+  try {
+    scan = readJsonFile(artifact.path, "source secret scan");
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  if (scan?.app !== "MobileLiveCaster" || scan?.type !== "source-secret-scan" || scan?.reportVersion !== 1) {
+    fail("Source secret scan artifact is not a MobileLiveCaster source-secret-scan reportVersion 1 file.");
+  }
+  if (scan?.status !== "passed") {
+    fail(`Source secret scan artifact did not pass. Status: ${scan?.status || "-"}.`);
+  }
+  if (!Number.isInteger(scan?.findingCount) || scan.findingCount !== 0) {
+    fail("Source secret scan artifact must report zero findings.");
+  }
+  if (!Array.isArray(scan?.scannedFiles) || scan.scannedFiles.length === 0 || !Number.isInteger(scan?.scannedBytes) || scan.scannedBytes <= 0) {
+    fail("Source secret scan artifact is missing scanned file and byte evidence.");
+  }
+  validateManifestGitProvenance(
+    scan?.git,
+    {
+      label: "Source secret scan artifact",
+      currentCommit: String(report?.git?.commit || ""),
+      allowDirty: options.allowDirty,
+      allowCommitMismatch: options.allowCommitMismatch
+    },
+    failuresFrom(fail)
+  );
+  const scanGeneratedAt = Date.parse(String(scan?.generatedAt || ""));
+  if (!Number.isFinite(scanGeneratedAt)) {
+    fail("Source secret scan artifact generatedAt timestamp is missing or invalid.");
+    return;
+  }
+  const reportStartedAt = Date.parse(String(report?.startedAt || ""));
+  const reportFinishedAt = Date.parse(String(report?.finishedAt || ""));
+  if (Number.isFinite(reportStartedAt) && scanGeneratedAt < reportStartedAt) {
+    fail("Source secret scan artifact generatedAt is before the release report startedAt.");
+  }
+  if (Number.isFinite(reportFinishedAt) && scanGeneratedAt > reportFinishedAt) {
+    fail("Source secret scan artifact generatedAt is after the release report finishedAt.");
+  }
+}
+
+function validateNativeBuildArtifactsInReport(report, artifacts, options, fail) {
+  for (const failure of validateAndroidNativeVerificationArtifacts(artifacts, {
+    reportPath: androidNativeVerificationArtifactPath,
+    releaseFinishedAt: report?.finishedAt || "",
+    releaseGitCommit: report?.git?.commit || "",
+    maxAgeHours: options.maxAgeHours
+  })) {
+    fail(failure);
+  }
+
+  for (const failure of validateIosNativeVerificationArtifacts(artifacts, {
+    reportPath: iosNativeVerificationArtifactPath,
+    releaseFinishedAt: report?.finishedAt || "",
+    releaseGitCommit: report?.git?.commit || "",
+    maxAgeHours: options.maxAgeHours
+  })) {
+    fail(failure);
+  }
 }
 
 function validatePhysicalDevicePreflightInReport(report, artifacts, options, fail) {
@@ -325,16 +492,20 @@ function validatePhysicalDevicePreflightInReport(report, artifacts, options, fai
   })) {
     fail(failure);
   }
-  validatePhysicalDevicePreflightGateEvidence(report, preflight, fail);
+  for (const failure of validatePhysicalDevicePreflightGateEvidence(report, preflightArtifact, preflight)) {
+    fail(failure);
+  }
 }
 
-function validatePhysicalDevicePreflightGateEvidence(report, preflight, fail) {
+export function validatePhysicalDevicePreflightGateEvidence(report, preflightArtifact, preflight) {
+  const failures = [];
+  const fail = (message) => failures.push(message);
   const gate = (Array.isArray(report?.gates) ? report.gates : []).find(
     (entry) => entry?.label === "Verify physical device preflight"
   );
   if (!gate) {
     fail("Release report is missing the physical-device preflight gate record.");
-    return;
+    return failures;
   }
   if (gate.status !== "passed") {
     fail(`Physical-device preflight gate must be passed, got ${JSON.stringify(gate.status)}.`);
@@ -342,19 +513,47 @@ function validatePhysicalDevicePreflightGateEvidence(report, preflight, fail) {
   const evidence = gate.evidence;
   if (!evidence || typeof evidence !== "object") {
     fail("Physical-device preflight gate evidence is missing.");
-    return;
+    return failures;
+  }
+  const evidencePath =
+    typeof evidence.path === "string" && !isAbsolute(evidence.path) ? workspaceRelativePath(evidence.path) : "";
+  const artifactPath =
+    typeof preflightArtifact?.path === "string" && !isAbsolute(preflightArtifact.path)
+      ? workspaceRelativePath(preflightArtifact.path)
+      : "";
+  if (!evidencePath || !artifactPath || evidencePath !== artifactPath) {
+    fail("Physical-device preflight gate evidence path does not match the preflight artifact record.");
+  }
+  if (evidence.sha256 !== preflightArtifact.sha256) {
+    fail("Physical-device preflight gate evidence SHA-256 does not match the preflight artifact record.");
   }
   const runbook = evidence.runbook;
   if (!runbook || typeof runbook !== "object") {
     fail("Physical-device preflight gate evidence is missing runbook summary.");
-    return;
+    return failures;
   }
   const steps = Array.isArray(preflight?.runbook?.steps) ? preflight.runbook.steps : [];
   const expectedSummary = typeof preflight?.runbook?.summary === "string" ? preflight.runbook.summary : "";
   const expectedStepIds = steps.map((step) => String(step?.id || "")).filter(Boolean);
   const readyStepCount = steps.filter((step) => step?.status === "ready-to-run" && step?.deviceReady === true).length;
   const waitingStepCount = steps.filter((step) => step?.status === "waiting-for-device" || step?.deviceReady !== true).length;
+  const expectedGeneratedAt = typeof preflight?.generatedAt === "string" ? preflight.generatedAt : "";
+  const expectedMode = typeof preflight?.mode === "string" ? preflight.mode : "";
+  const expectedAndroidDeviceCount = preflight?.platforms?.android?.devices?.length || 0;
+  const expectedIosDeviceCount = preflight?.platforms?.ios?.devices?.length || 0;
 
+  if (evidence.generatedAt !== expectedGeneratedAt) {
+    fail("Physical-device preflight gate generatedAt does not match the preflight artifact.");
+  }
+  if (evidence.mode !== expectedMode) {
+    fail("Physical-device preflight gate mode does not match the preflight artifact.");
+  }
+  if (evidence.androidDeviceCount !== expectedAndroidDeviceCount) {
+    fail("Physical-device preflight gate Android device count does not match the preflight artifact.");
+  }
+  if (evidence.iosDeviceCount !== expectedIosDeviceCount) {
+    fail("Physical-device preflight gate iOS device count does not match the preflight artifact.");
+  }
   if (runbook.summary !== expectedSummary) {
     fail("Physical-device preflight gate runbook summary does not match the preflight artifact.");
   }
@@ -370,6 +569,7 @@ function validatePhysicalDevicePreflightGateEvidence(report, preflight, fail) {
   if (JSON.stringify(runbook.stepIds || []) !== JSON.stringify(expectedStepIds)) {
     fail("Physical-device preflight gate runbook step IDs do not match the preflight artifact.");
   }
+  return failures;
 }
 
 function validateArtifactRecord(artifact, fail) {
@@ -382,7 +582,13 @@ function validateArtifactRecord(artifact, fail) {
     fail(`Artifact path must be workspace-relative: ${artifact.path}.`);
     return;
   }
-  if (!Number.isFinite(artifact.bytes) || artifact.bytes <= 0 || !isSha256(artifact.sha256)) {
+  const allowsEmptyIosBundleFile = artifact.group === "ios" && artifact.path !== iosNativeVerificationArtifactPath;
+  if (
+    !Number.isFinite(artifact.bytes) ||
+    artifact.bytes < 0 ||
+    (!allowsEmptyIosBundleFile && artifact.bytes === 0) ||
+    !isSha256(artifact.sha256)
+  ) {
     fail(`Artifact ${artifactPath} is missing valid bytes or sha256 metadata.`);
     return;
   }
@@ -655,8 +861,8 @@ function commandOutput(command, args) {
 }
 
 function ageInHours(value, now) {
-  const timestamp = Date.parse(String(value));
-  if (!Number.isFinite(timestamp)) {
+  const timestamp = timestampMs(value);
+  if (timestamp === null) {
     return null;
   }
   const ageMs = now.getTime() - timestamp;
@@ -664,6 +870,11 @@ function ageInHours(value, now) {
     return null;
   }
   return Math.floor(ageMs / 3_600_000);
+}
+
+function timestampMs(value) {
+  const timestamp = Date.parse(String(value));
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 
 function isSha256(value) {

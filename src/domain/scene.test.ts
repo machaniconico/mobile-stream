@@ -3,6 +3,7 @@ import {
   addSource,
   analyzeAvatarIllustrationAlphaMask,
   activateTimedTextSource,
+  applyQuickTextOverlayDeckCue,
   applyQuickTextOverlayPreset,
   applyInferredAvatarIllustrationRig,
   applyTextOverlayPresetStyle,
@@ -13,11 +14,13 @@ import {
   createDefaultSceneCollection,
   createDefaultScene,
   createLiveCaptionTextSource,
+  createQuickTextOverlayDeck,
   createSceneFromTemplate,
   createSubtitleTextSource,
   createSource,
   createTextOverlayPresetSource,
   createTextOverlayRuntimeStatus,
+  defaultQuickTextOverlayDeckInput,
   duplicateActiveScene,
   ensureLiveCaptionTextSource,
   formatTimerOverlayText,
@@ -25,10 +28,12 @@ import {
   hideTextOverlays,
   inferAvatarIllustrationRig,
   manualTextOverlayPresets,
+  normalizeQuickTextOverlayDeckInput,
   quickTextOverlayDurationPresets,
   quickTextOverlayPresetActions,
   normalizeSceneCollection,
   normalizeSceneDocument,
+  placeLiveCaptionPreset,
   quickTextOverlayPresets,
   quickTextOverlayPresetGroups,
   pinQuickTextOverlayPreset,
@@ -42,13 +47,16 @@ import {
   setActiveScene,
   setLocked,
   setVisibility,
+  selectAvatarIllustrationLandmarkAnalysis,
   showPersistentTextOverlay,
   showQuickTextOverlayPreset,
   showTimedTextOverlay,
   stripTransientSceneCollectionRuntime,
   stripTransientSceneRuntime,
   syncLiveCaptionTextSourceForSettings,
+  toAndroidRenderGraph,
   toRenderGraph,
+  updateQuickTextOverlayDeckInput,
   updateSource,
   updateSceneTransition,
   updateTransform
@@ -244,7 +252,7 @@ describe("scene document", () => {
     });
   });
 
-  it("builds render payloads for legacy avatar sources without motion data", () => {
+  it("builds render payloads for legacy avatar sources without motion or rig data", () => {
     const scene = createDefaultScene();
     const legacyScene = {
       ...scene,
@@ -252,7 +260,7 @@ describe("scene document", () => {
         if (source.kind !== "pngtuber") {
           return source;
         }
-        const { motion: _motion, ...legacyAvatar } = source;
+        const { illustrationRig: _illustrationRig, motion: _motion, ...legacyAvatar } = source;
         return legacyAvatar;
       })
     } as typeof scene;
@@ -263,6 +271,11 @@ describe("scene document", () => {
     expect(avatarNode?.payload.headYaw).toBe(0);
     expect(avatarNode?.payload.meshWarp).toBe(0);
     expect(avatarNode?.payload.eyeSquint).toBe(0);
+    expect(avatarNode?.payload.leftEyeSquint).toBe(0);
+    expect(avatarNode?.payload.rightEyeSquint).toBe(0);
+    expect(avatarNode?.payload.rigDeformationMode).toBe("slices-v1");
+    expect(avatarNode?.payload.rigMeshColumns).toBe(8);
+    expect(avatarNode?.payload.rigMeshRows).toBe(16);
     expect(avatarNode?.payload.rigFaceCenterX).toBe(0.5);
     expect(avatarNode?.payload.rigFaceCenterY).toBe(0.39);
     expect(avatarNode?.payload.rigLeftEyeX).toBe(0.42);
@@ -272,17 +285,125 @@ describe("scene document", () => {
     expect(avatarNode?.payload.imageUri).toBe("");
   });
 
+  it("keeps persisted legacy illustration rigs on slices-v1 while new inferred rigs use mesh-v1", () => {
+    const scene = createDefaultScene();
+    const legacyScene = {
+      ...scene,
+      sources: scene.sources.map((source) => {
+        if (source.kind !== "pngtuber") {
+          return source;
+        }
+        const {
+          deformationMode: _deformationMode,
+          meshColumns: _meshColumns,
+          meshRows: _meshRows,
+          ...legacyRig
+        } = source.illustrationRig;
+        return { ...source, illustrationRig: legacyRig };
+      })
+    };
+    const normalized = normalizeSceneDocument(legacyScene);
+    const legacyAvatar = normalized.sources.find((source) => source.kind === "pngtuber");
+    const missingRigScene = {
+      ...scene,
+      sources: scene.sources.map((source) => {
+        if (source.kind !== "pngtuber") {
+          return source;
+        }
+        const { illustrationRig: _illustrationRig, ...sourceWithoutRig } = source;
+        return sourceWithoutRig;
+      })
+    };
+    const inferredAvatar = normalizeSceneDocument(missingRigScene).sources.find((source) => source.kind === "pngtuber");
+    const inferred = inferAvatarIllustrationRig();
+
+    expect(legacyAvatar?.illustrationRig).toMatchObject({
+      deformationMode: "slices-v1",
+      meshColumns: 8,
+      meshRows: 16
+    });
+    expect(inferredAvatar?.illustrationRig).toMatchObject({
+      deformationMode: "slices-v1",
+      meshColumns: 8,
+      meshRows: 16,
+      faceCenterY: 0.39
+    });
+    expect(inferred).toMatchObject({ deformationMode: "mesh-v1", meshColumns: 8, meshRows: 16 });
+  });
+
+  it("rounds and clamps persisted illustration mesh dimensions", () => {
+    const scene = createDefaultScene();
+    const persisted = {
+      ...scene,
+      sources: scene.sources.map((source) =>
+        source.kind === "pngtuber"
+          ? {
+              ...source,
+              illustrationRig: {
+                ...source.illustrationRig,
+                deformationMode: "mesh-v1",
+                meshColumns: 99.6,
+                meshRows: -4.2
+              }
+            }
+          : source
+      )
+    };
+    const avatar = normalizeSceneDocument(persisted).sources.find((source) => source.kind === "pngtuber");
+
+    expect(avatar?.illustrationRig).toMatchObject({
+      deformationMode: "mesh-v1",
+      meshColumns: 16,
+      meshRows: 8
+    });
+  });
+
+  it("renders mesh grid and independent eye squint payload values", () => {
+    const scene = updateSource(createDefaultScene(), "source-avatar", (source) =>
+      source.kind === "pngtuber"
+        ? {
+            ...source,
+            illustrationRig: { ...source.illustrationRig, deformationMode: "mesh-v1", meshColumns: 12, meshRows: 24 },
+            motion: {
+              ...source.motion,
+              leftEyeSquint: 0.8,
+              rightEyeSquint: 0.2,
+              eyeSquint: 0.5
+            }
+          }
+        : source
+    );
+    const payload = toRenderGraph(scene).find((node) => node.id === "source-avatar")?.payload;
+
+    expect(payload).toMatchObject({
+      rigDeformationMode: "mesh-v1",
+      rigMeshColumns: 12,
+      rigMeshRows: 24,
+      leftEyeSquint: 0.8,
+      rightEyeSquint: 0.2,
+      eyeSquint: 0.5
+    });
+  });
+
   it("persists and renders Live2D model3 JSON URIs", () => {
     const live2d = createSource("live2d");
     if (live2d.kind !== "live2d") {
       throw new Error("Expected Live2D source.");
     }
+    const { leftEyeSquint: _leftEyeSquint, rightEyeSquint: _rightEyeSquint, ...legacyLive2dMotion } = live2d.motion;
     const scene = addSource(createDefaultScene(), {
       ...live2d,
       modelId: "hiyori",
       modelJsonUri: " file:///models/hiyori/hiyori.model3.json\n",
       mouthOpen: 0.42,
-      motion: { ...live2d.motion, headYaw: 0.5, headPitch: -0.25, mouthDeform: 0.72, confidence: 0.88 }
+      motion: {
+        ...legacyLive2dMotion,
+        headYaw: 0.5,
+        headPitch: -0.25,
+        eyeSquint: 0.6,
+        mouthDeform: 0.72,
+        confidence: 0.88
+      }
     });
     const normalized = normalizeSceneDocument(scene);
     const live2dSource = normalized.sources.find((source) => source.kind === "live2d");
@@ -302,6 +423,12 @@ describe("scene document", () => {
       live2dParamMouthOpenY: 0.72,
       live2dLookAtYaw: 0.5
     });
+    expect(live2dSource?.motion).toMatchObject({ eyeSquint: 0.6, leftEyeSquint: 0.6, rightEyeSquint: 0.6 });
+    expect(live2dNode?.payload).not.toHaveProperty("leftEyeSquint");
+    expect(live2dNode?.payload).not.toHaveProperty("rightEyeSquint");
+    expect(live2dNode?.payload).not.toHaveProperty("rigDeformationMode");
+    expect(live2dNode?.payload).not.toHaveProperty("rigMeshColumns");
+    expect(live2dNode?.payload).not.toHaveProperty("rigMeshRows");
     expect(JSON.parse(String(live2dNode?.payload.live2dRuntimePoseJson))).toMatchObject({
       status: "active",
       confidence: 0.88,
@@ -317,12 +444,13 @@ describe("scene document", () => {
     if (vrm.kind !== "vrm") {
       throw new Error("Expected VRM source.");
     }
+    const { leftEyeSquint: _leftEyeSquint, rightEyeSquint: _rightEyeSquint, ...legacyVrmMotion } = vrm.motion;
     const scene = addSource(createDefaultScene(), {
       ...vrm,
       modelId: "vroid-avatar",
       modelUri: " file:///models/vroid/avatar.vrm\n",
       mouthOpen: 0.42,
-      motion: { ...vrm.motion, headYaw: 0.31, confidence: 0.88 }
+      motion: { ...legacyVrmMotion, headYaw: 0.31, eyeSquint: 0.6, confidence: 0.88 }
     });
     const normalized = normalizeSceneDocument(scene);
     const vrmSource = normalized.sources.find((source) => source.kind === "vrm");
@@ -340,6 +468,12 @@ describe("scene document", () => {
       vrmRuntimeStatus: "active",
       vrmLookAtYaw: 0.31
     });
+    expect(vrmSource?.motion).toMatchObject({ eyeSquint: 0.6, leftEyeSquint: 0.6, rightEyeSquint: 0.6 });
+    expect(vrmNode?.payload).not.toHaveProperty("leftEyeSquint");
+    expect(vrmNode?.payload).not.toHaveProperty("rightEyeSquint");
+    expect(vrmNode?.payload).not.toHaveProperty("rigDeformationMode");
+    expect(vrmNode?.payload).not.toHaveProperty("rigMeshColumns");
+    expect(vrmNode?.payload).not.toHaveProperty("rigMeshRows");
     expect(JSON.parse(String(vrmNode?.payload.vrmRuntimePoseJson))).toMatchObject({
       status: "active",
       confidence: 0.88,
@@ -359,6 +493,7 @@ describe("scene document", () => {
     expect(fullBody.sliceCount).toBeGreaterThan(bust.sliceCount);
     expect(closeUp.faceRange).toBeGreaterThan(bust.faceRange);
     expect(closeUp.shoulderLineY).toBeGreaterThan(bust.shoulderLineY);
+    expect(bust).toMatchObject({ deformationMode: "mesh-v1", meshColumns: 8, meshRows: 16 });
   });
 
   it("applies inferred illustration rig to selected PNGTuber sources", () => {
@@ -375,7 +510,47 @@ describe("scene document", () => {
       faceCenterY: 0.32,
       shoulderLineY: 0.54,
       mouthLineY: 0.42,
-      sliceCount: 32
+      sliceCount: 24
+    });
+  });
+
+  it("preserves manual deformation topology during auto rig unless explicitly overridden", () => {
+    const scene = updateSource(createDefaultScene(), "source-avatar", (source) =>
+      source.kind === "pngtuber"
+        ? {
+            ...source,
+            illustrationRig: {
+              ...source.illustrationRig,
+              deformationMode: "slices-v1",
+              meshColumns: 12,
+              meshRows: 24,
+              sliceCount: 28
+            }
+          }
+        : source
+    );
+
+    const preserved = applyInferredAvatarIllustrationRig(scene, "source-avatar");
+    const overridden = applyInferredAvatarIllustrationRig(preserved, "source-avatar", {
+      deformationMode: "mesh-v1",
+      meshColumns: 10,
+      meshRows: 20,
+      sliceCount: 30
+    });
+    const preservedAvatar = preserved.sources.find((source) => source.id === "source-avatar");
+    const overriddenAvatar = overridden.sources.find((source) => source.id === "source-avatar");
+
+    expect(preservedAvatar?.kind === "pngtuber" ? preservedAvatar.illustrationRig : null).toMatchObject({
+      deformationMode: "slices-v1",
+      meshColumns: 12,
+      meshRows: 24,
+      sliceCount: 28
+    });
+    expect(overriddenAvatar?.kind === "pngtuber" ? overriddenAvatar.illustrationRig : null).toMatchObject({
+      deformationMode: "mesh-v1",
+      meshColumns: 10,
+      meshRows: 20,
+      sliceCount: 30
     });
   });
 
@@ -393,7 +568,7 @@ describe("scene document", () => {
       faceCenterY: 0.32,
       faceRange: 0.24,
       shoulderLineY: 0.54,
-      sliceCount: 32
+      sliceCount: 24
     });
   });
 
@@ -428,7 +603,7 @@ describe("scene document", () => {
     expect(riggedAvatar?.illustrationRig.eyeLineY).toBeCloseTo(0.341, 2);
     expect(riggedAvatar?.illustrationRig.mouthLineY).toBeCloseTo(0.435, 2);
     expect(riggedAvatar?.illustrationRig.shoulderLineY).toBeCloseTo(0.564, 2);
-    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(32);
+    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(24);
   });
 
   it("uses dark eye and mouth pixel features when auto-rigging a still illustration", () => {
@@ -483,7 +658,128 @@ describe("scene document", () => {
     expect(riggedAvatar?.illustrationRig.mouthCenterX).toBeCloseTo(0.51, 2);
     expect(riggedAvatar?.illustrationRig.eyeLineY).toBeCloseTo(0.33, 2);
     expect(riggedAvatar?.illustrationRig.mouthLineY).toBeCloseTo(0.53, 2);
-    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(36);
+    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(24);
+  });
+
+  it.each([true, false])("does not let a dark collar hide mouth evidence (mouth drawn: %s)", (drawMouth) => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255);
+    const stroke = (x0: number, x1: number, y0: number, y1: number, luma: number) => {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          data.fill(luma, (y * width + x) * 4, (y * width + x) * 4 + 3);
+        }
+      }
+    };
+    stroke(30, 42, 31, 33, 20);
+    stroke(58, 70, 31, 33, 20);
+    stroke(15, 85, 73, 76, 12);
+    stroke(14, 30, 49, 51, 35);
+    if (drawMouth) stroke(46, 54, 47, 49, 90);
+
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromPixelFeatures({ width, height, data });
+    if (drawMouth) {
+      expect(analysis?.mouthCenter?.x).toBeCloseTo(0.5, 2);
+      expect(analysis?.mouthCenter?.y).toBeCloseTo(0.48, 2);
+      expect(analysis?.leftEye?.y).toBeCloseTo(0.32, 2);
+    } else {
+      expect(analysis).toBeNull();
+    }
+  });
+
+  it("does not accept an off-axis stroke just beyond the original mouth gap limit", () => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255);
+    for (const [y, start, end] of [[17, 30, 38], [17, 62, 70], [51, 15, 17]]) {
+      for (let x = start; x < end; x++) {
+        const offset = (y * width + x) * 4;
+        data.fill(0, offset, offset + 3);
+      }
+    }
+    expect(createAvatarIllustrationLandmarkAnalysisFromPixelFeatures({ width, height, data })).toBeNull();
+  });
+
+  it.each(["face", 18, 20, 24, "flat", "transparent"])("requires localized eye evidence in a dark illustration (%s)", (pattern) => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4);
+    const paint = (x0: number, x1: number, y0: number, y1: number, luma: number) => {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const offset = (y * width + x) * 4;
+          data.fill(luma, offset, offset + 3);
+          data[offset + 3] = 255;
+        }
+      }
+    };
+    paint(0, 100, 0, 100, 24);
+    if (pattern !== "flat") {
+      paint(32, 68, 18, 55, 110);
+      paint(46, 54, 42, 43, 35);
+      if (pattern === "face" || pattern === "transparent") {
+        paint(40, 46, 28, 29, 20);
+        paint(54, 60, 28, 29, 20);
+      } else if (typeof pattern === "number") {
+        paint(50 - pattern / 2, 50 + pattern / 2, 28, 29, 20);
+      }
+      if (pattern === "transparent") {
+        for (let x = 32; x < 68; x++) data[(27 * width + x) * 4 + 3] = 0;
+      }
+    }
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromPixelFeatures({ width, height, data });
+    if (pattern === "face") {
+      expect(analysis?.leftEye?.x).toBeCloseTo(0.43, 2);
+      expect(analysis?.rightEye?.x).toBeCloseTo(0.57, 2);
+      expect(analysis?.mouthCenter?.x).toBeCloseTo(0.5, 2);
+      expect(analysis?.mouthCenter?.y).toBeCloseTo(0.425, 2);
+      expect(analysis?.confidence).toBeLessThanOrEqual(0.8);
+    } else {
+      expect(analysis).toBeNull();
+    }
+  });
+
+  it.each(["pair", "one", "stripe"])("refines both eye anchors together when hair biases the broad eye line (%s)", (pattern) => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255);
+    const stroke = (start: number, end: number, y: number) => {
+      for (let x = start; x < end; x++) {
+        const offset = (y * width + x) * 4;
+        data.fill(20, offset, offset + 3);
+      }
+    };
+    stroke(18, 32, 31);
+    stroke(68, 82, 31);
+    if (pattern === "stripe") stroke(37, 63, 31);
+    else stroke(40, 45, 31);
+    if (pattern === "pair") stroke(55, 60, 31);
+    stroke(45, 55, 52);
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromPixelFeatures({ width, height, data });
+    const [left, right] = pattern === "pair" ? [0.425, 0.575] : pattern === "one" ? [0.296, 0.75] : [0.339, 0.661];
+    expect(analysis?.leftEye?.x).toBeCloseTo(left, 2);
+    expect(analysis?.rightEye?.x).toBeCloseTo(right, 2);
+    expect(analysis?.leftEye?.y).toBeCloseTo(0.315, 2);
+    expect(analysis?.mouthCenter?.x).toBeCloseTo(0.5, 2);
+  });
+
+  it("keeps the broad eye anchors when the refined pair is off-center from the mouth", () => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255);
+    for (const [y, start, end] of [[31, 18, 32], [31, 68, 82], [31, 40, 42], [31, 50, 52], [52, 45, 55]]) {
+      for (let x = start; x < end; x++) {
+        const offset = (y * width + x) * 4;
+        data.fill(20, offset, offset + 3);
+      }
+    }
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromPixelFeatures({
+      width, height, data, foregroundBounds: { left: 0.18, right: 0.82, top: 0, bottom: 1, width: 0.64, height: 1 }
+    });
+    expect(analysis?.leftEye?.x).toBeCloseTo(0.27, 2);
+    expect(analysis?.rightEye?.x).toBeCloseTo(0.72, 2);
+    expect(analysis?.mouthCenter?.x).toBeCloseTo(0.5, 2);
   });
 
   it("falls back to aspect geometry when alpha analysis only finds a full opaque canvas", () => {
@@ -516,7 +812,7 @@ describe("scene document", () => {
       faceCenterY: 0.46,
       faceRange: 0.48,
       shoulderLineY: 0.82,
-      sliceCount: 20
+      sliceCount: 24
     });
   });
 
@@ -555,7 +851,7 @@ describe("scene document", () => {
     expect(riggedAvatar?.illustrationRig.hairLineY).toBeCloseTo(0.19, 3);
     expect(riggedAvatar?.illustrationRig.shoulderLineY).toBeCloseTo(0.68, 3);
     expect(riggedAvatar?.illustrationRig.faceRange).toBeCloseTo(0.345, 3);
-    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(36);
+    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(24);
   });
 
   it("maps detector face landmarks into semantic auto-rig input", () => {
@@ -576,6 +872,7 @@ describe("scene document", () => {
     });
 
     expect(analysis).not.toBeNull();
+    expect(analysis?.source).toBe("semantic-detector");
     expect(analysis?.confidence).toBeCloseTo(0.86, 3);
     expect(analysis?.leftEye?.x).toBeCloseTo(0.44, 3);
     expect(analysis?.leftEye?.y).toBeCloseTo(0.36, 3);
@@ -610,6 +907,170 @@ describe("scene document", () => {
     expect(analysis?.mouthCenter?.y).toBeCloseTo(0.6, 3);
   });
 
+  it("normalizes anatomically labelled detector eyes into visual left-to-right rig anchors", () => {
+    const scene = createDefaultScene();
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromDetector({
+      width: 200,
+      height: 100,
+      faces: [
+        {
+          boundingBox: { x: 50, y: 10, width: 100, height: 80 },
+          confidence: 0.9,
+          landmarks: [
+            { type: "eye", locations: [{ x: 124, y: 38 }] },
+            { type: "mouth", locations: [{ x: 100, y: 64 }] },
+            { type: "eye", locations: [{ x: 76, y: 36 }] }
+          ]
+        }
+      ]
+    });
+    const rigged = applyInferredAvatarIllustrationRig(scene, "source-avatar", {}, { landmarkAnalysis: analysis });
+    const avatar = rigged.sources.find((source) => source.kind === "pngtuber");
+
+    expect(analysis?.leftEye?.x).toBeCloseTo(0.38, 3);
+    expect(analysis?.rightEye?.x).toBeCloseTo(0.62, 3);
+    expect(avatar?.kind === "pngtuber" ? avatar.illustrationRig.leftEyeX : null).toBeCloseTo(0.38, 3);
+    expect(avatar?.kind === "pngtuber" ? avatar.illustrationRig.rightEyeX : null).toBeCloseTo(0.62, 3);
+  });
+
+  it("mirrors a single semantic eye around the detected face center", () => {
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromDetector({
+      width: 200,
+      height: 100,
+      faces: [
+        {
+          boundingBox: { x: 50, y: 10, width: 100, height: 80 },
+          landmarks: [
+            { type: "eye", locations: [{ x: 74, y: 36 }], confidence: 0.9 },
+            { type: "mouth", locations: [{ x: 100, y: 64 }], confidence: 0.9 }
+          ]
+        }
+      ]
+    });
+
+    expect(analysis?.leftEye?.x).toBeCloseTo(0.37, 3);
+    expect(analysis?.rightEye?.x).toBeCloseTo(0.63, 3);
+    expect(analysis?.rightEye?.confidence).toBeLessThan(analysis?.leftEye?.confidence ?? 0);
+  });
+
+  it("prefers confident semantic landmarks and otherwise keeps stronger pixel evidence", () => {
+    const detector = { confidence: 0.84, source: "semantic-detector" as const };
+    const weakDetector = { confidence: 0.7, source: "semantic-detector" as const };
+    const pixel = { confidence: 0.8, source: "pixel-features" as const };
+
+    expect(selectAvatarIllustrationLandmarkAnalysis(detector, pixel)).toBe(detector);
+    expect(selectAvatarIllustrationLandmarkAnalysis(weakDetector, pixel)).toBe(pixel);
+    expect(selectAvatarIllustrationLandmarkAnalysis(null, pixel)).toBe(pixel);
+  });
+
+  it("does not promote unusable detector landmarks above valid pixel evidence", () => {
+    const detector = createAvatarIllustrationLandmarkAnalysisFromDetector({
+      width: 100,
+      height: 100,
+      faces: [
+        {
+          boundingBox: { x: 20, y: 10, width: 60, height: 75 },
+          confidence: 0.95,
+          landmarks: [
+            { type: "eye", confidence: 0.1, locations: [{ x: 38, y: 36 }] },
+            { type: "eye", confidence: 0.1, locations: [{ x: 62, y: 36 }] },
+            { type: "mouth", confidence: 0.1, locations: [{ x: 50, y: 62 }] }
+          ]
+        }
+      ]
+    });
+    const pixel = { confidence: 0.8, source: "pixel-features" as const };
+
+    expect(detector?.confidence).toBe(0.74);
+    expect(selectAvatarIllustrationLandmarkAnalysis(detector, pixel)).toBe(pixel);
+  });
+
+  it("ignores detector landmarks outside normalized image coordinates", () => {
+    const detector = createAvatarIllustrationLandmarkAnalysisFromDetector({
+      width: 100,
+      height: 100,
+      faces: [
+        {
+          boundingBox: { x: 20, y: 10, width: 60, height: 75 },
+          confidence: 0.95,
+          landmarks: [
+            { type: "eye", locations: [{ x: -400, y: 36 }] },
+            { type: "eye", locations: [{ x: 500, y: 36 }] },
+            { type: "mouth", locations: [{ x: 500, y: 62 }] }
+          ]
+        }
+      ]
+    });
+
+    expect(detector?.confidence).toBe(0.74);
+    expect(detector?.leftEye?.x).toBeCloseTo(0.404, 3);
+    expect(detector?.rightEye?.x).toBeCloseTo(0.596, 3);
+    expect(detector?.mouthCenter?.x).toBeCloseTo(0.5, 3);
+  });
+
+  it("keeps a detected face from using eye and mouth points elsewhere in the image", () => {
+    const detector = createAvatarIllustrationLandmarkAnalysisFromDetector({
+      width: 100,
+      height: 100,
+      faces: [{
+        boundingBox: { x: 30, y: 20, width: 40, height: 50 },
+        confidence: 0.95,
+        landmarks: [
+          { type: "eye", confidence: 0.95, locations: [{ x: 7, y: 34 }] },
+          { type: "eye", confidence: 0.95, locations: [{ x: 94, y: 34 }] },
+          { type: "mouth", confidence: 0.95, locations: [{ x: 90, y: 82 }] }
+        ]
+      }]
+    });
+    const pixel = {
+      confidence: 0.8,
+      source: "pixel-features" as const,
+      leftEye: { x: 0.43, y: 0.38 },
+      rightEye: { x: 0.57, y: 0.38 },
+      mouthCenter: { x: 0.51, y: 0.55 }
+    };
+
+    expect(detector?.confidence).toBe(0.74);
+    expect(detector?.mouthCenter?.x).toBeCloseTo(0.5);
+    expect(selectAvatarIllustrationLandmarkAnalysis(detector, pixel)).toBe(pixel);
+  });
+
+  it("tolerates small face-box error but excludes distant samples before averaging", () => {
+    const analysis = createAvatarIllustrationLandmarkAnalysisFromDetector({
+      width: 100,
+      height: 100,
+      faces: [{
+        boundingBox: { x: 30, y: 20, width: 40, height: 50 },
+        landmarks: [
+          { type: "eye", locations: [{ x: 28, y: 34 }, { x: 5, y: 90 }] },
+          { type: "eye", locations: [{ x: 64, y: 36 }] },
+          { type: "mouth", locations: [{ x: 50, y: 72 }, { x: 91, y: 50 }] }
+        ]
+      }]
+    });
+
+    expect(analysis?.leftEye).toMatchObject({ x: 0.28, y: 0.34 });
+    expect(analysis?.rightEye).toMatchObject({ x: 0.64, y: 0.36 });
+    expect(analysis?.mouthCenter).toMatchObject({ x: 0.5, y: 0.72 });
+    expect(analysis?.confidence).toBeGreaterThanOrEqual(0.86);
+  });
+
+  it.each([[15, 30, 48], [15.1, 30.2, 48.32]])(
+    "accepts a detector landmark at a face-box tolerance boundary (%s, %s, %s)",
+    (x, width, edge) => {
+      const analysis = createAvatarIllustrationLandmarkAnalysisFromDetector({
+        width: 100,
+        height: 100,
+        faces: [{
+          boundingBox: { x, y: 20, width, height: 50 },
+          landmarks: [{ type: "mouth", locations: [{ x: edge, y: 50 }, { x: edge + 0.001, y: 50 }] }]
+        }]
+      });
+
+      expect(analysis?.mouthCenter?.x).toBe(edge / 100);
+    }
+  );
+
   it("synthesizes conservative landmarks from a detector face box", () => {
     const scene = createDefaultScene();
     const avatar = scene.sources.find((source) => source.kind === "pngtuber");
@@ -634,7 +1095,7 @@ describe("scene document", () => {
     expect(riggedAvatar?.kind).toBe("pngtuber");
     expect(riggedAvatar?.illustrationRig.eyeLineY).toBeCloseTo(0.41, 3);
     expect(riggedAvatar?.illustrationRig.mouthLineY).toBeCloseTo(0.57, 3);
-    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(32);
+    expect(riggedAvatar?.illustrationRig.sliceCount).toBe(24);
   });
 
   it("keeps landmark auto-rig output ordered when optional landmarks are noisy", () => {
@@ -742,12 +1203,27 @@ describe("scene document", () => {
     const messagesJson = String(chatNode?.payload.messagesJson);
 
     expect(payloadText).toContain("Bearer [redacted]: Authorization: Bearer [redacted]");
-    expect(messagesJson).toContain("code=[redacted]");
-    expect(messagesJson).toContain("access_token=[redacted]");
+    expect(messagesJson).toContain("[oauth callback redacted]");
+    expect(messagesJson).not.toContain("mobilelivecaster://oauth");
     expect(`${payloadText}\n${messagesJson}`).not.toContain("author-secret-token-12345");
     expect(`${payloadText}\n${messagesJson}`).not.toContain("body-secret-token-12345");
     expect(`${payloadText}\n${messagesJson}`).not.toContain("oauth-code-secret");
     expect(`${payloadText}\n${messagesJson}`).not.toContain("access-token-secret");
+  });
+
+  it.each([true, false])("applies the overlay URL policy to chat authors on both render graphs (redactUrls=%s)", (redactUrls) => {
+    const scene = updateSource(createDefaultScene(), "source-chat", (source) =>
+      source.kind === "chat" ? { ...source, redactUrls } : source
+    );
+    const raw = "Viewer example.org/room";
+    const runtime = { chatMessages: [{ author: raw, body: "Hello!", pinned: true }] };
+    const author = redactUrls ? "Viewer [link]" : raw;
+
+    for (const graph of [toRenderGraph(scene, runtime), toAndroidRenderGraph(scene, runtime)]) {
+      const payload = graph.find((node) => node.kind === "chat")?.payload;
+      expect(payload?.text).toBe(`${author}: Hello!`);
+      expect(JSON.parse(String(payload?.messagesJson))).toMatchObject([{ author, pinned: true }]);
+    }
   });
 
   it("redacts contact details and protocol-less links from runtime chat overlay payloads", () => {
@@ -1091,14 +1567,20 @@ describe("scene document", () => {
       queuedSourceCount: 1,
       pinnedSourceCount: 1,
       remainingMs: 4000,
-      previewText: "first subtitle"
+      previewText: "first subtitle",
+      nextQueuedStartMs: nowMs + 5000,
+      nextQueuedRemainingMs: 4000,
+      queuedPreviewText: "second subtitle"
     });
     expect(duringFirst.nextExpirationMs).toBe(nowMs + 5000);
     expect(duringQueued).toMatchObject({
       activeManualSourceCount: 2,
       queuedSourceCount: 0,
       remainingMs: 2400,
-      previewText: "second subtitle"
+      previewText: "second subtitle",
+      nextQueuedStartMs: null,
+      nextQueuedRemainingMs: 0,
+      queuedPreviewText: ""
     });
     expect(captionsDisabled.activeCaptionSourceCount).toBe(0);
   });
@@ -1159,6 +1641,79 @@ describe("scene document", () => {
     });
   });
 
+  it("keeps repeated timed queue use from accumulating expired transient sources", () => {
+    const initial = createDefaultScene();
+    let scene = initial;
+    for (let index = 0; index < 64; index++) {
+      scene = queueTimedTextOverlay(scene, {
+        text: `cue ${index}`,
+        nowMs: 100000 + index * 3000,
+        durationMs: 3000
+      });
+    }
+    expect(scene.sources).toHaveLength(initial.sources.length + 1);
+    expect(scene.sources.at(-1)).toMatchObject({ text: "cue 63" });
+    expect(scene.sources.slice(0, -1)).toEqual(initial.sources);
+  });
+
+  it("reclaims only expired runtime queue entries and preserves scheduled program output", () => {
+    const nowMs = 100000;
+    const manual = {
+      ...createTextOverlayPresetSource("notice"),
+      id: "handmade-queued-label",
+      name: "Queued Subtitle",
+      visibilityMode: "timed" as const,
+      activatedAtMs: nowMs - 10000
+    };
+    const start = addSource(createDefaultScene(), manual);
+    const expired = queueTimedTextOverlay(start, { text: "past", nowMs, durationMs: 3000 });
+    const active = queueTimedTextOverlay(expired, { text: "active", nowMs: nowMs + 100, durationMs: 3000 });
+    const pending = queueTimedTextOverlay(active, { text: "pending", nowMs: nowMs + 200, durationMs: 3000 });
+    const joined = "\u{1f469}\u200d\u{1f4bb}";
+    const scene = queueTimedTextOverlay(pending, { text: joined, nowMs: nowMs + 4000, durationMs: 3000 });
+    expect(scene.sources.some((source) => source.id === expired.sources.at(-1)?.id)).toBe(false);
+    expect(scene.sources).toContainEqual(manual);
+    expect(scene.sources).toContainEqual(active.sources.at(-1));
+    expect(scene.sources).toContainEqual(pending.sources.at(-1));
+    const added = scene.sources.at(-1);
+    expect(added).toMatchObject({ activatedAtMs: nowMs + 9000, text: joined });
+    for (const render of [toRenderGraph, toAndroidRenderGraph]) {
+      expect(render(scene, { nowMs: nowMs + 8999 }).some((node) => node.id === added?.id)).toBe(false);
+      expect(render(scene, { nowMs: nowMs + 9000 }).find((node) => node.id === added?.id)?.payload.text).toBe(joined);
+    }
+  });
+
+  it("preserves deliberately retained queue sources and selected styling on a new reservation", () => {
+    const nowMs = 100000;
+    const initial = queueTimedTextOverlay(createDefaultScene(), { text: "selected", nowMs, durationMs: 3000 });
+    const selected = initial.sources.at(-1)!;
+    if (selected.kind !== "text") throw new Error("expected a queued text source");
+    const protectedSources = [
+      { ...selected, id: "source-queued-subtitle-locked", locked: true },
+      { ...selected, id: "source-queued-subtitle-hidden", visible: false },
+      { ...selected, id: "source-queued-subtitle-pinned", visibilityMode: "always" as const }
+    ];
+    const scene = { ...initial, sources: [...initial.sources, ...protectedSources] };
+    const next = queueTimedTextOverlay(scene, { text: "next", nowMs: nowMs + 5000, sourceId: selected.id });
+    expect(next.sources.slice(0, -1)).toEqual(scene.sources);
+    expect(next.sources.at(-1)).toMatchObject({ text: "next", transform: selected.transform, activatedAtMs: nowMs + 5000 });
+  });
+
+  it("preserves a cue when adding another just before its display expires", () => {
+    const first = queueTimedTextOverlay(createDefaultScene(), { text: "first", nowMs: 100000, durationMs: 3000 });
+    const firstId = first.sources.at(-1)?.id;
+    const beforeExpiry = 102999.5;
+    const next = queueTimedTextOverlay(first, { text: "next", nowMs: beforeExpiry, durationMs: 3000 });
+    const nextId = next.sources.at(-1)?.id;
+    for (const render of [toRenderGraph, toAndroidRenderGraph]) {
+      expect(render(first, { nowMs: beforeExpiry }).find((node) => node.id === firstId)?.payload.text).toBe("first");
+      expect(render(next, { nowMs: beforeExpiry }).find((node) => node.id === firstId)?.payload.text).toBe("first");
+      expect(render(next, { nowMs: 103000 }).find((node) => node.id === nextId)?.payload.text).toBe("next");
+    }
+    const atExpiry = queueTimedTextOverlay(first, { text: "next", nowMs: 103000, durationMs: 3000 });
+    expect(atExpiry.sources.some((source) => source.id === firstId)).toBe(false);
+  });
+
   it("reuses the quick subtitle source and redacts sensitive quick text in render output", () => {
     const nowMs = 100000;
     const sceneWithQuickSubtitle = showTimedTextOverlay(createDefaultScene(), {
@@ -1188,9 +1743,30 @@ describe("scene document", () => {
       activatedAtMs: nowMs + 500
     });
     expect(payloadText).toContain("Authorization: Bearer [redacted]");
-    expect(payloadText).toContain("access_token=[redacted]");
+    expect(payloadText).toContain("[oauth callback redacted]");
+    expect(payloadText).not.toContain("mobilelivecaster://oauth");
     expect(payloadText).not.toContain("quick-caption-secret-12345");
     expect(payloadText).not.toContain("quick-access-secret");
+  });
+
+  it.each([
+    ["timed", showTimedTextOverlay],
+    ["queued", queueTimedTextOverlay],
+    ["pinned", showPersistentTextOverlay]
+  ] as const)("keeps joined emoji intact in %s manual text and both render graphs", (_mode, showText) => {
+    const nowMs = 100000;
+    const joined = "\u{1f469}\u200d\u{1f4bb}";
+    const expected = "\u914d\u4fe1 " + joined + " go live";
+    const original = createDefaultScene();
+    const scene = showText(original, {
+      text: "\u914d\u4fe1 " + joined + " go\u200dlive\u202e",
+      nowMs
+    });
+    const source = scene.sources.find((item) => !original.sources.some((old) => old.id === item.id));
+    expect(source).toMatchObject({ kind: "text", text: expected });
+    for (const graph of [toRenderGraph(scene, { nowMs }), toAndroidRenderGraph(scene, { nowMs })]) {
+      expect(graph.find((node) => node.id === source?.id)?.payload.text).toBe(expected);
+    }
   });
 
   it("shows one-tap quick text presets as timed program overlays", () => {
@@ -1273,6 +1849,152 @@ describe("scene document", () => {
       visibilityMode: "always"
     });
     expect(applyQuickTextOverlayPreset(pinned, "missing" as QuickTextOverlayPresetId, "show")).toBe(pinned);
+  });
+
+  it("builds custom quick text decks from multiline subtitle scripts", () => {
+    const defaultDeck = createQuickTextOverlayDeck(defaultQuickTextOverlayDeckInput);
+    const deck = createQuickTextOverlayDeck(
+      [
+        "[notice] 少しお待ちください",
+        "[badge] ネタバレ注意",
+        "[unknown] フォールバック表示",
+        "Authorization: Bearer deck-secret-12345"
+      ].join("\n"),
+      {
+        defaultPresetId: "ticker",
+        defaultDurationMs: 9500,
+        maxCueCount: 4
+      }
+    );
+
+    expect(defaultDeck).toHaveLength(5);
+    expect(defaultDeck[0]).toMatchObject({
+      label: "初見さん歓迎です",
+      text: "初見さん歓迎です",
+      presetId: "subtitle"
+    });
+    expect(deck).toHaveLength(4);
+    expect(deck[0]).toMatchObject({
+      label: "少しお待ちください",
+      text: "少しお待ちください",
+      presetId: "notice",
+      durationMs: 9500
+    });
+    expect(deck[1]).toMatchObject({
+      label: "ネタバレ注意",
+      presetId: "badge"
+    });
+    expect(deck[2]).toMatchObject({
+      text: "フォールバック表示",
+      presetId: "ticker"
+    });
+    expect(deck[3]?.text).toContain("Authorization: Bearer [redacted]");
+    expect(deck[3]?.text).not.toContain("deck-secret-12345");
+  });
+
+  it("persists custom quick text deck input with the scene document", () => {
+    const scene = updateQuickTextOverlayDeckInput(
+      createDefaultScene(),
+      [
+        "[subtitle] 保存される字幕",
+        "   ",
+        "[notice] Authorization: Bearer saved-deck-secret-12345",
+        "[badge] Q&A"
+      ].join("\n")
+    );
+    const normalized = normalizeSceneDocument(JSON.parse(JSON.stringify(scene)));
+    const persisted = stripTransientSceneRuntime(normalized);
+    const deck = createQuickTextOverlayDeck(persisted.quickTextOverlayDeckInput ?? "");
+
+    expect(persisted.quickTextOverlayDeckInput).toBe(
+      "[subtitle] 保存される字幕\n[notice] Authorization: Bearer [redacted]\n[badge] Q&A"
+    );
+    expect(JSON.stringify(persisted)).not.toContain("saved-deck-secret-12345");
+    expect(deck.map((cue) => cue.text)).toEqual(["保存される字幕", "Authorization: Bearer [redacted]", "Q&A"]);
+  });
+
+  it("normalizes legacy scenes with the default quick text deck", () => {
+    const legacy = createDefaultScene();
+    const { quickTextOverlayDeckInput: _deck, ...withoutDeck } = legacy;
+    const normalized = normalizeSceneDocument(withoutDeck);
+
+    expect(normalized.quickTextOverlayDeckInput).toBe(defaultQuickTextOverlayDeckInput);
+    expect(normalizeQuickTextOverlayDeckInput(" \n[subtitle] 1\n[notice] 2\n")).toBe("[subtitle] 1\n[notice] 2");
+  });
+
+  it("preserves a joined emoji through deck storage, button label and program output", () => {
+    const text = "\u914d\u4fe1 \u{1f469}\u200d\u{1f4bb}";
+    const input = "[notice] " + text;
+    const edited = updateQuickTextOverlayDeckInput(createDefaultScene(), input);
+    const restored = normalizeSceneDocument(JSON.parse(JSON.stringify(edited)));
+    expect(restored.quickTextOverlayDeckInput).toBe(input);
+    const [cue] = createQuickTextOverlayDeck(restored.quickTextOverlayDeckInput ?? "");
+    expect(cue).toMatchObject({ label: text, text, presetId: "notice" });
+    const nowMs = 100000;
+    const shown = applyQuickTextOverlayDeckCue(restored, cue!, "show", { nowMs });
+    for (const graph of [toRenderGraph(shown, { nowMs }), toAndroidRenderGraph(shown, { nowMs })]) {
+      expect(graph.some((node) => node.payload.text === text)).toBe(true);
+    }
+  });
+
+  it("does not cut a joined emoji at the overall deck input limit", () => {
+    const joined = "\u{1f469}\u200d\u{1f4bb}";
+    const prefix = "a".repeat(1197);
+    expect(normalizeQuickTextOverlayDeckInput(prefix + joined + "tail")).toBe(prefix);
+    expect(normalizeQuickTextOverlayDeckInput(prefix + "aa\n" + joined)).toBe(prefix + "aa");
+  });
+
+  it("does not cut a joined emoji to make a short deck button label", () => {
+    const joined = "\u{1f469}\u200d\u{1f4bb}";
+    const prefix = "a".repeat(17);
+    const [cue] = createQuickTextOverlayDeck(prefix + joined + "tail");
+    expect(cue?.label).toBe(prefix + "\u2026");
+    expect(cue?.text).toBe(prefix + joined + "tail");
+  });
+
+  it("keeps deck text canonical when truncation removes the neighbor of a joiner", () => {
+    const prefix = "a".repeat(1197);
+    const edited = updateQuickTextOverlayDeckInput(createDefaultScene(), prefix + "\u0645\u06cc\u200c\u0631\u0648\u0645");
+    const restored = normalizeSceneDocument(JSON.parse(JSON.stringify(edited)));
+    expect(edited.quickTextOverlayDeckInput?.endsWith("\u200c")).toBe(false);
+    expect(restored.quickTextOverlayDeckInput).toBe(edited.quickTextOverlayDeckInput);
+  });
+
+  it("applies custom quick text deck cues through show, queue, and pin actions", () => {
+    const nowMs = 105500;
+    const [noticeCue, badgeCue] = createQuickTextOverlayDeck("[notice] 休憩中です\n[badge] Q&A", {
+      defaultDurationMs: 6000
+    });
+    const shown = applyQuickTextOverlayDeckCue(createDefaultScene(), noticeCue!, "show", {
+      nowMs,
+      durationMs: 4000
+    });
+    const queued = applyQuickTextOverlayDeckCue(shown, badgeCue!, "queue", {
+      nowMs: nowMs + 500,
+      durationMs: 3000
+    });
+    const pinned = applyQuickTextOverlayDeckCue(queued, badgeCue!, "pin", {
+      nowMs: nowMs + 1000
+    });
+
+    expect(shown.sources.find((source) => source.kind === "text" && source.name === "Quick Subtitle")).toMatchObject({
+      text: "休憩中です",
+      mode: "label",
+      displayDurationMs: 4000,
+      transform: { x: 0.18, y: 0.4, width: 0.64, height: 0.18 }
+    });
+    expect(queued.sources.find((source) => source.kind === "text" && source.name === "Queued Subtitle")).toMatchObject({
+      text: "Q&A",
+      mode: "label",
+      displayDurationMs: 3000,
+      activatedAtMs: nowMs + 4000
+    });
+    expect(pinned.sources.find((source) => source.kind === "text" && source.name === "Pinned Text")).toMatchObject({
+      text: "Q&A",
+      backgroundColor: "#dc2626",
+      visibilityMode: "always",
+      activatedAtMs: nowMs + 1000
+    });
   });
 
   it("restyles the reusable quick overlay when a different quick text preset is shown", () => {
@@ -1520,6 +2242,34 @@ describe("scene document", () => {
     expect(JSON.stringify(persisted)).not.toContain("current caption");
   });
 
+  it("prepares Android-only caption playback with independent deadlines and a final fallback", () => {
+    const caption = { ...createLiveCaptionTextSource(), showCaptionSpeaker: true };
+    const scene = addSource(createDefaultScene(), caption);
+    const runtime = {
+      captionHoldMillis: 8_000,
+      captions: [
+        { text: "later", speaker: "Host", timestampMs: 2_000 },
+        { text: "earlier", timestampMs: 1_000 },
+        { text: "same expiry", timestampMs: 2_000 }
+      ]
+    };
+    const android = toAndroidRenderGraph(scene, runtime);
+    const payload = android.find((node) => node.id === caption.id)?.payload;
+    expect(JSON.parse(String(payload?.captionPlaybackJson))).toEqual({
+      stages: [
+        { expiresAtMs: 9_000, text: "Host: later\nearlier\nsame expiry" },
+        { expiresAtMs: 10_000, text: "Host: later\nsame expiry" }
+      ],
+      finalText: caption.text
+    });
+    expect(toRenderGraph(scene, runtime).find((node) => node.id === caption.id)?.payload)
+      .not.toHaveProperty("captionPlaybackJson");
+    expect(android.find((node) => node.id === "source-subtitle")?.payload)
+      .not.toHaveProperty("captionPlaybackJson");
+    expect(toAndroidRenderGraph(scene, { ...runtime, captionsEnabled: false }).some((node) => node.id === caption.id))
+      .toBe(false);
+  });
+
   it("ensures a visible live caption text overlay without duplicating existing sources", () => {
     const scene = createDefaultScene();
     const withLiveCaption = ensureLiveCaptionTextSource(scene);
@@ -1554,6 +2304,65 @@ describe("scene document", () => {
       transform: hiddenCaption.transform
     });
     expect(updated.sources.filter((source) => source.kind === "text" && source.contentSource === "runtime-caption")).toHaveLength(1);
+  });
+
+  it("keeps a newly enabled caption clear of the default text, chat, and avatar", () => {
+    const scene = createDefaultScene();
+    const updated = ensureLiveCaptionTextSource(scene);
+    const caption = selectLiveCaptionTextSource(updated)!;
+    const c = caption.transform;
+    for (const source of scene.sources.filter(({ kind }) => kind !== "solid" && kind !== "screen")) {
+      const s = source.transform;
+      expect(c.y + c.height <= s.y || c.y >= s.y + s.height ||
+        c.x + c.width <= s.x || c.x >= s.x + s.width, source.name).toBe(true);
+    }
+    expect(c.y).toBeGreaterThan(0);
+    expect(c.y + c.height).toBeLessThan(1);
+    expect(updated.sources.slice(0, -1)).toEqual(scene.sources);
+  });
+
+  it("keeps the preferred placement when obstacles are hidden or transparent", () => {
+    const scene = createDefaultScene();
+    const caption = createLiveCaptionTextSource();
+    const clearScene = {
+      ...scene,
+      sources: scene.sources.map((source) => source.kind === "text"
+        ? { ...source, visible: false }
+        : { ...source, transform: { ...source.transform, opacity: 0 } })
+    };
+    expect(placeLiveCaptionPreset(clearScene, caption)).toBe(caption);
+  });
+
+  it("does not change size or style and keeps the preset when every row is occupied", () => {
+    const caption = createLiveCaptionTextSource();
+    const scene = createDefaultScene();
+    const full = { ...createSubtitleTextSource(), transform: { ...caption.transform, y: 0, height: 1 } };
+    expect(placeLiveCaptionPreset({ ...scene, sources: [full] }, caption)).toBe(caption);
+  });
+
+  it("avoids a rotated overlay's on-canvas bounds when applying the caption preset", () => {
+    const scene = createDefaultScene();
+    const caption = createLiveCaptionTextSource();
+    const tall = {
+      ...createSubtitleTextSource(),
+      transform: { x: 0.02, y: 0.63, width: 0.2, height: 0.4, opacity: 1, rotation: 45 }
+    };
+    const input = { ...scene, sources: [tall, caption] };
+    const placed = placeLiveCaptionPreset(input, caption);
+    expect(placed.transform.y + placed.transform.height).toBeLessThan(tall.transform.y);
+    expect(placed).toEqual({ ...caption, transform: { ...caption.transform, y: placed.transform.y } });
+  });
+
+  it("uses the output aspect ratio rather than the stored scene for rotation", () => {
+    const caption = createLiveCaptionTextSource();
+    const rotatedLabel = {
+      ...createSubtitleTextSource(),
+      transform: { x: 0, y: 0.7, width: 0.06, height: 0.24, opacity: 1, rotation: 90 }
+    };
+    const scene = { ...createDefaultScene(), sources: [rotatedLabel] };
+    expect(placeLiveCaptionPreset(scene, caption)).toBe(caption);
+    const portrait = placeLiveCaptionPreset(scene, caption, { width: 720, height: 1280 });
+    expect(portrait.transform.y + portrait.transform.height).toBeLessThan(0.8);
   });
 
   it("syncs live caption text overlays only when captions are being enabled", () => {

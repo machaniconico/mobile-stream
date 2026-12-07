@@ -18,8 +18,8 @@ const readiness: ReadinessReport = {
 };
 
 const stableHealth: StreamHealthHistorySummary = {
-  sampleCount: 5,
-  durationSeconds: 90,
+  sampleCount: 181,
+  durationSeconds: 1800,
   averageBitrateKbps: 3500,
   minimumBitrateKbps: 3400,
   maximumBitrateKbps: 3600,
@@ -192,7 +192,8 @@ const input = (overrides: Partial<StreamValidationRunbookInput> = {}): StreamVal
   session: {
     summaryCount: 0,
     historySummary: createStreamSessionHistorySummary([]),
-    lastOutcome: null
+    lastOutcome: null,
+    lastHealth: null
   },
   nativeRuntime: null,
   nativeComposition,
@@ -241,6 +242,58 @@ describe("stream validation runbook", () => {
     expect(runbook.status).toBe("running");
     expect(runbook.items.find((item) => item.id === "runbook-monitor-running")?.status).toBe("warn");
     expect(runbook.items.find((item) => item.id === "runbook-native-runtime-ready")?.status).toBe("pass");
+  });
+
+  it("requires the full 30-minute monitor hold even when sample density is sufficient", () => {
+    const telemetry = {
+      streamStatus: "live" as const,
+      bitrateKbps: 3500,
+      fps: 30,
+      droppedFrames: 0,
+      reconnectAttempts: 0,
+      elapsedSeconds: 1800
+    };
+    const nearMinimum = createStreamValidationRunbook(
+      input({
+        telemetry,
+        health: { ...stableHealth, sampleCount: 180, durationSeconds: 1799 },
+        nativeRuntime
+      })
+    );
+    const complete = createStreamValidationRunbook(
+      input({
+        telemetry,
+        health: { ...stableHealth, sampleCount: 180, durationSeconds: 1800 },
+        nativeRuntime
+      })
+    );
+
+    expect(nearMinimum.items.find((item) => item.id === "runbook-monitor-running")?.detail).toContain(
+      "target is 1800s and 180 samples"
+    );
+    expect(complete.items.find((item) => item.id === "runbook-monitor-clean")?.status).toBe("pass");
+  });
+
+  it("does not accept a short completed clean session as monitor-hold evidence", () => {
+    const runbook = createStreamValidationRunbook(
+      input({
+        health: stableHealth,
+        session: {
+          summaryCount: 1,
+          historySummary: createStreamSessionHistorySummary([]),
+          lastOutcome: "clean",
+          lastHealth: {
+            ...stableHealth,
+            durationSeconds: 1799,
+            sampleCount: 179
+          }
+        }
+      })
+    );
+
+    const monitor = runbook.items.find((item) => item.id === "runbook-monitor-retained-short");
+    expect(monitor?.status).toBe("warn");
+    expect(monitor?.detail).toContain("target is 1800s and 180 stable samples");
   });
 
   it("warns when headphone self-monitoring can leak through speakers", () => {
@@ -353,7 +406,8 @@ describe("stream validation runbook", () => {
         session: {
           summaryCount: 1,
           historySummary: createStreamSessionHistorySummary([]),
-          lastOutcome: "clean"
+          lastOutcome: "clean",
+          lastHealth: stableHealth
         },
         nativeRuntime,
         platformPublishing: readyPlatformPublishing(),
@@ -383,7 +437,8 @@ describe("stream validation runbook", () => {
         session: {
           summaryCount: 1,
           historySummary: createStreamSessionHistorySummary([]),
-          lastOutcome: "clean"
+          lastOutcome: "clean",
+          lastHealth: stableHealth
         },
         nativeRuntime,
         platformPublishing: readyPlatformPublishing(),
@@ -423,7 +478,8 @@ describe("stream validation runbook", () => {
         session: {
           summaryCount: 2,
           historySummary: createStreamSessionHistorySummary([]),
-          lastOutcome: "clean"
+          lastOutcome: "clean",
+          lastHealth: stableHealth
         },
         nativeRuntime,
         platformPublishing: readyPlatformPublishing(),
@@ -474,7 +530,8 @@ describe("stream validation runbook", () => {
         session: {
           summaryCount: 2,
           historySummary: createStreamSessionHistorySummary([]),
-          lastOutcome: "clean"
+          lastOutcome: "clean",
+          lastHealth: stableHealth
         },
         nativeRuntime,
         platformPublishing: readyPlatformPublishing("2026-06-23T00:00:00.000Z"),

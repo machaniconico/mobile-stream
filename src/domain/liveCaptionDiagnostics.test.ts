@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createDefaultLiveCaptionState, ingestLiveCaptionCue, setLiveCaptionStatus, updateLiveCaptionSettings } from "./liveCaption";
+import { createDefaultLiveCaptionState, ingestLiveCaptionCue, insertLiveCaptionTestCue, setLiveCaptionStatus, updateLiveCaptionSettings } from "./liveCaption";
 import { createLiveCaptionDiagnostics } from "./liveCaptionDiagnostics";
 import { createDefaultScene, createLiveCaptionTextSource, type SceneDocument } from "./scene";
 
@@ -41,7 +41,7 @@ describe("liveCaptionDiagnostics", () => {
 
     expect(unsupported.status).toBe("fail");
     expect(errored.status).toBe("fail");
-    expect(errored.summary).toBe("denied");
+    expect(errored.summary).toBe("Speech recognition failed. Details omitted.");
   });
 
   it("warns until a final caption cue is confirmed", () => {
@@ -50,6 +50,18 @@ describe("liveCaptionDiagnostics", () => {
 
     expect(createLiveCaptionDiagnostics(sceneWithLiveCaptionSource(), listening, 1000).status).toBe("warn");
     expect(createLiveCaptionDiagnostics(sceneWithLiveCaptionSource(), withInterim, 1000).status).toBe("warn");
+  });
+
+  it("requires a working recognition status even when a test cue appears in the program", () => {
+    const scene = sceneWithLiveCaptionSource();
+    const enabled = updateLiveCaptionSettings(createDefaultLiveCaptionState(), { enabled: true });
+    const tested = insertLiveCaptionTestCue(enabled, 1000);
+
+    expect(createLiveCaptionDiagnostics(scene, tested, 1100)).toMatchObject({ status: "warn", activeCueCount: 1, transcriptCount: 0 });
+    expect(createLiveCaptionDiagnostics(scene, setLiveCaptionStatus(tested, "unsupported"), 1100))
+      .toMatchObject({ status: "fail", activeCueCount: 1, transcriptCount: 0 });
+    expect(createLiveCaptionDiagnostics(scene, setLiveCaptionStatus(tested, "listening"), 1100))
+      .toMatchObject({ status: "pass", activeCueCount: 1, transcriptCount: 0 });
   });
 
   it("passes after a final caption cue is active", () => {

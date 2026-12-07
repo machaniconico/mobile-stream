@@ -1,0 +1,353 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+describe("native Android VRM rendering", () => {
+  const renderer = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmRenderer.kt",
+    "utf8"
+  );
+  const compositor = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidSceneCompositor.kt",
+    "utf8"
+  );
+  const service = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/MediaProjectionService.kt",
+    "utf8"
+  );
+  const directStream = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidMediaCodecDirectStream.kt",
+    "utf8"
+  );
+  const frameReadyGate = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmFrameReadyGate.kt",
+    "utf8"
+  );
+  const frameReadyGateTest = readFileSync(
+    "android/app/src/test/java/com/mobilelivecaster/streaming/AndroidVrmFrameReadyGateTest.kt",
+    "utf8"
+  );
+  const pendingRequestQueue = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmPendingRequestQueue.kt",
+    "utf8"
+  );
+  const pendingRequestQueueTest = readFileSync(
+    "android/app/src/test/java/com/mobilelivecaster/streaming/AndroidVrmPendingRequestQueueTest.kt",
+    "utf8"
+  );
+  const sourceRecency = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmSourceRecency.kt",
+    "utf8"
+  );
+  const sourceRecencyTest = readFileSync(
+    "android/app/src/test/java/com/mobilelivecaster/streaming/AndroidVrmSourceRecencyTest.kt",
+    "utf8"
+  );
+  const frameReadyNotifier = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmFrameReadyNotifier.kt",
+    "utf8"
+  );
+  const frameReadyNotifierTest = readFileSync(
+    "android/app/src/test/java/com/mobilelivecaster/streaming/AndroidVrmFrameReadyNotifierTest.kt",
+    "utf8"
+  );
+  const renderTelemetry = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmRenderTelemetry.kt",
+    "utf8"
+  );
+  const renderTelemetryTest = readFileSync(
+    "android/app/src/test/java/com/mobilelivecaster/streaming/AndroidVrmRenderTelemetryTest.kt",
+    "utf8"
+  );
+  const nativeModule = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/LiveCasterModule.kt",
+    "utf8"
+  );
+  const gradle = readFileSync("android/app/build.gradle", "utf8");
+
+  it("pins the production Filament GLB renderer", () => {
+    expect(gradle).toContain('def filamentVersion = "1.71.6"');
+    expect(gradle).toContain('implementation("com.google.android.filament:filament-android:${filamentVersion}")');
+    expect(gradle).toContain('implementation("com.google.android.filament:gltfio-android:${filamentVersion}")');
+    expect(renderer).toContain("Engine.create(Engine.Backend.OPENGL)");
+    expect(renderer).toContain('private const val RENDERER_BACKEND = "filament-opengl-es"');
+  });
+
+  it("renders a transparent readable headless frame and rejects blank output", () => {
+    expect(renderer).toContain("SwapChainFlags.CONFIG_TRANSPARENT or SwapChainFlags.CONFIG_READABLE");
+    expect(renderer).toContain("blendMode = View.BlendMode.TRANSLUCENT");
+    expect(renderer).toContain("renderer.readPixels(");
+    expect(renderer).toContain("verifyTransparentModelPixels(bitmap)");
+    expect(renderer).toContain('"Filament produced an empty VRM frame"');
+    expect(renderer).toContain('"Filament VRM frame did not preserve a transparent background"');
+  });
+
+  it("applies humanoid transforms and expression morphs before publishing evidence", () => {
+    expect(renderer).toContain("descriptor.boneNodeIndices.forEach");
+    expect(renderer).toContain("prepareVrmModelForFilament");
+    expect(renderer).toContain("VrmNodeEntityResolver.resolve(");
+    expect(renderer).toContain("entitiesByNodeIndex[nodeIndex]");
+    expect(renderer).not.toContain("nodeEntities.getOrNull(nodeIndex)");
+    expect(renderer).toContain("renderableManager.setMorphWeights(instance, weights, 0)");
+    expect(renderer).toContain("model.instance.animator.updateBoneMatrices()");
+    expect(renderer).toContain("restTransforms.forEach");
+    expect(compositor).toContain('"vrm" -> createVrmFilter(context, node)');
+    expect(compositor).toContain('"vrm" -> createVrmBitmap(context, node)');
+    expect(compositor).toContain("rendererStatus = rendererEvidence.status");
+    expect(compositor).toContain("rendererBackend = rendererEvidence.backend");
+    expect(compositor).toContain("renderedSourceCount = rendererEvidence.renderedSourceCount");
+    expect(compositor).toContain("private val vrmMetadataCache = ConcurrentHashMap");
+    expect(compositor).toContain("vrmMetadataCache.clear()");
+  });
+
+  it("coalesces pose work and refreshes both active Android compositor paths", () => {
+    const frameFor = renderer.slice(
+      renderer.indexOf("fun frameFor("),
+      renderer.indexOf("fun evidenceFor("),
+    );
+    const release = renderer.slice(
+      renderer.indexOf("fun release()"),
+      renderer.indexOf("private fun enqueueLocked("),
+    );
+    const failedRetry = renderer.slice(
+      renderer.indexOf("private fun scheduleFailedRequestRetry("),
+      renderer.indexOf("private fun discardPendingPoseRetries("),
+    );
+    const releaseCleanup = release.indexOf("executor.execute {");
+    expect(renderer).toContain(
+      "private val pendingRequests = AndroidVrmPendingRequestQueue<RenderRequest>(MAX_PENDING_REQUEST_COUNT)"
+    );
+    expect(renderer).toContain("private val workerScheduled = AtomicBoolean(false)");
+    expect(renderer).toContain("private const val MIN_RENDER_INTERVAL_MS = 180L");
+    expect(renderer).toContain("private const val MAX_PENDING_REQUEST_COUNT = 2");
+    expect(renderer).toContain("private const val MAX_SOURCE_STATE_COUNT = 2");
+    expect(renderer).toContain("private val sourceRecency = AndroidVrmSourceRecency(MAX_SOURCE_STATE_COUNT)");
+    expect(renderer).toContain("sourceRecency.touch(sourceId)?.let(::evictSourceLocked)");
+    expect(renderer).not.toContain("trimSourceStates");
+    expect(sourceRecency).toContain("sourceIds.remove(sourceId)");
+    expect(sourceRecency).toContain("sourceIds.add(sourceId)");
+    expect(sourceRecencyTest).toContain("keeps a revisited outgoing source across chained fades");
+    expect(sourceRecencyTest).toContain('assertEquals("B", recency.touch("C"))');
+    expect(frameFor).toContain("val requestGeneration = generation.get()");
+    expect(frameFor).toContain("synchronized(requestLock)");
+    expect(frameFor).toContain("requestGeneration != generation.get()");
+    expect(frameFor).toContain("requestGeneration == generation.get()");
+    expect(frameFor).toContain("evictSourceLocked(sourceId)");
+    expect(frameFor).toContain("current?.modelUri == normalizedUri");
+    expect(frameFor).not.toContain("current?.modelUri == normalizedUri && current.bitmap != null");
+    expect(frameFor).toContain("workerNeeded = enqueueLocked(");
+    expect(frameFor).toContain("if (workerNeeded) scheduleWorker()");
+    expect(frameFor).not.toContain("renderRequest?.let(::enqueue)");
+    expect(frameFor.indexOf("workerNeeded = enqueueLocked(")).toBeLessThan(
+      frameFor.lastIndexOf("if (workerNeeded) scheduleWorker()"),
+    );
+    expect(release.indexOf("generation.incrementAndGet()")).toBeLessThan(releaseCleanup);
+    expect(release.indexOf("pendingRequests.clear()")).toBeLessThan(releaseCleanup);
+    expect(release.indexOf("sourceStates.clear()")).toBeLessThan(releaseCleanup);
+    expect(release.slice(releaseCleanup)).not.toContain("sourceStates.clear()");
+    expect(failedRetry).toContain("val accepted = synchronized(requestLock)");
+    expect(failedRetry).toContain("enqueueLocked(failedRequest.copy(poseJson = current.requestedPoseJson))");
+    expect(failedRetry).not.toContain("retryRequest?.let(::enqueue)");
+    expect(renderer).toContain("VrmRenderRetryPolicy.shouldSchedule(");
+    expect(renderer).toContain("VrmRenderRetryPolicy.shouldAutomaticallyRetry(retryAttemptCount)");
+    expect(renderer).toContain("scheduleFailedRequestRetry(request, retryAttemptCount)");
+    expect(renderer).toContain("frameReadyNotifier.notifySafely()");
+    expect(renderer).not.toContain("frameReadyListener?.invoke()");
+    expect(frameReadyNotifier).toContain("catch (_: Throwable)");
+    expect(frameReadyNotifierTest).toContain("isolates renderer state from callback failures");
+    expect(renderer).toContain("statusForScheduledAttempt(current.status)");
+    expect(renderer).toContain('if (currentStatus == "failed") "loading" else currentStatus');
+    expect(renderer).toContain("discardPendingPoseRetries(request)");
+    expect(renderer).toContain("sourceStates.compute(request.sourceId)");
+    expect(pendingRequestQueue).toContain("requests.remove(sourceId)");
+    expect(pendingRequestQueue).toContain("requests.size > maximumSourceCount");
+    expect(pendingRequestQueueTest).toContain("drains incoming and outgoing fade sources fairly");
+    expect(pendingRequestQueueTest).toContain("evicts the oldest source when interrupted fades exceed the bound");
+    expect(renderer).toContain("private val ownerThread = Thread.currentThread()");
+    expect(renderer).toContain("requireOwnerThread()");
+    expect(service).toContain("AndroidSceneCompositor.setVrmFrameReadyListener");
+    expect(service).toContain("private val vrmFrameReadyGate = AndroidVrmFrameReadyGate()");
+    expect(service).toContain("private val vrmSceneUpdateRunnable = object : Runnable");
+    expect(service).toContain("vrmFrameReadyGate.signal()");
+    expect(service).toContain("vrmFrameReadyGate.finishRun()");
+    expect(frameReadyGate).toContain("if (dirty)");
+    expect(frameReadyGateTest).toContain("requests one follow-up when a frame arrives during an update");
+    expect(service).toContain("updateStreamScene()");
+    expect(service).toContain("AndroidSceneCompositor.release()");
+  });
+
+  it("retains bounded, privacy-safe renderer timing and coalescing evidence", () => {
+    expect(renderer).toContain("private val renderTelemetry = AndroidVrmRenderTelemetry()");
+    expect(renderer).toContain("renderTelemetry.recordCoalescedRequest()");
+    expect(renderer).toContain("renderTelemetry.recordAttempt()");
+    expect(renderer).toContain("renderTelemetry.recordSuccess(");
+    expect(renderer).toContain("renderTelemetry.recordFailure(");
+    expect(renderer).toContain("states to renderTelemetry.snapshot()");
+    expect(renderer).toContain("renderTelemetry.reset()");
+    expect(renderTelemetry).toContain("MAX_JAVASCRIPT_SAFE_INTEGER = 9_007_199_254_740_991L");
+    expect(renderTelemetry).toContain("if (value >= MAX_JAVASCRIPT_SAFE_INTEGER)");
+    expect(renderTelemetry).toContain('is OutOfMemoryError -> "memory-pressure"');
+    expect(renderTelemetry).toContain('is SecurityException -> "asset-access"');
+    expect(renderTelemetry).not.toContain("localizedMessage");
+    expect(renderTelemetryTest).toContain("retains bounded operational counters durations and failure code");
+    expect(renderTelemetryTest).toContain("classifies failures without retaining exception messages");
+    expect(compositor).toContain("renderAttemptCount = rendererEvidence.renderAttemptCount");
+    expect(compositor).toContain("renderCoalescedRequestCount = rendererEvidence.coalescedRequestCount");
+    expect(compositor).toContain("if (vrmNodes.isEmpty())");
+    expect(compositor).toContain("lastRenderFailureCode = rendererEvidence.lastFailureCode");
+    expect(nativeModule).toContain('putDouble("vrmRenderAttemptCount"');
+    expect(nativeModule).toContain('putDouble("vrmMaxRenderDurationMs"');
+    expect(nativeModule).toContain('putString("vrmLastRenderFailureCode"');
+  });
+
+  it("composites the latest screen and avatar at encoder cadence even when capture is static", () => {
+    const compositorLoop = directStream.slice(
+      directStream.indexOf("private fun runVideoCompositorAndEncoder(publisherGeneration: Long)"),
+      directStream.indexOf("private fun applyPendingCaptureResize()"),
+    );
+    const cadenceDecision = compositorLoop.indexOf("if (cadence.shouldRender(nowNanos))");
+    const screenCapture = compositorLoop.indexOf("updateLatestScreenFrame()");
+    const compositeRender = compositorLoop.indexOf("renderCompositeFrame(screenBitmap, nowNanos)");
+    const frameCompletion = compositorLoop.indexOf("val frameCompletedAtNanos = System.nanoTime()");
+    const cadenceAdvance = compositorLoop.indexOf("cadence.advanceAfterRender(frameCompletedAtNanos)");
+    const screenUpdate = directStream.slice(
+      directStream.indexOf("private fun updateLatestScreenFrame()"),
+      directStream.indexOf("private fun copyScreenImageToBitmap(image: Image)"),
+    );
+
+    expect(directStream).toContain("val cadence = AndroidVideoFrameCadence(currentProfile.fps, System.nanoTime())");
+    expect(cadenceDecision).toBeGreaterThanOrEqual(0);
+    expect(screenCapture).toBeGreaterThan(cadenceDecision);
+    expect(screenCapture).toBeLessThan(compositeRender);
+    expect(frameCompletion).toBeGreaterThan(compositeRender);
+    expect(cadenceAdvance).toBeGreaterThan(frameCompletion);
+    expect(compositorLoop.slice(0, cadenceDecision)).not.toContain("updateLatestScreenFrame()");
+    expect(compositorLoop).not.toContain("cadence.advanceAfterRender(nowNanos)");
+    expect(screenUpdate).toContain("reader.acquireLatestImage() ?: return");
+    expect(screenUpdate).toContain("copyScreenImageToBitmap(image)");
+    expect(screenUpdate).toContain("finally {");
+    expect(screenUpdate).toContain("image.close()");
+    expect(screenUpdate).not.toContain("screenBitmap = null");
+    expect(directStream).toContain("private fun renderCompositeFrame(screenBitmap: Bitmap?, nowNanos: Long)");
+  });
+});
+
+describe("native iOS VRM rendering", () => {
+  const renderer = readFileSync(
+    "ios/MobileLiveCasterBroadcastUpload/BroadcastVrmRenderer.swift",
+    "utf8"
+  );
+  const bridge = readFileSync(
+    "ios/MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.mm",
+    "utf8"
+  );
+  const bridgeHeader = readFileSync(
+    "ios/MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h",
+    "utf8"
+  );
+  const compositor = readFileSync(
+    "ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift",
+    "utf8"
+  );
+  const podfile = readFileSync("ios/Podfile", "utf8");
+  const project = readFileSync("ios/MobileLiveCaster.xcodeproj/project.pbxproj", "utf8");
+
+  it("pins the Filament gltfio renderer for the ReplayKit extension", () => {
+    expect(podfile).toContain("pod 'Filament/gltfio_core', '1.71.6'");
+    expect(bridge).toContain("Engine::create(Engine::Backend::METAL)");
+    expect(renderer).toContain('private static let rendererBackend = "filament-metal"');
+    expect(project).toContain("BroadcastVrmRendererBridge.mm in Sources");
+    expect(project).toContain(
+      "SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h"
+    );
+  });
+
+  it("renders transparent readable frames and rejects blank or opaque output", () => {
+    expect(bridge).toContain("SwapChain::CONFIG_TRANSPARENT | SwapChain::CONFIG_READABLE");
+    expect(bridge).toContain("View::BlendMode::TRANSLUCENT");
+    expect(bridge).toContain("_renderer->readPixels(");
+    expect(bridge).toContain('Format::RGBA');
+    expect(bridge).toContain('Type::UBYTE');
+    expect(bridge).toContain('@"Filament produced an empty VRM frame"');
+    expect(bridge).toContain('@"Filament VRM frame did not preserve a transparent background"');
+    expect(bridge).toContain("_readback[3] < 32 &&");
+  });
+
+  it("maps VRM rig nodes deterministically and resets then applies pose state", () => {
+    expect(bridge).toContain('prefix = "__mobile_live_vrm_"');
+    expect(bridge).toContain("getEntitiesByName(entry.second.c_str(), &entity, 1)");
+    expect(bridge).toContain("for (const auto &entry : _restTransforms)");
+    expect(bridge).toContain("rest->second * rotationMatrix(rotation->second)");
+    expect(bridge).toContain("renderableManager.setMorphWeights(");
+    expect(bridge).toContain("getAnimator()->updateBoneMatrices()");
+    expect(bridge).toContain("kMaximumModelBytes");
+    expect(bridge).toContain("kMaximumPoseBytes");
+  });
+
+  it("coalesces pose work, survives pressure, and avoids render-queue self waits", () => {
+    const frame = renderer.slice(
+      renderer.indexOf("func frame("),
+      renderer.indexOf("func evidence("),
+    );
+    expect(renderer).toContain("private var pendingRequest: RenderRequest?");
+    expect(renderer).toContain("private var workerScheduled = false");
+    expect(renderer).toContain("private static let minimumRenderInterval: TimeInterval = 0.18");
+    expect(renderer).toContain("let failed = sourceState?.status == \"failed\"");
+    expect(renderer).toContain("(!failed && (poseChanged || sourceState?.image == nil))");
+    expect(renderer).toContain("DispatchSource.makeMemoryPressureSource");
+    expect(renderer).toContain("eventMask: [.normal, .warning, .critical]");
+    expect(renderer).toContain("guard !released, !memoryPressureSuspended");
+    expect(renderer).toContain("resumeAfterMemoryPressure()");
+    expect(renderer).toContain("DispatchQueue.getSpecific(key: renderQueueKey)");
+    expect(renderer).toContain("renderQueue.sync(execute: cleanup)");
+    expect(renderer).toContain("currentSourceID != normalizedSourceID");
+    expect(renderer).toContain("generation &+= 1");
+    expect(frame).toContain("if pendingRequest != nil");
+    expect(frame).toContain("pendingRequest = RenderRequest(");
+    expect(frame).toContain("if !workerScheduled");
+    expect(renderer).not.toContain("private func enqueue(");
+    expect(bridgeHeader).toContain("productionCompatible");
+  });
+
+  it("reports renderer attempts, outcomes, coalescing, timing, and safe failure codes", () => {
+    expect(renderer).toContain("private var renderAttemptCount = 0");
+    expect(renderer).toContain("private var renderSuccessCount = 0");
+    expect(renderer).toContain("private var renderFailureAttemptCount = 0");
+    expect(renderer).toContain("private var coalescedRequestCount = 0");
+    expect(renderer).toContain("private var lastRenderDurationMs = 0");
+    expect(renderer).toContain("private var maxRenderDurationMs = 0");
+    expect(renderer).toContain('private var lastFailureCode = "none"');
+    expect(renderer).toContain("renderAttemptCount = Self.incrementCapped(renderAttemptCount)");
+    expect(renderer).toContain("maximumJavaScriptSafeInteger = 9_007_199_254_740_991");
+    expect(renderer).toContain("renderSuccessCount = Self.incrementCapped(renderSuccessCount)");
+    expect(renderer).toContain("renderFailureAttemptCount = Self.incrementCapped(renderFailureAttemptCount)");
+    expect(renderer).toContain("Self.elapsedMilliseconds(since: startedAt)");
+    expect(renderer).toContain("Self.failureCode(for: error)");
+    expect(renderer).not.toContain("error.localizedDescription");
+    expect(renderer).toContain("lock.performLocked { memoryPressureSource = source }");
+    expect(renderer.indexOf("lock.performLocked { memoryPressureSource = source }")).toBeLessThan(
+      renderer.indexOf("source.resume()"),
+    );
+    expect(renderer).toContain("let pressureSource = memoryPressureSource");
+    expect(renderer).toContain("memoryPressureSource = nil");
+    expect(renderer).toContain("let event = lock.performLocked { memoryPressureSource?.data ?? [] }");
+    const emptyEvidence = renderer.slice(
+      renderer.indexOf("guard !sources.isEmpty else"),
+      renderer.indexOf("let modelSources = sources.filter"),
+    );
+    expect(emptyEvidence).toContain("renderAttemptCount: renderAttemptCount");
+    expect(emptyEvidence).toContain("lastFailureCode: lastFailureCode");
+    expect(emptyEvidence).not.toContain("return .notRequired");
+    expect(compositor).toContain('"vrmRenderAttemptCount": vrmPoseSummary.renderAttemptCount');
+    expect(compositor).toContain('"vrmRenderCoalescedRequestCount": vrmPoseSummary.renderCoalescedRequestCount');
+    expect(compositor).toContain('"vrmMaxRenderDurationMs": vrmPoseSummary.maxRenderDurationMs');
+    expect(compositor).toContain('"vrmLastRenderFailureCode": vrmPoseSummary.lastRenderFailureCode');
+  });
+
+  it("composites the current VRM frame and reports renderer evidence", () => {
+    expect(compositor).toContain('let supportedKinds: Set<String> = ["pngtuber", "vrm"');
+    expect(compositor).toContain('case "vrm":');
+    expect(compositor).toContain("vrmRenderer.frame(");
+    expect(compositor).toContain("vrmPoseSummary.applying(vrmRenderer.evidence(for: vrmSources))");
+    expect(compositor).toContain("vrmRenderer?.releaseResources()");
+  });
+});

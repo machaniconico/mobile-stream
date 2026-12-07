@@ -15,6 +15,7 @@ import {
   unpinChatMessage,
   updateChatReaderSettings
 } from "./chatReader";
+import { createDefaultScene, toAndroidRenderGraph, toRenderGraph } from "./scene";
 
 describe("chatReader", () => {
   it("queues readable comments and keeps latest history", () => {
@@ -33,6 +34,37 @@ describe("chatReader", () => {
     expect(next.queue[0].body).toBe("hello stream");
   });
 
+  it("keeps comments received with readout off in the overlay without adding a speech backlog", () => {
+    const disabled = updateChatReaderSettings(createDefaultChatReaderState(), { enabled: false });
+    const received = createChatMessage({ source: "twitch", author: "viewer", body: "while off", receivedAt: 2000 });
+    const state = enqueueChatMessage(disabled, received);
+
+    expect(state.queue).toEqual([]);
+    expect(state.skippedCount).toBe(0);
+    expect(selectChatOverlayMessages(state)).toContainEqual({ source: "twitch", author: "viewer", body: "while off" });
+
+    const enabled = updateChatReaderSettings(state, { enabled: true });
+    expect(selectNextReadableMessage(enabled)).toBeNull();
+    const fresh = createChatMessage({ source: "twitch", author: "viewer", body: "after enabling", receivedAt: 3000 });
+    expect(selectNextReadableMessage(enqueueChatMessage(enabled, fresh))).toEqual(fresh);
+  });
+
+  it("drops pending readout on disable without clearing the pinned comment or active utterance state", () => {
+    const first = createChatMessage({ author: "first", body: "speaking", receivedAt: 1000 });
+    const second = createChatMessage({ author: "second", body: "waiting", receivedAt: 2000 });
+    const state = [first, second].reduce(enqueueChatMessage, createDefaultChatReaderState());
+    const starting = markChatMessageSpeaking(pinChatMessage(state, second.id), first.id);
+
+    const disabled = updateChatReaderSettings(starting, { enabled: false });
+    expect(disabled.queue).toEqual([]);
+    expect(disabled.speakingMessageId).toBe(first.id);
+    expect(disabled.history).toEqual(starting.history);
+    expect(disabled.pinnedMessage).toEqual(starting.pinnedMessage);
+    const settled = markChatMessageSpoken(disabled, first);
+    expect(settled.speakingMessageId).toBeNull();
+    expect(selectNextReadableMessage(updateChatReaderSettings(settled, { enabled: true }))).toBeNull();
+  });
+
   it("filters muted words before queuing speech", () => {
     const state = updateChatReaderSettings(createDefaultChatReaderState(), {
       mutedWords: ["spoiler"]
@@ -48,6 +80,32 @@ describe("chatReader", () => {
     expect(next.queue).toHaveLength(0);
     expect(next.history).toHaveLength(1);
     expect(next.skippedCount).toBe(1);
+  });
+
+  it.each(["https://example.com/channel", "example.org/room"])("redacts URLs in spoken and pinned author names: %s", (author) => {
+    const initial = createDefaultChatReaderState();
+    const message = createChatMessage({ author, body: "Hello!", source: "youtube" });
+    const pinned = pinChatMessage(enqueueChatMessage(initial, message), message.id);
+
+    expect(createSpeechText(message, initial.settings)).toBe("link omitted says Hello!");
+    expect(selectChatOverlayMessages(pinned)).toMatchObject([{ author: "link omitted", pinned: true, body: "Hello!" }]);
+    expect(pinned.history[0].author).toBe(author);
+    expect(createSpeechText(message, { ...initial.settings, readAuthorName: false })).toBe("Hello!");
+
+    const allowed = updateChatReaderSettings(pinned, { redactUrls: false });
+    expect(createSpeechText(message, allowed.settings)).toBe(`${author} says Hello!`);
+    expect(selectChatOverlayMessages(allowed)).toMatchObject([{ author, pinned: true }]);
+  });
+
+  it("uses a short author label when URL placeholders would exceed the author limit", () => {
+    const state = createDefaultChatReaderState();
+    const author = Array(9).fill("a.io").join(" ");
+    const message = createChatMessage({ author, body: "Hello!" });
+    const queued = enqueueChatMessage(state, message);
+
+    expect(queued.history[0].author).toBe(author);
+    expect(createSpeechText(message, state.settings)).toBe("viewer says Hello!");
+    expect(selectChatOverlayMessages(queued)).toMatchObject([{ author: "viewer", body: "Hello!" }]);
   });
 
   it("selects recent overlay comments without muted history", () => {
@@ -187,19 +245,18 @@ describe("chatReader", () => {
     expect(JSON.stringify(next)).not.toContain("body-secret-token-12345");
     expect(JSON.stringify(next)).not.toContain("oauth-code-secret");
     expect(JSON.stringify(next)).not.toContain("access-token-secret");
+    expect(JSON.stringify(next)).not.toContain("mobilelivecaster://oauth");
     expect(next.history[0]).toMatchObject({
       author: "Bearer [redacted]",
-      body:
-        "Authorization: Bearer [redacted] mobilelivecaster://oauth/youtube?code=[redacted]&access_token=[redacted]"
+      body: "Authorization: Bearer [redacted] [oauth callback redacted]"
     });
     expect(selectChatOverlayMessages(next)[0]).toMatchObject({
       author: "Bearer [redacted]",
-      body:
-        "Authorization: Bearer [redacted] mobilelivecaster://oauth/youtube?code=[redacted]&access_token=[redacted]",
+      body: "Authorization: Bearer [redacted] [oauth callback redacted]",
       source: "twitch"
     });
     expect(createSpeechText(next.queue[0], next.settings)).toBe(
-      "Bearer [redacted] says Authorization: Bearer [redacted] mobilelivecaster://oauth/youtube?code=[redacted]&access_token=[redacted]"
+      "Bearer [redacted] says Authorization: Bearer [redacted] [oauth callback redacted]"
     );
   });
 
@@ -290,6 +347,35 @@ describe("chatReader", () => {
     expect(blocked.queue).toHaveLength(1);
     expect(createSpeechText(blocked.queue[0], blocked.settings)).toBeNull();
     expect(selectChatOverlayMessages(blocked)).toHaveLength(0);
+  });
+
+  it.each([true, false])("hides an existing command when Skip Commands is enabled (pinned=%s)", (pinned) => {
+    const initial = updateChatReaderSettings(createDefaultChatReaderState(), {
+      skipCommandMessages: false,
+      moderationEnabled: false
+    });
+    const regular = createChatMessage({ author: "viewer", body: "Hello chat", receivedAt: 1 });
+    const command = createChatMessage({ author: "mod", body: "!join raffle", receivedAt: 2 });
+    const added = enqueueChatMessage(enqueueChatMessage(initial, regular), command);
+    const before = pinned ? pinChatMessage(added, command.id) : added;
+    expect(selectChatOverlayMessages(before, 1)).toMatchObject([{ body: command.body }]);
+
+    const filtered = updateChatReaderSettings(before, { skipCommandMessages: true });
+    expect(selectChatOverlayMessages(filtered, 1)).toMatchObject([{ body: regular.body }]);
+    expect(filtered.history).toBe(before.history);
+    expect(filtered.pinnedMessage).toBe(before.pinnedMessage);
+    expect(filtered.queue).toEqual(before.queue);
+    expect(createSpeechText(command, filtered.settings)).toBeNull();
+
+    const scene = createDefaultScene();
+    const runtime = { chatMessages: selectChatOverlayMessages(filtered) };
+    for (const graph of [toRenderGraph(scene, runtime), toAndroidRenderGraph(scene, runtime)]) {
+      const payload = graph.find((node) => node.kind === "chat")?.payload;
+      expect(payload).toMatchObject({ text: "viewer: Hello chat", backgroundOpacity: 0 });
+    }
+
+    const restored = updateChatReaderSettings(filtered, { skipCommandMessages: false });
+    expect(selectChatOverlayMessages(restored)).toEqual(selectChatOverlayMessages(before));
   });
 
   it("blocks excessive caps comments by default", () => {
@@ -450,12 +536,27 @@ describe("chatReader", () => {
     const queued = enqueueChatMessage(createDefaultChatReaderState(), message);
     const selected = selectNextReadableMessage(queued);
     const speaking = markChatMessageSpeaking(queued, message.id);
-    const spoken = markChatMessageSpoken(speaking, message.id);
+    const spoken = markChatMessageSpoken(speaking, message);
 
     expect(selected?.id).toBe(message.id);
     expect(selectNextReadableMessage(speaking)).toBeNull();
     expect(spoken.queue).toHaveLength(0);
     expect(spoken.speakingMessageId).toBeNull();
+  });
+
+  it("leaves a queued replacement with the same ID in FIFO order when the active comment settles", () => {
+    const first = createChatMessage({ id: "same", author: "viewer", body: "first", receivedAt: 10 });
+    const middle = createChatMessage({ id: "middle", author: "other", body: "middle", receivedAt: 20 });
+    const replacement = createChatMessage({ id: "same", author: "viewer", body: "replacement", receivedAt: 30 });
+    const started = markChatMessageSpeaking(enqueueChatMessage(createDefaultChatReaderState(), first), first.id);
+    const waiting = [middle, replacement].reduce(enqueueChatMessage, started);
+    expect(waiting.queue).toEqual([middle, replacement]);
+
+    const settled = markChatMessageSpoken(waiting, first);
+
+    expect(settled.queue).toEqual([middle, replacement]);
+    expect(settled.speakingMessageId).toBeNull();
+    expect(selectNextReadableMessage(settled)).toBe(middle);
   });
 
   it("clears chat session comments while preserving speech settings", () => {
@@ -489,7 +590,41 @@ describe("chatReader", () => {
       receivedAt: 4
     });
 
-    expect(createSpeechText(message, state.settings)).toBe("viewer says please open link omitted and read this...");
+    expect(createSpeechText(message, state.settings)).toBe("viewer says please open link omitted and read thi...");
+  });
+
+  it("includes the ellipsis in the body limit while keeping the optional author separate", () => {
+    const { settings } = updateChatReaderSettings(createDefaultChatReaderState(), { maxMessageLength: 40 });
+    const fitting = createChatMessage({ author: "viewer", body: "a".repeat(40) });
+    const long = createChatMessage({ author: "viewer", body: "a".repeat(41) });
+
+    expect(createSpeechText(fitting, { ...settings, readAuthorName: false })).toBe(fitting.body);
+    const spokenBody = "a".repeat(37) + "...";
+    expect(createSpeechText(long, { ...settings, readAuthorName: false })).toBe(spokenBody);
+    expect(createSpeechText(long, settings)).toBe(`viewer says ${spokenBody}`);
+  });
+
+  it.each(["\u{20bb7}", "\u304b\u3099", "\u{1f469}\u200d\u{1f4bb}"])("does not split %s at the speech limit", (cluster) => {
+    const { settings } = updateChatReaderSettings(createDefaultChatReaderState(), { maxMessageLength: 40, readAuthorName: false });
+    const prefix = "\u3042".repeat(36);
+    const message = createChatMessage({ author: "viewer", body: prefix + cluster + "tail" });
+
+    expect(createSpeechText(message, settings)).toBe(prefix + "...");
+  });
+
+  it("keeps whitespace that belongs to a grapheme before the ellipsis", () => {
+    const { settings } = updateChatReaderSettings(createDefaultChatReaderState(), { maxMessageLength: 40, readAuthorName: false });
+    const prefix = "a".repeat(35) + "\u0600 ";
+    const message = createChatMessage({ author: "viewer", body: prefix + "tail" });
+
+    expect(createSpeechText(message, settings)).toBe(prefix + "...");
+  });
+
+  it("skips readout when the first complete grapheme cannot fit", () => {
+    const { settings } = updateChatReaderSettings(createDefaultChatReaderState(), { maxMessageLength: 40 });
+    const message = createChatMessage({ author: "viewer", body: "a" + "\u0301".repeat(45) });
+
+    expect(createSpeechText(message, settings)).toBeNull();
   });
 
   it("skips command-style chat by default and can preserve URLs when requested", () => {

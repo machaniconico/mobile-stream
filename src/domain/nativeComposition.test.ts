@@ -3,6 +3,8 @@ import { createNativeCompositionReport } from "./nativeComposition";
 import { createDefaultScene, createSource, setVisibility, updateSource } from "./scene";
 
 const appGroupAvatarUri = "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar.png";
+const appGroupVrmUri = "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar.vrm";
+const androidAppVrmUri = "file:///data/user/0/com.mobilelivecaster/files/scene-assets/avatar.glb";
 
 describe("native composition report", () => {
   it("warns when a visible source is below the native screen capture layer", () => {
@@ -71,7 +73,10 @@ describe("native composition report", () => {
     expect(report.recommendedNextStep).toContain("App Group");
   });
 
-  it("counts VRM as an avatar but keeps it preview-only until native rendering lands", () => {
+  it.each([
+    ["iOS App Group", appGroupVrmUri],
+    ["Android app-local scene assets", androidAppVrmUri]
+  ])("renders a prepared VRM model from %s as a native overlay", (_location, modelUri) => {
     const scene = updateSource(
       setVisibility(createDefaultScene(), "source-background", false),
       "source-avatar",
@@ -79,6 +84,33 @@ describe("native composition report", () => {
         source.kind === "pngtuber"
           ? {
               ...createSource("vrm"),
+              id: source.id,
+              visible: true,
+              modelUri,
+              transform: source.transform
+            }
+          : source
+    );
+
+    const report = createNativeCompositionReport(scene);
+
+    expect(report.status).toBe("pass");
+    expect(report.avatarSourceCount).toBe(1);
+    expect(report.nativeOverlayCount).toBe(4);
+    expect(report.previewOnlySourceCount).toBe(0);
+    expect(report.assetIssueCount).toBe(0);
+    expect(report.unsupportedSourceKinds).toEqual([]);
+    expect(report.issues).toHaveLength(0);
+  });
+
+  it("keeps Live2D preview-only until the native Cubism renderer lands", () => {
+    const scene = updateSource(
+      setVisibility(createDefaultScene(), "source-background", false),
+      "source-avatar",
+      (source) =>
+        source.kind === "pngtuber"
+          ? {
+              ...createSource("live2d"),
               id: source.id,
               visible: true,
               transform: source.transform
@@ -90,8 +122,98 @@ describe("native composition report", () => {
 
     expect(report.status).toBe("warn");
     expect(report.avatarSourceCount).toBe(1);
-    expect(report.unsupportedSourceKinds).toEqual(["vrm"]);
-    expect(report.issues.map((issue) => issue.code)).toContain("native-compositor-vrm");
+    expect(report.unsupportedSourceKinds).toEqual(["live2d"]);
+    expect(report.issues.map((issue) => issue.code)).toContain("native-compositor-live2d");
+  });
+
+  it.each([
+    ["missing", "", "native-compositor-vrm-model-missing"],
+    ["remote", "https://example.test/avatar.vrm", "native-compositor-vrm-model-remote"],
+    [
+      "an unprepared Android content URI",
+      "content://com.android.providers.downloads.documents/document/avatar.vrm",
+      "native-compositor-vrm-model-uri-scheme"
+    ],
+    [
+      "relative",
+      "models/avatar.vrm",
+      "native-compositor-vrm-model-relative"
+    ],
+    [
+      "unsupported extension",
+      "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar.bin",
+      "native-compositor-vrm-model-extension"
+    ],
+    [
+      "host sandbox",
+      "file:///var/mobile/Containers/Data/Application/APP/Documents/avatar.vrm",
+      "native-compositor-vrm-model-file-sandbox"
+    ],
+    [
+      "raw path traversal",
+      "/data/user/0/com.mobilelivecaster/files/scene-assets/../private/avatar.vrm",
+      "native-compositor-vrm-model-file-sandbox"
+    ],
+    [
+      "percent-encoded path traversal",
+      "file:///data/user/0/com.mobilelivecaster/files/scene-assets/%2e%2e/private/avatar.vrm",
+      "native-compositor-vrm-model-file-sandbox"
+    ]
+  ])("warns when a native VRM model URI is %s", (_case, modelUri, expectedCode) => {
+    const scene = updateSource(
+      setVisibility(createDefaultScene(), "source-background", false),
+      "source-avatar",
+      (source) =>
+        source.kind === "pngtuber"
+          ? {
+              ...createSource("vrm"),
+              id: source.id,
+              visible: true,
+              modelUri,
+              transform: source.transform
+            }
+          : source
+    );
+
+    const report = createNativeCompositionReport(scene);
+
+    expect(report.status).toBe("warn");
+    expect(report.coverage).toBe("native-overlays");
+    expect(report.previewOnlySourceCount).toBe(0);
+    expect(report.unsupportedSourceKinds).toEqual([]);
+    expect(report.assetIssueCount).toBe(1);
+    expect(report.issues.map((issue) => issue.code)).toEqual([expectedCode]);
+  });
+
+  it("warns when a scene exceeds the one-VRM native renderer limit", () => {
+    const first = updateSource(
+      setVisibility(createDefaultScene(), "source-background", false),
+      "source-avatar",
+      (source) =>
+        source.kind === "pngtuber"
+          ? {
+              ...createSource("vrm"),
+              id: source.id,
+              visible: true,
+              modelUri: appGroupVrmUri,
+              transform: source.transform
+            }
+          : source
+    );
+    const second = {
+      ...createSource("vrm"),
+      id: "source-avatar-second",
+      visible: true,
+      modelUri: "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar-second.vrm"
+    };
+    const scene = { ...first, sources: [...first.sources, second] };
+
+    const report = createNativeCompositionReport(scene);
+
+    expect(report.status).toBe("warn");
+    expect(report.avatarSourceCount).toBe(2);
+    expect(report.assetIssueCount).toBe(1);
+    expect(report.issues.map((issue) => issue.code)).toContain("native-compositor-vrm-source-limit");
   });
 
   it("warns when native still-image overlays use URI schemes the iOS extension cannot load", () => {

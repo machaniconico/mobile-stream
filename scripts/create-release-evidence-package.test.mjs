@@ -1,10 +1,21 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { releaseConfigArtifactPaths, requiredReleaseGateLabels } from "./release-artifact-policy.mjs";
-import { distributionArtifactGroup, distributionArtifactManifestPath } from "./verify-distribution-artifacts.mjs";
+import {
+  androidNativeDebugArtifactPath,
+  gitleaksHistoryBaselinePath,
+  gitleaksHistoryScanArtifactPath,
+  iosNativeVerificationArtifactPath,
+  releaseConfigArtifactPaths,
+  sourceSecretScanArtifactGroup,
+  sourceSecretScanArtifactPath,
+  requiredReleaseGateLabels
+} from "./release-artifact-policy.mjs";
+import {
+  distributionArtifactGroup, distributionArtifactManifestPath, resolveAndroidApkSignerPath
+} from "./verify-distribution-artifacts.mjs";
 import { dashboardEvidenceArtifactGroup, dashboardEvidenceManifestPath } from "./verify-platform-dashboard-evidence.mjs";
 import { storeReleaseReportArtifactGroup, storeReleaseReportType } from "./release-store-build.mjs";
 import { storeSubmissionArtifactGroup, storeSubmissionChecklistPath } from "./verify-store-submission-checklist.mjs";
@@ -20,63 +31,61 @@ import {
   validateReleaseEvidencePackage
 } from "./create-release-evidence-package.mjs";
 import { createRgbaPngFixture } from "./png-test-fixtures.mjs";
-import { acquireReleaseTestLock } from "./release-test-lock.mjs";
 import { requiredBrowserUiTextChecks } from "./browser-ui-required-text.mjs";
+import {
+  nativeBuildArtifactRecords,
+  writeNativeBuildFixture
+} from "./native-build-test-fixtures.mjs";
 
 const fixtureRoot = ".artifacts/release-evidence-package-test";
+const checkoutRoot = process.cwd();
+const webArtifactRoot = `${fixtureRoot}/web`;
+const webIndexPath = "dist/index.html";
+const webScriptPath = `${webArtifactRoot}/release-evidence-package-test.js`;
+const webStylePath = `${webArtifactRoot}/release-evidence-package-test.css`;
 const packageDir = `${fixtureRoot}/package`;
 const reportPath = `${fixtureRoot}/release-report.json`;
 const supportBundlePath = `${fixtureRoot}/support-bundle.json`;
 const storeReleaseReportPath = `${fixtureRoot}/store-release-report.json`;
 const physicalDevicePreflightPath = `${fixtureRoot}/physical-device-preflight.json`;
-const generatedFiles = [
-  "dist/index.html",
-  "dist/assets/release-evidence-package-test.js",
-  "dist/assets/release-evidence-package-test.css",
-  ".artifacts/rn/main.ios.jsbundle",
-  ".artifacts/rn/index.android.bundle",
-  ".artifacts/mobile-live-caster-desktop.png",
-  ".artifacts/mobile-live-caster-mobile.png",
-  ".artifacts/ui-verification.json",
-  ".artifacts/distribution-artifacts.json",
-  ".artifacts/release-evidence-package-test/app-release.aab",
-  ".artifacts/release-evidence-package-test/MobileLiveCaster.ipa",
-  ".artifacts/platform-dashboard-evidence.json",
-  ".artifacts/release-evidence-package-test/youtube-dashboard.png",
-  ".artifacts/release-evidence-package-test/twitch-dashboard.png",
-  ".artifacts/release-evidence-package-test/youtube-dashboard.json",
-  ".artifacts/release-evidence-package-test/twitch-dashboard.json",
-  ".artifacts/release-evidence-package-test/store-release-report.json",
-  ".artifacts/store-submission-checklist.json",
-  ".artifacts/release-evidence-package-test/submission-metadata.json",
-  ".artifacts/release-evidence-package-test/submission-review.md",
-  ".artifacts/release-evidence-package-test/ios-store.png",
-  ".artifacts/release-evidence-package-test/android-store.png",
-  ".artifacts/release-evidence-package-test/physical-device-preflight.json"
-];
-const fileBackups = new Map();
-let releaseTestUnlock = () => {};
+const packagedArtifactPath = (sourcePath) => `${packageDir}/artifacts/${sourcePath}`;
+let fixtureWorkspace;
 const pngBytes = createRgbaPngFixture(1, 1);
 const storePngBytes = pngWithDimensions(1179, 2556);
 const dashboardPngBytes = pngWithDimensions(1440, 900);
 const minimumDistributionArtifactBytes = 1_048_576;
 const capturedAt = new Date().toISOString();
+const emptySceneFingerprint = "scene2-h11111111-n1-scene-topology1-h741638a5-n2";
+const visibleLive2DSceneFingerprint = "scene2-h22222222-n1-scene-topology1-h58822087-n18";
 
 vi.setConfig({ testTimeout: 60_000 });
 
 describe("release evidence package creator", () => {
   beforeAll(() => {
-    releaseTestUnlock = acquireReleaseTestLock();
-    snapshotFiles(generatedFiles);
+    const apkSigner = resolveAndroidApkSignerPath();
+    if (apkSigner) vi.stubEnv("ANDROID_HOME", resolve(apkSigner, "../../.."));
+    mkdirSync(".artifacts", { recursive: true });
+    fixtureWorkspace = mkdtempSync(resolve(".artifacts", "release-package-workspace-"));
+    // The fork owns its cwd; a child of the checkout still resolves the same Git HEAD.
+    process.chdir(fixtureWorkspace);
+    for (const path of [...releaseConfigArtifactPaths, "android/build-tools-version.txt", "android/app/debug.keystore"]) {
+      if (path.endsWith(".keystore") && !existsSync(resolve(checkoutRoot, path))) continue; // gitignored; absent in CI
+      writeFile(path, readFileSync(resolve(checkoutRoot, path)));
+    }
     writeFixtureFiles();
   });
 
   afterAll(() => {
-    try {
-      restoreFiles();
-    } finally {
-      releaseTestUnlock();
-      releaseTestUnlock = () => {};
+    vi.unstubAllEnvs();
+    if (!fixtureWorkspace) return;
+    process.chdir(checkoutRoot);
+    rmSync(fixtureWorkspace, { recursive: true, force: true });
+  });
+
+  it("resolves canonical release fixtures outside the checkout's build output paths", () => {
+    for (const path of [webIndexPath, ".artifacts/rn/main.ios.jsbundle", ".artifacts/rn/index.android.bundle"]) {
+      expect(resolve(path)).not.toBe(resolve(checkoutRoot, path));
+      expect(existsSync(path)).toBe(true);
     }
   });
 
@@ -94,7 +103,19 @@ describe("release evidence package creator", () => {
     expect(existsSync(`${packageDir}/release-candidate-report.json`)).toBe(true);
     expect(existsSync(`${packageDir}/support-bundle/support-bundle.json`)).toBe(true);
     expect(existsSync(`${packageDir}/ui-evidence/ui-evidence.json`)).toBe(true);
-    expect(existsSync(`${packageDir}/artifacts/dist/index.html`)).toBe(true);
+    expect(existsSync(packagedArtifactPath(webIndexPath))).toBe(true);
+    expect(validateReleaseEvidencePackage({ packageDir })).toEqual([]);
+  });
+
+  it("creates and verifies a release evidence package with one visible Live2D source backed by release proof", () => {
+    writeReportFixture({ includeVisibleLive2D: true });
+
+    createReleaseEvidencePackage({
+      reportPath,
+      outputDir: packageDir,
+      allowDirty: true
+    });
+
     expect(validateReleaseEvidencePackage({ packageDir })).toEqual([]);
   });
 
@@ -193,6 +214,189 @@ describe("release evidence package creator", () => {
 
     expect(failures).toContain(`Package entry must not be a symbolic link: ${manifest.uiEvidence.packagedPath}.`);
     expect(failures.join("\n")).not.toContain("unredacted sensitive text finding");
+  });
+
+  it("rejects packaged source secret scan evidence with an invalid schema even when metadata hashes match", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedScanPath = packagedSourceSecretScanPath();
+    const scan = JSON.parse(readFileSync(packagedScanPath, "utf8"));
+    scan.type = "source-scan";
+    writeFileSync(packagedScanPath, JSON.stringify(scan, null, 2));
+    refreshPackagedArtifactEvidence(sourceSecretScanArtifactPath, packagedScanPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      "Package source secret scan is not a MobileLiveCaster source-secret-scan reportVersion 1 file."
+    );
+  });
+
+  it("rejects packaged gitleaks history scan evidence with retained findings even when metadata hashes match", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedScanPath = packagedGitleaksHistoryScanPath();
+    const scan = JSON.parse(readFileSync(packagedScanPath, "utf8"));
+    scan.status = "failed";
+    scan.findingCount = 1;
+    scan.findings = [{ RuleID: "generic-api-key", File: "src/main.ts", StartLine: 1, Fingerprint: "new" }];
+    writeFileSync(packagedScanPath, JSON.stringify(scan, null, 2));
+    refreshPackagedArtifactEvidence(gitleaksHistoryScanArtifactPath, packagedScanPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain('Package Gitleaks history scan artifact must be passed, got "failed".');
+    expect(failures).toContain("Package Gitleaks history scan artifact must report zero unbaselined findings.");
+  });
+
+  it("rejects packaged gitleaks history scan evidence when the approved baseline artifact is missing", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    rmSync(packagedGitleaksBaselinePath(), { force: true });
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(`Package is missing gitleaks baseline artifact ${gitleaksHistoryBaselinePath}.`);
+  });
+
+  it("rejects packaged gitleaks history scan evidence from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedScanPath = packagedGitleaksHistoryScanPath();
+    const scan = JSON.parse(readFileSync(packagedScanPath, "utf8"));
+    scan.git.commit = "0".repeat(40);
+    writeFileSync(packagedScanPath, JSON.stringify(scan, null, 2));
+    refreshPackagedArtifactEvidence(gitleaksHistoryScanArtifactPath, packagedScanPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package Gitleaks history scan artifact commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
+  it("rejects packaged source secret scan evidence with retained findings even when metadata hashes match", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedScanPath = packagedSourceSecretScanPath();
+    const scan = JSON.parse(readFileSync(packagedScanPath, "utf8"));
+    scan.status = "failed";
+    scan.findingCount = 1;
+    scan.findings = [{ ruleId: "fixture-secret", file: "src/mobile/MobileApp.tsx", preview: "[redacted]" }];
+    writeFileSync(packagedScanPath, JSON.stringify(scan, null, 2));
+    refreshPackagedArtifactEvidence(sourceSecretScanArtifactPath, packagedScanPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain('Package source secret scan must be passed, got "failed".');
+    expect(failures).toContain("Package source secret scan artifact must report zero findings.");
+  });
+
+  it("rejects packaged source secret scan evidence generated before the release report started", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReport = JSON.parse(readFileSync(`${packageDir}/release-candidate-report.json`, "utf8"));
+    const packagedScanPath = packagedSourceSecretScanPath();
+    const scan = JSON.parse(readFileSync(packagedScanPath, "utf8"));
+    scan.generatedAt = new Date(Date.parse(packagedReport.startedAt) - 1_000).toISOString();
+    writeFileSync(packagedScanPath, JSON.stringify(scan, null, 2));
+    refreshPackagedArtifactEvidence(sourceSecretScanArtifactPath, packagedScanPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain("Package source secret scan generatedAt is before the release report startedAt.");
+  });
+
+  it("rejects packaged source secret scan evidence from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedScanPath = packagedSourceSecretScanPath();
+    const scan = JSON.parse(readFileSync(packagedScanPath, "utf8"));
+    scan.git.commit = "0".repeat(40);
+    writeFileSync(packagedScanPath, JSON.stringify(scan, null, 2));
+    refreshPackagedArtifactEvidence(sourceSecretScanArtifactPath, packagedScanPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package source secret scan commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
+  it("rejects packaged distribution manifests from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const sourceAabPath = ".artifacts/release-evidence-package-test/app-release.aab";
+    const packagedAabPath = `${packageDir}/artifacts/${sourceAabPath}`;
+    const packagedDistributionManifestPath = `${packageDir}/artifacts/${distributionArtifactManifestPath}`;
+    const distributionManifest = JSON.parse(readFileSync(packagedDistributionManifestPath, "utf8"));
+    distributionManifest.git.commit = "0".repeat(40);
+    distributionManifest.git.dirty = false;
+    distributionManifest.git.statusShort = "";
+    writeFileSync(packagedDistributionManifestPath, JSON.stringify(distributionManifest, null, 2));
+    refreshPackagedDistributionEvidence(packagedDistributionManifestPath, sourceAabPath, packagedAabPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package distribution manifest commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
+  it("rejects packaged dashboard evidence manifests from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedDashboardManifestPath = `${packageDir}/artifacts/${dashboardEvidenceManifestPath}`;
+    const dashboardManifest = JSON.parse(readFileSync(packagedDashboardManifestPath, "utf8"));
+    dashboardManifest.git.commit = "0".repeat(40);
+    dashboardManifest.git.dirty = false;
+    dashboardManifest.git.statusShort = "";
+    writeFileSync(packagedDashboardManifestPath, JSON.stringify(dashboardManifest, null, 2));
+    refreshPackagedDashboardEvidenceEntries({ packagedDashboardManifestPath });
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package dashboard evidence manifest commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
+  it("rejects packaged store submission checklists from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedChecklistPath = `${packageDir}/artifacts/${storeSubmissionChecklistPath}`;
+    const checklist = JSON.parse(readFileSync(packagedChecklistPath, "utf8"));
+    checklist.git.commit = "0".repeat(40);
+    checklist.git.dirty = false;
+    checklist.git.statusShort = "";
+    writeFileSync(packagedChecklistPath, JSON.stringify(checklist, null, 2));
+    refreshPackagedChecklistEvidence(packagedChecklistPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package store submission checklist commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
   });
 
   it("rejects release reports generated with development-only dirty-worktree approval", () => {
@@ -294,6 +498,40 @@ describe("release evidence package creator", () => {
     expect(failures).toContain("Package manifest git dirty state is missing.");
   });
 
+  it("rejects packages whose manifest git commit provenance is missing", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.git.commit = "";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain("Package manifest git commit is missing.");
+  });
+
+  it("rejects packages whose manifest commit does not match the packaged release report", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.git.commit = "0".repeat(40);
+    manifest.git.dirty = false;
+    manifest.git.statusShort = "";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package manifest commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
   it("rejects packages whose manifest generatedAt timestamp is missing or invalid", () => {
     resetPackageDir();
     writeReportFixture();
@@ -341,6 +579,90 @@ describe("release evidence package creator", () => {
     expect(failures).toContain("Package manifest generatedAt is before the packaged release report finishedAt.");
   });
 
+  it("rejects packaged release reports whose finishedAt is before startedAt", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    packagedReport.finishedAt = new Date(Date.parse(packagedReport.startedAt) - 1_000).toISOString();
+    packagedReport.durationMs = 0;
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain("Packaged release report finishedAt timestamp is before startedAt.");
+  });
+
+  it("rejects packaged release reports whose duration does not match timestamps", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    packagedReport.durationMs = 60_000;
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain("Packaged release report durationMs does not match startedAt/finishedAt.");
+  });
+
+  it("rejects packaged release report gates whose finishedAt is before startedAt", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const gate = packagedReport.gates.find(
+      (entry) => entry.label === "Verify browser UI evidence" || entry.label === "Verify browser UI"
+    );
+    gate.finishedAt = new Date(Date.parse(gate.startedAt) - 1_000).toISOString();
+    gate.durationMs = 0;
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+    refreshPackagedSourceReportEvidence();
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Packaged release report gate ${JSON.stringify(gate.label)} finishedAt timestamp is before startedAt.`
+    );
+  });
+
+  it("rejects packaged release report gates whose duration does not match timestamps", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const gate = packagedReport.gates.find(
+      (entry) => entry.label === "Verify browser UI evidence" || entry.label === "Verify browser UI"
+    );
+    gate.durationMs = 60_000;
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+    refreshPackagedSourceReportEvidence();
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Packaged release report gate ${JSON.stringify(gate.label)} durationMs does not match startedAt/finishedAt.`
+    );
+  });
+
   it("rejects packaged release reports whose git dirty-state provenance is missing", () => {
     resetPackageDir();
     writeReportFixture();
@@ -372,6 +694,105 @@ describe("release evidence package creator", () => {
 
     expect(failures.join("\n")).toContain("Package support bundle commercial release gate must be ready, got blocked:");
     expect(failures.join("\n")).toContain("Package support bundle validation-evidence-not-ready");
+  });
+
+  it("rejects packaged support bundles that retain stream-session recovery events", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedSupportBundlePath = `${packageDir}/support-bundle/support-bundle.json`;
+    const supportBundle = JSON.parse(readFileSync(packagedSupportBundlePath, "utf8"));
+    supportBundle.diagnostics = {
+      session: supportBundleSessionDiagnostics({
+        historySummary: {
+          stability: "watch",
+          totalRecoveryEvents: 1
+        },
+        lastSummary: {
+          outcome: "warn",
+          failureCount: 0,
+          recoveryEventCount: 1,
+          operationFailureCount: 0,
+          platformApiFailureCount: 0,
+          qualityUpdateFailureCount: 0,
+          chatReconnectFailureCount: 0,
+          chatSpeechFailureCount: 0
+        }
+      })
+    };
+    writeFileSync(packagedSupportBundlePath, JSON.stringify(supportBundle, null, 2));
+    refreshPackagedSupportBundleEvidence(packagedSupportBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("Package support bundle commercial release gate must be ready, got blocked:");
+    expect(failures.join("\n")).toContain("Package support bundle stream-session-recovery-events-present");
+  });
+
+  it("rejects packaged support bundles generated after the release report finished", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedSupportBundlePath = `${packageDir}/support-bundle/support-bundle.json`;
+    const releaseReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const supportBundle = JSON.parse(readFileSync(packagedSupportBundlePath, "utf8"));
+    supportBundle.generatedAt = new Date(Date.parse(releaseReport.finishedAt) + 60_000).toISOString();
+    writeFileSync(packagedSupportBundlePath, JSON.stringify(supportBundle, null, 2));
+    refreshPackagedSupportBundleEvidence(packagedSupportBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("Package support bundle commercial release gate must be ready, got blocked:");
+    expect(failures.join("\n")).toContain("Package support bundle bundle-generated-at-future");
+  });
+
+  it("rejects packaged support bundle freshness proof checked after the release report finished", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedSupportBundlePath = `${packageDir}/support-bundle/support-bundle.json`;
+    const releaseReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const supportBundle = JSON.parse(readFileSync(packagedSupportBundlePath, "utf8"));
+    supportBundle.generatedAt = releaseReport.finishedAt;
+    supportBundle.summary.platformPublishingFreshnessCheckedAt = new Date(
+      Date.parse(releaseReport.finishedAt) + 60_000
+    ).toISOString();
+    supportBundle.summary.platformPublishingFreshnessAgeMinutes = 0;
+    writeFileSync(packagedSupportBundlePath, JSON.stringify(supportBundle, null, 2));
+    refreshPackagedSupportBundleEvidence(packagedSupportBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("Package support bundle commercial release gate must be ready, got blocked:");
+    expect(failures.join("\n")).toContain("Package support bundle platform-publishing-freshness");
+  });
+
+  it("rejects packaged retained validation manifests created after the release report finished", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedSupportBundlePath = `${packageDir}/support-bundle/support-bundle.json`;
+    const releaseReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const supportBundle = JSON.parse(readFileSync(packagedSupportBundlePath, "utf8"));
+    supportBundle.generatedAt = releaseReport.finishedAt;
+    supportBundle.summary.validationEvidenceRunManifest[0].createdAt = new Date(
+      Date.parse(releaseReport.finishedAt) + 60_000
+    ).toISOString();
+    writeFileSync(packagedSupportBundlePath, JSON.stringify(supportBundle, null, 2));
+    refreshPackagedSupportBundleEvidence(packagedSupportBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("Package support bundle commercial release gate must be ready, got blocked:");
+    expect(failures.join("\n")).toContain("Package support bundle validation-evidence-manifest-integrity");
+    expect(failures.join("\n")).toContain("manifest run(s) are dated after the verifier time");
   });
 
   it("rejects packaged stale retained validation runs", () => {
@@ -419,10 +840,115 @@ describe("release evidence package creator", () => {
     writeReportFixture();
     createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
 
-    writeFileSync(`${packageDir}/artifacts/dist/index.html`, "<!doctype html><title>Tampered</title>");
+    writeFileSync(packagedArtifactPath(webScriptPath), "console.log('tampered');");
     const failures = validateReleaseEvidencePackage({ packageDir });
 
-    expect(failures).toContain("Release evidence package file metadata mismatch for artifacts/dist/index.html.");
+    expect(failures).toContain(`Release evidence package file metadata mismatch for artifacts/${webScriptPath}.`);
+  });
+
+  it("rejects packaged reports missing a required native build gate", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    packagedReport.gates = packagedReport.gates.filter((gate) => gate.label !== "Build iOS native simulator app");
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+    refreshPackagedSourceReportEvidence();
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain("Packaged release report is missing required gate Build iOS native simulator app.");
+  });
+
+  it("rejects semantically tampered packaged iOS native verification metadata", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedVerificationPath = `${packageDir}/artifacts/${iosNativeVerificationArtifactPath}`;
+    const verification = JSON.parse(readFileSync(packagedVerificationPath, "utf8"));
+    verification.broadcastUploadExtension.processMode = "RPBroadcastProcessModeUserInitiated";
+    writeFileSync(packagedVerificationPath, JSON.stringify(verification, null, 2));
+    refreshPackagedArtifactEvidence(iosNativeVerificationArtifactPath, packagedVerificationPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain("Package iOS native verification ReplayKit process mode is invalid.");
+  });
+
+  it("rejects non-canonical iOS bundle record paths after outer hashes are refreshed", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedVerificationPath = `${packageDir}/artifacts/${iosNativeVerificationArtifactPath}`;
+    const verification = JSON.parse(readFileSync(packagedVerificationPath, "utf8"));
+    verification.appBundle.files[0].path = `./${verification.appBundle.files[0].path}`;
+    writeFileSync(packagedVerificationPath, JSON.stringify(verification, null, 2));
+    refreshPackagedArtifactEvidence(iosNativeVerificationArtifactPath, packagedVerificationPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("contains a non-canonical or escaped file path");
+    expect(failures.join("\n")).toContain("artifact path must be canonical and workspace-relative");
+  });
+
+  it("rejects coherent removal of the iOS implementation dylib from a package", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedVerificationPath = `${packageDir}/artifacts/${iosNativeVerificationArtifactPath}`;
+    const verification = JSON.parse(readFileSync(packagedVerificationPath, "utf8"));
+    const implementationPath = verification.appBundle.implementation.path;
+    verification.appBundle.files = verification.appBundle.files.filter((record) => record.path !== implementationPath);
+    delete verification.appBundle.implementation;
+    writeFileSync(packagedVerificationPath, JSON.stringify(verification, null, 2));
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const verificationArtifact = packagedReport.artifacts.files.find(
+      (artifact) => artifact.path === iosNativeVerificationArtifactPath
+    );
+    verificationArtifact.bytes = readFileSync(packagedVerificationPath).byteLength;
+    verificationArtifact.sha256 = fileSha256(packagedVerificationPath);
+    packagedReport.artifacts.files = packagedReport.artifacts.files.filter(
+      (artifact) => artifact.path !== implementationPath
+    );
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    refreshPackageArtifactEntry(manifest, iosNativeVerificationArtifactPath, packagedVerificationPath);
+    manifest.artifacts = manifest.artifacts.filter((artifact) => artifact.sourcePath !== implementationPath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    rmSync(`${packageDir}/artifacts/${implementationPath}`, { force: true });
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package iOS native verification bundle manifest is missing required implementation file ${implementationPath}.`
+    );
+  });
+
+  it("rejects a coherently rehashed packaged Android artifact that is not an APK", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedApkPath = `${packageDir}/artifacts/${androidNativeDebugArtifactPath}`;
+    writeFileSync(packagedApkPath, "not-an-apk");
+    refreshPackagedArtifactEvidence(androidNativeDebugArtifactPath, packagedApkPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package Android native debug artifact ${androidNativeDebugArtifactPath} must be at least 1048576 bytes to prevent placeholder release binaries.`
+    );
   });
 
   it("rejects a package manifest that retains artifacts removed from the packaged report", () => {
@@ -432,7 +958,7 @@ describe("release evidence package creator", () => {
 
     const packagedReportPath = `${packageDir}/release-candidate-report.json`;
     const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
-    packagedReport.artifacts.files = packagedReport.artifacts.files.filter((artifact) => artifact.path !== "dist/index.html");
+    packagedReport.artifacts.files = packagedReport.artifacts.files.filter((artifact) => artifact.path !== webScriptPath);
     writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
 
     const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
@@ -443,7 +969,7 @@ describe("release evidence package creator", () => {
 
     const failures = validateReleaseEvidencePackage({ packageDir });
 
-    expect(failures).toContain("Package manifest contains artifact not present in the release report: web:dist/index.html.");
+    expect(failures).toContain(`Package manifest contains artifact not present in the release report: web:${webScriptPath}.`);
   });
 
   it("rejects packages whose report omits final handoff evidence groups", () => {
@@ -482,6 +1008,48 @@ describe("release evidence package creator", () => {
 
     expect(failures).toContain(
       `Package is missing physical-device preflight artifact group ${physicalDevicePreflightArtifactGroup}.`
+    );
+  });
+
+  it("rejects packages whose report detaches the physical-device gate hash from its artifact", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const gate = packagedReport.gates.find((entry) => entry.label === "Verify physical device preflight");
+    gate.evidence.sha256 = "0".repeat(64);
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      "Package Physical-device preflight gate evidence SHA-256 does not match the preflight artifact record."
+    );
+  });
+
+  it("rejects packages whose physical-device preflight artifactPath points at another source", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedPreflightPath = `${packageDir}/artifacts/${physicalDevicePreflightPath}`;
+    const preflight = JSON.parse(readFileSync(packagedPreflightPath, "utf8"));
+    preflight.artifactPath = ".artifacts/release-evidence-package-test/other-physical-device-preflight.json";
+    writeFileSync(packagedPreflightPath, JSON.stringify(preflight, null, 2));
+    refreshPackagedPhysicalDevicePreflightEvidence(packagedPreflightPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package physical device preflight artifactPath must match packaged source path ${physicalDevicePreflightPath}, got .artifacts/release-evidence-package-test/other-physical-device-preflight.json.`
     );
   });
 
@@ -1017,6 +1585,26 @@ describe("release evidence package creator", () => {
     expect(failures).toContain("Package store release report git dirty state is missing.");
   });
 
+  it("rejects packaged store release reports from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedStoreReleaseReportPath = `${packageDir}/artifacts/${storeReleaseReportPath}`;
+    const storeReleaseReport = JSON.parse(readFileSync(packagedStoreReleaseReportPath, "utf8"));
+    storeReleaseReport.git.commit = "0".repeat(40);
+    storeReleaseReport.git.dirty = false;
+    storeReleaseReport.git.statusShort = "";
+    writeFileSync(packagedStoreReleaseReportPath, JSON.stringify(storeReleaseReport, null, 2));
+    refreshPackagedStoreReleaseReportEvidence(packagedStoreReleaseReportPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package store release report commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
   it("rejects packaged store release reports older than the packaged release report", () => {
     resetPackageDir();
     writeReportFixture();
@@ -1060,7 +1648,7 @@ describe("release evidence package creator", () => {
   it("rejects traversal-style artifact paths before report validation reads sources", () => {
     writeReportFixture();
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
-    report.artifacts.files[0].path = "dist/../../outside-release-artifact.txt";
+    report.artifacts.files[0].path = `${webArtifactRoot}/../../outside-release-artifact.txt`;
     writeFileSync(reportPath, JSON.stringify(report, null, 2));
 
     expect(() =>
@@ -1075,7 +1663,7 @@ describe("release evidence package creator", () => {
   it("rejects non-canonical artifact paths before package creation normalizes sources", () => {
     writeReportFixture();
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
-    report.artifacts.files[0].path = "dist/../dist/index.html";
+    report.artifacts.files[0].path = `${webArtifactRoot}/../web/index.html`;
     writeFileSync(reportPath, JSON.stringify(report, null, 2));
 
     expect(() =>
@@ -1129,10 +1717,10 @@ describe("release evidence package creator", () => {
     writeReportFixture();
     createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
 
-    writeFileSync("dist/index.html", "<!doctype html><title>Source drift</title>");
+    writeFileSync(webScriptPath, "console.log('source drift');");
     const failures = validateReleaseEvidencePackage({ packageDir, verifySources: true });
 
-    expect(failures).toContain("Package source metadata mismatch for dist/index.html.");
+    expect(failures).toContain(`Package source metadata mismatch for ${webScriptPath}.`);
   });
 
   it("rejects unsafe package source paths before source verification reads them", () => {
@@ -1142,11 +1730,11 @@ describe("release evidence package creator", () => {
 
     const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    const absoluteArtifactPath = resolve("dist/index.html");
+    const absoluteArtifactPath = resolve(webScriptPath);
     const absoluteUiEvidencePath = resolve(manifest.uiEvidence.sourcePath);
     manifest.sourceReport.sourcePath = `./${reportPath}`;
     manifest.uiEvidence.sourcePath = absoluteUiEvidencePath;
-    manifest.artifacts.find((artifact) => artifact.sourcePath === "dist/index.html").sourcePath = absoluteArtifactPath;
+    manifest.artifacts.find((artifact) => artifact.sourcePath === webScriptPath).sourcePath = absoluteArtifactPath;
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
     const failures = validateReleaseEvidencePackage({ packageDir, verifySources: true });
@@ -1178,12 +1766,12 @@ describe("release evidence package creator", () => {
 
     const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    manifest.artifacts.find((artifact) => artifact.sourcePath === "dist/index.html").sourcePath = "dist";
+    manifest.artifacts.find((artifact) => artifact.sourcePath === webScriptPath).sourcePath = webArtifactRoot;
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
     const failures = validateReleaseEvidencePackage({ packageDir, verifySources: true });
 
-    expect(failures).toContain("Package source must point to a file: dist.");
+    expect(failures).toContain(`Package source must point to a file: ${webArtifactRoot}.`);
   });
 
   it("rejects symlinked package source paths before reading linked targets", () => {
@@ -1197,7 +1785,7 @@ describe("release evidence package creator", () => {
     symlinkSync(resolve(outsideSecretPath), symlinkSourcePath);
     const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    manifest.artifacts.find((artifact) => artifact.sourcePath === "dist/index.html").sourcePath = symlinkSourcePath;
+    manifest.artifacts.find((artifact) => artifact.sourcePath === webScriptPath).sourcePath = symlinkSourcePath;
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
     const failures = validateReleaseEvidencePackage({ packageDir, verifySources: true });
@@ -1209,10 +1797,10 @@ describe("release evidence package creator", () => {
   it("rejects symlinked artifact sources before package creation copies linked targets", () => {
     writeReportFixture();
     const outsideArtifact = `${fixtureRoot}/outside-artifact-secret.html`;
-    const originalIndex = readFileSync("dist/index.html");
+    const originalScript = readFileSync(webScriptPath);
     writeFile(outsideArtifact, "<!doctype html><title>Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456</title>");
-    rmSync("dist/index.html", { force: true });
-    symlinkSync(resolve(outsideArtifact), "dist/index.html");
+    rmSync(webScriptPath, { force: true });
+    symlinkSync(resolve(outsideArtifact), webScriptPath);
 
     try {
       expect(() =>
@@ -1221,10 +1809,10 @@ describe("release evidence package creator", () => {
           outputDir: `${fixtureRoot}/artifact-link-package`,
           allowDirty: true
         })
-      ).toThrow("Release report is not packageable:\n- Artifact must not be a symbolic link: dist/index.html.");
+      ).toThrow(`Release report is not packageable:\n- Artifact must not be a symbolic link: ${webScriptPath}.`);
     } finally {
-      rmSync("dist/index.html", { force: true });
-      writeFile("dist/index.html", originalIndex);
+      rmSync(webScriptPath, { force: true });
+      writeFile(webScriptPath, originalScript);
     }
   });
 
@@ -1313,6 +1901,26 @@ describe("release evidence package creator", () => {
     expect(failures).toContain("Package browser UI evidence git dirty state is missing.");
   });
 
+  it("rejects packaged browser UI evidence from a different commit", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedUiEvidencePath = `${packageDir}/ui-evidence/ui-evidence.json`;
+    const packagedUiEvidence = JSON.parse(readFileSync(packagedUiEvidencePath, "utf8"));
+    packagedUiEvidence.git.commit = "0".repeat(40);
+    packagedUiEvidence.git.dirty = false;
+    packagedUiEvidence.git.statusShort = "";
+    writeFileSync(packagedUiEvidencePath, JSON.stringify(packagedUiEvidence, null, 2));
+    refreshPackagedUiEvidence(packagedUiEvidencePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures).toContain(
+      `Package browser UI evidence commit ${"0".repeat(40)} does not match current commit ${currentCommit()}.`
+    );
+  });
+
   it("rejects unredacted sensitive text even when package metadata hashes match", () => {
     resetPackageDir();
     writeReportFixture();
@@ -1342,6 +1950,71 @@ describe("release evidence package creator", () => {
     expect(failures.join("\n")).toContain("Release evidence package contains");
     expect(failures.join("\n")).toContain("unredacted sensitive text finding(s)");
     expect(failures.join("\n")).toContain("ui-evidence/ui-evidence.json contains a bearer/OAuth token");
+  });
+
+  it("rejects unredacted OAuth credential URLs even when package metadata hashes match", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedUiEvidencePath = `${packageDir}/ui-evidence/ui-evidence.json`;
+    const packagedUiEvidence = JSON.parse(readFileSync(packagedUiEvidencePath, "utf8"));
+    packagedUiEvidence.debug = [
+      "mobilelivecaster://oauth/youtube?code=oauth-code-secret&state=oauth-state-secret",
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=yt-client&redirect_uri=com.mobilelivecaster.app%3A%2Foauth%2Fyoutube&response_type=code&state=authorization-state-secret&code_challenge=pkce-challenge-secret&code_challenge_method=S256",
+      "https://www.twitch.tv/activate?public=true&device-code=ABCD-EFGH"
+    ].join(" ");
+    writeFileSync(packagedUiEvidencePath, JSON.stringify(packagedUiEvidence, null, 2));
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const evidenceGate = packagedReport.gates.find((gate) => gate.label === "Verify browser UI evidence");
+    evidenceGate.evidence.sha256 = fileSha256(packagedUiEvidencePath);
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    manifest.uiEvidence.bytes = readFileSync(packagedUiEvidencePath).byteLength;
+    manifest.uiEvidence.sha256 = fileSha256(packagedUiEvidencePath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("ui-evidence/ui-evidence.json contains an OAuth callback URL");
+    expect(failures.join("\n")).toContain("ui-evidence/ui-evidence.json contains an OAuth authorization URL");
+    expect(failures.join("\n")).toContain("ui-evidence/ui-evidence.json contains an OAuth device activation URL");
+  });
+
+  it("rejects unredacted Discord webhook URLs in release evidence packages", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedUiEvidencePath = `${packageDir}/ui-evidence/ui-evidence.json`;
+    const packagedUiEvidence = JSON.parse(readFileSync(packagedUiEvidencePath, "utf8"));
+    packagedUiEvidence.debug =
+      "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz.ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890";
+    writeFileSync(packagedUiEvidencePath, JSON.stringify(packagedUiEvidence, null, 2));
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const evidenceGate = packagedReport.gates.find((gate) => gate.label === "Verify browser UI evidence");
+    evidenceGate.evidence.sha256 = fileSha256(packagedUiEvidencePath);
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    manifest.uiEvidence.bytes = readFileSync(packagedUiEvidencePath).byteLength;
+    manifest.uiEvidence.sha256 = fileSha256(packagedUiEvidencePath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("ui-evidence/ui-evidence.json contains a Discord webhook URL");
   });
 
   it("rejects unredacted contact text and protocol-less links even when package metadata hashes match", () => {
@@ -1443,6 +2116,7 @@ describe("release evidence package creator", () => {
       packagedBundlePath,
       [
         "const auth = 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456';",
+        "const apiKeyHeader = 'X-API-Key: token-token-1234';",
         "const publishUrl = 'rtmps://a.rtmps.youtube.com/live2/abcd-efgh-ijkl-mnop-qrst';"
       ].join("\n")
     );
@@ -1451,7 +2125,91 @@ describe("release evidence package creator", () => {
     const failures = validateReleaseEvidencePackage({ packageDir });
 
     expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a bearer/OAuth token");
+    expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a sensitive header value");
     expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a stream key in an RTMP URL");
+  });
+
+  it("still scans generated React Native bundles for serialized snake_case credentials", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const sourcePath = ".artifacts/rn/index.android.bundle";
+    const packagedBundlePath = `${packageDir}/artifacts/${sourcePath}`;
+    writeFileSync(
+      packagedBundlePath,
+      [
+        "const serialized = '{\"api_key\":\"token-token-1234\",\"oauth_token\":\"oauth-oauth-1234\"}';",
+        "const form = 'api_key=token-token-1234 oauth_token=oauth-oauth-1234';"
+      ].join("\n")
+    );
+    refreshPackagedArtifactEvidence(sourcePath, packagedBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a sensitive assignment");
+    expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a sensitive JSON value");
+  });
+
+  it("still scans generated React Native bundles for structured credential headers", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const sourcePath = ".artifacts/rn/index.android.bundle";
+    const packagedBundlePath = `${packageDir}/artifacts/${sourcePath}`;
+    writeFileSync(
+      packagedBundlePath,
+      [
+        "const serializedHeaders = '{\"X-API-Key\":\"alpha-alpha-alpha-1234\"}';",
+        "headers[\"Client-Secret\"] = \"bravo-bravo-bravo-1234\";"
+      ].join("\n")
+    );
+    refreshPackagedArtifactEvidence(sourcePath, packagedBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain(
+      "artifacts/.artifacts/rn/index.android.bundle contains a structured sensitive header value"
+    );
+  });
+
+  it("still scans generated React Native bundles for high-signal API keys", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const sourcePath = ".artifacts/rn/index.android.bundle";
+    const packagedBundlePath = `${packageDir}/artifacts/${sourcePath}`;
+    const googleApiKey = ["AI", "za", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000"].join("");
+    const openAiKey = ["sk", "-proj-", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"].join("");
+    const githubToken = ["gh", "p_", "cccccccccccccccccccccccccccccc0000"].join("");
+    writeFileSync(packagedBundlePath, [googleApiKey, openAiKey, githubToken].join("\n"));
+    refreshPackagedArtifactEvidence(sourcePath, packagedBundlePath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a Google API key");
+    expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains an OpenAI API key");
+    expect(failures.join("\n")).toContain("artifacts/.artifacts/rn/index.android.bundle contains a GitHub token");
+  });
+
+  it("still scans iOS native verification metadata for credentials", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedVerificationPath = `${packageDir}/artifacts/${iosNativeVerificationArtifactPath}`;
+    const verification = JSON.parse(readFileSync(packagedVerificationPath, "utf8"));
+    verification.debug = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456";
+    writeFileSync(packagedVerificationPath, JSON.stringify(verification, null, 2));
+    refreshPackagedArtifactEvidence(iosNativeVerificationArtifactPath, packagedVerificationPath);
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain(
+      "artifacts/.artifacts/ios-native-verification.json contains a bearer/OAuth token"
+    );
   });
 
   it("scans release text artifacts such as mjs files for oauth tokens and RTMP stream keys", () => {
@@ -1494,6 +2252,50 @@ describe("release evidence package creator", () => {
     expect(failures.join("\n")).toContain("artifacts/scripts/create-release-evidence-package.mjs contains a stream key in an RTMP URL");
   });
 
+  it("scans release text artifacts for JWT and private key material", () => {
+    resetPackageDir();
+    writeReportFixture();
+    createReleaseEvidencePackage({ reportPath, outputDir: packageDir, allowDirty: true });
+
+    const packagedScriptPath = `${packageDir}/artifacts/scripts/create-release-evidence-package.mjs`;
+    const jwtToken = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJyZWxlYXNlLWV2aWRlbmNlIn0",
+      "c2lnbmF0dXJlMTIzNDU2Nzg5MA"
+    ].join(".");
+    const privateKeyBlock = [
+      ["-----BEGIN ", "PRIVATE KEY-----"].join(""),
+      "not-a-real-key",
+      ["-----END ", "PRIVATE KEY-----"].join("")
+    ].join("\n");
+    writeFileSync(packagedScriptPath, [jwtToken, privateKeyBlock].join("\n"));
+
+    const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+    const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+    const reportArtifact = packagedReport.artifacts.files.find(
+      (artifact) => artifact.path === "scripts/create-release-evidence-package.mjs"
+    );
+    reportArtifact.bytes = readFileSync(packagedScriptPath).byteLength;
+    reportArtifact.sha256 = fileSha256(packagedScriptPath);
+    writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+    const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+    manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+    const packageArtifact = manifest.artifacts.find(
+      (artifact) => artifact.sourcePath === "scripts/create-release-evidence-package.mjs"
+    );
+    packageArtifact.bytes = readFileSync(packagedScriptPath).byteLength;
+    packageArtifact.sha256 = fileSha256(packagedScriptPath);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const failures = validateReleaseEvidencePackage({ packageDir });
+
+    expect(failures.join("\n")).toContain("artifacts/scripts/create-release-evidence-package.mjs contains a JWT token");
+    expect(failures.join("\n")).toContain("artifacts/scripts/create-release-evidence-package.mjs contains private key material");
+  });
+
   it("does not read package-escaped paths during the privacy scan", () => {
     resetPackageDir();
     writeReportFixture();
@@ -1512,19 +2314,23 @@ describe("release evidence package creator", () => {
   });
 });
 
-function writeFixtureFiles() {
+function writeFixtureFiles({ includeVisibleLive2D = false } = {}) {
   resetPackageDir();
-  writeFile("dist/index.html", "<!doctype html><title>MobileLiveCaster</title>");
-  writeFile("dist/assets/release-evidence-package-test.js", "console.log('release-evidence-package-test');");
-  writeFile("dist/assets/release-evidence-package-test.css", "body { color: #111; }");
+  writeFile(webIndexPath, "<!doctype html><title>MobileLiveCaster</title>");
+  writeFile(webScriptPath, "console.log('release-evidence-package-test');");
+  writeFile(webStylePath, "body { color: #111; }");
   writeFile(".artifacts/rn/main.ios.jsbundle", "ios bundle");
   writeFile(".artifacts/rn/index.android.bundle", "android bundle");
+  writeGitleaksHistoryScanFixture();
+  writeSourceSecretScanFixture();
+  writeNativeBuildFixture(fixtureRoot);
   writeFile(".artifacts/mobile-live-caster-desktop.png", pngBytes);
   writeFile(".artifacts/mobile-live-caster-mobile.png", pngBytes);
-  writeFile(
-    supportBundlePath,
-    JSON.stringify(commercialSupportBundleFixture(), null, 2)
-  );
+  const supportBundle = commercialSupportBundleFixture();
+  if (includeVisibleLive2D) {
+    addVisibleLive2DReleaseProof(supportBundle);
+  }
+  writeFile(supportBundlePath, JSON.stringify(supportBundle, null, 2));
   writeDistributionFixture();
   writeStoreReleaseFixture();
   writeDashboardEvidenceFixture();
@@ -1533,20 +2339,115 @@ function writeFixtureFiles() {
   writeUiEvidenceFile();
 }
 
+function writeGitleaksHistoryScanFixture(patch = {}) {
+  writeFile(
+    gitleaksHistoryScanArtifactPath,
+    JSON.stringify(
+      {
+        reportVersion: 1,
+        app: "MobileLiveCaster",
+        type: "gitleaks-history-scan",
+        status: "passed",
+        generatedAt: new Date().toISOString(),
+        gitleaksVersion: "8.30.1",
+        git: {
+          commit: currentCommit(),
+          dirty: false,
+          statusShort: "",
+          shallowRepository: false
+        },
+        scannedCommits: 484,
+        baselinePath: ".gitleaks-baseline.json",
+        baselineSha256: fileSha256(gitleaksHistoryBaselinePath),
+        baselineFingerprintCount: 4,
+        baselineFingerprints: [
+          "07acf4a10f14ed7491a9f97c71cb41a74c5a7c84:src/domain/readiness.test.ts:generic-api-key:19",
+          "07acf4a10f14ed7491a9f97c71cb41a74c5a7c84:src/domain/readiness.test.ts:generic-api-key:50",
+          "801c776904f1bcec9863e59924537f45d0bbc0e1:src/domain/readiness.test.ts:generic-api-key:21",
+          "801c776904f1bcec9863e59924537f45d0bbc0e1:src/domain/readiness.test.ts:generic-api-key:38"
+        ],
+        rawReportPath: ".artifacts/gitleaks-history-raw.json",
+        findingCount: 0,
+        findings: [],
+        ...patch
+      },
+      null,
+      2
+    )
+  );
+}
+
+function writeSourceSecretScanFixture(patch = {}) {
+  writeFile(
+    sourceSecretScanArtifactPath,
+    JSON.stringify(
+      {
+        reportVersion: 1,
+        app: "MobileLiveCaster",
+        type: "source-secret-scan",
+        status: "passed",
+        generatedAt: new Date().toISOString(),
+        git: {
+          commit: currentCommit(),
+          dirty: false,
+          statusShort: ""
+        },
+        scannedFiles: ["src/mobile/MobileApp.tsx"],
+        scannedBytes: 1234,
+        findingCount: 0,
+        findings: [],
+        ...patch
+      },
+      null,
+      2
+    )
+  );
+}
+
 function commercialSupportBundleFixture() {
   return {
     app: {
       name: "MobileLiveCaster",
       reportVersion: 1,
-      bundleVersion: 55
+      bundleVersion: 64
     },
     generatedAt: capturedAt,
+    evidencePersistence: readyEvidencePersistence(),
+    quality: {
+      resolution: "1280x720",
+      width: 1280,
+      height: 720,
+      fps: 30,
+      targetVideoBitrateKbps: 3500,
+      targetAudioBitrateKbps: 128,
+      estimatedUploadKbps: 4535
+    },
     fixture: true,
+    diagnostics: {
+      nativeRuntime: {
+        updatedAt: Date.parse("2026-06-23T00:00:05.000Z"),
+        publisher: {
+          bitrateAdaptation: {
+            lastUpdatedAt: Date.parse("2026-06-23T00:00:04.000Z")
+          }
+        }
+      }
+    },
     profile: {
-      androidPublisherMode: "mediacodec"
+      androidPublisherMode: "mediacodec",
+      platformPublishing: {
+        privacyStatus: "public",
+        youtubeBroadcastBoundStreamId: "stream-1"
+      }
     },
     scene: {
-      fingerprint: "scene1-ready"
+      fingerprint: emptySceneFingerprint,
+      sourceTopologyFingerprint: "scene-topology1-h741638a5-n2",
+      sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+      visibleSourceCount: 0,
+      lockedSourceCount: 0,
+      live2dSourceCount: 0,
+      sources: []
     },
     summary: {
       preflightStatus: "ready",
@@ -1557,11 +2458,14 @@ function commercialSupportBundleFixture() {
       publicLaunchStartLockBlocked: false,
       publicLaunchStartLockSummary: "Public start lock is clear.",
       publicLaunchStartLockAction: "Go Live while dashboard freshness remains current.",
-      publicLaunchConfirmationEventCount: 0,
-      publicLaunchLastConfirmationStatus: "none",
-      publicLaunchLastConfirmationAt: null,
-      publicLaunchLastConfirmationMessage: "",
-      sceneFingerprint: "scene1-ready",
+      publicLaunchConfirmationEventCount: 1,
+      publicLaunchLastConfirmationStatus: "confirmed",
+      publicLaunchLastConfirmationAt: capturedAt,
+      publicLaunchLastConfirmationMessage:
+        "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+      sceneFingerprint: emptySceneFingerprint,
+      sourceCount: 0,
+      visibleSourceCount: 0,
       textOverlayStatus: "pass",
       textOverlaySourceCount: 2,
       textOverlayVisibleSourceCount: 2,
@@ -1644,17 +2548,150 @@ function commercialSupportBundleFixture() {
       validationEvidenceFaceTrackingAndroidPass: true,
       validationEvidenceAudioIosPass: true,
       validationEvidenceAudioAndroidPass: true,
+      validationEvidenceChatReadoutRunCount: 2,
+      validationEvidenceChatReadoutReadyCount: 2,
+      validationEvidenceChatReadoutWarningCount: 0,
       validationEvidenceChatReadoutIosPass: true,
       validationEvidenceChatReadoutAndroidPass: true,
       validationEvidencePlatformPublishingIosPass: true,
       validationEvidencePlatformPublishingAndroidPass: true,
       validationEvidencePlatformIngestIosPass: true,
       validationEvidencePlatformIngestAndroidPass: true,
+      platformPublishingFreshnessStatus: "fresh",
+      platformPublishingFreshnessCheckedAt: capturedAt,
+      platformPublishingFreshnessAgeMinutes: 0,
+      platformPublishingFreshnessSummary: "YouTube dashboard status was checked 0 minutes ago.",
+      platformPublishingFreshnessRecommendation: "Keep this fresh dashboard snapshot with the release-candidate validation run.",
       validationEvidenceRunManifest: [
         supportBundleManifestRun("ios", "svr1-ios"),
         supportBundleManifestRun("android", "svr1-android")
       ]
     }
+  };
+}
+
+function readyEvidencePersistence() {
+  return {
+    status: "ready",
+    pendingCount: 0,
+    validationRuns: { status: "ready", pendingCount: 0, message: "" },
+    sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+    summary: "Validation runs and session summaries are durably retained in encrypted storage.",
+    action: "No evidence persistence action is required."
+  };
+}
+
+function addVisibleLive2DReleaseProof(bundle) {
+  bundle.scene = visibleLive2DScene();
+  bundle.summary.sceneFingerprint = visibleLive2DSceneFingerprint;
+  bundle.summary.sourceCount = 1;
+  bundle.summary.visibleSourceCount = 1;
+  bundle.summary.validationEvidenceRunManifest = bundle.summary.validationEvidenceRunManifest.map((run) => ({
+    ...run,
+    sceneFingerprint: visibleLive2DSceneFingerprint,
+    ...live2DManifestProof(run.devicePlatform)
+  }));
+}
+
+function visibleLive2DScene() {
+  return {
+    fingerprint: visibleLive2DSceneFingerprint,
+    sourceTopologyFingerprint: "scene-topology1-h58822087-n18",
+    sourceCounts: { screen: 0, pngtuber: 0, live2d: 1, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+    visibleSourceCount: 1,
+    lockedSourceCount: 0,
+    live2dSourceCount: 1,
+    sources: [{ id: "live2d-visible", kind: "live2d", visible: true, locked: false }]
+  };
+}
+
+function live2DManifestProof(devicePlatform) {
+  return {
+    nativeRuntimeLive2dSourceCount: 1,
+    nativeRuntimeLive2dPosePayloadCount: 1,
+    nativeRuntimeLive2dActivePoseCount: 1,
+    nativeRuntimeLive2dMissingPoseCount: 0,
+    nativeRuntimeLive2dRuntimeStatuses: ["active"],
+    nativeRuntimeLive2dRendererStatus: "ready",
+    nativeRuntimeLive2dRendererBackend:
+      devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+    nativeRuntimeLive2dSdkAvailable: true,
+    nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+    nativeRuntimeLive2dSdkFingerprintVerified: true,
+    nativeRuntimeLive2dSdkMode: "release",
+    nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+    nativeRuntimeLive2dModelLoadedCount: 1,
+    nativeRuntimeLive2dRenderedSourceCount: 1,
+    nativeRuntimeLive2dRenderMissingCount: 0,
+    nativeRuntimeLive2dRenderFailureCount: 0,
+    nativeRuntimeLive2dRenderAttemptCount: 120,
+    nativeRuntimeLive2dRenderSuccessCount: 120,
+    nativeRuntimeLive2dRenderedPixelCount: 921_600,
+    nativeRuntimeLive2dPoseAppliedSourceCount: 1
+  };
+}
+
+function supportBundleSessionDiagnostics({ historySummary = {}, lastSummary = null } = {}) {
+  return {
+    events: [],
+    summaries: [],
+    historySummary: {
+      totalSessions: 1,
+      cleanCount: 1,
+      warningCount: 0,
+      failureCount: 0,
+      cleanRate: 100,
+      averageDurationSeconds: 300,
+      totalWarningEvents: 0,
+      totalFailureEvents: 0,
+      totalRecoveryEvents: 0,
+      totalPlatformApiEvents: 0,
+      totalPlatformApiFailures: 0,
+      totalQualityEvents: 0,
+      totalQualityLiveUpdates: 0,
+      totalQualityNextTargets: 0,
+      totalQualityUpdateFailures: 0,
+      totalChatEvents: 0,
+      totalChatReconnectEvents: 0,
+      totalChatReconnectFailures: 0,
+      totalChatSpeechStarted: 0,
+      totalChatSpeechSpoken: 0,
+      totalChatSpeechFailures: 0,
+      stability: "watch",
+      summary: "Recent stream history needs watch: 100% clean across 1 sessions.",
+      recommendation: "Capture at least three clean sessions before treating this setup as a baseline.",
+      ...historySummary
+    },
+    lastSummary: lastSummary
+      ? {
+          id: "session-1",
+          startedAt: "2026-06-23T11:00:00.000Z",
+          endedAt: "2026-06-23T11:05:00.000Z",
+          endReason: "stopped",
+          outcome: "clean",
+          durationSeconds: 300,
+          eventCount: 0,
+          warningCount: 0,
+          failureCount: 0,
+          recoveryEventCount: 0,
+          operationFailureCount: 0,
+          platformApiEventCount: 0,
+          platformApiFailureCount: 0,
+          qualityEventCount: 0,
+          qualityLiveUpdateCount: 0,
+          qualityNextTargetCount: 0,
+          qualityUpdateFailureCount: 0,
+          chatEventCount: 0,
+          chatReconnectEventCount: 0,
+          chatReconnectFailureCount: 0,
+          chatSpeechStartedCount: 0,
+          chatSpeechSpokenCount: 0,
+          chatSpeechFailureCount: 0,
+          summary: "Clean session.",
+          recommendation: "Keep this profile as a known-good baseline.",
+          ...lastSummary
+        }
+      : null
   };
 }
 
@@ -1674,15 +2711,42 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     physicalDevice: true,
     physicalDeviceStatus: "pass",
     appBuild: "rc-1",
-    networkProfile: "private test",
-    sceneFingerprint: "scene1-ready",
+    networkProfile: "controlled weak-network throttle 2mbps",
+    sceneFingerprint: emptySceneFingerprint,
     targetPlatform: "YouTube Live",
     transport: "rtmps",
+    requestedVideoWidth: 1280,
+    requestedVideoHeight: 720,
+    requestedVideoFps: 30,
     result: "pass",
     nativeRuntimePlatform: devicePlatform,
+    nativeRuntimeSessionId: `session-${devicePlatform}`,
+    nativeRuntimeSessionStartedAt: new Date(Date.parse(capturedAt) - 5 * 60 * 1_000).toISOString(),
+    nativeRuntimeSessionEndedAt: capturedAt,
     nativeRuntimeStatus: "pass",
+    nativeRuntimePublisherState: "published",
+    nativeRuntimePublisherPublishGeneration: 1,
+    nativeRuntimeCurrentPublishVideoFrames: 120,
+    nativeRuntimeCurrentPublishAudioFrames: 190,
+    nativeRuntimeContinuityStatus: "healthy",
+    nativeRuntimeVideoStallCount: 0,
+    nativeRuntimeAudioStallCount: 0,
+    nativeRuntimeMaxVideoStallDurationMs: 0,
+    nativeRuntimeMaxAudioStallDurationMs: 0,
     nativeRuntimeVideoEncoderBackend: devicePlatform === "ios" ? "videotoolbox-h264" : "mediacodec-h264",
     nativeRuntimeAudioEncoderBackend: devicePlatform === "ios" ? "audiotoolbox-aac" : "mediacodec-aac",
+    nativeRuntimeEncoderProbeStatus: "pass",
+    nativeRuntimeEncoderProbeActiveEncoderInstancesVerified: true,
+    nativeRuntimeEncoderProbeVideoEncodedOutputCount: 120,
+    nativeRuntimeEncoderProbeAudioEncodedOutputCount: 190,
+    nativeRuntimeEncoderProbeVideoBackend: devicePlatform === "ios" ? "videotoolbox-h264" : "mediacodec-h264",
+    nativeRuntimeEncoderProbeAudioBackend: devicePlatform === "ios" ? "audiotoolbox-aac" : "mediacodec-aac",
+    nativeRuntimeEncoderProbeVideoConfigured: true,
+    nativeRuntimeEncoderProbeAudioConfigured: true,
+    nativeRuntimeEncoderProbeVideoWidth: 1280,
+    nativeRuntimeEncoderProbeVideoHeight: 720,
+    nativeRuntimeEncoderProbeVideoFps: 30,
+    nativeRuntimeEncoderProbeMatchesRequestedOutput: true,
     nativeRuntimeCongested: false,
     nativeRuntimeQueuedItems: 0,
     nativeRuntimeCacheSize: 0,
@@ -1696,10 +2760,48 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimeSentVideoFrames: 120,
     nativeRuntimeSentAudioFrames: 190,
     nativeRuntimeBytesWritten: 2_200_000,
+    nativeRuntimeMicCaptureStatus: devicePlatform === "android" ? "stopped" : "not-applicable",
+    nativeRuntimeMicCaptureBackend: devicePlatform === "android" ? "android-audiorecord-microphone" : "not-applicable",
+    nativeRuntimeMicCaptureSampleRate: devicePlatform === "android" ? 48_000 : 0,
+    nativeRuntimeMicCaptureFallbackFrames: 0,
+    nativeRuntimeMicCaptureLifecycleEventCount: 0,
+    nativeRuntimeMicCaptureRouteChangeCount: 0,
+    nativeRuntimeMicCaptureInterruptionCount: 0,
+    nativeRuntimeMicCaptureRecoveryCount: 0,
+    nativeRuntimeMicCaptureRecoveryFailureCount: 0,
+    nativeRuntimeMicCaptureUnrecoveredEventCount: 0,
+    nativeRuntimeMicCaptureLastRecoveryReason: "",
+    nativeRuntimeMicCaptureLastRecoveryAt: 0,
+    nativeRuntimeMicCaptureSuspended: false,
+    nativeRuntimePlaybackCaptureStatus: devicePlatform === "android" ? "stopped" : "not-applicable",
+    nativeRuntimePlaybackCaptureBackend: devicePlatform === "android" ? "android-audio-playback-capture" : "not-applicable",
+    nativeRuntimePlaybackCaptureSampleRate: devicePlatform === "android" ? 48_000 : 0,
+    nativeRuntimePlaybackCapturedFrames: devicePlatform === "android" ? 96_000 : 0,
+    nativeRuntimePlaybackDroppedFrames: devicePlatform === "android" ? 960 : 0,
+    nativeRuntimePlaybackUnderrunFrames: devicePlatform === "android" ? 4_000 : 0,
+    nativeRuntimePlaybackBufferedFrames: devicePlatform === "android" ? 4_800 : 0,
+    nativeRuntimePlaybackCaptureLifecycleEventCount: 0,
+    nativeRuntimePlaybackCaptureRouteChangeCount: 0,
+    nativeRuntimePlaybackCaptureInterruptionCount: 0,
+    nativeRuntimePlaybackCaptureRecoveryCount: 0,
+    nativeRuntimePlaybackCaptureRecoveryFailureCount: 0,
+    nativeRuntimePlaybackCaptureUnrecoveredEventCount: 0,
+    nativeRuntimePlaybackCaptureLastRecoveryReason: "",
+    nativeRuntimePlaybackCaptureLastRecoveryAt: 0,
+    nativeRuntimePlaybackCaptureSuspended: false,
     nativeRuntimeVideoFrameIntervalSampleCount: 119,
     nativeRuntimeVideoFrameIntervalAverageMs: 33.3,
     nativeRuntimeVideoFrameIntervalMaxMs: 42,
     nativeRuntimeVideoFrameIntervalJitterMs: 8.7,
+    nativeRuntimeAvSyncStatus: "in-sync",
+    nativeRuntimeAvSyncSkewMs: 8,
+    nativeRuntimeAvSyncMaxAbsSkewMs: 34,
+    nativeRuntimeAvSyncSampleCount: 3_600,
+    nativeRuntimeAvSyncOutOfSyncSampleCount: 0,
+    nativeRuntimeAvSyncIncidentCount: 0,
+    nativeRuntimeAvSyncCriticalIncidentCount: 0,
+    nativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples: 0,
+    nativeRuntimeLive2dSourceCount: 0,
     nativeRuntimeStillImageAssetCount: 1,
     nativeRuntimeStillImageAssetLoadedCount: 1,
     nativeRuntimeStillImageAssetMissingCount: 0,
@@ -1720,8 +2822,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimeStillImageAssetAppGroupCompositedCount: devicePlatform === "ios" ? 1 : 0,
     nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: devicePlatform === "ios" ? 921_600 : 0,
     monitorHoldStatus: "pass",
-    monitorHoldSampleCount: 3,
-    monitorHoldDurationSeconds: 65,
+    monitorHoldSampleCount: 180,
+    monitorHoldDurationSeconds: 1800,
     monitorHoldStability: "stable",
     monitorHoldAverageBitrateKbps: 4_400,
     monitorHoldMinimumBitrateKbps: 4_100,
@@ -1734,6 +2836,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     faceTrackingRuntimeAgeMs: 120,
     faceTrackingFaceLandmarkConfidence: 0.82,
     faceTrackingFaceLandmarkReady: true,
+    faceTrackingLandmarkMotionScale: 0.892,
+    faceTrackingFaceControlScale: 0.892,
     faceTrackingPreparedPngTuberCount: 1,
     faceTrackingVisibleVrmCount: 0,
     faceTrackingNativeVrmRendererReady: false,
@@ -1749,6 +2853,17 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     faceTrackingRigHighFidelityScore: 100,
     faceTrackingRigHighFidelityGrade: "ready",
     audioStatus: "pass",
+    audioMicExpected: true,
+    audioMicActivityStatus: "pass",
+    audioMicActivitySource: "native-pcm",
+    audioMicActivityObservationCount: 3,
+    audioMicActivityPeakLevel: 0.2,
+    audioMicActivityActivePercent: 100,
+    audioMicActivitySessionId: `session-${devicePlatform}`,
+    audioMicActivityObservedAt: capturedAt,
+    audioMicActivitySessionStartedAt: new Date(Date.parse(capturedAt) - 5 * 60 * 1_000).toISOString(),
+    audioMicActivitySessionEndedAt: capturedAt,
+    audioMicActivityFreshAtEnd: true,
     audioOutputRoute: "wired-headphones",
     audioMonitorHeadphonesOnly: true,
     audioNativeMonitorRoute: "wired-headphones",
@@ -1758,18 +2873,45 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     audioNativeMonitorDroppedFrames: 0,
     audioNativeMonitorWrittenBuffers: 48,
     audioNativeMonitorDroppedBuffers: 0,
+    audioNativeMonitorRunning: true,
+    audioMonitorRecoveryCount: 0,
+    audioMonitorRecoveryFailureCount: 0,
+    audioMonitorLastRecoveryReason: "",
+    audioMonitorSuspended: false,
     audioMonitorLatencyStatus: "pass",
     audioMonitorLatencyMs: 92,
     audioMonitorLatencyBudgetMs: 180,
     audioMonitorLatencySource: "native-route-monitor",
     audioMonitorTuningNote: "Wired monitor route measured under release load.",
     chatReadoutStatus: "pass",
+    chatReadoutPlatformChatEnabled: true,
+    chatReadoutReaderEnabled: true,
+    chatReadoutConnectionPhase: "connected",
+    chatReadoutConnectionLabel: "Connected",
+    chatReadoutConnectionMessage: "YouTube Live chat is connected.",
     chatReadoutSpokenMessageCount: 1,
     chatReadoutSpeechFailureCount: 0,
     qualityAutomationStatus: "pass",
     qualityAutomationLiveUpdateCount: 1,
     qualityAutomationNextTargetCount: 0,
     qualityAutomationFailureCount: 0,
+    nativeRuntimeBitrateAdaptationStatus: "reduced",
+    nativeRuntimeControlOwner: "native",
+    nativeRuntimeControllerState: "reduced",
+    nativeRuntimeBaselineTargetKbps: 3_500,
+    nativeRuntimeEffectiveTargetKbps: 2_500,
+    nativeRuntimeFloorTargetKbps: 1_200,
+    nativeRuntimePendingTargetKbps: 0,
+    nativeRuntimeAutomaticReductionCount: 1,
+    nativeRuntimeAutomaticRestorationCount: 0,
+    nativeRuntimeLastDecisionAt: capturedAt,
+    nativeRuntimeInitialVideoBitrateKbps: 3_500,
+    nativeRuntimeRequestedVideoBitrateKbps: 2_500,
+    nativeRuntimeAppliedVideoBitrateKbps: 2_500,
+    nativeRuntimeMinimumAppliedVideoBitrateKbps: 2_500,
+    nativeRuntimeLiveVideoBitrateUpdateCount: 1,
+    nativeRuntimeLiveVideoBitrateUpdateFailureCount: 0,
+    nativeRuntimeLastVideoBitrateUpdateAt: capturedAt,
     platformPublishingPlatform: "youtube-live",
     platformPublishingStatus: "pass",
     platformPublishingFreshnessStatus: "fresh",
@@ -1779,6 +2921,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     platformPublishingYoutubeHasBroadcastId: true,
     platformPublishingYoutubeHasStreamId: true,
     platformPublishingYoutubeBroadcastStatus: "live",
+    platformPublishingYoutubeBoundStreamId: "stream-1",
+    platformPublishingYoutubeBroadcastPrivacyStatus: "public",
     platformPublishingYoutubeStreamStatus: "active",
     platformPublishingYoutubeHealthStatus: "ok",
     platformPublishingYoutubeHealthIssueCount: 0,
@@ -1791,16 +2935,29 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
   };
 }
 
-function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/release-evidence-package-test/ui-evidence.json" } = {}) {
-  writeFixtureFiles();
+function writeReportFixture({
+  skipUi = true,
+  uiEvidencePath = ".artifacts/release-evidence-package-test/ui-evidence.json",
+  includeVisibleLive2D = false
+} = {}) {
+  writeFixtureFiles({ includeVisibleLive2D });
   writeUiEvidenceFile({ path: uiEvidencePath });
+  const nowMs = Date.now();
+  const reportStartedAt = new Date(nowMs - 1_000).toISOString();
+  const scanGeneratedAt = new Date(nowMs - 500).toISOString();
+  const reportFinishedAt = new Date(nowMs).toISOString();
+  writeSourceSecretScanFixture({ generatedAt: scanGeneratedAt });
+  writeGitleaksHistoryScanFixture({ generatedAt: scanGeneratedAt });
   const artifactFiles = [
     ...releaseConfigArtifactPaths.map((path) => artifactRecord("release-config", path)),
-    artifactRecord("web", "dist/index.html"),
-    artifactRecord("web", "dist/assets/release-evidence-package-test.js"),
-    artifactRecord("web", "dist/assets/release-evidence-package-test.css"),
+    artifactRecord("web", webIndexPath),
+    artifactRecord("web", webScriptPath),
+    artifactRecord("web", webStylePath),
     artifactRecord("react-native", ".artifacts/rn/main.ios.jsbundle"),
     artifactRecord("react-native", ".artifacts/rn/index.android.bundle"),
+    artifactRecord(sourceSecretScanArtifactGroup, gitleaksHistoryScanArtifactPath),
+    artifactRecord(sourceSecretScanArtifactGroup, sourceSecretScanArtifactPath),
+    ...nativeBuildArtifactRecords(fixtureRoot, artifactRecord),
     artifactRecord("ui", ".artifacts/mobile-live-caster-desktop.png"),
     artifactRecord("ui", ".artifacts/mobile-live-caster-mobile.png"),
     ...(!skipUi ? [artifactRecord("ui", uiEvidencePath)] : []),
@@ -1819,8 +2976,9 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
         app: "MobileLiveCaster",
         type: "release-candidate-verification",
         status: "passed",
-        startedAt: new Date(Date.now() - 1_000).toISOString(),
-        finishedAt: new Date().toISOString(),
+        startedAt: reportStartedAt,
+        finishedAt: reportFinishedAt,
+        durationMs: Date.parse(reportFinishedAt) - Date.parse(reportStartedAt),
         git: {
           commit: currentCommit(),
           branch: "main",
@@ -1846,8 +3004,8 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
             label,
             command: "fixture",
             status: "passed",
-            startedAt: new Date(Date.now() - 1_000).toISOString(),
-            finishedAt: new Date().toISOString(),
+            startedAt: reportStartedAt,
+            finishedAt: reportFinishedAt,
             durationMs: 1,
             exitCode: 0,
             error: null
@@ -1857,16 +3015,16 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
                 label: "Verify browser UI evidence",
                 command: `read ${uiEvidencePath}`,
                 status: "passed",
-                startedAt: new Date(Date.now() - 1_000).toISOString(),
-                finishedAt: new Date().toISOString(),
-                durationMs: 1,
+                startedAt: reportStartedAt,
+                finishedAt: reportFinishedAt,
+                durationMs: 1_000,
                 exitCode: 0,
                 error: null,
                 evidence: {
                   path: uiEvidencePath,
                   sha256: fileSha256(uiEvidencePath),
                   target: "http://127.0.0.1:5173/",
-                  finishedAt: new Date().toISOString(),
+                  finishedAt: reportFinishedAt,
                   viewports: []
                 }
               }
@@ -1874,9 +3032,9 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
                 label: "Verify browser UI",
                 command: "npm run verify:ui",
                 status: "passed",
-                startedAt: new Date(Date.now() - 1_000).toISOString(),
-                finishedAt: new Date().toISOString(),
-                durationMs: 1,
+                startedAt: reportStartedAt,
+                finishedAt: reportFinishedAt,
+                durationMs: 1_000,
                 exitCode: 0,
                 error: null
               },
@@ -1884,9 +3042,9 @@ function writeReportFixture({ skipUi = true, uiEvidencePath = ".artifacts/releas
             label: "Verify store release orchestration report",
             command: `read ${storeReleaseReportPath}`,
             status: "passed",
-            startedAt: new Date(Date.now() - 1_000).toISOString(),
-            finishedAt: new Date().toISOString(),
-            durationMs: 1,
+            startedAt: reportStartedAt,
+            finishedAt: reportFinishedAt,
+            durationMs: 1_000,
             exitCode: 0,
             error: null,
             evidence: {
@@ -1922,8 +3080,8 @@ function writeDistributionFixture() {
         git: {
           commit: currentCommit(),
           branch: "main",
-          dirty: true,
-          statusShort: " M scripts/create-release-evidence-package.test.mjs"
+          dirty: false,
+          statusShort: ""
         },
         artifacts: [
           distributionManifestRecord("android", "aab", ".artifacts/release-evidence-package-test/app-release.aab"),
@@ -2020,8 +3178,8 @@ function writeDashboardEvidenceFixture() {
         git: {
           commit: currentCommit(),
           branch: "main",
-          dirty: true,
-          statusShort: " M scripts/create-release-evidence-package.test.mjs"
+          dirty: false,
+          statusShort: ""
         },
         artifacts: [
           dashboardScreenshotRecord("youtube", ".artifacts/release-evidence-package-test/youtube-dashboard.png"),
@@ -2110,8 +3268,8 @@ function writeStoreSubmissionFixture() {
         git: {
           commit: currentCommit(),
           branch: "main",
-          dirty: true,
-          statusShort: " M scripts/create-release-evidence-package.test.mjs"
+          dirty: false,
+          statusShort: ""
         },
         metadata: storeMetadataRecord(),
         screenshots: [
@@ -2127,25 +3285,7 @@ function writeStoreSubmissionFixture() {
 }
 
 function writePhysicalDevicePreflightFixture(patch = {}) {
-  const report = createPhysicalDevicePreflightReport({
-    androidAdbOutput: `List of devices attached
-R58M123456B device product:r0q model:SM_S901B device:r0q transport_id:4
-`,
-    androidRuntimeProperties: {
-      R58M123456B: `[ro.kernel.qemu]: [0]
-[ro.boot.qemu]: [0]
-[ro.hardware]: [qcom]
-`
-    },
-    androidRuntimeCommands: {
-      R58M123456B: { ok: true, tool: "adb", stdout: "", detail: "command succeeded" }
-    },
-    iosXctraceOutput: `== Devices ==
-Release iPhone (17.5.1) (00008110-001234560E91801E)
-== Simulators ==
-iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
-`
-  });
+  const report = createPhysicalDevicePreflightReport(createPhysicalDevicePreflightFixtureInput());
   writePhysicalDevicePreflightReport(
     {
       ...report,
@@ -2159,6 +3299,62 @@ iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
     },
     physicalDevicePreflightPath
   );
+}
+
+function createPhysicalDevicePreflightFixtureInput() {
+  return {
+    androidAdbOutput: `List of devices attached
+R58M123456B device product:r0q model:SM_S901B device:r0q transport_id:4
+`,
+    androidCommand: { ok: true, tool: "adb", stdout: "", detail: "command succeeded" },
+    androidRuntimeProperties: {
+      R58M123456B: `[ro.kernel.qemu]: [0]
+[ro.boot.qemu]: [0]
+[ro.hardware]: [qcom]
+`
+    },
+    androidRuntimeCommands: {
+      R58M123456B: { ok: true, tool: "adb", stdout: "", detail: "command succeeded" }
+    },
+    iosXctraceOutput: `== Devices ==
+Release iPhone (17.5.1) (00008110-001234560E91801E)
+== Simulators ==
+iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
+`,
+    iosCommand: { ok: true, tool: "xcrun", stdout: "", detail: "command succeeded" },
+    toolEvidence: {
+      android: {
+        deviceList: {
+          invocation: "adb devices -l",
+          tool: "adb",
+          ok: true,
+          detail: "command succeeded"
+        },
+        version: {
+          invocation: "adb version",
+          tool: "adb",
+          ok: true,
+          detail: "command succeeded",
+          version: "Android Debug Bridge version 1.0.41 / Version 35.0.2 (r12147458)"
+        }
+      },
+      ios: {
+        deviceList: {
+          invocation: "xcrun xctrace list devices",
+          tool: "xcrun",
+          ok: true,
+          detail: "command succeeded"
+        },
+        version: {
+          invocation: "xcrun xctrace version",
+          tool: "xcrun",
+          ok: true,
+          detail: "command succeeded",
+          version: "xctrace version 16.4 (16F6)"
+        }
+      }
+    }
+  };
 }
 
 function distributionArtifactRecords() {
@@ -2467,6 +3663,30 @@ function refreshPackagedArtifactEvidence(sourcePath, packagedPath) {
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 }
 
+function packagedSourceSecretScanPath() {
+  const manifest = JSON.parse(readFileSync(`${packageDir}/${releaseEvidencePackageManifestName}`, "utf8"));
+  const artifact = manifest.artifacts.find(
+    (candidate) => candidate.group === sourceSecretScanArtifactGroup && candidate.sourcePath === sourceSecretScanArtifactPath
+  );
+  return `${packageDir}/${artifact.packagedPath}`;
+}
+
+function packagedGitleaksHistoryScanPath() {
+  const manifest = JSON.parse(readFileSync(`${packageDir}/${releaseEvidencePackageManifestName}`, "utf8"));
+  const artifact = manifest.artifacts.find(
+    (candidate) => candidate.group === sourceSecretScanArtifactGroup && candidate.sourcePath === gitleaksHistoryScanArtifactPath
+  );
+  return `${packageDir}/${artifact.packagedPath}`;
+}
+
+function packagedGitleaksBaselinePath() {
+  const manifest = JSON.parse(readFileSync(`${packageDir}/${releaseEvidencePackageManifestName}`, "utf8"));
+  const artifact = manifest.artifacts.find(
+    (candidate) => candidate.group === "release-config" && candidate.sourcePath === gitleaksHistoryBaselinePath
+  );
+  return `${packageDir}/${artifact.packagedPath}`;
+}
+
 function refreshPackagedUiEvidence(packagedUiEvidencePath) {
   const packagedReportPath = `${packageDir}/release-candidate-report.json`;
   const evidenceContent = readFileSync(packagedUiEvidencePath);
@@ -2484,6 +3704,52 @@ function refreshPackagedUiEvidence(packagedUiEvidencePath) {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   manifest.uiEvidence.bytes = evidenceContent.byteLength;
   manifest.uiEvidence.sha256 = evidenceSha256;
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+}
+
+function refreshPackagedStoreReleaseReportEvidence(packagedStoreReleaseReportPath) {
+  const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+  const storeReportContent = readFileSync(packagedStoreReleaseReportPath);
+  const storeReportSha256 = createHash("sha256").update(storeReportContent).digest("hex");
+
+  const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+  const reportArtifact = packagedReport.artifacts.files.find(
+    (artifact) => artifact.group === storeReleaseReportArtifactGroup && artifact.path === storeReleaseReportPath
+  );
+  reportArtifact.bytes = storeReportContent.byteLength;
+  reportArtifact.sha256 = storeReportSha256;
+  const storeReleaseGate = packagedReport.gates.find((gate) => gate.label === "Verify store release orchestration report");
+  storeReleaseGate.evidence.sha256 = storeReportSha256;
+  writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+  const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+  manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+  refreshPackageArtifactEntry(manifest, storeReleaseReportPath, packagedStoreReleaseReportPath);
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+}
+
+function refreshPackagedPhysicalDevicePreflightEvidence(packagedPreflightPath) {
+  const packagedReportPath = `${packageDir}/release-candidate-report.json`;
+  const preflightContent = readFileSync(packagedPreflightPath);
+  const preflightSha256 = createHash("sha256").update(preflightContent).digest("hex");
+
+  const packagedReport = JSON.parse(readFileSync(packagedReportPath, "utf8"));
+  const reportArtifact = packagedReport.artifacts.files.find(
+    (artifact) => artifact.group === physicalDevicePreflightArtifactGroup && artifact.path === physicalDevicePreflightPath
+  );
+  reportArtifact.bytes = preflightContent.byteLength;
+  reportArtifact.sha256 = preflightSha256;
+  const gate = packagedReport.gates.find((entry) => entry.label === "Verify physical device preflight");
+  gate.evidence.sha256 = preflightSha256;
+  writeFileSync(packagedReportPath, JSON.stringify(packagedReport, null, 2));
+
+  const manifestPath = `${packageDir}/${releaseEvidencePackageManifestName}`;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  manifest.sourceReport.bytes = readFileSync(packagedReportPath).byteLength;
+  manifest.sourceReport.sha256 = fileSha256(packagedReportPath);
+  refreshPackageArtifactEntry(manifest, physicalDevicePreflightPath, packagedPreflightPath);
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 }
 
@@ -2701,22 +3967,4 @@ function currentCommit() {
 
 function resetPackageDir() {
   rmSync(packageDir, { recursive: true, force: true });
-}
-
-function snapshotFiles(paths) {
-  for (const path of paths) {
-    fileBackups.set(path, existsSync(path) ? readFileSync(path) : null);
-  }
-}
-
-function restoreFiles() {
-  rmSync(fixtureRoot, { recursive: true, force: true });
-  for (const [path, content] of fileBackups.entries()) {
-    if (content === null) {
-      rmSync(path, { force: true });
-    } else {
-      mkdirSync(resolve(path, ".."), { recursive: true });
-      writeFileSync(path, content);
-    }
-  }
 }

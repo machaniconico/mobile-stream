@@ -104,7 +104,8 @@ export const createLiveCaptionDiagnostics = (
     };
   }
 
-  if (liveCaption.transcriptCount === 0 || finalCueCount === 0) {
+  const activeTestCue = liveCaption.testCue !== null && activeCues.includes(liveCaption.testCue);
+  if (finalCueCount === 0 || (liveCaption.transcriptCount === 0 && !activeTestCue)) {
     return {
       ...base,
       status: "warn",

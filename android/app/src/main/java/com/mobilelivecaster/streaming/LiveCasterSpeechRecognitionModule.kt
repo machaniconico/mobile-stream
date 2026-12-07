@@ -195,20 +195,17 @@ class LiveCasterSpeechRecognitionModule(private val reactContext: ReactApplicati
             return
         }
 
-        when (error) {
-            SpeechRecognizer.ERROR_NO_MATCH,
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> restartListening(350)
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                stopRequested = true
-                destroyRecognizer()
-                emitStatus("error", "Microphone permission is required for live captions.")
-            }
-            SpeechRecognizer.ERROR_CLIENT -> restartListening(500)
-            else -> {
+        val action = androidCaptionRecognitionFailureAction(error)
+        val retryDelayMs = action.retryDelayMs
+        if (retryDelayMs == null) {
+            stopRequested = true
+            destroyRecognizer()
+            emitStatus("error", speechErrorMessage(error))
+        } else {
+            if (action.reportError) {
                 emitStatus("error", speechErrorMessage(error))
-                restartListening(1000)
             }
+            restartListening(retryDelayMs)
         }
     }
 
@@ -270,6 +267,7 @@ class LiveCasterSpeechRecognitionModule(private val reactContext: ReactApplicati
 
     private fun speechErrorMessage(error: Int): String =
         when (error) {
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for live captions."
             SpeechRecognizer.ERROR_AUDIO -> "Audio recording failed during speech recognition."
             SpeechRecognizer.ERROR_NETWORK -> "Network error occurred during speech recognition."
             SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition network request timed out."
@@ -282,3 +280,22 @@ class LiveCasterSpeechRecognitionModule(private val reactContext: ReactApplicati
 
     private object RESTART_TOKEN
 }
+
+internal enum class AndroidCaptionRecognitionFailureAction(val retryDelayMs: Long?, val reportError: Boolean) {
+    STOP(null, true),
+    RETRY_LISTENING(350, false),
+    RETRY_CLIENT(500, false),
+    REPORT_AND_RETRY(1_000, true)
+}
+
+internal fun androidCaptionRecognitionFailureAction(error: Int): AndroidCaptionRecognitionFailureAction =
+    when (error) {
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> AndroidCaptionRecognitionFailureAction.STOP
+        SpeechRecognizer.ERROR_NO_MATCH,
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> AndroidCaptionRecognitionFailureAction.RETRY_LISTENING
+        SpeechRecognizer.ERROR_CLIENT -> AndroidCaptionRecognitionFailureAction.RETRY_CLIENT
+        else -> AndroidCaptionRecognitionFailureAction.REPORT_AND_RETRY
+    }

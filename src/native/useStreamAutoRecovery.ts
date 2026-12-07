@@ -3,10 +3,16 @@ import type { QualityProfile } from "../domain/profiles";
 import {
   createInitialStreamRecoveryAutomationState,
   createStreamRecoveryAutomationDecision,
+  isScheduledRecoveryStillRequired,
   type StreamRecoveryAutomationDecision
 } from "../domain/streamRecovery";
 import type { StreamControlAction } from "../domain/streamOperation";
 import type { LiveCasterNative, NativeEngineSnapshot } from "./LiveCasterNative";
+import { stopNativeStreamWithConfirmation } from "./NativeStreamStopConfirmation";
+import {
+  scheduleStreamOperationWhenGateAvailable,
+  type StreamOperationGateSchedule
+} from "./StreamOperationGateScheduler";
 
 interface StreamAutoRecoveryOptions {
   engine: LiveCasterNative;
@@ -15,6 +21,7 @@ interface StreamAutoRecoveryOptions {
   canStart: boolean;
   operationInFlight: { current: boolean };
   runStreamOperation(action: StreamControlAction, operation: () => Promise<void>): Promise<void>;
+  reconnectStream(): Promise<void>;
   onRecoveryDecision?(decision: StreamRecoveryAutomationDecision): void;
 }
 
@@ -25,28 +32,70 @@ export const useStreamAutoRecovery = ({
   canStart,
   operationInFlight,
   runStreamOperation,
+  reconnectStream,
   onRecoveryDecision
 }: StreamAutoRecoveryOptions): void => {
   const recoveryState = useRef(createInitialStreamRecoveryAutomationState());
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recoverySession = useRef({ engine, startedAt: snapshot.state.startedAt });
+  const reconnectStreamRef = useRef(reconnectStream);
+  const latestRecoveryInputs = useRef({ quality, canStart });
+  const scheduledAction = useRef<StreamOperationGateSchedule | null>(null);
   const timerKey = useRef<string | null>(null);
+  reconnectStreamRef.current = reconnectStream;
+  latestRecoveryInputs.current = { quality, canStart };
 
   const clearTimer = () => {
-    if (timer.current !== null) {
-      clearTimeout(timer.current);
-      timer.current = null;
-    }
+    scheduledAction.current?.cancel();
+    scheduledAction.current = null;
     timerKey.current = null;
   };
 
-  useEffect(() => () => clearTimer(), []);
+  const scheduleAction = (key: string, delayMs: number, action: () => void) => {
+    const scheduledStartedAt = snapshot.state.startedAt;
+    timerKey.current = key;
+    scheduledAction.current = scheduleStreamOperationWhenGateAvailable({
+      operationInFlight,
+      delayMs,
+      onReady: () => {
+        scheduledAction.current = null;
+        timerKey.current = null;
+        recoveryState.current = {
+          ...recoveryState.current,
+          scheduledKey: null
+        };
+        const currentSnapshot = engine.getSnapshot();
+        if (
+          currentSnapshot.state.startedAt !== scheduledStartedAt ||
+          !isScheduledRecoveryStillRequired(key, {
+            ...latestRecoveryInputs.current,
+            snapshot: currentSnapshot,
+            operationInFlight: operationInFlight.current,
+            now: Date.now(),
+            state: recoveryState.current
+          })
+        ) {
+          return;
+        }
+        action();
+      }
+    });
+  };
+
+  useEffect(() => () => clearTimer(), [engine]);
 
   useEffect(() => {
+    const startedAt = snapshot.state.startedAt;
+    if (recoverySession.current.engine !== engine || recoverySession.current.startedAt !== startedAt) {
+      clearTimer();
+      recoveryState.current = createInitialStreamRecoveryAutomationState();
+      recoverySession.current = { engine, startedAt };
+    }
     const decision = createStreamRecoveryAutomationDecision({
       snapshot,
       quality,
       canStart,
-      operationInFlight: operationInFlight.current,
+      // The scheduler below owns gate deferral so a busy ref cannot erase the decision.
+      operationInFlight: false,
       now: Date.now(),
       state: recoveryState.current
     });
@@ -58,11 +107,16 @@ export const useStreamAutoRecovery = ({
     }
 
     if (decision.command === "stop") {
+      if (decision.key === null || timerKey.current === decision.key) {
+        return;
+      }
       clearTimer();
       onRecoveryDecision?.(decision);
-      if (!operationInFlight.current) {
-        void runStreamOperation("stop", () => engine.stop());
-      }
+      scheduleAction(decision.key, 0, () => {
+        void runStreamOperation("stop", async () => {
+          await stopNativeStreamWithConfirmation(engine);
+        });
+      });
       return;
     }
 
@@ -76,19 +130,9 @@ export const useStreamAutoRecovery = ({
 
     clearTimer();
     onRecoveryDecision?.(decision);
-    timerKey.current = decision.key;
-    timer.current = setTimeout(() => {
-      timer.current = null;
-      timerKey.current = null;
-      recoveryState.current = {
-        ...recoveryState.current,
-        scheduledKey: null
-      };
-
-      if (!operationInFlight.current) {
-        void runStreamOperation("reconnect", () => engine.reconnect());
-      }
-    }, Math.max(0, decision.delayMs ?? 0));
+    scheduleAction(decision.key, Math.max(0, decision.delayMs ?? 0), () => {
+      void reconnectStreamRef.current();
+    });
   }, [
     canStart,
     engine,
@@ -102,6 +146,8 @@ export const useStreamAutoRecovery = ({
     snapshot.health.elapsedSeconds,
     snapshot.health.fps,
     snapshot.health.reconnectAttempts,
+    snapshot.platform,
+    snapshot.state.startedAt,
     snapshot.state.status
   ]);
 };

@@ -1,6 +1,11 @@
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
+import type { NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
 import type { StudioProfile } from "../domain/profiles";
 import type { LiveCasterNative, NativeEngineSnapshot } from "./LiveCasterNative";
+import {
+  normalizeNativeEncoderCompatibilityReport,
+  type NativeEncoderCompatibilityReport
+} from "../domain/encoderCompatibility";
 import { initialStreamState, streamReducer, type StreamState } from "../domain/streamState";
 import { createReadinessReport } from "../domain/readiness";
 
@@ -10,8 +15,10 @@ export class MockLiveCaster implements LiveCasterNative {
   private state: StreamState = initialStreamState;
   private listeners = new Set<Listener>();
   private timer: ReturnType<typeof setInterval> | undefined;
+  private transitionTimer: ReturnType<typeof setTimeout> | undefined;
   private preparedScene: SceneDocument | null = null;
   private preparedProfile: StudioProfile | null = null;
+  private preparationId: string | null = null;
 
   getSnapshot(): NativeEngineSnapshot {
     return {
@@ -27,18 +34,76 @@ export class MockLiveCaster implements LiveCasterNative {
     return () => this.listeners.delete(listener);
   }
 
-  async prepare(scene: SceneDocument, profile: StudioProfile, _runtime: RenderGraphRuntime = {}): Promise<void> {
+  async inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport> {
+    return normalizeNativeEncoderCompatibilityReport(profile, {
+      schemaVersion: 1,
+      evidenceKind: "compatibility-preflight",
+      status: "pass",
+      failureKind: "none",
+      checkedAt: Date.now(),
+      activeEncoderInstancesVerified: true,
+      videoEncodedOutputCount: 1,
+      audioEncodedOutputCount: 1,
+      videoBackend: "mock-h264",
+      audioBackend: "mock-aac",
+      videoCodecName: "Mock H.264 encoder",
+      audioCodecName: "Mock AAC encoder",
+      videoMime: "video/avc",
+      audioMime: "audio/mp4a-latm",
+      videoConfigured: true,
+      audioConfigured: true,
+      videoColorFormat: "mock-surface",
+      videoBitrateMode: "mock-cbr",
+      videoWidth: profile.quality.width,
+      videoHeight: profile.quality.height,
+      videoFps: profile.quality.fps,
+      videoBitrateKbps: profile.quality.videoBitrateKbps,
+      audioBitrateKbps: profile.quality.audioBitrateKbps,
+      audioSampleRate: 44_100,
+      audioChannelCount: 2,
+      hardwareVideoEncoderRequired: false,
+      hardwareVideoEncoderVerified: false,
+      videoHardwareAccelerated: null,
+      videoSoftwareOnly: null,
+      videoProfileLevels: ["mock-baseline"],
+      failedStage: "",
+      nativeStatusCode: 0,
+      message: "Mock H.264/AAC encoder compatibility check passed."
+    });
+  }
+
+  async prepare(
+    scene: SceneDocument,
+    profile: StudioProfile,
+    preparationId: string,
+    _runtime: RenderGraphRuntime = {}
+  ): Promise<void> {
     const readiness = createReadinessReport(scene, profile);
     if (!readiness.canStart) {
       this.preparedScene = null;
       this.preparedProfile = null;
+      this.preparationId = null;
       this.reduce({ type: "fail", error: readiness.issues.find((issue) => issue.severity === "error")?.message ?? "Stream is not ready" });
       return;
     }
 
     this.preparedScene = scene;
     this.preparedProfile = readiness.sanitizedProfile;
+    this.preparationId = preparationId;
     this.reduce({ type: "prepare", now: Date.now() });
+  }
+
+  async cancelPrepare(preparationId: string): Promise<void> {
+    if (this.state.status === "live" || this.state.status === "reconnecting" || this.state.status === "stopping") {
+      return;
+    }
+    if (this.preparationId !== preparationId) {
+      return;
+    }
+    this.preparedScene = null;
+    this.preparedProfile = null;
+    this.preparationId = null;
+    this.reduce({ type: "stopped" });
   }
 
   async start(): Promise<void> {
@@ -54,24 +119,40 @@ export class MockLiveCaster implements LiveCasterNative {
   }
 
   async stop(): Promise<void> {
-    this.reduce({ type: "stop", now: Date.now() });
+    if (this.state.status === "idle" || this.state.status === "stopping") return;
+    clearTimeout(this.transitionTimer);
     clearInterval(this.timer);
     this.timer = undefined;
-    setTimeout(() => this.reduce({ type: "stopped" }), 450);
+    this.transitionTimer = setTimeout(() => {
+      this.transitionTimer = undefined;
+      if (this.state.status === "stopping") {
+        this.reduce({ type: "stopped" });
+      }
+    }, 450);
+    this.reduce({ type: "stop", now: Date.now() });
   }
 
   async reconnect(): Promise<void> {
-    this.reduce({ type: "reconnect", now: Date.now() });
-    setTimeout(() => {
-      const wasReconnecting = this.state.status === "reconnecting";
+    if (this.state.status !== "live" && this.state.status !== "failed") return;
+    clearTimeout(this.transitionTimer);
+    clearInterval(this.timer);
+    this.timer = undefined;
+    this.transitionTimer = setTimeout(() => {
+      this.transitionTimer = undefined;
+      if (this.state.status !== "reconnecting") return;
       this.reduce({ type: "start", now: Date.now() });
-      if (wasReconnecting && this.state.status === "live") {
+      if (this.getSnapshot().state.status === "live") {
         this.startHealthLoop();
       }
     }, 900);
+    this.reduce({ type: "reconnect", now: Date.now() });
   }
 
-  async updateScene(scene: SceneDocument, _runtime: RenderGraphRuntime = {}): Promise<void> {
+  async updateScene(
+    scene: SceneDocument,
+    _runtime: RenderGraphRuntime = {},
+    _transition?: NativeSceneTransitionRequest | null
+  ): Promise<void> {
     this.preparedScene = scene;
   }
 

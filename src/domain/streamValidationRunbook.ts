@@ -78,6 +78,7 @@ export interface StreamValidationRunbookInput {
     summaryCount: number;
     historySummary: StreamSessionHistorySummary;
     lastOutcome: StreamSessionOutcome | null;
+    lastHealth: StreamHealthHistorySummary | null;
   };
   nativeRuntime: NativeRuntimeTelemetry | null;
   nativeComposition: NativeCompositionReport;
@@ -403,6 +404,25 @@ const createMonitorItem = ({ telemetry, health, session }: StreamValidationRunbo
   }
 
   if (session.lastOutcome === "clean" && session.summaryCount > 0) {
+    const retainedHealth = session.lastHealth;
+    const durationReady = (retainedHealth?.durationSeconds ?? 0) >= minimumValidationMonitorDurationSeconds;
+    const samplesReady = (retainedHealth?.sampleCount ?? 0) >= minimumValidationMonitorSampleCount;
+    const telemetryClean = Boolean(
+      retainedHealth &&
+      retainedHealth.droppedFrameIncrease === 0 &&
+      retainedHealth.observedReconnectAttempts === 0 &&
+      retainedHealth.stability === "stable"
+    );
+    if (!durationReady || !samplesReady || !telemetryClean) {
+      return {
+        id: "runbook-monitor-retained-short",
+        phase: "monitor",
+        status: "warn",
+        title: "Hold stable telemetry",
+        detail: `${Math.round(retainedHealth?.durationSeconds ?? 0)}s / ${retainedHealth?.sampleCount ?? 0} retained samples; target is ${minimumValidationMonitorDurationSeconds}s and ${minimumValidationMonitorSampleCount} stable samples with no drops or reconnects.`,
+        action: "Repeat the private stream and retain a clean completed session that meets the full monitor hold."
+      };
+    }
     return {
       id: "runbook-monitor-retained",
       phase: "monitor",

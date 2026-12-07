@@ -123,7 +123,9 @@ final class LiveCasterSpeechRecognition: RCTEventEmitter {
         stopRecognitionLocked(cancelTask: true)
 
         let locale = Locale(identifier: currentLanguage)
-        guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer() else {
+        // Speech may fall back to the keyboard's dictation language.
+        guard let recognizer = SFSpeechRecognizer(locale: locale),
+              Self.matchesRequestedLanguage(locale, selected: recognizer.locale) else {
             throw SpeechRecognitionError.unsupported
         }
         guard recognizer.isAvailable else {
@@ -135,7 +137,7 @@ final class LiveCasterSpeechRecognition: RCTEventEmitter {
         recognitionRequest = request
 
         let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers])
+        try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers])
         try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 
         let inputNode = audioEngine.inputNode
@@ -265,6 +267,12 @@ final class LiveCasterSpeechRecognition: RCTEventEmitter {
         return total / Double(segments.count)
     }
 
+    private static func matchesRequestedLanguage(_ requested: Locale, selected: Locale) -> Bool {
+        let requestedTag = requested.identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+        let selectedTag = selected.identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+        return selectedTag == requestedTag || (!requestedTag.contains("-") && selectedTag.hasPrefix(requestedTag + "-"))
+    }
+
     private static func normalizeLanguage(_ language: String, fallback: String) -> String {
         let clean = language.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "_", with: "-")
         return clean.range(of: #"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$"#, options: .regularExpression) == nil ? fallback : clean
@@ -290,7 +298,7 @@ private enum SpeechRecognitionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unsupported:
-            return "iOS speech recognition is not available on this device."
+            return "Requested caption language is not supported on this device."
         case .unavailable:
             return "iOS speech recognition is currently unavailable."
         case .audioInputUnavailable:

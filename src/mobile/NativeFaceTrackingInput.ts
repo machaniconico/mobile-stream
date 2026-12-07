@@ -39,83 +39,161 @@ interface LiveCasterFaceTrackerModule {
 }
 
 const nativeFaceTracker = NativeModules.LiveCasterFaceTracker as LiveCasterFaceTrackerModule | undefined;
+const RETRY_DELAY_MS = 5_000;
 
 export const canUseNativeFaceTracking = (): boolean => Boolean(nativeFaceTracker);
 
-export class NativeFaceTrackingInput {
-  private running = false;
-  private polling = false;
-  private retryAfter = 0;
-  private latestFrame: FaceTrackingFrame | null = null;
+interface CameraOwner {
+  input: NativeFaceTrackingInput;
+  bridge: LiveCasterFaceTrackerModule;
+  phase: "starting" | "running" | "retired";
+  startPending: boolean;
+  stopPending: boolean;
+  earlyStopSent: boolean;
+  stopRetry: ReturnType<typeof setTimeout> | null;
+  latestFrame: FaceTrackingFrame | null;
+}
 
+// The native module outlives any individual MobileApp wrapper.
+let owner: CameraOwner | null = null;
+let pollPending = false;
+let nextStartAt = 0;
+
+const observeBridge = <T>(
+  operation: "start" | "stop" | "poll",
+  invoke: () => Promise<T>,
+  settle: (value: T | undefined) => void
+): void => {
+  let warnings = 0;
+  const warn = () => {
+    console.warn(`Face tracking ${operation} has not responded`);
+    if (++warnings < 5) timer = setTimeout(warn, 60_000);
+  };
+  let timer = setTimeout(warn, 10_000);
+  const finish = (value?: T) => {
+    clearTimeout(timer);
+    settle(value);
+  };
+  try {
+    void invoke().then(finish, () => finish());
+  } catch {
+    finish();
+  }
+};
+
+const drainCamera = (retired: CameraOwner): void => {
+  if (owner !== retired || retired.stopPending || retired.stopRetry !== null) return;
+  const early = retired.startPending;
+  // A Stop sent while a permission-gated Start is in flight cannot confirm shutdown.
+  if (early && retired.earlyStopSent) return;
+  if (early) retired.earlyStopSent = true;
+  retired.stopPending = true;
+  observeBridge("stop", () => retired.bridge.stop(), (result) => {
+    retired.stopPending = false;
+    if (early) {
+      if (!retired.startPending) drainCamera(retired);
+    } else if (result === true) {
+      owner = null;
+    } else {
+      retired.stopRetry = setTimeout(() => {
+        retired.stopRetry = null;
+        drainCamera(retired);
+      }, RETRY_DELAY_MS);
+    }
+  });
+};
+
+const startCamera = (request: CameraOwner, rigMode: FaceTrackingProfile["rigMode"]): void => {
+  observeBridge("start", () => request.bridge.start(JSON.stringify({ rigMode })), (result) => {
+    request.startPending = false;
+    if (request.phase === "retired") {
+      drainCamera(request);
+    } else if (result === true) {
+      request.phase = "running";
+    } else {
+      nextStartAt = Date.now() + RETRY_DELAY_MS;
+      if (result === false) {
+        owner = null;
+      } else {
+        request.phase = "retired";
+        drainCamera(request);
+      }
+    }
+  });
+};
+
+const pollCamera = (request: CameraOwner): void => {
+  if (pollPending) return;
+  pollPending = true;
+  observeBridge("poll", () => request.bridge.getLatestFrame(), (frame) => {
+    pollPending = false;
+    if (owner === request && request.phase === "running") {
+      request.latestFrame = frame ? normalizeNativeFrame(frame) : null;
+    }
+  });
+};
+
+export class NativeFaceTrackingInput {
   isAvailable(): boolean {
     return canUseNativeFaceTracking();
   }
 
   refresh(profile: FaceTrackingProfile, now = Date.now()): void {
     if (!nativeFaceTracker || profile.inputMode !== "native-camera" || !profile.enabled) {
-      this.latestFrame = null;
-      if (this.running) {
-        this.stop();
-      }
+      this.stop();
       return;
     }
 
-    if (!this.running && now >= this.retryAfter) {
-      this.running = true;
-      void nativeFaceTracker.start(JSON.stringify({ rigMode: profile.rigMode })).catch(() => {
-        this.running = false;
-        this.retryAfter = Date.now() + 5_000;
-      });
+    if (!owner) {
+      if (now < nextStartAt) return;
+      owner = {
+        input: this,
+        bridge: nativeFaceTracker,
+        phase: "starting",
+        startPending: true,
+        stopPending: false,
+        earlyStopSent: false,
+        stopRetry: null,
+        latestFrame: null
+      };
+      startCamera(owner, profile.rigMode);
+    } else if (owner.input === this && owner.phase === "running") {
+      pollCamera(owner);
     }
-
-    if (this.polling) {
-      return;
-    }
-
-    this.polling = true;
-    void nativeFaceTracker
-      .getLatestFrame()
-      .then((frame) => {
-        this.latestFrame = frame ? normalizeNativeFrame(frame, now) : null;
-      })
-      .catch(() => {
-        this.latestFrame = null;
-      })
-      .finally(() => {
-        this.polling = false;
-      });
   }
 
   readFrame(now = Date.now()): FaceTrackingFrame | null {
-    if (!this.latestFrame || now - this.latestFrame.timestamp > 800) {
-      return null;
-    }
-    return this.latestFrame;
+    const frame = owner?.input === this && owner.phase === "running" ? owner.latestFrame : null;
+    if (!frame) return null;
+    const age = now - frame.timestamp;
+    return age >= 0 && age <= 800 ? frame : null;
   }
 
   stop(): void {
-    this.running = false;
-    this.latestFrame = null;
-    if (nativeFaceTracker) {
-      void nativeFaceTracker.stop().catch(() => undefined);
-    }
+    if (owner?.input !== this || owner.phase === "retired") return;
+    owner.phase = "retired";
+    owner.latestFrame = null;
+    drainCamera(owner);
   }
 }
 
-const normalizeNativeFrame = (frame: NativeFaceTrackingFrame, now: number): FaceTrackingFrame => ({
-  yaw: finiteOr(frame.yaw, 0),
-  pitch: finiteOr(frame.pitch, 0),
-  roll: finiteOr(frame.roll, 0),
-  mouthOpen: finiteOr(frame.mouthOpen, 0),
-  leftBlink: finiteOr(frame.leftBlink, 0),
-  rightBlink: finiteOr(frame.rightBlink, 0),
-  smile: finiteOr(frame.smile, 0),
-  browRaise: finiteOr(frame.browRaise, 0),
-  confidence: finiteOr(frame.confidence, 0),
-  timestamp: finiteOr(frame.timestamp, now),
-  faceLandmarkAnalysis: normalizeNativeLandmarkAnalysis(frame.faceLandmarkAnalysis)
-});
+const normalizeNativeFrame = (frame: NativeFaceTrackingFrame): FaceTrackingFrame | null => {
+  const { timestamp } = frame;
+  if (typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp > Date.now()) return null;
+  return {
+    yaw: finiteOr(frame.yaw, 0),
+    pitch: finiteOr(frame.pitch, 0),
+    roll: finiteOr(frame.roll, 0),
+    mouthOpen: finiteOr(frame.mouthOpen, 0),
+    leftBlink: finiteOr(frame.leftBlink, 0),
+    rightBlink: finiteOr(frame.rightBlink, 0),
+    smile: finiteOr(frame.smile, 0),
+    browRaise: finiteOr(frame.browRaise, 0),
+    confidence: finiteOr(frame.confidence, 0),
+    timestamp,
+    faceLandmarkAnalysis: normalizeNativeLandmarkAnalysis(frame.faceLandmarkAnalysis)
+  };
+};
 
 const finiteOr = (value: number | undefined, fallback: number): number =>
   typeof value === "number" && Number.isFinite(value) ? value : fallback;

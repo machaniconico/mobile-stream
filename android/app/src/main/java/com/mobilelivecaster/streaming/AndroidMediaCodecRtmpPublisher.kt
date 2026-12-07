@@ -23,20 +23,37 @@ class AndroidMediaCodecRtmpPublisher(connectChecker: ConnectChecker) {
     private var configuredWidth = 0
     private var configuredHeight = 0
     private var configuredFps = 0
+    private var configuredCacheSize = 0
     private var lastError = ""
+    private val mediaPublishTimestampNormalizer = AndroidMediaPublishTimestampNormalizer()
+    private val mediaTimestampTracker = MediaTimestampTracker()
+
+    init {
+        AndroidRtmpDisconnectAwaiter.verifyContract()
+    }
 
     fun configure(profile: LiveCasterProfile, sps: ByteBuffer, pps: ByteBuffer, audioSampleRate: Int, audioStereo: Boolean) {
         require(sps.remaining() > 0) { "H.264 SPS is required before RTMP publishing" }
         require(pps.remaining() > 0) { "H.264 PPS is required before RTMP publishing" }
-        configuredWidth = profile.width
-        configuredHeight = profile.height
-        configuredFps = profile.fps
+        configured = false
+        configuredWidth = 0
+        configuredHeight = 0
+        configuredFps = 0
+        configuredCacheSize = 0
+        val queueCapacity = AndroidRtmpMediaQueuePolicy.capacityFor(profile.fps, audioSampleRate)
+        client.resizeCache(queueCapacity)
+        mediaPublishTimestampNormalizer.reset()
+        mediaTimestampTracker.reset()
         client.setVideoCodec(VideoCodec.H264)
         client.setAudioCodec(AudioCodec.AAC)
         client.setVideoResolution(profile.width, profile.height)
         client.setFps(profile.fps)
         client.setAudioInfo(audioSampleRate, audioStereo)
         client.setVideoInfo(sps.asReadOnlyBuffer(), pps.asReadOnlyBuffer(), null)
+        configuredWidth = profile.width
+        configuredHeight = profile.height
+        configuredFps = profile.fps
+        configuredCacheSize = queueCapacity
         configured = true
         lastError = ""
     }
@@ -44,6 +61,8 @@ class AndroidMediaCodecRtmpPublisher(connectChecker: ConnectChecker) {
     fun connect(endpoint: String) {
         require(configured) { "Android MediaCodec RTMP publisher must be configured before connect" }
         runCatching {
+            mediaPublishTimestampNormalizer.startGeneration()
+            mediaTimestampTracker.startGeneration()
             client.connect(endpoint)
             lastError = ""
         }.onFailure { error ->
@@ -52,31 +71,60 @@ class AndroidMediaCodecRtmpPublisher(connectChecker: ConnectChecker) {
         }
     }
 
-    fun disconnect() {
-        runCatching { client.disconnect() }
+    fun disconnectAndAwait() {
+        AndroidRtmpDisconnectAwaiter.disconnectAndAwait(client)
     }
 
-    fun sendVideo(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
-        if (!client.isStreaming || info.size <= 0 || info.isCodecConfigFrame()) return
-        val frame = encodedFrame(buffer, info) ?: return
-        if (!frame.buffer.hasH264StartCode()) {
-            lastError = "H.264 Annex B NAL start code is required before RTMP publishing"
-            return
+    fun reconnect(endpoint: String) {
+        require(configured) { "Android MediaCodec RTMP publisher must be configured before reconnect" }
+        mediaPublishTimestampNormalizer.startGeneration()
+        mediaTimestampTracker.startGeneration()
+        client.reConnect(0L, endpoint)
+    }
+
+    internal fun sendVideo(
+        buffer: ByteBuffer,
+        info: MediaCodec.BufferInfo,
+        timelineOffsetUs: Long = 0L
+    ): AndroidMediaPublishResult {
+        if (!client.isStreaming || info.size <= 0 || info.isCodecConfigFrame()) {
+            return AndroidMediaPublishResult.skipped()
         }
-        runCatching {
+        val frame = encodedFrame(buffer, info) ?: return AndroidMediaPublishResult.fatal(lastError)
+        val validationError = if (frame.buffer.hasH264StartCode()) {
+            null
+        } else {
+            "H.264 Annex B NAL start code is required before RTMP publishing"
+        }
+        val observedAtUs = System.nanoTime() / 1_000L
+        return executeAndroidMediaPublish(validationError) {
+            frame.info.presentationTimeUs = mediaPublishTimestampNormalizer.normalizeVideo(
+                frame.info.presentationTimeUs,
+                observedAtUs,
+                timelineOffsetUs
+            )
             client.sendVideo(frame.buffer, frame.info)
-        }.onFailure { error ->
-            lastError = safeMessage(error)
+            mediaTimestampTracker.recordVideo(frame.info.presentationTimeUs / 1_000L, observedAtUs / 1_000L)
+        }.also { result ->
+            lastError = result.fatalError
         }
     }
 
-    fun sendAudio(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
-        if (!client.isStreaming || info.size <= 0 || info.isCodecConfigFrame()) return
-        val frame = encodedFrame(buffer, info) ?: return
-        runCatching {
+    internal fun sendAudio(buffer: ByteBuffer, info: MediaCodec.BufferInfo): AndroidMediaPublishResult {
+        if (!client.isStreaming || info.size <= 0 || info.isCodecConfigFrame()) {
+            return AndroidMediaPublishResult.skipped()
+        }
+        val frame = encodedFrame(buffer, info) ?: return AndroidMediaPublishResult.fatal(lastError)
+        val observedAtUs = System.nanoTime() / 1_000L
+        return executeAndroidMediaPublish {
+            frame.info.presentationTimeUs = mediaPublishTimestampNormalizer.normalizeAudio(
+                frame.info.presentationTimeUs,
+                observedAtUs
+            )
             client.sendAudio(frame.buffer, frame.info)
-        }.onFailure { error ->
-            lastError = safeMessage(error)
+            mediaTimestampTracker.recordAudio(frame.info.presentationTimeUs / 1_000L, observedAtUs / 1_000L)
+        }.also { result ->
+            lastError = result.fatalError
         }
     }
 
@@ -94,9 +142,12 @@ class AndroidMediaCodecRtmpPublisher(connectChecker: ConnectChecker) {
             sentAudioFrames = client.sentAudioFrames,
             droppedVideoFrames = client.droppedVideoFrames,
             droppedAudioFrames = client.droppedAudioFrames,
-            cacheSize = client.cacheSize,
+            cacheSize = configuredCacheSize,
             itemsInCache = client.getItemsInCache(),
-            congested = runCatching { client.hasCongestion() }.getOrDefault(false),
+            congested = runCatching {
+                client.hasCongestion(AndroidRtmpMediaQueuePolicy.CONGESTION_PERCENT)
+            }.getOrDefault(false),
+            avSync = mediaTimestampTracker.snapshot(),
             lastError = lastError
         )
 
@@ -138,6 +189,31 @@ private data class EncodedFrame(
     val info: MediaCodec.BufferInfo
 )
 
+internal data class AndroidMediaPublishResult(
+    val sent: Boolean,
+    val fatalError: String
+) {
+    companion object {
+        fun sent(): AndroidMediaPublishResult = AndroidMediaPublishResult(sent = true, fatalError = "")
+        fun skipped(): AndroidMediaPublishResult = AndroidMediaPublishResult(sent = false, fatalError = "")
+        fun fatal(message: String): AndroidMediaPublishResult =
+            AndroidMediaPublishResult(sent = false, fatalError = message.ifBlank { "RTMP media send failed" }.take(160))
+    }
+}
+
+internal fun executeAndroidMediaPublish(
+    validationError: String? = null,
+    send: () -> Unit
+): AndroidMediaPublishResult {
+    if (!validationError.isNullOrBlank()) return AndroidMediaPublishResult.fatal(validationError)
+    return try {
+        send()
+        AndroidMediaPublishResult.sent()
+    } catch (error: Exception) {
+        AndroidMediaPublishResult.fatal(error.message ?: error.javaClass.simpleName)
+    }
+}
+
 data class AndroidMediaCodecRtmpPublisherSnapshot(
     val configured: Boolean,
     val streaming: Boolean,
@@ -154,5 +230,6 @@ data class AndroidMediaCodecRtmpPublisherSnapshot(
     val cacheSize: Int,
     val itemsInCache: Int,
     val congested: Boolean,
+    val avSync: NativeRuntimeAvSync,
     val lastError: String
 )

@@ -1,3 +1,8 @@
+import {
+  createEvidencePersistenceSnapshot,
+  createUnavailableEvidencePersistenceSnapshot,
+  type EvidencePersistenceSnapshot
+} from "./evidencePersistence";
 import { broadcastMixerChannels, getDestinationPreset, type StudioProfile } from "./profiles";
 import {
   assessPlatformPublishingFreshness,
@@ -11,12 +16,18 @@ import type { ReadinessReport } from "./readiness";
 import type { ChatOverlaySource, SceneDocument, SceneSource, SourceKind, Transform } from "./scene";
 import {
   createSceneCompositionFingerprint,
+  createSceneSourceTopologyFingerprint,
   createSceneCompositionSourcePayloadSummary
 } from "./sceneFingerprint";
 import type { StreamDiagnostics } from "./streamDiagnostics";
+import { assessAndroidPlaybackCapture } from "./nativeRuntime";
 import type { StreamSessionEvent } from "./streamSessionLog";
 import type { StreamStartPreflightReport } from "./streamStartPreflight";
-import { redactSecretsFromPersistedValue, redactSecretsFromText } from "./persistencePrivacy";
+import {
+  redactSecretsFromPersistedValue,
+  redactSecretsFromTextPreservingGeneratedFingerprints,
+  restoreGeneratedFingerprint
+} from "./persistencePrivacy";
 import { redactSensitiveText } from "./sensitiveText";
 
 export interface SupportBundleSourceSummary {
@@ -35,8 +46,9 @@ export interface SupportBundle {
   app: {
     name: "MobileLiveCaster";
     reportVersion: 1;
-    bundleVersion: 55;
+    bundleVersion: 64;
   };
+  evidencePersistence: EvidencePersistenceSnapshot;
   summary: {
     status: StreamDiagnostics["status"];
     preflightStatus: StreamStartPreflightReport["status"];
@@ -95,8 +107,36 @@ export interface SupportBundle {
     lastSessionNativeRuntimeVideoEncoderBackend: string;
     lastSessionNativeRuntimeAudioEncoderBackend: string;
     lastSessionNativeRuntimeEncoderProbeStatus: string;
+    lastSessionNativeRuntimeEncoderProbeActiveEncoderInstancesVerified: boolean;
+    lastSessionNativeRuntimeEncoderProbeVideoEncodedOutputCount: number;
+    lastSessionNativeRuntimeEncoderProbeAudioEncodedOutputCount: number;
     lastSessionNativeRuntimeEncoderProbeVideoBackend: string;
     lastSessionNativeRuntimeEncoderProbeAudioBackend: string;
+    lastSessionNativeRuntimeMicCaptureStatus: string;
+    lastSessionNativeRuntimeMicCaptureBackend: string;
+    lastSessionNativeRuntimeMicCaptureSampleRate: number;
+    lastSessionNativeRuntimeMicCaptureFallbackFrames: number;
+    lastSessionNativeRuntimeMicCaptureLifecycleEventCount: number;
+    lastSessionNativeRuntimeMicCaptureRouteChangeCount: number;
+    lastSessionNativeRuntimeMicCaptureInterruptionCount: number;
+    lastSessionNativeRuntimeMicCaptureRecoveryCount: number;
+    lastSessionNativeRuntimeMicCaptureRecoveryFailureCount: number;
+    lastSessionNativeRuntimeMicCaptureUnrecoveredEventCount: number;
+    lastSessionNativeRuntimeMicCaptureLastRecoveryReason: string;
+    lastSessionNativeRuntimeMicCaptureLastRecoveryAt: number;
+    lastSessionNativeRuntimeMicCaptureSuspended: boolean;
+    lastSessionNativeRuntimePlaybackCaptureStatus: string;
+    lastSessionNativeRuntimePlaybackCaptureBackend: string;
+    lastSessionNativeRuntimePlaybackCaptureSampleRate: number;
+    lastSessionNativeRuntimePlaybackCaptureLifecycleEventCount: number;
+    lastSessionNativeRuntimePlaybackCaptureRouteChangeCount: number;
+    lastSessionNativeRuntimePlaybackCaptureInterruptionCount: number;
+    lastSessionNativeRuntimePlaybackCaptureRecoveryCount: number;
+    lastSessionNativeRuntimePlaybackCaptureRecoveryFailureCount: number;
+    lastSessionNativeRuntimePlaybackCaptureUnrecoveredEventCount: number;
+    lastSessionNativeRuntimePlaybackCaptureLastRecoveryReason: string;
+    lastSessionNativeRuntimePlaybackCaptureLastRecoveryAt: number;
+    lastSessionNativeRuntimePlaybackCaptureSuspended: boolean;
     lastSessionNativeRuntimeCongested: boolean;
     lastSessionNativeRuntimeQueuedItems: number;
     lastSessionNativeRuntimeCacheSize: number;
@@ -165,6 +205,13 @@ export interface SupportBundle {
     lastSessionNativeRuntimeVrmRenderedSourceCount: number;
     lastSessionNativeRuntimeVrmRenderMissingCount: number;
     lastSessionNativeRuntimeVrmRenderFailureCount: number;
+    lastSessionNativeRuntimeVrmRenderAttemptCount: number;
+    lastSessionNativeRuntimeVrmRenderSuccessCount: number;
+    lastSessionNativeRuntimeVrmRenderFailureAttemptCount: number;
+    lastSessionNativeRuntimeVrmRenderCoalescedRequestCount: number;
+    lastSessionNativeRuntimeVrmLastRenderDurationMs: number;
+    lastSessionNativeRuntimeVrmMaxRenderDurationMs: number;
+    lastSessionNativeRuntimeVrmLastRenderFailureCode: string;
     audioMonitorRouteStatus: StreamDiagnostics["audio"]["monitorSafety"]["status"];
     audioMonitorRouteOutputName: string;
     audioMonitorRouteHeadphonesConnected: boolean;
@@ -228,9 +275,25 @@ export interface SupportBundle {
     validationEvidenceLatestMonitorHoldObservedReconnectAttempts: number;
     validationEvidenceLatestNativeRuntimeStatus: NonNullable<StreamDiagnostics["validationEvidence"]["latestNativeRuntime"]>["status"] | null;
     validationEvidenceLatestNativeRuntimePlatform: NonNullable<StreamDiagnostics["validationEvidence"]["latestNativeRuntime"]>["platform"] | null;
+    validationEvidenceLatestNativeRuntimeContinuityStatus: NonNullable<StreamDiagnostics["validationEvidence"]["latestNativeRuntime"]>["continuityStatus"] | null;
+    validationEvidenceLatestNativeRuntimeVideoStallCount: number;
+    validationEvidenceLatestNativeRuntimeAudioStallCount: number;
+    validationEvidenceLatestNativeRuntimeMaxVideoStallDurationMs: number;
+    validationEvidenceLatestNativeRuntimeMaxAudioStallDurationMs: number;
+    validationEvidenceLatestNativeRuntimeAvSyncStatus: NonNullable<StreamDiagnostics["validationEvidence"]["latestNativeRuntime"]>["avSyncStatus"] | null;
+    validationEvidenceLatestNativeRuntimeAvSyncSkewMs: number;
+    validationEvidenceLatestNativeRuntimeAvSyncMaxAbsSkewMs: number;
+    validationEvidenceLatestNativeRuntimeAvSyncSampleCount: number;
+    validationEvidenceLatestNativeRuntimeAvSyncOutOfSyncSampleCount: number;
+    validationEvidenceLatestNativeRuntimeAvSyncIncidentCount: number;
+    validationEvidenceLatestNativeRuntimeAvSyncCriticalIncidentCount: number;
+    validationEvidenceLatestNativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples: number;
     validationEvidenceLatestNativeRuntimeVideoEncoderBackend: string;
     validationEvidenceLatestNativeRuntimeAudioEncoderBackend: string;
     validationEvidenceLatestNativeRuntimeEncoderProbeStatus: string;
+    validationEvidenceLatestNativeRuntimeEncoderProbeActiveEncoderInstancesVerified: boolean;
+    validationEvidenceLatestNativeRuntimeEncoderProbeVideoEncodedOutputCount: number;
+    validationEvidenceLatestNativeRuntimeEncoderProbeAudioEncodedOutputCount: number;
     validationEvidenceLatestNativeRuntimeEncoderProbeVideoBackend: string;
     validationEvidenceLatestNativeRuntimeEncoderProbeAudioBackend: string;
     validationEvidenceLatestNativeRuntimeCongested: boolean;
@@ -304,6 +367,13 @@ export interface SupportBundle {
     validationEvidenceLatestNativeRuntimeVrmRenderedSourceCount: number;
     validationEvidenceLatestNativeRuntimeVrmRenderMissingCount: number;
     validationEvidenceLatestNativeRuntimeVrmRenderFailureCount: number;
+    validationEvidenceLatestNativeRuntimeVrmRenderAttemptCount: number;
+    validationEvidenceLatestNativeRuntimeVrmRenderSuccessCount: number;
+    validationEvidenceLatestNativeRuntimeVrmRenderFailureAttemptCount: number;
+    validationEvidenceLatestNativeRuntimeVrmRenderCoalescedRequestCount: number;
+    validationEvidenceLatestNativeRuntimeVrmLastRenderDurationMs: number;
+    validationEvidenceLatestNativeRuntimeVrmMaxRenderDurationMs: number;
+    validationEvidenceLatestNativeRuntimeVrmLastRenderFailureCode: string;
     validationEvidenceFaceTrackingRunCount: number;
     validationEvidenceFaceTrackingReadyCount: number;
     validationEvidenceFaceTrackingWarningCount: number;
@@ -333,6 +403,15 @@ export interface SupportBundle {
     validationEvidenceAudioAndroidPass: boolean;
     validationEvidenceLatestAudioStatus: NonNullable<StreamDiagnostics["validationEvidence"]["latestAudio"]>["status"] | null;
     validationEvidenceLatestAudioPresetId: string | null;
+    validationEvidenceLatestAudioMicEffectsSettingsSource: NonNullable<StreamDiagnostics["validationEvidence"]["latestAudio"]>["micEffectsSettingsSource"] | null;
+    validationEvidenceLatestAudioMicEffectsSettingsMatchProfile: boolean;
+    validationEvidenceLatestAudioDuckingEnabled: boolean;
+    validationEvidenceLatestAudioDuckingSupported: boolean;
+    validationEvidenceLatestAudioDuckingActive: boolean;
+    validationEvidenceLatestAudioDuckedFrames: number;
+    validationEvidenceLatestAudioDuckingCurrentGain: number;
+    validationEvidenceLatestAudioMaximumDuckingReductionDb: number;
+    validationEvidenceLatestAudioDuckingBackend: string | null;
     validationEvidenceLatestAudioMonitorEnabled: boolean;
     validationEvidenceLatestAudioMonitorHeadphonesOnly: boolean;
     validationEvidenceLatestAudioMonitorRouteStatus: NonNullable<StreamDiagnostics["validationEvidence"]["latestAudio"]>["monitorRouteStatus"] | null;
@@ -356,6 +435,21 @@ export interface SupportBundle {
     validationEvidenceLatestAudioBluetoothRoute: boolean;
     validationEvidenceLatestAudioBluetoothTuningReviewed: boolean;
     validationEvidenceLatestAudioMonitorTuningNote: string | null;
+    validationEvidenceLatestAudioMicExpected: boolean | null;
+    validationEvidenceLatestAudioMicActivityStatus:
+      | NonNullable<StreamDiagnostics["validationEvidence"]["latestAudio"]>["micActivityStatus"]
+      | null;
+    validationEvidenceLatestAudioMicActivitySource:
+      | NonNullable<StreamDiagnostics["validationEvidence"]["latestAudio"]>["micActivitySource"]
+      | null;
+    validationEvidenceLatestAudioMicActivityObservationCount: number;
+    validationEvidenceLatestAudioMicActivityPeakLevel: number;
+    validationEvidenceLatestAudioMicActivityActivePercent: number;
+    validationEvidenceLatestAudioMicActivitySessionId: string | null;
+    validationEvidenceLatestAudioMicActivityObservedAt: string | null;
+    validationEvidenceLatestAudioMicActivitySessionStartedAt: string | null;
+    validationEvidenceLatestAudioMicActivitySessionEndedAt: string | null;
+    validationEvidenceLatestAudioMicActivityFreshAtEnd: boolean;
     validationEvidenceLatestAudioLevelSampleCount: number;
     validationEvidenceLatestAudioPeakLevel: number;
     validationEvidenceLatestAudioClippedLevelCount: number;
@@ -451,7 +545,7 @@ export interface SupportBundle {
     textOverlayCaptionSourceCount: number;
     textOverlaySummary: string;
     textOverlayRecommendation: string;
-    chatOverlayStatus: "pass" | "warn" | "info";
+    chatOverlayStatus: "pass" | "warn" | "fail" | "info";
     chatOverlaySourceCount: number;
     chatOverlayVisibleSourceCount: number;
     chatOverlayTransparentVisibleSourceCount: number;
@@ -487,11 +581,87 @@ export interface SupportBundle {
     nativeRuntimePlatform: string | null;
     nativeRuntimeStatus: string | null;
     nativeRuntimePublisherState: string | null;
+    nativeRuntimeEncoderFailureVideoConsecutiveCount: number;
+    nativeRuntimeEncoderFailureAudioConsecutiveCount: number;
+    nativeRuntimeEncoderTerminalFailureCount: number;
+    nativeRuntimeEncoderTerminalFailureIssued: boolean;
+    nativeRuntimeEncoderLastFailureMedia: string;
+    nativeRuntimeEncoderLastFailureReason: string;
+    nativeRuntimeContinuityStatus: string;
+    nativeRuntimeVideoStallCount: number;
+    nativeRuntimeAudioStallCount: number;
+    nativeRuntimeMaxVideoStallDurationMs: number;
+    nativeRuntimeMaxAudioStallDurationMs: number;
+    nativeRuntimeAvSyncStatus: string;
+    nativeRuntimeAvSyncSkewMs: number;
+    nativeRuntimeAvSyncMaxAbsSkewMs: number;
+    nativeRuntimeAvSyncSampleCount: number;
+    nativeRuntimeAvSyncOutOfSyncSampleCount: number;
+    nativeRuntimeAvSyncIncidentCount: number;
+    nativeRuntimeAvSyncCriticalIncidentCount: number;
+    nativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples: number;
     nativeRuntimeVideoEncoderBackend: string;
     nativeRuntimeAudioEncoderBackend: string;
+    nativeRuntimeAudioEncoderRecoveryAttemptCount: number;
+    nativeRuntimeAudioEncoderRecoverySuccessCount: number;
+    nativeRuntimeAudioEncoderRecoveryFailureCount: number;
+    nativeRuntimeAudioEncoderRecoverySuppressedInputBufferCount: number;
+    nativeRuntimeAudioEncoderRecoveryDroppedInputFrameCount: number;
+    nativeRuntimeAudioEncoderRecoveryDiscardedQueuedFrameCount: number;
+    nativeRuntimeAudioEncoderRecoveryConsecutiveFailureCount: number;
+    nativeRuntimeAudioEncoderRecoveryPending: boolean;
+    nativeRuntimeAudioEncoderRecoveryRetryAfterMs: number;
+    nativeRuntimeAudioEncoderRecoveryLastStatus: number;
+    nativeRuntimeAudioEncoderRecoveryLastReason: string;
+    nativeRuntimeAudioEncoderRecoveryLastRecoveryAt: number;
     nativeRuntimeEncoderProbeStatus: string;
+    nativeRuntimeEncoderProbeActiveEncoderInstancesVerified: boolean;
+    nativeRuntimeEncoderProbeVideoEncodedOutputCount: number;
+    nativeRuntimeEncoderProbeAudioEncodedOutputCount: number;
     nativeRuntimeEncoderProbeVideoBackend: string;
     nativeRuntimeEncoderProbeAudioBackend: string;
+    nativeRuntimeMicCaptureStatus: string;
+    nativeRuntimeMicCaptureBackend: string;
+    nativeRuntimeMicCaptureSampleRate: number;
+    nativeRuntimeMicCaptureFallbackFrames: number;
+    nativeRuntimeMicCaptureLifecycleEventCount: number;
+    nativeRuntimeMicCaptureRouteChangeCount: number;
+    nativeRuntimeMicCaptureInterruptionCount: number;
+    nativeRuntimeMicCaptureRecoveryCount: number;
+    nativeRuntimeMicCaptureRecoveryFailureCount: number;
+    nativeRuntimeMicCaptureUnrecoveredEventCount: number;
+    nativeRuntimeMicCaptureLastRecoveryReason: string;
+    nativeRuntimeMicCaptureLastRecoveryAt: number;
+    nativeRuntimeMicCaptureSuspended: boolean;
+    nativeRuntimePlaybackCaptureReady: boolean;
+    nativeRuntimePlaybackCaptureStatus: string;
+    nativeRuntimePlaybackCaptureBackend: string;
+    nativeRuntimePlaybackCaptureSampleRate: number;
+    nativeRuntimePlaybackCapturedFrames: number;
+    nativeRuntimePlaybackDroppedFrames: number;
+    nativeRuntimePlaybackUnderrunFrames: number;
+    nativeRuntimePlaybackBufferedFrames: number;
+    nativeRuntimePlaybackCaptureDurationSeconds: number;
+    nativeRuntimePlaybackCaptureDropRatio: number;
+    nativeRuntimePlaybackCaptureUnderrunRatio: number;
+    nativeRuntimePlaybackCaptureBufferedMs: number | null;
+    nativeRuntimePlaybackCaptureLifecycleEventCount: number;
+    nativeRuntimePlaybackCaptureRouteChangeCount: number;
+    nativeRuntimePlaybackCaptureInterruptionCount: number;
+    nativeRuntimePlaybackCaptureRecoveryCount: number;
+    nativeRuntimePlaybackCaptureRecoveryFailureCount: number;
+    nativeRuntimePlaybackCaptureUnrecoveredEventCount: number;
+    nativeRuntimePlaybackCaptureLastRecoveryReason: string;
+    nativeRuntimePlaybackCaptureLastRecoveryAt: number;
+    nativeRuntimePlaybackCaptureSuspended: boolean;
+    nativeRuntimeMonitorLifecycleEventCount: number;
+    nativeRuntimeMonitorRouteChangeCount: number;
+    nativeRuntimeMonitorInterruptionCount: number;
+    nativeRuntimeMonitorRecoveryCount: number;
+    nativeRuntimeMonitorRecoveryFailureCount: number;
+    nativeRuntimeMonitorLastRecoveryReason: string;
+    nativeRuntimeMonitorLastRecoveryAt: number;
+    nativeRuntimeMonitorSuspended: boolean;
     nativeRuntimeCompositionStatus: string | null;
     nativeRuntimeCompositionAppliedCount: number;
     nativeRuntimeCompositionAppliedKinds: string[];
@@ -521,6 +691,21 @@ export interface SupportBundle {
     nativeRuntimeLive2dActivePoseCount: number;
     nativeRuntimeLive2dMissingPoseCount: number;
     nativeRuntimeLive2dRuntimeStatuses: string[];
+    nativeRuntimeLive2dRendererStatus: string;
+    nativeRuntimeLive2dRendererBackend: string;
+    nativeRuntimeLive2dSdkAvailable: boolean;
+    nativeRuntimeLive2dSdkCoreVersion: number;
+    nativeRuntimeLive2dSdkFingerprintVerified: boolean;
+    nativeRuntimeLive2dSdkMode: "none" | "development" | "release";
+    nativeRuntimeLive2dSdkReleaseTrustVerified: boolean;
+    nativeRuntimeLive2dModelLoadedCount: number;
+    nativeRuntimeLive2dRenderedSourceCount: number;
+    nativeRuntimeLive2dRenderMissingCount: number;
+    nativeRuntimeLive2dRenderFailureCount: number;
+    nativeRuntimeLive2dRenderAttemptCount: number;
+    nativeRuntimeLive2dRenderSuccessCount: number;
+    nativeRuntimeLive2dRenderedPixelCount: number;
+    nativeRuntimeLive2dPoseAppliedSourceCount: number;
     nativeRuntimeVrmSourceCount: number;
     nativeRuntimeVrmPosePayloadCount: number;
     nativeRuntimeVrmActivePoseCount: number;
@@ -558,11 +743,19 @@ export interface SupportBundle {
     nativeRuntimeVrmRenderedSourceCount: number;
     nativeRuntimeVrmRenderMissingCount: number;
     nativeRuntimeVrmRenderFailureCount: number;
+    nativeRuntimeVrmRenderAttemptCount: number;
+    nativeRuntimeVrmRenderSuccessCount: number;
+    nativeRuntimeVrmRenderFailureAttemptCount: number;
+    nativeRuntimeVrmRenderCoalescedRequestCount: number;
+    nativeRuntimeVrmLastRenderDurationMs: number;
+    nativeRuntimeVrmMaxRenderDurationMs: number;
+    nativeRuntimeVrmLastRenderFailureCode: string;
     nativeRuntimeStale: boolean;
     nativeRuntimeCongested: boolean;
     nativeRuntimeQueuedItems: number;
     nativeRuntimeCacheSize: number;
     platformPublishingFreshnessStatus: PlatformPublishingFreshnessStatus;
+    platformPublishingFreshnessCheckedAt: string;
     platformPublishingFreshnessAgeMinutes: number | null;
     platformPublishingFreshnessSummary: string;
     platformPublishingFreshnessRecommendation: string;
@@ -579,6 +772,7 @@ export interface SupportBundle {
     id: string;
     name: string;
     fingerprint: string;
+    sourceTopologyFingerprint: string;
     canvas: SceneDocument["canvas"];
     sourceCounts: Record<SourceKind, number>;
     visibleSourceCount: number;
@@ -643,12 +837,41 @@ export interface SupportBundleExportOptions {
   secrets?: string[];
 }
 
+interface SupportNetworkEvidence {
+  reported: boolean;
+  status?: string | null;
+  transport?: string | null;
+  constrained?: boolean;
+  metered?: boolean;
+  expensive?: boolean;
+  downstreamKbps?: number;
+  upstreamKbps?: number;
+  changeCount?: number;
+  changedAt?: number;
+  sampledAt?: number;
+}
+
+interface FlattenedSupportNetworkEvidence {
+  nativeRuntimeNetworkReported?: boolean;
+  nativeRuntimeNetworkStatus?: string | null;
+  nativeRuntimeNetworkTransport?: string | null;
+  nativeRuntimeNetworkConstrained?: boolean;
+  nativeRuntimeNetworkMetered?: boolean;
+  nativeRuntimeNetworkExpensive?: boolean;
+  nativeRuntimeNetworkDownstreamKbps?: number;
+  nativeRuntimeNetworkUpstreamKbps?: number;
+  nativeRuntimeNetworkChangeCount?: number;
+  nativeRuntimeNetworkChangedAt?: number;
+  nativeRuntimeNetworkSampledAt?: number;
+}
+
 export const createSupportBundle = ({
   scene,
   profile,
   readiness,
   preflight,
   diagnostics,
+  evidencePersistence = createUnavailableEvidencePersistenceSnapshot(),
   now = new Date()
 }: {
   scene: SceneDocument;
@@ -656,6 +879,7 @@ export const createSupportBundle = ({
   readiness: ReadinessReport;
   preflight: StreamStartPreflightReport;
   diagnostics: StreamDiagnostics;
+  evidencePersistence?: EvidencePersistenceSnapshot;
   now?: Date;
 }): SupportBundle => {
   const sourceCounts = countSources(scene.sources);
@@ -683,16 +907,22 @@ export const createSupportBundle = ({
     nativeRuntimeComposition?.vrmRendererStatus ?? (nativeRuntimeVrmSourceCount > 0 ? "unavailable" : "not-required");
   const nativeRuntimeVrmRenderMissingCount =
     nativeRuntimeComposition?.vrmRenderMissingCount ?? Math.max(0, nativeRuntimeVrmSourceCount - nativeRuntimeVrmRenderedSourceCount);
+  const nativeRuntimePlaybackCapture = assessAndroidPlaybackCapture(diagnostics.nativeRuntime?.audioProcessing);
   const publicLaunchConfirmationEvidence = summarizePublicLaunchConfirmationEvents(diagnostics.session.events);
   const chatOverlayEvidence = createChatOverlayEvidenceSummary(scene, readiness);
+  const normalizedEvidencePersistence = createEvidencePersistenceSnapshot({
+    validationRuns: evidencePersistence.validationRuns,
+    sessionSummaries: evidencePersistence.sessionSummaries
+  });
 
   return {
     generatedAt: now.toISOString(),
     app: {
       name: "MobileLiveCaster",
       reportVersion: 1,
-      bundleVersion: 55
+      bundleVersion: 64
     },
+    evidencePersistence: normalizedEvidencePersistence,
     summary: {
       status: diagnostics.status,
       preflightStatus: preflight.status,
@@ -754,10 +984,66 @@ export const createSupportBundle = ({
         diagnostics.session.lastSummary?.nativeRuntime?.audioEncoderBackend ?? "none",
       lastSessionNativeRuntimeEncoderProbeStatus:
         diagnostics.session.lastSummary?.nativeRuntime?.encoderProbeStatus ?? "missing",
+      lastSessionNativeRuntimeEncoderProbeActiveEncoderInstancesVerified:
+        diagnostics.session.lastSummary?.nativeRuntime?.encoderProbeActiveEncoderInstancesVerified ?? false,
+      lastSessionNativeRuntimeEncoderProbeVideoEncodedOutputCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.encoderProbeVideoEncodedOutputCount ?? 0,
+      lastSessionNativeRuntimeEncoderProbeAudioEncodedOutputCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.encoderProbeAudioEncodedOutputCount ?? 0,
       lastSessionNativeRuntimeEncoderProbeVideoBackend:
         diagnostics.session.lastSummary?.nativeRuntime?.encoderProbeVideoBackend ?? "none",
       lastSessionNativeRuntimeEncoderProbeAudioBackend:
         diagnostics.session.lastSummary?.nativeRuntime?.encoderProbeAudioBackend ?? "none",
+      lastSessionNativeRuntimeMicCaptureStatus:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureStatus ?? "unavailable",
+      lastSessionNativeRuntimeMicCaptureBackend:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureBackend ?? "none",
+      lastSessionNativeRuntimeMicCaptureSampleRate:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureSampleRate ?? 0,
+      lastSessionNativeRuntimeMicCaptureFallbackFrames:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureFallbackFrames ?? 0,
+      lastSessionNativeRuntimeMicCaptureLifecycleEventCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureLifecycleEventCount ?? 0,
+      lastSessionNativeRuntimeMicCaptureRouteChangeCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureRouteChangeCount ?? 0,
+      lastSessionNativeRuntimeMicCaptureInterruptionCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureInterruptionCount ?? 0,
+      lastSessionNativeRuntimeMicCaptureRecoveryCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureRecoveryCount ?? 0,
+      lastSessionNativeRuntimeMicCaptureRecoveryFailureCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureRecoveryFailureCount ?? 0,
+      lastSessionNativeRuntimeMicCaptureUnrecoveredEventCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureUnrecoveredEventCount ?? 0,
+      lastSessionNativeRuntimeMicCaptureLastRecoveryReason:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureLastRecoveryReason ?? "",
+      lastSessionNativeRuntimeMicCaptureLastRecoveryAt:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureLastRecoveryAt ?? 0,
+      lastSessionNativeRuntimeMicCaptureSuspended:
+        diagnostics.session.lastSummary?.nativeRuntime?.micCaptureSuspended ?? false,
+      lastSessionNativeRuntimePlaybackCaptureStatus:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureStatus ?? "unavailable",
+      lastSessionNativeRuntimePlaybackCaptureBackend:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureBackend ?? "none",
+      lastSessionNativeRuntimePlaybackCaptureSampleRate:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureSampleRate ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureLifecycleEventCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureLifecycleEventCount ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureRouteChangeCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureRouteChangeCount ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureInterruptionCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureInterruptionCount ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureRecoveryCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureRecoveryCount ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureRecoveryFailureCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureRecoveryFailureCount ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureUnrecoveredEventCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureUnrecoveredEventCount ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureLastRecoveryReason:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureLastRecoveryReason ?? "",
+      lastSessionNativeRuntimePlaybackCaptureLastRecoveryAt:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureLastRecoveryAt ?? 0,
+      lastSessionNativeRuntimePlaybackCaptureSuspended:
+        diagnostics.session.lastSummary?.nativeRuntime?.playbackCaptureSuspended ?? false,
       lastSessionNativeRuntimeCongested: diagnostics.session.lastSummary?.nativeRuntime?.congested ?? false,
       lastSessionNativeRuntimeQueuedItems: diagnostics.session.lastSummary?.nativeRuntime?.queuedItems ?? 0,
       lastSessionNativeRuntimeCacheSize: diagnostics.session.lastSummary?.nativeRuntime?.cacheSize ?? 0,
@@ -859,6 +1145,20 @@ export const createSupportBundle = ({
       lastSessionNativeRuntimeVrmRenderedSourceCount: diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderedSourceCount ?? 0,
       lastSessionNativeRuntimeVrmRenderMissingCount: diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderMissingCount ?? 0,
       lastSessionNativeRuntimeVrmRenderFailureCount: diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderFailureCount ?? 0,
+      lastSessionNativeRuntimeVrmRenderAttemptCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderAttemptCount ?? 0,
+      lastSessionNativeRuntimeVrmRenderSuccessCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderSuccessCount ?? 0,
+      lastSessionNativeRuntimeVrmRenderFailureAttemptCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderFailureAttemptCount ?? 0,
+      lastSessionNativeRuntimeVrmRenderCoalescedRequestCount:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmRenderCoalescedRequestCount ?? 0,
+      lastSessionNativeRuntimeVrmLastRenderDurationMs:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmLastRenderDurationMs ?? 0,
+      lastSessionNativeRuntimeVrmMaxRenderDurationMs:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmMaxRenderDurationMs ?? 0,
+      lastSessionNativeRuntimeVrmLastRenderFailureCode:
+        diagnostics.session.lastSummary?.nativeRuntime?.vrmLastRenderFailureCode ?? "none",
       audioMonitorRouteStatus: diagnostics.audio.monitorSafety.status,
       audioMonitorRouteOutputName: diagnostics.audio.monitorSafety.outputName,
       audioMonitorRouteHeadphonesConnected: diagnostics.audio.monitorSafety.headphonesConnected,
@@ -922,12 +1222,44 @@ export const createSupportBundle = ({
       validationEvidenceLatestMonitorHoldObservedReconnectAttempts: diagnostics.validationEvidence.latestMonitorHold?.observedReconnectAttempts ?? 0,
       validationEvidenceLatestNativeRuntimeStatus: diagnostics.validationEvidence.latestNativeRuntime?.status ?? null,
       validationEvidenceLatestNativeRuntimePlatform: diagnostics.validationEvidence.latestNativeRuntime?.platform ?? null,
+      validationEvidenceLatestNativeRuntimeContinuityStatus:
+        diagnostics.validationEvidence.latestNativeRuntime?.continuityStatus ?? null,
+      validationEvidenceLatestNativeRuntimeVideoStallCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.videoStallCount ?? 0,
+      validationEvidenceLatestNativeRuntimeAudioStallCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.audioStallCount ?? 0,
+      validationEvidenceLatestNativeRuntimeMaxVideoStallDurationMs:
+        diagnostics.validationEvidence.latestNativeRuntime?.maxVideoStallDurationMs ?? 0,
+      validationEvidenceLatestNativeRuntimeMaxAudioStallDurationMs:
+        diagnostics.validationEvidence.latestNativeRuntime?.maxAudioStallDurationMs ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncStatus:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncStatus ?? null,
+      validationEvidenceLatestNativeRuntimeAvSyncSkewMs:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncSkewMs ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncMaxAbsSkewMs:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncMaxAbsSkewMs ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncSampleCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncSampleCount ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncOutOfSyncSampleCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncOutOfSyncSampleCount ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncIncidentCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncIncidentCount ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncCriticalIncidentCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncCriticalIncidentCount ?? 0,
+      validationEvidenceLatestNativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples:
+        diagnostics.validationEvidence.latestNativeRuntime?.avSyncMaxConsecutiveOutOfSyncSamples ?? 0,
       validationEvidenceLatestNativeRuntimeVideoEncoderBackend:
         diagnostics.validationEvidence.latestNativeRuntime?.videoEncoderBackend ?? "none",
       validationEvidenceLatestNativeRuntimeAudioEncoderBackend:
         diagnostics.validationEvidence.latestNativeRuntime?.audioEncoderBackend ?? "none",
       validationEvidenceLatestNativeRuntimeEncoderProbeStatus:
         diagnostics.validationEvidence.latestNativeRuntime?.encoderProbeStatus ?? "missing",
+      validationEvidenceLatestNativeRuntimeEncoderProbeActiveEncoderInstancesVerified:
+        diagnostics.validationEvidence.latestNativeRuntime?.encoderProbeActiveEncoderInstancesVerified ?? false,
+      validationEvidenceLatestNativeRuntimeEncoderProbeVideoEncodedOutputCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.encoderProbeVideoEncodedOutputCount ?? 0,
+      validationEvidenceLatestNativeRuntimeEncoderProbeAudioEncodedOutputCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.encoderProbeAudioEncodedOutputCount ?? 0,
       validationEvidenceLatestNativeRuntimeEncoderProbeVideoBackend:
         diagnostics.validationEvidence.latestNativeRuntime?.encoderProbeVideoBackend ?? "none",
       validationEvidenceLatestNativeRuntimeEncoderProbeAudioBackend:
@@ -1046,6 +1378,20 @@ export const createSupportBundle = ({
       validationEvidenceLatestNativeRuntimeVrmRenderedSourceCount: diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderedSourceCount ?? 0,
       validationEvidenceLatestNativeRuntimeVrmRenderMissingCount: diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderMissingCount ?? 0,
       validationEvidenceLatestNativeRuntimeVrmRenderFailureCount: diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderFailureCount ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderAttemptCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderAttemptCount ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderSuccessCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderSuccessCount ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderFailureAttemptCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderFailureAttemptCount ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmRenderCoalescedRequestCount:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmRenderCoalescedRequestCount ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmLastRenderDurationMs:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmLastRenderDurationMs ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmMaxRenderDurationMs:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmMaxRenderDurationMs ?? 0,
+      validationEvidenceLatestNativeRuntimeVrmLastRenderFailureCode:
+        diagnostics.validationEvidence.latestNativeRuntime?.vrmLastRenderFailureCode ?? "none",
       validationEvidenceFaceTrackingRunCount: diagnostics.validationEvidence.faceTrackingRunCount,
       validationEvidenceFaceTrackingReadyCount: diagnostics.validationEvidence.faceTrackingReadyCount,
       validationEvidenceFaceTrackingWarningCount: diagnostics.validationEvidence.faceTrackingWarningCount,
@@ -1083,6 +1429,24 @@ export const createSupportBundle = ({
       validationEvidenceAudioAndroidPass: diagnostics.validationEvidence.audioAndroidPass,
       validationEvidenceLatestAudioStatus: diagnostics.validationEvidence.latestAudio?.status ?? null,
       validationEvidenceLatestAudioPresetId: diagnostics.validationEvidence.latestAudio?.presetId ?? null,
+      validationEvidenceLatestAudioMicEffectsSettingsSource:
+        diagnostics.validationEvidence.latestAudio?.micEffectsSettingsSource ?? null,
+      validationEvidenceLatestAudioMicEffectsSettingsMatchProfile:
+        diagnostics.validationEvidence.latestAudio?.micEffectsSettingsMatchProfile ?? false,
+      validationEvidenceLatestAudioDuckingEnabled:
+        diagnostics.validationEvidence.latestAudio?.duckingEnabled ?? false,
+      validationEvidenceLatestAudioDuckingSupported:
+        diagnostics.validationEvidence.latestAudio?.duckingSupported ?? false,
+      validationEvidenceLatestAudioDuckingActive:
+        diagnostics.validationEvidence.latestAudio?.duckingActive ?? false,
+      validationEvidenceLatestAudioDuckedFrames:
+        diagnostics.validationEvidence.latestAudio?.duckedFrames ?? 0,
+      validationEvidenceLatestAudioDuckingCurrentGain:
+        diagnostics.validationEvidence.latestAudio?.duckingCurrentGain ?? 1,
+      validationEvidenceLatestAudioMaximumDuckingReductionDb:
+        diagnostics.validationEvidence.latestAudio?.maximumDuckingReductionDb ?? 0,
+      validationEvidenceLatestAudioDuckingBackend:
+        diagnostics.validationEvidence.latestAudio?.duckingBackend ?? null,
       validationEvidenceLatestAudioMonitorEnabled: diagnostics.validationEvidence.latestAudio?.monitorEnabled ?? false,
       validationEvidenceLatestAudioMonitorHeadphonesOnly: diagnostics.validationEvidence.latestAudio?.monitorHeadphonesOnly ?? false,
       validationEvidenceLatestAudioMonitorRouteStatus: diagnostics.validationEvidence.latestAudio?.monitorRouteStatus ?? null,
@@ -1107,6 +1471,27 @@ export const createSupportBundle = ({
       validationEvidenceLatestAudioBluetoothRoute: diagnostics.validationEvidence.latestAudio?.bluetoothRoute ?? false,
       validationEvidenceLatestAudioBluetoothTuningReviewed: diagnostics.validationEvidence.latestAudio?.bluetoothTuningReviewed ?? false,
       validationEvidenceLatestAudioMonitorTuningNote: diagnostics.validationEvidence.latestAudio?.monitorTuningNote || null,
+      validationEvidenceLatestAudioMicExpected: diagnostics.validationEvidence.latestAudio?.micExpected ?? null,
+      validationEvidenceLatestAudioMicActivityStatus:
+        diagnostics.validationEvidence.latestAudio?.micActivityStatus ?? null,
+      validationEvidenceLatestAudioMicActivitySource:
+        diagnostics.validationEvidence.latestAudio?.micActivitySource ?? null,
+      validationEvidenceLatestAudioMicActivityObservationCount:
+        diagnostics.validationEvidence.latestAudio?.micActivityObservationCount ?? 0,
+      validationEvidenceLatestAudioMicActivityPeakLevel:
+        diagnostics.validationEvidence.latestAudio?.micActivityPeakLevel ?? 0,
+      validationEvidenceLatestAudioMicActivityActivePercent:
+        diagnostics.validationEvidence.latestAudio?.micActivityActivePercent ?? 0,
+      validationEvidenceLatestAudioMicActivitySessionId:
+        diagnostics.validationEvidence.latestAudio?.micActivitySessionId ?? null,
+      validationEvidenceLatestAudioMicActivityObservedAt:
+        diagnostics.validationEvidence.latestAudio?.micActivityObservedAt ?? null,
+      validationEvidenceLatestAudioMicActivitySessionStartedAt:
+        diagnostics.validationEvidence.latestAudio?.micActivitySessionStartedAt ?? null,
+      validationEvidenceLatestAudioMicActivitySessionEndedAt:
+        diagnostics.validationEvidence.latestAudio?.micActivitySessionEndedAt ?? null,
+      validationEvidenceLatestAudioMicActivityFreshAtEnd:
+        diagnostics.validationEvidence.latestAudio?.micActivityFreshAtEnd ?? false,
       validationEvidenceLatestAudioLevelSampleCount: diagnostics.validationEvidence.latestAudio?.levelSampleCount ?? 0,
       validationEvidenceLatestAudioPeakLevel: diagnostics.validationEvidence.latestAudio?.peakLevel ?? 0,
       validationEvidenceLatestAudioClippedLevelCount: diagnostics.validationEvidence.latestAudio?.clippedLevelCount ?? 0,
@@ -1240,11 +1625,138 @@ export const createSupportBundle = ({
       nativeRuntimePlatform: diagnostics.nativeRuntime?.platform ?? null,
       nativeRuntimeStatus: diagnostics.nativeRuntime?.runtimeStatus ?? null,
       nativeRuntimePublisherState: diagnostics.nativeRuntime?.publisher.state ?? null,
+      nativeRuntimeEncoderFailureVideoConsecutiveCount:
+        diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.videoConsecutiveFailureCount ?? 0,
+      nativeRuntimeEncoderFailureAudioConsecutiveCount:
+        diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.audioConsecutiveFailureCount ?? 0,
+      nativeRuntimeEncoderTerminalFailureCount:
+        diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.terminalFailureCount ?? 0,
+      nativeRuntimeEncoderTerminalFailureIssued:
+        diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.terminalFailureIssued ?? false,
+      nativeRuntimeEncoderLastFailureMedia:
+        diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.lastFailureMedia ?? "",
+      nativeRuntimeEncoderLastFailureReason:
+        diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.lastFailureReason ?? "",
+      nativeRuntimeContinuityStatus: diagnostics.nativeRuntime?.continuity?.status ?? "unknown",
+      nativeRuntimeVideoStallCount: diagnostics.nativeRuntime?.continuity?.videoStallCount ?? 0,
+      nativeRuntimeAudioStallCount: diagnostics.nativeRuntime?.continuity?.audioStallCount ?? 0,
+      nativeRuntimeMaxVideoStallDurationMs: diagnostics.nativeRuntime?.continuity?.maxVideoStallDurationMs ?? 0,
+      nativeRuntimeMaxAudioStallDurationMs: diagnostics.nativeRuntime?.continuity?.maxAudioStallDurationMs ?? 0,
+      nativeRuntimeAvSyncStatus: diagnostics.nativeRuntime?.avSync?.status ?? "unknown",
+      nativeRuntimeAvSyncSkewMs: diagnostics.nativeRuntime?.avSync?.skewMs ?? 0,
+      nativeRuntimeAvSyncMaxAbsSkewMs: diagnostics.nativeRuntime?.avSync?.maxAbsSkewMs ?? 0,
+      nativeRuntimeAvSyncSampleCount: diagnostics.nativeRuntime?.avSync?.sampleCount ?? 0,
+      nativeRuntimeAvSyncOutOfSyncSampleCount: diagnostics.nativeRuntime?.avSync?.outOfSyncSampleCount ?? 0,
+      nativeRuntimeAvSyncIncidentCount: diagnostics.nativeRuntime?.avSync?.outOfSyncIncidentCount ?? 0,
+      nativeRuntimeAvSyncCriticalIncidentCount: diagnostics.nativeRuntime?.avSync?.criticalIncidentCount ?? 0,
+      nativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples:
+        diagnostics.nativeRuntime?.avSync?.maxConsecutiveOutOfSyncSamples ?? 0,
       nativeRuntimeVideoEncoderBackend: diagnostics.nativeRuntime?.publisher.videoEncoderBackend ?? "none",
       nativeRuntimeAudioEncoderBackend: diagnostics.nativeRuntime?.publisher.audioEncoderBackend ?? "none",
+      nativeRuntimeAudioEncoderRecoveryAttemptCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryAttemptCount ?? 0,
+      nativeRuntimeAudioEncoderRecoverySuccessCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoverySuccessCount ?? 0,
+      nativeRuntimeAudioEncoderRecoveryFailureCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryFailureCount ?? 0,
+      nativeRuntimeAudioEncoderRecoverySuppressedInputBufferCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoverySuppressedInputBufferCount ?? 0,
+      nativeRuntimeAudioEncoderRecoveryDroppedInputFrameCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryDroppedInputFrameCount ?? 0,
+      nativeRuntimeAudioEncoderRecoveryDiscardedQueuedFrameCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryDiscardedQueuedFrameCount ?? 0,
+      nativeRuntimeAudioEncoderRecoveryConsecutiveFailureCount:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryConsecutiveFailureCount ?? 0,
+      nativeRuntimeAudioEncoderRecoveryPending:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryPending ?? false,
+      nativeRuntimeAudioEncoderRecoveryRetryAfterMs:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryRetryAfterMs ?? 0,
+      nativeRuntimeAudioEncoderRecoveryLastStatus:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryLastStatus ?? 0,
+      nativeRuntimeAudioEncoderRecoveryLastReason:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryLastReason ?? "",
+      nativeRuntimeAudioEncoderRecoveryLastRecoveryAt:
+        diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryLastRecoveryAt ?? 0,
       nativeRuntimeEncoderProbeStatus: diagnostics.nativeRuntime?.encoderProbe?.status ?? "missing",
+      nativeRuntimeEncoderProbeActiveEncoderInstancesVerified:
+        diagnostics.nativeRuntime?.encoderProbe?.activeEncoderInstancesVerified ?? false,
+      nativeRuntimeEncoderProbeVideoEncodedOutputCount:
+        diagnostics.nativeRuntime?.encoderProbe?.videoEncodedOutputCount ?? 0,
+      nativeRuntimeEncoderProbeAudioEncodedOutputCount:
+        diagnostics.nativeRuntime?.encoderProbe?.audioEncodedOutputCount ?? 0,
       nativeRuntimeEncoderProbeVideoBackend: diagnostics.nativeRuntime?.encoderProbe?.videoBackend ?? "none",
       nativeRuntimeEncoderProbeAudioBackend: diagnostics.nativeRuntime?.encoderProbe?.audioBackend ?? "none",
+      nativeRuntimeMicCaptureStatus: diagnostics.nativeRuntime?.audioProcessing?.micCaptureStatus ?? "unavailable",
+      nativeRuntimeMicCaptureBackend: diagnostics.nativeRuntime?.audioProcessing?.micCaptureBackend ?? "none",
+      nativeRuntimeMicCaptureSampleRate: diagnostics.nativeRuntime?.audioProcessing?.micCaptureSampleRate ?? 0,
+      nativeRuntimeMicCaptureFallbackFrames:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureFallbackFrames ?? 0,
+      nativeRuntimeMicCaptureLifecycleEventCount:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureLifecycleEventCount ?? 0,
+      nativeRuntimeMicCaptureRouteChangeCount:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureRouteChangeCount ?? 0,
+      nativeRuntimeMicCaptureInterruptionCount:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureInterruptionCount ?? 0,
+      nativeRuntimeMicCaptureRecoveryCount:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureRecoveryCount ?? 0,
+      nativeRuntimeMicCaptureRecoveryFailureCount:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureRecoveryFailureCount ?? 0,
+      nativeRuntimeMicCaptureUnrecoveredEventCount:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureUnrecoveredEventCount ?? 0,
+      nativeRuntimeMicCaptureLastRecoveryReason:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureLastRecoveryReason ?? "",
+      nativeRuntimeMicCaptureLastRecoveryAt:
+        diagnostics.nativeRuntime?.audioProcessing?.micCaptureLastRecoveryAt ?? 0,
+      nativeRuntimeMicCaptureSuspended: diagnostics.nativeRuntime?.audioProcessing?.micCaptureSuspended ?? false,
+      nativeRuntimePlaybackCaptureReady: nativeRuntimePlaybackCapture.ready,
+      nativeRuntimePlaybackCaptureStatus: diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureStatus ?? "unavailable",
+      nativeRuntimePlaybackCaptureBackend: diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureBackend ?? "none",
+      nativeRuntimePlaybackCaptureSampleRate:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureSampleRate ?? 0,
+      nativeRuntimePlaybackCapturedFrames: diagnostics.nativeRuntime?.audioProcessing?.playbackCapturedFrames ?? 0,
+      nativeRuntimePlaybackDroppedFrames: diagnostics.nativeRuntime?.audioProcessing?.playbackDroppedFrames ?? 0,
+      nativeRuntimePlaybackUnderrunFrames: diagnostics.nativeRuntime?.audioProcessing?.playbackUnderrunFrames ?? 0,
+      nativeRuntimePlaybackBufferedFrames: diagnostics.nativeRuntime?.audioProcessing?.playbackBufferedFrames ?? 0,
+      nativeRuntimePlaybackCaptureDurationSeconds: nativeRuntimePlaybackCapture.durationSeconds,
+      nativeRuntimePlaybackCaptureDropRatio: nativeRuntimePlaybackCapture.dropRatio,
+      nativeRuntimePlaybackCaptureUnderrunRatio: nativeRuntimePlaybackCapture.underrunRatio,
+      nativeRuntimePlaybackCaptureBufferedMs: Number.isFinite(nativeRuntimePlaybackCapture.bufferedMs)
+        ? nativeRuntimePlaybackCapture.bufferedMs
+        : null,
+      nativeRuntimePlaybackCaptureLifecycleEventCount:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureLifecycleEventCount ?? 0,
+      nativeRuntimePlaybackCaptureRouteChangeCount:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureRouteChangeCount ?? 0,
+      nativeRuntimePlaybackCaptureInterruptionCount:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureInterruptionCount ?? 0,
+      nativeRuntimePlaybackCaptureRecoveryCount:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureRecoveryCount ?? 0,
+      nativeRuntimePlaybackCaptureRecoveryFailureCount:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureRecoveryFailureCount ?? 0,
+      nativeRuntimePlaybackCaptureUnrecoveredEventCount:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureUnrecoveredEventCount ?? 0,
+      nativeRuntimePlaybackCaptureLastRecoveryReason:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureLastRecoveryReason ?? "",
+      nativeRuntimePlaybackCaptureLastRecoveryAt:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureLastRecoveryAt ?? 0,
+      nativeRuntimePlaybackCaptureSuspended:
+        diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureSuspended ?? false,
+      nativeRuntimeMonitorLifecycleEventCount:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorLifecycleEventCount ?? 0,
+      nativeRuntimeMonitorRouteChangeCount:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorRouteChangeCount ?? 0,
+      nativeRuntimeMonitorInterruptionCount:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorInterruptionCount ?? 0,
+      nativeRuntimeMonitorRecoveryCount:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorRecoveryCount ?? 0,
+      nativeRuntimeMonitorRecoveryFailureCount:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorRecoveryFailureCount ?? 0,
+      nativeRuntimeMonitorLastRecoveryReason:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorLastRecoveryReason ?? "",
+      nativeRuntimeMonitorLastRecoveryAt:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorLastRecoveryAt ?? 0,
+      nativeRuntimeMonitorSuspended:
+        diagnostics.nativeRuntime?.audioProcessing?.monitorSuspended ?? false,
       nativeRuntimeCompositionStatus: diagnostics.nativeRuntime?.composition.status ?? null,
       nativeRuntimeCompositionAppliedCount: diagnostics.nativeRuntime?.composition.appliedCount ?? 0,
       nativeRuntimeCompositionAppliedKinds: diagnostics.nativeRuntime?.composition.appliedKinds ?? [],
@@ -1277,6 +1789,26 @@ export const createSupportBundle = ({
       nativeRuntimeLive2dActivePoseCount: diagnostics.nativeRuntime?.composition.live2dActivePoseCount ?? 0,
       nativeRuntimeLive2dMissingPoseCount: diagnostics.nativeRuntime?.composition.live2dMissingPoseCount ?? 0,
       nativeRuntimeLive2dRuntimeStatuses: diagnostics.nativeRuntime?.composition.live2dRuntimeStatuses ?? [],
+      nativeRuntimeLive2dRendererStatus:
+        diagnostics.nativeRuntime?.composition.live2dRendererStatus ?? (nativeRuntimeLive2dSourceCount > 0 ? "unavailable" : "not-required"),
+      nativeRuntimeLive2dRendererBackend: diagnostics.nativeRuntime?.composition.live2dRendererBackend ?? "none",
+      nativeRuntimeLive2dSdkAvailable: diagnostics.nativeRuntime?.composition.live2dSdkAvailable === true,
+      nativeRuntimeLive2dSdkCoreVersion: diagnostics.nativeRuntime?.composition.live2dSdkCoreVersion ?? 0,
+      nativeRuntimeLive2dSdkFingerprintVerified:
+        diagnostics.nativeRuntime?.composition.live2dSdkFingerprintVerified === true,
+      nativeRuntimeLive2dSdkMode: diagnostics.nativeRuntime?.composition.live2dSdkMode ?? "none",
+      nativeRuntimeLive2dSdkReleaseTrustVerified:
+        diagnostics.nativeRuntime?.composition.live2dSdkReleaseTrustVerified === true,
+      nativeRuntimeLive2dModelLoadedCount: diagnostics.nativeRuntime?.composition.live2dModelLoadedCount ?? 0,
+      nativeRuntimeLive2dRenderedSourceCount: diagnostics.nativeRuntime?.composition.live2dRenderedSourceCount ?? 0,
+      nativeRuntimeLive2dRenderMissingCount:
+        diagnostics.nativeRuntime?.composition.live2dRenderMissingCount ?? nativeRuntimeLive2dSourceCount,
+      nativeRuntimeLive2dRenderFailureCount: diagnostics.nativeRuntime?.composition.live2dRenderFailureCount ?? 0,
+      nativeRuntimeLive2dRenderAttemptCount: diagnostics.nativeRuntime?.composition.live2dRenderAttemptCount ?? 0,
+      nativeRuntimeLive2dRenderSuccessCount: diagnostics.nativeRuntime?.composition.live2dRenderSuccessCount ?? 0,
+      nativeRuntimeLive2dRenderedPixelCount: diagnostics.nativeRuntime?.composition.live2dRenderedPixelCount ?? 0,
+      nativeRuntimeLive2dPoseAppliedSourceCount:
+        diagnostics.nativeRuntime?.composition.live2dPoseAppliedSourceCount ?? 0,
       nativeRuntimeVrmSourceCount,
       nativeRuntimeVrmPosePayloadCount: diagnostics.nativeRuntime?.composition.vrmPosePayloadCount ?? 0,
       nativeRuntimeVrmActivePoseCount: diagnostics.nativeRuntime?.composition.vrmActivePoseCount ?? 0,
@@ -1316,11 +1848,22 @@ export const createSupportBundle = ({
       nativeRuntimeVrmRenderedSourceCount,
       nativeRuntimeVrmRenderMissingCount: nativeRuntimeVrmRenderMissingCount,
       nativeRuntimeVrmRenderFailureCount: diagnostics.nativeRuntime?.composition.vrmRenderFailureCount ?? 0,
+      nativeRuntimeVrmRenderAttemptCount: diagnostics.nativeRuntime?.composition.vrmRenderAttemptCount ?? 0,
+      nativeRuntimeVrmRenderSuccessCount: diagnostics.nativeRuntime?.composition.vrmRenderSuccessCount ?? 0,
+      nativeRuntimeVrmRenderFailureAttemptCount:
+        diagnostics.nativeRuntime?.composition.vrmRenderFailureAttemptCount ?? 0,
+      nativeRuntimeVrmRenderCoalescedRequestCount:
+        diagnostics.nativeRuntime?.composition.vrmRenderCoalescedRequestCount ?? 0,
+      nativeRuntimeVrmLastRenderDurationMs: diagnostics.nativeRuntime?.composition.vrmLastRenderDurationMs ?? 0,
+      nativeRuntimeVrmMaxRenderDurationMs: diagnostics.nativeRuntime?.composition.vrmMaxRenderDurationMs ?? 0,
+      nativeRuntimeVrmLastRenderFailureCode:
+        diagnostics.nativeRuntime?.composition.vrmLastRenderFailureCode ?? "none",
       nativeRuntimeStale: diagnostics.nativeRuntime?.stale ?? false,
       nativeRuntimeCongested: diagnostics.nativeRuntime?.publisher.congested ?? false,
       nativeRuntimeQueuedItems: diagnostics.nativeRuntime?.publisher.itemsInCache ?? 0,
       nativeRuntimeCacheSize: diagnostics.nativeRuntime?.publisher.cacheSize ?? 0,
       platformPublishingFreshnessStatus: platformPublishingFreshness.status,
+      platformPublishingFreshnessCheckedAt: platformPublishingFreshness.checkedAt,
       platformPublishingFreshnessAgeMinutes: platformPublishingFreshness.ageMinutes,
       platformPublishingFreshnessSummary: platformPublishingFreshness.summary,
       platformPublishingFreshnessRecommendation: platformPublishingFreshness.recommendation,
@@ -1337,6 +1880,7 @@ export const createSupportBundle = ({
       id: scene.id,
       name: scene.name,
       fingerprint: sceneFingerprint,
+      sourceTopologyFingerprint: createSceneSourceTopologyFingerprint(sourceSummaries),
       canvas: scene.canvas,
       sourceCounts,
       visibleSourceCount,
@@ -1464,6 +2008,7 @@ export const formatSupportBundle = (bundle: SupportBundle, options: SupportBundl
     `- Completed summaries: ${bundle.summary.completedSessionCount}`,
     `- History stability: ${bundle.summary.sessionHistoryStability}`,
     `- Clean rate: ${bundle.summary.sessionCleanRate}%`,
+    `- Session incidents: ${bundle.diagnostics.session.historySummary.totalWarningEvents} warn / ${bundle.diagnostics.session.historySummary.totalFailureEvents} fail / ${bundle.diagnostics.session.historySummary.totalRecoveryEvents} recovery`,
     `- Platform API history: ${bundle.summary.sessionPlatformApiEventCount} events / ${bundle.summary.sessionPlatformApiFailureCount} failed`,
     `- Chat readout history: ${bundle.summary.sessionChatEventCount} events / ${bundle.summary.sessionChatReconnectEventCount} reconnects / ${bundle.summary.sessionChatReconnectFailureCount} exhausted`,
     `- Chat speech history: ${bundle.summary.sessionChatSpeechSpokenCount} spoken / ${bundle.summary.sessionChatSpeechFailureCount} failed`,
@@ -1471,16 +2016,24 @@ export const formatSupportBundle = (bundle: SupportBundle, options: SupportBundl
     `- History summary: ${bundle.diagnostics.session.historySummary.summary}`,
     `- History recommendation: ${bundle.diagnostics.session.historySummary.recommendation}`,
     `- Last outcome: ${bundle.summary.lastSessionOutcome ?? "-"}`,
+    `- Last incidents: ${bundle.diagnostics.session.lastSummary?.warningCount ?? 0} warn / ${bundle.diagnostics.session.lastSummary?.failureCount ?? 0} fail / ${bundle.diagnostics.session.lastSummary?.recoveryEventCount ?? 0} recovery / ${bundle.diagnostics.session.lastSummary?.operationFailureCount ?? 0} operation failed`,
     `- Last platform API: ${bundle.summary.lastSessionPlatformApiEventCount} events / ${bundle.summary.lastSessionPlatformApiFailureCount} failed`,
     `- Last chat readout: ${bundle.summary.lastSessionChatEventCount} events / ${bundle.summary.lastSessionChatReconnectEventCount} reconnects / ${bundle.summary.lastSessionChatReconnectFailureCount} exhausted`,
     `- Last chat speech: ${bundle.summary.lastSessionChatSpeechSpokenCount} spoken / ${bundle.summary.lastSessionChatSpeechFailureCount} failed`,
     `- Last quality automation: ${bundle.summary.lastSessionQualityEventCount} events / ${bundle.summary.lastSessionQualityLiveUpdateCount} live updates / ${bundle.summary.lastSessionQualityNextTargetCount} next-start targets / ${bundle.summary.lastSessionQualityUpdateFailureCount} failed`,
     `- Last audio meter: ${bundle.summary.lastSessionAudioLevelSampleCount} samples / peak ${Math.round(bundle.summary.lastSessionAudioPeakLevel * 100)}% / active ${bundle.summary.lastSessionAudioActivePercent}% / clipped ${bundle.summary.lastSessionAudioClippedSampleCount}`,
     `- Last summary: ${bundle.diagnostics.session.lastSummary?.summary ?? "-"}`,
-    `- Last native runtime: ${bundle.summary.lastSessionNativeRuntimeStatus ?? "-"} / ${bundle.summary.lastSessionNativeRuntimePlatform ?? "-"} / encoders ${bundle.summary.lastSessionNativeRuntimeVideoEncoderBackend}/${bundle.summary.lastSessionNativeRuntimeAudioEncoderBackend} / MediaCodec probe ${bundle.summary.lastSessionNativeRuntimeEncoderProbeStatus} ${bundle.summary.lastSessionNativeRuntimeEncoderProbeVideoBackend}/${bundle.summary.lastSessionNativeRuntimeEncoderProbeAudioBackend} / overlays applied ${bundle.summary.lastSessionNativeRuntimeCompositionAppliedCount}${formatKinds(bundle.summary.lastSessionNativeRuntimeCompositionAppliedKinds)} skipped ${bundle.summary.lastSessionNativeRuntimeCompositionSkippedCount}${formatKinds(bundle.summary.lastSessionNativeRuntimeCompositionSkippedKinds)} / assets ${bundle.summary.lastSessionNativeRuntimeStillImageAssetLoadedCount}/${bundle.summary.lastSessionNativeRuntimeStillImageAssetCount} loaded / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetDecodedCount} decoded / decoded pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetDecodedPixelCount} / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetCompositedCount} composited / composited pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetCompositedPixelCount} / runtime ${bundle.summary.lastSessionNativeRuntimeCompositorBackend} ${bundle.summary.lastSessionNativeRuntimeCompositedFrameCount} frames ${bundle.summary.lastSessionNativeRuntimeDroppedFrameCount} dropped ${bundle.summary.lastSessionNativeRuntimeCompositionFailureCount} failures live reloads ${bundle.summary.lastSessionNativeRuntimeLiveRenderGraphReloadCount} rejected ${bundle.summary.lastSessionNativeRuntimeLiveRenderGraphRejectedUpdateCount} / app-group ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupLoadedCount}/${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupCount} loaded / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupDecodedPixelCount} / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupCompositedCount} composited / composited pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupCompositedPixelCount} / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetMissingCount} missing / live2d ${bundle.summary.lastSessionNativeRuntimeLive2dActivePoseCount}/${bundle.summary.lastSessionNativeRuntimeLive2dSourceCount} active payloads ${bundle.summary.lastSessionNativeRuntimeLive2dPosePayloadCount} missing ${bundle.summary.lastSessionNativeRuntimeLive2dMissingPoseCount} / vrm ${bundle.summary.lastSessionNativeRuntimeVrmActivePoseCount}/${bundle.summary.lastSessionNativeRuntimeVrmSourceCount} active payloads ${bundle.summary.lastSessionNativeRuntimeVrmPosePayloadCount} missing ${bundle.summary.lastSessionNativeRuntimeVrmMissingPoseCount} / renderer ${bundle.summary.lastSessionNativeRuntimeVrmRendererStatus} ${bundle.summary.lastSessionNativeRuntimeVrmRendererBackend} rendered ${bundle.summary.lastSessionNativeRuntimeVrmRenderedSourceCount}/${bundle.summary.lastSessionNativeRuntimeVrmSourceCount} models ${bundle.summary.lastSessionNativeRuntimeVrmModelLoadedCount} versions ${bundle.summary.lastSessionNativeRuntimeVrmModelVersions.join("/") || "-"} bones ${bundle.summary.lastSessionNativeRuntimeVrmHumanoidBoneCount} expressions ${bundle.summary.lastSessionNativeRuntimeVrmExpressionCount} mesh primitives ${bundle.summary.lastSessionNativeRuntimeVrmMeshPrimitiveCount} triangles ${bundle.summary.lastSessionNativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${bundle.summary.lastSessionNativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${bundle.summary.lastSessionNativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${bundle.summary.lastSessionNativeRuntimeVrmSkinJointCount} position accessors ${bundle.summary.lastSessionNativeRuntimeVrmPositionAccessorCount} normals ${bundle.summary.lastSessionNativeRuntimeVrmNormalAccessorCount} uvs ${bundle.summary.lastSessionNativeRuntimeVrmTexcoordAccessorCount} vertices ${bundle.summary.lastSessionNativeRuntimeVrmVertexCount} indices ${bundle.summary.lastSessionNativeRuntimeVrmIndexCount} bounds ${bundle.summary.lastSessionNativeRuntimeVrmBoundsAccessorCount} skin attrs ${bundle.summary.lastSessionNativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${bundle.summary.lastSessionNativeRuntimeVrmMorphTargetCount} materials ${bundle.summary.lastSessionNativeRuntimeVrmMaterialCount} transparent materials ${bundle.summary.lastSessionNativeRuntimeVrmTransparentMaterialCount} textures ${bundle.summary.lastSessionNativeRuntimeVrmTextureCount} images ${bundle.summary.lastSessionNativeRuntimeVrmImageCount} unsupported image mimes ${bundle.summary.lastSessionNativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${bundle.summary.lastSessionNativeRuntimeVrmPoseBoneAppliedCount}/${bundle.summary.lastSessionNativeRuntimeVrmPoseBoneCount} unsupported ${bundle.summary.lastSessionNativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${bundle.summary.lastSessionNativeRuntimeVrmPoseExpressionAppliedCount}/${bundle.summary.lastSessionNativeRuntimeVrmPoseExpressionCount} unsupported ${bundle.summary.lastSessionNativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${bundle.summary.lastSessionNativeRuntimeVrmRenderMissingCount} failed ${bundle.summary.lastSessionNativeRuntimeVrmRenderFailureCount} / congested ${bundle.summary.lastSessionNativeRuntimeCongested ? "yes" : "no"} / queue ${bundle.summary.lastSessionNativeRuntimeQueuedItems}/${bundle.summary.lastSessionNativeRuntimeCacheSize}`,
+    `- Last native runtime: ${bundle.summary.lastSessionNativeRuntimeStatus ?? "-"} / ${bundle.summary.lastSessionNativeRuntimePlatform ?? "-"} / encoders ${bundle.summary.lastSessionNativeRuntimeVideoEncoderBackend}/${bundle.summary.lastSessionNativeRuntimeAudioEncoderBackend} / MediaCodec probe ${bundle.summary.lastSessionNativeRuntimeEncoderProbeStatus} ${bundle.summary.lastSessionNativeRuntimeEncoderProbeVideoBackend}/${bundle.summary.lastSessionNativeRuntimeEncoderProbeAudioBackend} / overlays applied ${bundle.summary.lastSessionNativeRuntimeCompositionAppliedCount}${formatKinds(bundle.summary.lastSessionNativeRuntimeCompositionAppliedKinds)} skipped ${bundle.summary.lastSessionNativeRuntimeCompositionSkippedCount}${formatKinds(bundle.summary.lastSessionNativeRuntimeCompositionSkippedKinds)} / assets ${bundle.summary.lastSessionNativeRuntimeStillImageAssetLoadedCount}/${bundle.summary.lastSessionNativeRuntimeStillImageAssetCount} loaded / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetDecodedCount} decoded / decoded pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetDecodedPixelCount} / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetCompositedCount} composited / composited pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetCompositedPixelCount} / runtime ${bundle.summary.lastSessionNativeRuntimeCompositorBackend} ${bundle.summary.lastSessionNativeRuntimeCompositedFrameCount} frames ${bundle.summary.lastSessionNativeRuntimeDroppedFrameCount} dropped ${bundle.summary.lastSessionNativeRuntimeCompositionFailureCount} failures live reloads ${bundle.summary.lastSessionNativeRuntimeLiveRenderGraphReloadCount} rejected ${bundle.summary.lastSessionNativeRuntimeLiveRenderGraphRejectedUpdateCount} / app-group ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupLoadedCount}/${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupCount} loaded / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupDecodedPixelCount} / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupCompositedCount} composited / composited pixels ${bundle.summary.lastSessionNativeRuntimeStillImageAssetAppGroupCompositedPixelCount} / ${bundle.summary.lastSessionNativeRuntimeStillImageAssetMissingCount} missing / live2d ${bundle.summary.lastSessionNativeRuntimeLive2dActivePoseCount}/${bundle.summary.lastSessionNativeRuntimeLive2dSourceCount} active payloads ${bundle.summary.lastSessionNativeRuntimeLive2dPosePayloadCount} missing ${bundle.summary.lastSessionNativeRuntimeLive2dMissingPoseCount} / vrm ${bundle.summary.lastSessionNativeRuntimeVrmActivePoseCount}/${bundle.summary.lastSessionNativeRuntimeVrmSourceCount} active payloads ${bundle.summary.lastSessionNativeRuntimeVrmPosePayloadCount} missing ${bundle.summary.lastSessionNativeRuntimeVrmMissingPoseCount} / renderer ${bundle.summary.lastSessionNativeRuntimeVrmRendererStatus} ${bundle.summary.lastSessionNativeRuntimeVrmRendererBackend} rendered ${bundle.summary.lastSessionNativeRuntimeVrmRenderedSourceCount}/${bundle.summary.lastSessionNativeRuntimeVrmSourceCount} models ${bundle.summary.lastSessionNativeRuntimeVrmModelLoadedCount} versions ${bundle.summary.lastSessionNativeRuntimeVrmModelVersions.join("/") || "-"} bones ${bundle.summary.lastSessionNativeRuntimeVrmHumanoidBoneCount} expressions ${bundle.summary.lastSessionNativeRuntimeVrmExpressionCount} mesh primitives ${bundle.summary.lastSessionNativeRuntimeVrmMeshPrimitiveCount} triangles ${bundle.summary.lastSessionNativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${bundle.summary.lastSessionNativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${bundle.summary.lastSessionNativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${bundle.summary.lastSessionNativeRuntimeVrmSkinJointCount} position accessors ${bundle.summary.lastSessionNativeRuntimeVrmPositionAccessorCount} normals ${bundle.summary.lastSessionNativeRuntimeVrmNormalAccessorCount} uvs ${bundle.summary.lastSessionNativeRuntimeVrmTexcoordAccessorCount} vertices ${bundle.summary.lastSessionNativeRuntimeVrmVertexCount} indices ${bundle.summary.lastSessionNativeRuntimeVrmIndexCount} bounds ${bundle.summary.lastSessionNativeRuntimeVrmBoundsAccessorCount} skin attrs ${bundle.summary.lastSessionNativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${bundle.summary.lastSessionNativeRuntimeVrmMorphTargetCount} materials ${bundle.summary.lastSessionNativeRuntimeVrmMaterialCount} transparent materials ${bundle.summary.lastSessionNativeRuntimeVrmTransparentMaterialCount} textures ${bundle.summary.lastSessionNativeRuntimeVrmTextureCount} images ${bundle.summary.lastSessionNativeRuntimeVrmImageCount} unsupported image mimes ${bundle.summary.lastSessionNativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${bundle.summary.lastSessionNativeRuntimeVrmPoseBoneAppliedCount}/${bundle.summary.lastSessionNativeRuntimeVrmPoseBoneCount} unsupported ${bundle.summary.lastSessionNativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${bundle.summary.lastSessionNativeRuntimeVrmPoseExpressionAppliedCount}/${bundle.summary.lastSessionNativeRuntimeVrmPoseExpressionCount} unsupported ${bundle.summary.lastSessionNativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${bundle.summary.lastSessionNativeRuntimeVrmRenderMissingCount} failed ${bundle.summary.lastSessionNativeRuntimeVrmRenderFailureCount} / ${formatVrmRenderTelemetry(bundle.summary.lastSessionNativeRuntimeVrmRenderAttemptCount, bundle.summary.lastSessionNativeRuntimeVrmRenderSuccessCount, bundle.summary.lastSessionNativeRuntimeVrmRenderFailureAttemptCount, bundle.summary.lastSessionNativeRuntimeVrmRenderCoalescedRequestCount, bundle.summary.lastSessionNativeRuntimeVrmLastRenderDurationMs, bundle.summary.lastSessionNativeRuntimeVrmMaxRenderDurationMs, bundle.summary.lastSessionNativeRuntimeVrmLastRenderFailureCode)} / congested ${bundle.summary.lastSessionNativeRuntimeCongested ? "yes" : "no"} / queue ${bundle.summary.lastSessionNativeRuntimeQueuedItems}/${bundle.summary.lastSessionNativeRuntimeCacheSize}`,
+    `- Last completed session network: ${formatSupportNetworkEvidence(toSupportNetworkEvidence(bundle.diagnostics.session.lastSummary?.nativeRuntime?.network))}`,
+    `- Last mic capture recovery: ${bundle.summary.lastSessionNativeRuntimeMicCaptureStatus} ${bundle.summary.lastSessionNativeRuntimeMicCaptureBackend} / ${bundle.summary.lastSessionNativeRuntimeMicCaptureSampleRate} Hz / fallback ${bundle.summary.lastSessionNativeRuntimeMicCaptureFallbackFrames} frames / events ${bundle.summary.lastSessionNativeRuntimeMicCaptureLifecycleEventCount} / routes ${bundle.summary.lastSessionNativeRuntimeMicCaptureRouteChangeCount} / interruptions ${bundle.summary.lastSessionNativeRuntimeMicCaptureInterruptionCount} / recovered ${bundle.summary.lastSessionNativeRuntimeMicCaptureRecoveryCount} / failed ${bundle.summary.lastSessionNativeRuntimeMicCaptureRecoveryFailureCount} / unrecovered ${bundle.summary.lastSessionNativeRuntimeMicCaptureUnrecoveredEventCount} / suspended ${bundle.summary.lastSessionNativeRuntimeMicCaptureSuspended ? "yes" : "no"} / last ${bundle.summary.lastSessionNativeRuntimeMicCaptureLastRecoveryReason || "-"} at ${bundle.summary.lastSessionNativeRuntimeMicCaptureLastRecoveryAt || "-"}`,
+    `- Last playback capture recovery: ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureStatus} ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureBackend} / ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureSampleRate} Hz / events ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureLifecycleEventCount} / routes ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureRouteChangeCount} / interruptions ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureInterruptionCount} / recovered ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureRecoveryCount} / failed ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureRecoveryFailureCount} / unrecovered ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureUnrecoveredEventCount} / suspended ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureSuspended ? "yes" : "no"} / last ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureLastRecoveryReason || "-"} at ${bundle.summary.lastSessionNativeRuntimePlaybackCaptureLastRecoveryAt || "-"}`,
     `- Last recommendation: ${bundle.diagnostics.session.lastSummary?.recommendation ?? "-"}`,
     `- Health history: ${bundle.diagnostics.history.summary}`,
     `- Quality incidents: ${bundle.diagnostics.qualityIncidents.summary}`,
+    ...bundle.diagnostics.qualityIncidents.incidents.map(
+      (incident) =>
+        `- [${incident.severity.toUpperCase()}] ${incident.label}: ${incident.message} Recommendation: ${incident.recommendation}`
+    ),
     `- Quality advisor: ${bundle.summary.qualityAdvisorAction} / ${bundle.summary.qualityAdvisorSeverity}`,
     `- Suggested quality: ${bundle.summary.suggestedQualityTarget ?? "-"}`,
     `- Face tracking: ${bundle.summary.faceTrackingStatus} / runtime ${bundle.summary.faceTrackingRuntimeStatus} / age ${bundle.summary.faceTrackingRuntimeAgeMs === null ? "-" : `${bundle.summary.faceTrackingRuntimeAgeMs} ms`} / fresh ${bundle.summary.faceTrackingRuntimeFresh ? "yes" : "no"} / landmarks ${Math.round(bundle.summary.faceTrackingFaceLandmarkConfidence * 100)}% ${bundle.summary.faceTrackingFaceLandmarkReady ? "ready" : "not-ready"} / attenuation motion ${Math.round(bundle.summary.faceTrackingLandmarkMotionScale * 100)}% controls ${Math.round(bundle.summary.faceTrackingFaceControlScale * 100)}% / prepared PNGTuber ${bundle.summary.faceTrackingPreparedPngTuberCount} / VRM ${bundle.summary.faceTrackingVisibleVrmCount} renderer ${bundle.summary.faceTrackingNativeVrmRendererReady ? "ready" : "not-ready"} / moving ${bundle.summary.faceTrackingActiveMotionCount} / rig quality ${bundle.summary.faceTrackingRigQualityScore}/100 ${bundle.summary.faceTrackingRigQualityGrade} / rig high fidelity ${bundle.summary.faceTrackingRigHighFidelityScore}/100 ${bundle.summary.faceTrackingRigHighFidelityGrade} / parts ${bundle.summary.faceTrackingRigPartSeparationScore}/100 / depth ${bundle.summary.faceTrackingRigDepthContinuityScore}/100 / semantic ${bundle.summary.faceTrackingRigSemanticSegmentScore}/100 / eye-mouth ${bundle.summary.faceTrackingRigEyeMouthSegmentScore}/100 / anchors ${bundle.summary.faceTrackingRigHorizontalAnchorScore}/100 / rig issues ${bundle.summary.faceTrackingRigIssueCount}`,
@@ -1499,8 +2052,23 @@ export const formatSupportBundle = (bundle: SupportBundle, options: SupportBundl
     `- Recovery: ${bundle.diagnostics.recovery.mode} / ${bundle.diagnostics.recovery.recommendedAction}`,
     `- Native composition: ${bundle.summary.nativeCompositionStatus} / ${bundle.summary.nativeCompositionCoverage} / overlays ${bundle.summary.nativeCompositionNativeOverlayCount} / still-image ${bundle.summary.nativeCompositionStillImageOverlayCount} / text ${bundle.summary.nativeCompositionTextOverlayCount} / caption ${bundle.summary.nativeCompositionCaptionOverlayCount} / chat ${bundle.summary.nativeCompositionChatOverlayCount} / preview-only ${bundle.summary.nativeCompositionPreviewOnlySourceCount} / asset issues ${bundle.summary.nativeCompositionAssetIssueCount} / file-backed ${bundle.summary.nativeCompositionFileBackedAssetIssueCount}`,
     `- Native compositor required: ${bundle.summary.nativeCompositionRequiresCompositor ? "yes" : "no"}`,
-    `- Native runtime: ${bundle.summary.nativeRuntimePlatform ?? "-"} / ${bundle.summary.nativeRuntimeStatus ?? "-"} / publisher ${bundle.summary.nativeRuntimePublisherState ?? "-"} / encoders ${bundle.summary.nativeRuntimeVideoEncoderBackend}/${bundle.summary.nativeRuntimeAudioEncoderBackend} / MediaCodec probe ${bundle.summary.nativeRuntimeEncoderProbeStatus} ${bundle.summary.nativeRuntimeEncoderProbeVideoBackend}/${bundle.summary.nativeRuntimeEncoderProbeAudioBackend} / composition ${bundle.summary.nativeRuntimeCompositionStatus ?? "-"} / overlays applied ${bundle.summary.nativeRuntimeCompositionAppliedCount}${formatKinds(bundle.summary.nativeRuntimeCompositionAppliedKinds)} skipped ${bundle.summary.nativeRuntimeCompositionSkippedCount}${formatKinds(bundle.summary.nativeRuntimeCompositionSkippedKinds)} / assets ${bundle.summary.nativeRuntimeStillImageAssetLoadedCount}/${bundle.summary.nativeRuntimeStillImageAssetCount} loaded / ${bundle.summary.nativeRuntimeStillImageAssetDecodedCount} decoded / decoded pixels ${bundle.summary.nativeRuntimeStillImageAssetDecodedPixelCount} / ${bundle.summary.nativeRuntimeStillImageAssetCompositedCount} composited / composited pixels ${bundle.summary.nativeRuntimeStillImageAssetCompositedPixelCount} / runtime ${bundle.summary.nativeRuntimeCompositorBackend} ${bundle.summary.nativeRuntimeCompositedFrameCount} frames ${bundle.summary.nativeRuntimeDroppedFrameCount} dropped ${bundle.summary.nativeRuntimeCompositionFailureCount} failures live reloads ${bundle.summary.nativeRuntimeLiveRenderGraphReloadCount} rejected ${bundle.summary.nativeRuntimeLiveRenderGraphRejectedUpdateCount} / app-group ${bundle.summary.nativeRuntimeStillImageAssetAppGroupLoadedCount}/${bundle.summary.nativeRuntimeStillImageAssetAppGroupCount} loaded / ${bundle.summary.nativeRuntimeStillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${bundle.summary.nativeRuntimeStillImageAssetAppGroupDecodedPixelCount} / ${bundle.summary.nativeRuntimeStillImageAssetAppGroupCompositedCount} composited / composited pixels ${bundle.summary.nativeRuntimeStillImageAssetAppGroupCompositedPixelCount} / ${bundle.summary.nativeRuntimeStillImageAssetMissingCount} missing / live2d ${bundle.summary.nativeRuntimeLive2dActivePoseCount}/${bundle.summary.nativeRuntimeLive2dSourceCount} active payloads ${bundle.summary.nativeRuntimeLive2dPosePayloadCount} missing ${bundle.summary.nativeRuntimeLive2dMissingPoseCount} / vrm ${bundle.summary.nativeRuntimeVrmActivePoseCount}/${bundle.summary.nativeRuntimeVrmSourceCount} active payloads ${bundle.summary.nativeRuntimeVrmPosePayloadCount} missing ${bundle.summary.nativeRuntimeVrmMissingPoseCount} / renderer ${bundle.summary.nativeRuntimeVrmRendererStatus} ${bundle.summary.nativeRuntimeVrmRendererBackend} rendered ${bundle.summary.nativeRuntimeVrmRenderedSourceCount}/${bundle.summary.nativeRuntimeVrmSourceCount} models ${bundle.summary.nativeRuntimeVrmModelLoadedCount} versions ${bundle.summary.nativeRuntimeVrmModelVersions.join("/") || "-"} bones ${bundle.summary.nativeRuntimeVrmHumanoidBoneCount} expressions ${bundle.summary.nativeRuntimeVrmExpressionCount} mesh primitives ${bundle.summary.nativeRuntimeVrmMeshPrimitiveCount} triangles ${bundle.summary.nativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${bundle.summary.nativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${bundle.summary.nativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${bundle.summary.nativeRuntimeVrmSkinJointCount} position accessors ${bundle.summary.nativeRuntimeVrmPositionAccessorCount} normals ${bundle.summary.nativeRuntimeVrmNormalAccessorCount} uvs ${bundle.summary.nativeRuntimeVrmTexcoordAccessorCount} vertices ${bundle.summary.nativeRuntimeVrmVertexCount} indices ${bundle.summary.nativeRuntimeVrmIndexCount} bounds ${bundle.summary.nativeRuntimeVrmBoundsAccessorCount} skin attrs ${bundle.summary.nativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${bundle.summary.nativeRuntimeVrmMorphTargetCount} materials ${bundle.summary.nativeRuntimeVrmMaterialCount} transparent materials ${bundle.summary.nativeRuntimeVrmTransparentMaterialCount} textures ${bundle.summary.nativeRuntimeVrmTextureCount} images ${bundle.summary.nativeRuntimeVrmImageCount} unsupported image mimes ${bundle.summary.nativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${bundle.summary.nativeRuntimeVrmPoseBoneAppliedCount}/${bundle.summary.nativeRuntimeVrmPoseBoneCount} unsupported ${bundle.summary.nativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${bundle.summary.nativeRuntimeVrmPoseExpressionAppliedCount}/${bundle.summary.nativeRuntimeVrmPoseExpressionCount} unsupported ${bundle.summary.nativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${bundle.summary.nativeRuntimeVrmRenderMissingCount} failed ${bundle.summary.nativeRuntimeVrmRenderFailureCount} / stale ${bundle.summary.nativeRuntimeStale ? "yes" : "no"} / congested ${bundle.summary.nativeRuntimeCongested ? "yes" : "no"} / queue ${bundle.summary.nativeRuntimeQueuedItems}/${bundle.summary.nativeRuntimeCacheSize}`,
+    `- Native runtime: ${bundle.summary.nativeRuntimePlatform ?? "-"} / ${bundle.summary.nativeRuntimeStatus ?? "-"} / publisher ${bundle.summary.nativeRuntimePublisherState ?? "-"} / continuity ${bundle.summary.nativeRuntimeContinuityStatus} incidents ${bundle.summary.nativeRuntimeVideoStallCount} video ${bundle.summary.nativeRuntimeAudioStallCount} audio max ${bundle.summary.nativeRuntimeMaxVideoStallDurationMs}ms/${bundle.summary.nativeRuntimeMaxAudioStallDurationMs}ms / A/V ${bundle.summary.nativeRuntimeAvSyncStatus} ${bundle.summary.nativeRuntimeAvSyncSkewMs}ms max ${bundle.summary.nativeRuntimeAvSyncMaxAbsSkewMs}ms samples ${bundle.summary.nativeRuntimeAvSyncSampleCount} incidents ${bundle.summary.nativeRuntimeAvSyncIncidentCount} critical ${bundle.summary.nativeRuntimeAvSyncCriticalIncidentCount} / encoders ${bundle.summary.nativeRuntimeVideoEncoderBackend}/${bundle.summary.nativeRuntimeAudioEncoderBackend} / MediaCodec probe ${bundle.summary.nativeRuntimeEncoderProbeStatus} ${bundle.summary.nativeRuntimeEncoderProbeVideoBackend}/${bundle.summary.nativeRuntimeEncoderProbeAudioBackend} / composition ${bundle.summary.nativeRuntimeCompositionStatus ?? "-"} / overlays applied ${bundle.summary.nativeRuntimeCompositionAppliedCount}${formatKinds(bundle.summary.nativeRuntimeCompositionAppliedKinds)} skipped ${bundle.summary.nativeRuntimeCompositionSkippedCount}${formatKinds(bundle.summary.nativeRuntimeCompositionSkippedKinds)} / assets ${bundle.summary.nativeRuntimeStillImageAssetLoadedCount}/${bundle.summary.nativeRuntimeStillImageAssetCount} loaded / ${bundle.summary.nativeRuntimeStillImageAssetDecodedCount} decoded / decoded pixels ${bundle.summary.nativeRuntimeStillImageAssetDecodedPixelCount} / ${bundle.summary.nativeRuntimeStillImageAssetCompositedCount} composited / composited pixels ${bundle.summary.nativeRuntimeStillImageAssetCompositedPixelCount} / runtime ${bundle.summary.nativeRuntimeCompositorBackend} ${bundle.summary.nativeRuntimeCompositedFrameCount} frames ${bundle.summary.nativeRuntimeDroppedFrameCount} dropped ${bundle.summary.nativeRuntimeCompositionFailureCount} failures live reloads ${bundle.summary.nativeRuntimeLiveRenderGraphReloadCount} rejected ${bundle.summary.nativeRuntimeLiveRenderGraphRejectedUpdateCount} / app-group ${bundle.summary.nativeRuntimeStillImageAssetAppGroupLoadedCount}/${bundle.summary.nativeRuntimeStillImageAssetAppGroupCount} loaded / ${bundle.summary.nativeRuntimeStillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${bundle.summary.nativeRuntimeStillImageAssetAppGroupDecodedPixelCount} / ${bundle.summary.nativeRuntimeStillImageAssetAppGroupCompositedCount} composited / composited pixels ${bundle.summary.nativeRuntimeStillImageAssetAppGroupCompositedPixelCount} / ${bundle.summary.nativeRuntimeStillImageAssetMissingCount} missing / live2d ${bundle.summary.nativeRuntimeLive2dActivePoseCount}/${bundle.summary.nativeRuntimeLive2dSourceCount} active payloads ${bundle.summary.nativeRuntimeLive2dPosePayloadCount} missing ${bundle.summary.nativeRuntimeLive2dMissingPoseCount} / vrm ${bundle.summary.nativeRuntimeVrmActivePoseCount}/${bundle.summary.nativeRuntimeVrmSourceCount} active payloads ${bundle.summary.nativeRuntimeVrmPosePayloadCount} missing ${bundle.summary.nativeRuntimeVrmMissingPoseCount} / renderer ${bundle.summary.nativeRuntimeVrmRendererStatus} ${bundle.summary.nativeRuntimeVrmRendererBackend} rendered ${bundle.summary.nativeRuntimeVrmRenderedSourceCount}/${bundle.summary.nativeRuntimeVrmSourceCount} models ${bundle.summary.nativeRuntimeVrmModelLoadedCount} versions ${bundle.summary.nativeRuntimeVrmModelVersions.join("/") || "-"} bones ${bundle.summary.nativeRuntimeVrmHumanoidBoneCount} expressions ${bundle.summary.nativeRuntimeVrmExpressionCount} mesh primitives ${bundle.summary.nativeRuntimeVrmMeshPrimitiveCount} triangles ${bundle.summary.nativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${bundle.summary.nativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${bundle.summary.nativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${bundle.summary.nativeRuntimeVrmSkinJointCount} position accessors ${bundle.summary.nativeRuntimeVrmPositionAccessorCount} normals ${bundle.summary.nativeRuntimeVrmNormalAccessorCount} uvs ${bundle.summary.nativeRuntimeVrmTexcoordAccessorCount} vertices ${bundle.summary.nativeRuntimeVrmVertexCount} indices ${bundle.summary.nativeRuntimeVrmIndexCount} bounds ${bundle.summary.nativeRuntimeVrmBoundsAccessorCount} skin attrs ${bundle.summary.nativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${bundle.summary.nativeRuntimeVrmMorphTargetCount} materials ${bundle.summary.nativeRuntimeVrmMaterialCount} transparent materials ${bundle.summary.nativeRuntimeVrmTransparentMaterialCount} textures ${bundle.summary.nativeRuntimeVrmTextureCount} images ${bundle.summary.nativeRuntimeVrmImageCount} unsupported image mimes ${bundle.summary.nativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${bundle.summary.nativeRuntimeVrmPoseBoneAppliedCount}/${bundle.summary.nativeRuntimeVrmPoseBoneCount} unsupported ${bundle.summary.nativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${bundle.summary.nativeRuntimeVrmPoseExpressionAppliedCount}/${bundle.summary.nativeRuntimeVrmPoseExpressionCount} unsupported ${bundle.summary.nativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${bundle.summary.nativeRuntimeVrmRenderMissingCount} failed ${bundle.summary.nativeRuntimeVrmRenderFailureCount} / stale ${bundle.summary.nativeRuntimeStale ? "yes" : "no"} / congested ${bundle.summary.nativeRuntimeCongested ? "yes" : "no"} / queue ${bundle.summary.nativeRuntimeQueuedItems}/${bundle.summary.nativeRuntimeCacheSize}`,
+    `- Encoder fail-closed: terminal ${bundle.summary.nativeRuntimeEncoderTerminalFailureCount} / issued ${bundle.summary.nativeRuntimeEncoderTerminalFailureIssued ? "yes" : "no"} / consecutive ${bundle.summary.nativeRuntimeEncoderFailureVideoConsecutiveCount} video ${bundle.summary.nativeRuntimeEncoderFailureAudioConsecutiveCount} audio / last ${bundle.summary.nativeRuntimeEncoderLastFailureMedia || "-"} ${bundle.summary.nativeRuntimeEncoderLastFailureReason || "-"}`,
+    `- Current VRM render telemetry: ${formatVrmRenderTelemetry(bundle.summary.nativeRuntimeVrmRenderAttemptCount, bundle.summary.nativeRuntimeVrmRenderSuccessCount, bundle.summary.nativeRuntimeVrmRenderFailureAttemptCount, bundle.summary.nativeRuntimeVrmRenderCoalescedRequestCount, bundle.summary.nativeRuntimeVrmLastRenderDurationMs, bundle.summary.nativeRuntimeVrmMaxRenderDurationMs, bundle.summary.nativeRuntimeVrmLastRenderFailureCode)}`,
+    `- Current native network: ${formatSupportNetworkEvidence(toSupportNetworkEvidence(bundle.diagnostics.nativeRuntime?.device?.network))}`,
+    `- Native audio encoder recovery: attempts ${bundle.summary.nativeRuntimeAudioEncoderRecoveryAttemptCount} / recovered ${bundle.summary.nativeRuntimeAudioEncoderRecoverySuccessCount} / failed ${bundle.summary.nativeRuntimeAudioEncoderRecoveryFailureCount} / consecutive ${bundle.summary.nativeRuntimeAudioEncoderRecoveryConsecutiveFailureCount} / pending ${bundle.summary.nativeRuntimeAudioEncoderRecoveryPending ? "yes" : "no"} / retry ${bundle.summary.nativeRuntimeAudioEncoderRecoveryRetryAfterMs}ms / suppressed buffers ${bundle.summary.nativeRuntimeAudioEncoderRecoverySuppressedInputBufferCount} / dropped input frames ${bundle.summary.nativeRuntimeAudioEncoderRecoveryDroppedInputFrameCount} / discarded queued frames ${bundle.summary.nativeRuntimeAudioEncoderRecoveryDiscardedQueuedFrameCount} / last ${bundle.summary.nativeRuntimeAudioEncoderRecoveryLastStatus} ${bundle.summary.nativeRuntimeAudioEncoderRecoveryLastReason || "-"} at ${bundle.summary.nativeRuntimeAudioEncoderRecoveryLastRecoveryAt || "-"}`,
+    `- Android playback capture: ${bundle.summary.nativeRuntimePlaybackCaptureReady ? "ready" : "not-ready"} / ${bundle.summary.nativeRuntimePlaybackCaptureStatus} ${bundle.summary.nativeRuntimePlaybackCaptureBackend} / ${bundle.summary.nativeRuntimePlaybackCaptureSampleRate} Hz / ${bundle.summary.nativeRuntimePlaybackCaptureDurationSeconds.toFixed(1)}s / captured ${bundle.summary.nativeRuntimePlaybackCapturedFrames} / dropped ${bundle.summary.nativeRuntimePlaybackDroppedFrames} (${(bundle.summary.nativeRuntimePlaybackCaptureDropRatio * 100).toFixed(2)}%) / underrun ${bundle.summary.nativeRuntimePlaybackUnderrunFrames} (${(bundle.summary.nativeRuntimePlaybackCaptureUnderrunRatio * 100).toFixed(2)}%) / buffered ${bundle.summary.nativeRuntimePlaybackBufferedFrames} frames (${bundle.summary.nativeRuntimePlaybackCaptureBufferedMs === null ? "n/a" : `${Math.round(bundle.summary.nativeRuntimePlaybackCaptureBufferedMs)}ms`})`,
+    `- Mic capture recovery: ${bundle.summary.nativeRuntimeMicCaptureStatus} ${bundle.summary.nativeRuntimeMicCaptureBackend} / ${bundle.summary.nativeRuntimeMicCaptureSampleRate} Hz / fallback ${bundle.summary.nativeRuntimeMicCaptureFallbackFrames} frames / events ${bundle.summary.nativeRuntimeMicCaptureLifecycleEventCount} / routes ${bundle.summary.nativeRuntimeMicCaptureRouteChangeCount} / interruptions ${bundle.summary.nativeRuntimeMicCaptureInterruptionCount} / recovered ${bundle.summary.nativeRuntimeMicCaptureRecoveryCount} / failed ${bundle.summary.nativeRuntimeMicCaptureRecoveryFailureCount} / unrecovered ${bundle.summary.nativeRuntimeMicCaptureUnrecoveredEventCount} / suspended ${bundle.summary.nativeRuntimeMicCaptureSuspended ? "yes" : "no"} / last ${bundle.summary.nativeRuntimeMicCaptureLastRecoveryReason || "-"} at ${bundle.summary.nativeRuntimeMicCaptureLastRecoveryAt || "-"}`,
+    `- Playback capture recovery: ${bundle.summary.nativeRuntimePlaybackCaptureStatus} ${bundle.summary.nativeRuntimePlaybackCaptureBackend} / ${bundle.summary.nativeRuntimePlaybackCaptureSampleRate} Hz / events ${bundle.summary.nativeRuntimePlaybackCaptureLifecycleEventCount} / routes ${bundle.summary.nativeRuntimePlaybackCaptureRouteChangeCount} / interruptions ${bundle.summary.nativeRuntimePlaybackCaptureInterruptionCount} / recovered ${bundle.summary.nativeRuntimePlaybackCaptureRecoveryCount} / failed ${bundle.summary.nativeRuntimePlaybackCaptureRecoveryFailureCount} / unrecovered ${bundle.summary.nativeRuntimePlaybackCaptureUnrecoveredEventCount} / suspended ${bundle.summary.nativeRuntimePlaybackCaptureSuspended ? "yes" : "no"} / last ${bundle.summary.nativeRuntimePlaybackCaptureLastRecoveryReason || "-"} at ${bundle.summary.nativeRuntimePlaybackCaptureLastRecoveryAt || "-"}`,
+    `- Audio monitor recovery: events ${bundle.summary.nativeRuntimeMonitorLifecycleEventCount} / routes ${bundle.summary.nativeRuntimeMonitorRouteChangeCount} / interruptions ${bundle.summary.nativeRuntimeMonitorInterruptionCount} / recovered ${bundle.summary.nativeRuntimeMonitorRecoveryCount} / failed ${bundle.summary.nativeRuntimeMonitorRecoveryFailureCount} / suspended ${bundle.summary.nativeRuntimeMonitorSuspended ? "yes" : "no"} / last ${bundle.summary.nativeRuntimeMonitorLastRecoveryReason || "-"} at ${bundle.summary.nativeRuntimeMonitorLastRecoveryAt || "-"}`,
     `- Audio monitor route: ${bundle.summary.audioMonitorRouteStatus} / ${bundle.summary.audioMonitorRouteOutputName} / headphones ${bundle.summary.audioMonitorRouteHeadphonesConnected ? "yes" : "no"} / stale ${bundle.summary.audioMonitorRouteStale ? "yes" : "no"}`,
+    "",
+    "Encrypted Evidence Persistence",
+    `- Status: ${bundle.evidencePersistence.status} / ${bundle.evidencePersistence.pendingCount} pending`,
+    `- Validation runs: ${bundle.evidencePersistence.validationRuns.status} / ${bundle.evidencePersistence.validationRuns.pendingCount} pending / ${bundle.evidencePersistence.validationRuns.message || "-"}`,
+    `- Session summaries: ${bundle.evidencePersistence.sessionSummaries.status} / ${bundle.evidencePersistence.sessionSummaries.pendingCount} pending / ${bundle.evidencePersistence.sessionSummaries.message || "-"}`,
+    `- Summary: ${bundle.evidencePersistence.summary}`,
+    `- Action: ${bundle.evidencePersistence.action}`,
     "",
     "Commercial Validation",
     `- Status: ${bundle.summary.validationStatus}`,
@@ -1521,8 +2089,10 @@ export const formatSupportBundle = (bundle: SupportBundle, options: SupportBundl
     `- Evidence physical devices: ${bundle.summary.validationEvidencePhysicalDeviceRunCount} retained / ${bundle.summary.validationEvidencePhysicalDeviceReadyCount} ready / ${bundle.summary.validationEvidencePhysicalDeviceWarningCount} warn / ${bundle.summary.validationEvidencePhysicalDeviceFailureCount} fail / iOS ${bundle.summary.validationEvidencePhysicalDeviceIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidencePhysicalDeviceAndroidPass ? "pass" : "missing"} / Android publisher ${bundle.summary.validationEvidenceAndroidPublisherModeAndroidPass ? "pass" : "missing"}`,
     `- Evidence monitor hold: ${bundle.summary.validationEvidenceMonitorHoldRunCount} retained / ${bundle.summary.validationEvidenceMonitorHoldReadyCount} ready / ${bundle.summary.validationEvidenceMonitorHoldWarningCount} warn / ${bundle.summary.validationEvidenceMonitorHoldFailureCount} fail / iOS ${bundle.summary.validationEvidenceMonitorHoldIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidenceMonitorHoldAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestMonitorHoldStatus ?? "-"} ${bundle.summary.validationEvidenceLatestMonitorHoldDurationSeconds}s ${bundle.summary.validationEvidenceLatestMonitorHoldSampleCount} samples / ${bundle.summary.validationEvidenceLatestMonitorHoldStability ?? "-"} / avg ${bundle.summary.validationEvidenceLatestMonitorHoldAverageBitrateKbps} kbps ${bundle.summary.validationEvidenceLatestMonitorHoldAverageFps} fps / min ${bundle.summary.validationEvidenceLatestMonitorHoldMinimumBitrateKbps} kbps ${bundle.summary.validationEvidenceLatestMonitorHoldMinimumFps} fps / drops ${bundle.summary.validationEvidenceLatestMonitorHoldDroppedFrameIncrease} / reconnects ${bundle.summary.validationEvidenceLatestMonitorHoldObservedReconnectAttempts}`,
     `- Evidence native runtime: ${bundle.summary.validationEvidenceNativeRuntimeRunCount} retained / ${bundle.summary.validationEvidenceNativeRuntimeReadyCount} ready / ${bundle.summary.validationEvidenceNativeRuntimeWarningCount} warn / ${bundle.summary.validationEvidenceNativeRuntimeFailureCount} fail / iOS ${bundle.summary.validationEvidenceNativeRuntimeIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidenceNativeRuntimeAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestNativeRuntimeStatus ?? "-"} ${bundle.summary.validationEvidenceLatestNativeRuntimePlatform ?? "-"} / encoders ${bundle.summary.validationEvidenceLatestNativeRuntimeVideoEncoderBackend}/${bundle.summary.validationEvidenceLatestNativeRuntimeAudioEncoderBackend} / MediaCodec probe ${bundle.summary.validationEvidenceLatestNativeRuntimeEncoderProbeStatus} ${bundle.summary.validationEvidenceLatestNativeRuntimeEncoderProbeVideoBackend}/${bundle.summary.validationEvidenceLatestNativeRuntimeEncoderProbeAudioBackend} / sent ${bundle.summary.validationEvidenceLatestNativeRuntimeSentVideoFrames} video ${bundle.summary.validationEvidenceLatestNativeRuntimeSentAudioFrames} audio / bytes ${bundle.summary.validationEvidenceLatestNativeRuntimeBytesWritten} / frame interval ${bundle.summary.validationEvidenceLatestNativeRuntimeVideoFrameIntervalSampleCount} samples avg ${bundle.summary.validationEvidenceLatestNativeRuntimeVideoFrameIntervalAverageMs}ms max ${bundle.summary.validationEvidenceLatestNativeRuntimeVideoFrameIntervalMaxMs}ms jitter ${bundle.summary.validationEvidenceLatestNativeRuntimeVideoFrameIntervalJitterMs}ms / overlays applied ${bundle.summary.validationEvidenceLatestNativeRuntimeCompositionAppliedCount}${formatKinds(bundle.summary.validationEvidenceLatestNativeRuntimeCompositionAppliedKinds)} skipped ${bundle.summary.validationEvidenceLatestNativeRuntimeCompositionSkippedCount}${formatKinds(bundle.summary.validationEvidenceLatestNativeRuntimeCompositionSkippedKinds)} / live reloads ${bundle.summary.validationEvidenceLatestNativeRuntimeLiveRenderGraphReloadCount} rejected ${bundle.summary.validationEvidenceLatestNativeRuntimeLiveRenderGraphRejectedUpdateCount} / assets ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetLoadedCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetCount} loaded / ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetDecodedCount} decoded / decoded pixels ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetDecodedPixelCount} / ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetCompositedCount} composited / composited pixels ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetCompositedPixelCount} / ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetMissingCount} missing / app-group ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetAppGroupLoadedCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetAppGroupCount} loaded / ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetAppGroupDecodedPixelCount} / ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetAppGroupCompositedCount} composited / composited pixels ${bundle.summary.validationEvidenceLatestNativeRuntimeStillImageAssetAppGroupCompositedPixelCount} / live2d ${bundle.summary.validationEvidenceLatestNativeRuntimeLive2dActivePoseCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeLive2dSourceCount} active payloads ${bundle.summary.validationEvidenceLatestNativeRuntimeLive2dPosePayloadCount} missing ${bundle.summary.validationEvidenceLatestNativeRuntimeLive2dMissingPoseCount} / vrm ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmActivePoseCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeVrmSourceCount} active payloads ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPosePayloadCount} missing ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmMissingPoseCount} / renderer ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmRendererStatus} ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmRendererBackend} rendered ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderedSourceCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeVrmSourceCount} models ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmModelLoadedCount} versions ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmModelVersions.join("/") || "-"} bones ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmHumanoidBoneCount} expressions ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmExpressionCount} mesh primitives ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmMeshPrimitiveCount} triangles ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmSkinJointCount} position accessors ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPositionAccessorCount} normals ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmNormalAccessorCount} uvs ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmTexcoordAccessorCount} vertices ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmVertexCount} indices ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmIndexCount} bounds ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmBoundsAccessorCount} skin attrs ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmMorphTargetCount} materials ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmMaterialCount} transparent materials ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmTransparentMaterialCount} textures ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmTextureCount} images ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmImageCount} unsupported image mimes ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPoseBoneAppliedCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPoseBoneCount} unsupported ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPoseExpressionAppliedCount}/${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPoseExpressionCount} unsupported ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderMissingCount} failed ${bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderFailureCount} / congested ${bundle.summary.validationEvidenceLatestNativeRuntimeCongested ? "yes" : "no"} / queue ${bundle.summary.validationEvidenceLatestNativeRuntimeQueuedItems}/${bundle.summary.validationEvidenceLatestNativeRuntimeCacheSize}`,
+    `- Evidence VRM render telemetry: ${formatVrmRenderTelemetry(bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderAttemptCount, bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderSuccessCount, bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderFailureAttemptCount, bundle.summary.validationEvidenceLatestNativeRuntimeVrmRenderCoalescedRequestCount, bundle.summary.validationEvidenceLatestNativeRuntimeVrmLastRenderDurationMs, bundle.summary.validationEvidenceLatestNativeRuntimeVrmMaxRenderDurationMs, bundle.summary.validationEvidenceLatestNativeRuntimeVrmLastRenderFailureCode)}`,
     `- Evidence face tracking: ${bundle.summary.validationEvidenceFaceTrackingRunCount} retained / ${bundle.summary.validationEvidenceFaceTrackingReadyCount} ready / ${bundle.summary.validationEvidenceFaceTrackingWarningCount} warn / iOS ${bundle.summary.validationEvidenceFaceTrackingIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidenceFaceTrackingAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestFaceTrackingStatus ?? "-"} ${bundle.summary.validationEvidenceLatestFaceTrackingRuntimeStatus ?? "-"} / age ${bundle.summary.validationEvidenceLatestFaceTrackingRuntimeAgeMs === null ? "-" : `${bundle.summary.validationEvidenceLatestFaceTrackingRuntimeAgeMs} ms`} / fresh ${bundle.summary.validationEvidenceLatestFaceTrackingRuntimeFresh ? "yes" : "no"} / landmarks ${Math.round(bundle.summary.validationEvidenceLatestFaceTrackingFaceLandmarkConfidence * 100)}% ${bundle.summary.validationEvidenceLatestFaceTrackingFaceLandmarkReady ? "ready" : "not-ready"} / attenuation motion ${Math.round(bundle.summary.validationEvidenceLatestFaceTrackingLandmarkMotionScale * 100)}% controls ${Math.round(bundle.summary.validationEvidenceLatestFaceTrackingFaceControlScale * 100)}% / prepared ${bundle.summary.validationEvidenceLatestFaceTrackingPreparedPngTuberCount} / VRM ${bundle.summary.validationEvidenceLatestFaceTrackingVisibleVrmCount} renderer ${bundle.summary.validationEvidenceLatestFaceTrackingNativeVrmRendererReady ? "ready" : "not-ready"} / moving ${bundle.summary.validationEvidenceLatestFaceTrackingActiveMotionCount} / rig quality ${bundle.summary.validationEvidenceLatestFaceTrackingRigQualityScore}/100 ${bundle.summary.validationEvidenceLatestFaceTrackingRigQualityGrade ?? "blocked"} / semantic ${bundle.summary.validationEvidenceLatestFaceTrackingRigSemanticSegmentScore}/100 / eye-mouth ${bundle.summary.validationEvidenceLatestFaceTrackingRigEyeMouthSegmentScore}/100 / anchors ${bundle.summary.validationEvidenceLatestFaceTrackingRigHorizontalAnchorScore}/100`,
-    `- Evidence audio: ${bundle.summary.validationEvidenceAudioRunCount} retained / ${bundle.summary.validationEvidenceAudioReadyCount} ready / ${bundle.summary.validationEvidenceAudioWarningCount} warn / iOS ${bundle.summary.validationEvidenceAudioIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidenceAudioAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestAudioStatus ?? "-"} ${bundle.summary.validationEvidenceLatestAudioPresetId ?? "-"} / monitor ${bundle.summary.validationEvidenceLatestAudioMonitorEnabled ? "on" : "off"} / headphones-only ${bundle.summary.validationEvidenceLatestAudioMonitorHeadphonesOnly ? "yes" : "no"} / route ${bundle.summary.validationEvidenceLatestAudioMonitorRouteStatus ?? "-"} ${bundle.summary.validationEvidenceLatestAudioOutputRoute ?? "-"} ${bundle.summary.validationEvidenceLatestAudioOutputName ?? "-"} / headphones ${bundle.summary.validationEvidenceLatestAudioHeadphonesConnected ? "yes" : "no"} / stale ${bundle.summary.validationEvidenceLatestAudioRouteStale ? "yes" : "no"} / native monitor ${bundle.summary.validationEvidenceLatestAudioNativeMonitorReported ? (bundle.summary.validationEvidenceLatestAudioNativeMonitorRunning ? "running" : "reported") : "missing"} ${bundle.summary.validationEvidenceLatestAudioNativeMonitorWrittenFrames}/${bundle.summary.validationEvidenceLatestAudioNativeMonitorDroppedFrames} frames ${bundle.summary.validationEvidenceLatestAudioNativeMonitorRoute ?? "-"} ${bundle.summary.validationEvidenceLatestAudioNativeMonitorOutputName ?? "-"} / route-match ${bundle.summary.validationEvidenceLatestAudioNativeMonitorRouteMatchesOutput ? "yes" : "no"} / buffers ${bundle.summary.validationEvidenceLatestAudioNativeMonitorWrittenBuffers}/${bundle.summary.validationEvidenceLatestAudioNativeMonitorDroppedBuffers} / latency ${bundle.summary.validationEvidenceLatestAudioMonitorLatencyMs === null ? "missing" : `${bundle.summary.validationEvidenceLatestAudioMonitorLatencyMs}ms`} ${bundle.summary.validationEvidenceLatestAudioMonitorLatencyStatus ?? "-"} / source ${bundle.summary.validationEvidenceLatestAudioMonitorLatencySource ?? "-"} / budget ${bundle.summary.validationEvidenceLatestAudioMonitorLatencyBudgetMs}ms / bluetooth ${bundle.summary.validationEvidenceLatestAudioBluetoothRoute ? "yes" : "no"} / bluetooth reviewed ${bundle.summary.validationEvidenceLatestAudioBluetoothTuningReviewed ? "yes" : "no"} / tuning ${bundle.summary.validationEvidenceLatestAudioMonitorTuningNote ?? "-"} / samples ${bundle.summary.validationEvidenceLatestAudioLevelSampleCount} / peak ${Math.round(bundle.summary.validationEvidenceLatestAudioPeakLevel * 100)}% / clipped ${bundle.summary.validationEvidenceLatestAudioClippedLevelCount}`,
+    `- Evidence audio: ${bundle.summary.validationEvidenceAudioRunCount} retained / ${bundle.summary.validationEvidenceAudioReadyCount} ready / ${bundle.summary.validationEvidenceAudioWarningCount} warn / iOS ${bundle.summary.validationEvidenceAudioIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidenceAudioAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestAudioStatus ?? "-"} ${bundle.summary.validationEvidenceLatestAudioPresetId ?? "-"} / mic-fx ${bundle.summary.validationEvidenceLatestAudioMicEffectsSettingsSource ?? "missing"} match ${bundle.summary.validationEvidenceLatestAudioMicEffectsSettingsMatchProfile ? "yes" : "no"} / duck ${bundle.summary.validationEvidenceLatestAudioDuckingEnabled ? "on" : "off"} ${bundle.summary.validationEvidenceLatestAudioDuckingSupported ? "supported" : "unavailable"} ${bundle.summary.validationEvidenceLatestAudioDuckingActive ? "active" : "idle"} ${bundle.summary.validationEvidenceLatestAudioDuckedFrames} frames gain ${Math.round(bundle.summary.validationEvidenceLatestAudioDuckingCurrentGain * 100)}% max ${bundle.summary.validationEvidenceLatestAudioMaximumDuckingReductionDb}dB ${bundle.summary.validationEvidenceLatestAudioDuckingBackend ?? "-"} / monitor ${bundle.summary.validationEvidenceLatestAudioMonitorEnabled ? "on" : "off"} / headphones-only ${bundle.summary.validationEvidenceLatestAudioMonitorHeadphonesOnly ? "yes" : "no"} / route ${bundle.summary.validationEvidenceLatestAudioMonitorRouteStatus ?? "-"} ${bundle.summary.validationEvidenceLatestAudioOutputRoute ?? "-"} ${bundle.summary.validationEvidenceLatestAudioOutputName ?? "-"} / headphones ${bundle.summary.validationEvidenceLatestAudioHeadphonesConnected ? "yes" : "no"} / stale ${bundle.summary.validationEvidenceLatestAudioRouteStale ? "yes" : "no"} / native monitor ${bundle.summary.validationEvidenceLatestAudioNativeMonitorReported ? (bundle.summary.validationEvidenceLatestAudioNativeMonitorRunning ? "running" : "reported") : "missing"} ${bundle.summary.validationEvidenceLatestAudioNativeMonitorWrittenFrames}/${bundle.summary.validationEvidenceLatestAudioNativeMonitorDroppedFrames} frames ${bundle.summary.validationEvidenceLatestAudioNativeMonitorRoute ?? "-"} ${bundle.summary.validationEvidenceLatestAudioNativeMonitorOutputName ?? "-"} / route-match ${bundle.summary.validationEvidenceLatestAudioNativeMonitorRouteMatchesOutput ? "yes" : "no"} / buffers ${bundle.summary.validationEvidenceLatestAudioNativeMonitorWrittenBuffers}/${bundle.summary.validationEvidenceLatestAudioNativeMonitorDroppedBuffers} / latency ${bundle.summary.validationEvidenceLatestAudioMonitorLatencyMs === null ? "missing" : `${bundle.summary.validationEvidenceLatestAudioMonitorLatencyMs}ms`} ${bundle.summary.validationEvidenceLatestAudioMonitorLatencyStatus ?? "-"} / source ${bundle.summary.validationEvidenceLatestAudioMonitorLatencySource ?? "-"} / budget ${bundle.summary.validationEvidenceLatestAudioMonitorLatencyBudgetMs}ms / bluetooth ${bundle.summary.validationEvidenceLatestAudioBluetoothRoute ? "yes" : "no"} / bluetooth reviewed ${bundle.summary.validationEvidenceLatestAudioBluetoothTuningReviewed ? "yes" : "no"} / tuning ${bundle.summary.validationEvidenceLatestAudioMonitorTuningNote ?? "-"} / samples ${bundle.summary.validationEvidenceLatestAudioLevelSampleCount} / peak ${Math.round(bundle.summary.validationEvidenceLatestAudioPeakLevel * 100)}% / clipped ${bundle.summary.validationEvidenceLatestAudioClippedLevelCount}`,
+    `- Evidence mic activity: expected ${bundle.summary.validationEvidenceLatestAudioMicExpected === null ? "missing" : bundle.summary.validationEvidenceLatestAudioMicExpected ? "yes" : "no"} / ${bundle.summary.validationEvidenceLatestAudioMicActivityStatus ?? "missing"} ${bundle.summary.validationEvidenceLatestAudioMicActivitySource ?? "none"} / observations ${bundle.summary.validationEvidenceLatestAudioMicActivityObservationCount} / peak ${Math.round(bundle.summary.validationEvidenceLatestAudioMicActivityPeakLevel * 100)}% / active ${bundle.summary.validationEvidenceLatestAudioMicActivityActivePercent}% / session ${bundle.summary.validationEvidenceLatestAudioMicActivitySessionId ?? "missing"} / observed ${bundle.summary.validationEvidenceLatestAudioMicActivityObservedAt ?? "none"} / started ${bundle.summary.validationEvidenceLatestAudioMicActivitySessionStartedAt ?? "missing"} / ended ${bundle.summary.validationEvidenceLatestAudioMicActivitySessionEndedAt ?? "missing"} / fresh-at-end ${bundle.summary.validationEvidenceLatestAudioMicActivityFreshAtEnd ? "yes" : "no"}`,
     `- Evidence chat readout: ${bundle.summary.validationEvidenceChatReadoutRunCount} retained / ${bundle.summary.validationEvidenceChatReadoutReadyCount} ready / ${bundle.summary.validationEvidenceChatReadoutWarningCount} warn / iOS ${bundle.summary.validationEvidenceChatReadoutIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidenceChatReadoutAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestChatReadoutStatus ?? "-"} ${bundle.summary.validationEvidenceLatestChatReadoutConnectionPhase ?? "-"} / spoken ${bundle.summary.validationEvidenceLatestChatReadoutSpokenMessageCount} / failed ${bundle.summary.validationEvidenceLatestChatReadoutSpeechFailureCount}`,
     `- Evidence quality automation: ${bundle.summary.validationEvidenceQualityAutomationRunCount} retained / live ${bundle.summary.validationEvidenceQualityAutomationLiveUpdateCount} / next-start ${bundle.summary.validationEvidenceQualityAutomationNextTargetCount} / failed ${bundle.summary.validationEvidenceQualityAutomationFailureCount} / latest ${bundle.summary.validationEvidenceLatestQualityAutomationStatus ?? "-"} ${bundle.summary.validationEvidenceLatestQualityAutomationSummary ?? "-"}`,
     `- Evidence platform dashboard: ${bundle.summary.validationEvidencePlatformPublishingRunCount} retained / ${bundle.summary.validationEvidencePlatformPublishingReadyCount} ready / ${bundle.summary.validationEvidencePlatformPublishingFreshCount} fresh / ${bundle.summary.validationEvidencePlatformPublishingFreshnessWarningCount} freshness warn / ${bundle.summary.validationEvidencePlatformPublishingWarningCount} warn / ${bundle.summary.validationEvidencePlatformPublishingFailureCount} fail / iOS ${bundle.summary.validationEvidencePlatformPublishingIosPass ? "pass" : "missing"} / Android ${bundle.summary.validationEvidencePlatformPublishingAndroidPass ? "pass" : "missing"} / latest ${bundle.summary.validationEvidenceLatestPlatformPublishingStatus ?? "-"} ${bundle.summary.validationEvidenceLatestPlatformPublishingSummary ?? "-"}`,
@@ -1538,7 +2108,8 @@ export const formatSupportBundle = (bundle: SupportBundle, options: SupportBundl
     "",
     "Profile",
     `- Android publisher: ${bundle.profile.androidPublisherMode ?? "unknown"}`,
-    `- Mic effects: ${bundle.profile.micEffects.enabled ? bundle.profile.micEffects.presetId : "off"}`,
+    `- Mic effects: ${bundle.profile.micEffects.enabled ? bundle.profile.micEffects.presetId : "off"} / gain ${bundle.profile.micEffects.inputGainDb} dB / gate ${bundle.profile.micEffects.noiseGateDb} dB / compression ${bundle.profile.micEffects.compression} / advanced ${bundle.profile.micEffects.compressorAdvancedEnabled ? "on" : "off"} threshold ${bundle.profile.micEffects.compressorThresholdDb} dB ratio ${bundle.profile.micEffects.compressorRatio}:1 knee ${bundle.profile.micEffects.compressorKneeDb} dB attack ${bundle.profile.micEffects.compressorAttackMs} ms release ${bundle.profile.micEffects.compressorReleaseMs} ms makeup ${bundle.profile.micEffects.compressorMakeupGainDb} dB / EQ ${bundle.profile.micEffects.eqLowDb}/${bundle.profile.micEffects.eqMidDb}/${bundle.profile.micEffects.eqHighDb} dB / pitch ${bundle.profile.micEffects.voicePitchSemitones} st / reverb ${bundle.profile.micEffects.reverbMix} / duck ${bundle.profile.micEffects.duckingEnabled ? "on" : "off"} threshold ${bundle.profile.micEffects.duckingThresholdDb} dB amount ${bundle.profile.micEffects.duckingAttenuationDb} dB attack ${bundle.profile.micEffects.duckingAttackMs} ms hold ${bundle.profile.micEffects.duckingHoldMs} ms release ${bundle.profile.micEffects.duckingReleaseMs} ms`,
+    `- Native mic DSP latency: ${bundle.diagnostics.nativeRuntime?.audioProcessing?.micEffectsAlgorithmicLatencyMs ?? 0} ms / app audio aligned ${bundle.diagnostics.nativeRuntime?.audioProcessing?.micEffectsAppAudioAligned === true ? "yes" : "no"} / timestamp adjusted ${bundle.diagnostics.nativeRuntime?.audioProcessing?.micEffectsTimestampAdjusted === true ? "yes" : "no"}`,
     `- Broadcast mix: ${formatBroadcastMixerSummary(bundle.profile.broadcastMixer)}`,
     `- Audio peak guard: ${bundle.diagnostics.audio.audioGuard.status} / ${bundle.diagnostics.audio.audioGuard.summary}`,
     `- Mic monitor: ${bundle.profile.micEffects.monitorEnabled ? "on" : "off"} / headphones-only ${bundle.profile.micEffects.monitorHeadphonesOnly ? "on" : "off"}`,
@@ -1546,12 +2117,12 @@ export const formatSupportBundle = (bundle: SupportBundle, options: SupportBundl
     `- Platform chat: ${bundle.profile.platformChat.enabled ? bundle.profile.platformChat.platform : "off"}`,
     `- Publishing: title ${bundle.profile.platformPublishing.titleLength} chars / description ${bundle.profile.platformPublishing.descriptionLength} chars`,
     `- Publishing status checked: YouTube ${bundle.profile.platformPublishing.youtubeStatusCheckedAt || "-"} / Twitch ${bundle.profile.platformPublishing.twitchStatusCheckedAt || "-"}`,
-    `- Publishing status freshness: ${bundle.summary.platformPublishingFreshnessStatus} / ${bundle.summary.platformPublishingFreshnessSummary}`,
+    `- Publishing status freshness: ${bundle.summary.platformPublishingFreshnessStatus} / checked ${bundle.summary.platformPublishingFreshnessCheckedAt || "-"} / ${bundle.summary.platformPublishingFreshnessSummary}`,
     `- Publishing freshness action: ${bundle.summary.platformPublishingFreshnessRecommendation}`
   ].join("\n");
 
   return restoreSupportBundleEndpointLine(
-    redactSecretsFromText(formatted, options.secrets ?? []),
+    redactSupportBundleTextPreservingFingerprints(formatted, bundle, options.secrets ?? []),
     bundle.target.host,
     bundle.target.application,
     options.secrets ?? []
@@ -1563,24 +2134,153 @@ const restoreSupportBundleExportFields = (
   bundle: SupportBundle,
   secrets: string[]
 ): SupportBundle => {
+  const restoredBundle: SupportBundle = {
+    ...redactedBundle,
+    summary: {
+      ...redactedBundle.summary,
+      sceneFingerprint: restoreGeneratedFingerprint(
+        redactedBundle.summary.sceneFingerprint,
+        bundle.summary.sceneFingerprint,
+        secrets
+      ),
+      validationEvidenceFingerprint: restoreGeneratedFingerprint(
+        redactedBundle.summary.validationEvidenceFingerprint,
+        bundle.summary.validationEvidenceFingerprint,
+        secrets
+      ),
+      validationEvidenceLatestRunFingerprint: restoreGeneratedFingerprint(
+        redactedBundle.summary.validationEvidenceLatestRunFingerprint,
+        bundle.summary.validationEvidenceLatestRunFingerprint,
+        secrets
+      ),
+      validationEvidenceRunManifest: redactedBundle.summary.validationEvidenceRunManifest.map((run, index) => {
+        const originalRun = bundle.summary.validationEvidenceRunManifest[index];
+        if (!originalRun) {
+          return run;
+        }
+        return {
+          ...run,
+          fingerprint: restoreGeneratedFingerprint(run.fingerprint, originalRun.fingerprint, secrets),
+          sceneFingerprint: restoreGeneratedFingerprint(run.sceneFingerprint, originalRun.sceneFingerprint, secrets)
+        };
+      })
+    },
+    scene: {
+      ...redactedBundle.scene,
+      fingerprint: restoreGeneratedFingerprint(redactedBundle.scene.fingerprint, bundle.scene.fingerprint, secrets)
+    },
+    diagnostics: {
+      ...redactedBundle.diagnostics,
+      scene: {
+        ...redactedBundle.diagnostics.scene,
+        fingerprint: restoreGeneratedFingerprint(
+          redactedBundle.diagnostics.scene.fingerprint,
+          bundle.diagnostics.scene.fingerprint,
+          secrets
+        )
+      },
+      validationEvidence: {
+        ...redactedBundle.diagnostics.validationEvidence,
+        fingerprint: restoreGeneratedFingerprint(
+          redactedBundle.diagnostics.validationEvidence.fingerprint,
+          bundle.diagnostics.validationEvidence.fingerprint,
+          secrets
+        ),
+        requiredSceneFingerprint: restoreGeneratedFingerprint(
+          redactedBundle.diagnostics.validationEvidence.requiredSceneFingerprint,
+          bundle.diagnostics.validationEvidence.requiredSceneFingerprint,
+          secrets
+        ),
+        runManifest: restoreValidationManifestFingerprints(
+          redactedBundle.diagnostics.validationEvidence.runManifest,
+          bundle.diagnostics.validationEvidence.runManifest,
+          secrets
+        ),
+        latestRun: restoreValidationRunFingerprints(
+          redactedBundle.diagnostics.validationEvidence.latestRun,
+          bundle.diagnostics.validationEvidence.latestRun,
+          secrets
+        ),
+        latestEligibleRun: restoreValidationRunFingerprints(
+          redactedBundle.diagnostics.validationEvidence.latestEligibleRun,
+          bundle.diagnostics.validationEvidence.latestEligibleRun,
+          secrets
+        ),
+        latestPassingRun: restoreValidationRunFingerprints(
+          redactedBundle.diagnostics.validationEvidence.latestPassingRun,
+          bundle.diagnostics.validationEvidence.latestPassingRun,
+          secrets
+        )
+      }
+    }
+  };
   if (!isSafeSupportBundleExportHost(bundle.target.host, secrets)) {
-    return redactedBundle;
+    return restoredBundle;
   }
   return {
-    ...redactedBundle,
+    ...restoredBundle,
     target: {
-      ...redactedBundle.target,
+      ...restoredBundle.target,
       host: bundle.target.host
     },
     profile: {
-      ...redactedBundle.profile,
+      ...restoredBundle.profile,
       destination: {
-        ...redactedBundle.profile.destination,
+        ...restoredBundle.profile.destination,
         host: bundle.profile.destination.host
       }
     }
   };
 };
+
+const restoreValidationManifestFingerprints = (
+  redactedManifest: StreamDiagnostics["validationEvidence"]["runManifest"],
+  originalManifest: StreamDiagnostics["validationEvidence"]["runManifest"],
+  secrets: string[]
+): StreamDiagnostics["validationEvidence"]["runManifest"] =>
+  redactedManifest.map((run, index) => {
+    const originalRun = originalManifest[index];
+    if (!originalRun) {
+      return run;
+    }
+    return {
+      ...run,
+      fingerprint: restoreGeneratedFingerprint(run.fingerprint, originalRun.fingerprint, secrets),
+      sceneFingerprint: restoreGeneratedFingerprint(run.sceneFingerprint, originalRun.sceneFingerprint, secrets)
+    };
+  });
+
+const restoreValidationRunFingerprints = (
+  redactedRun: StreamDiagnostics["validationEvidence"]["latestRun"],
+  originalRun: StreamDiagnostics["validationEvidence"]["latestRun"],
+  secrets: string[]
+): StreamDiagnostics["validationEvidence"]["latestRun"] => {
+  if (!redactedRun || !originalRun) {
+    return redactedRun;
+  }
+  return {
+    ...redactedRun,
+    fingerprint: restoreGeneratedFingerprint(redactedRun.fingerprint, originalRun.fingerprint, secrets),
+    sceneFingerprint: restoreGeneratedFingerprint(redactedRun.sceneFingerprint, originalRun.sceneFingerprint, secrets)
+  };
+};
+
+const redactSupportBundleTextPreservingFingerprints = (
+  value: string,
+  bundle: SupportBundle,
+  secrets: string[]
+): string =>
+  redactSecretsFromTextPreservingGeneratedFingerprints(
+    value,
+    [
+      bundle.summary.sceneFingerprint,
+      bundle.scene.fingerprint,
+      bundle.summary.validationEvidenceFingerprint,
+      bundle.summary.validationEvidenceLatestRunFingerprint,
+      ...bundle.summary.validationEvidenceRunManifest.flatMap((run) => [run.fingerprint, run.sceneFingerprint])
+    ],
+    secrets
+  );
 
 const restoreSupportBundleEndpointLine = (text: string, host: string, application: string, secrets: string[]): string => {
   if (!isSafeSupportBundleExportHost(host, secrets) || !isSafeSupportBundleExportApplication(application, secrets)) {
@@ -1627,6 +2327,74 @@ const formatBroadcastMixerSummary = (mixer: StudioProfile["broadcastMixer"]): st
 
 const formatKinds = (kinds: string[] | undefined): string => (kinds && kinds.length > 0 ? ` kinds ${kinds.join("/")}` : "");
 
+const formatVrmRenderTelemetry = (
+  attemptCount: number | undefined,
+  successCount: number | undefined,
+  failureAttemptCount: number | undefined,
+  coalescedRequestCount: number | undefined,
+  lastRenderDurationMs: number | undefined,
+  maxRenderDurationMs: number | undefined,
+  lastRenderFailureCode: string | null | undefined
+): string =>
+  `render attempts ${attemptCount ?? 0} success ${successCount ?? 0} failed ${failureAttemptCount ?? 0} coalesced ${coalescedRequestCount ?? 0} last ${lastRenderDurationMs ?? 0}ms max ${maxRenderDurationMs ?? 0}ms last failure ${lastRenderFailureCode || "none"}`;
+
+const toSupportNetworkEvidence = (
+  network: Omit<SupportNetworkEvidence, "reported"> | null | undefined
+): SupportNetworkEvidence => (network ? { reported: true, ...network } : { reported: false });
+
+const readFlattenedSupportNetworkEvidence = (value: unknown): SupportNetworkEvidence => {
+  if (!value || typeof value !== "object") {
+    return { reported: false };
+  }
+
+  const network = value as FlattenedSupportNetworkEvidence;
+  return {
+    reported: network.nativeRuntimeNetworkReported === true,
+    status: network.nativeRuntimeNetworkStatus,
+    transport: network.nativeRuntimeNetworkTransport,
+    constrained: network.nativeRuntimeNetworkConstrained,
+    metered: network.nativeRuntimeNetworkMetered,
+    expensive: network.nativeRuntimeNetworkExpensive,
+    downstreamKbps: network.nativeRuntimeNetworkDownstreamKbps,
+    upstreamKbps: network.nativeRuntimeNetworkUpstreamKbps,
+    changeCount: network.nativeRuntimeNetworkChangeCount,
+    changedAt: network.nativeRuntimeNetworkChangedAt,
+    sampledAt: network.nativeRuntimeNetworkSampledAt
+  };
+};
+
+const formatSupportNetworkEvidence = (network: SupportNetworkEvidence): string => {
+  if (!network.reported) {
+    return "not reported";
+  }
+
+  return [
+    `${network.status || "unknown"} / ${network.transport || "unknown"}`,
+    `bandwidth down ${formatSupportNetworkBandwidth(network.downstreamKbps)} / up ${formatSupportNetworkBandwidth(network.upstreamKbps)}`,
+    `constrained ${formatSupportNetworkBoolean(network.constrained)} / metered ${formatSupportNetworkBoolean(network.metered)} / expensive ${formatSupportNetworkBoolean(network.expensive)}`,
+    `switches ${formatSupportNetworkCount(network.changeCount)}`,
+    `changed ${formatSupportNetworkTimestamp(network.changedAt)}`,
+    `sampled ${formatSupportNetworkTimestamp(network.sampledAt)}`
+  ].join(" / ");
+};
+
+const formatSupportNetworkBandwidth = (value: number | undefined): string =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? `${value} kbps` : "unknown";
+
+const formatSupportNetworkBoolean = (value: boolean | undefined): string =>
+  value === undefined ? "unknown" : value ? "yes" : "no";
+
+const formatSupportNetworkCount = (value: number | undefined): string =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? String(value) : "unknown";
+
+const formatSupportNetworkTimestamp = (value: number | undefined): string => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return "not recorded";
+  }
+  const timestamp = new Date(value);
+  return Number.isFinite(timestamp.getTime()) ? timestamp.toISOString() : "not recorded";
+};
+
 const formatValidationEvidenceRunManifest = (
   manifest: StreamDiagnostics["validationEvidence"]["runManifest"]
 ): string => {
@@ -1645,13 +2413,14 @@ const formatValidationEvidenceRunManifest = (
         `${run.ageDays}d`,
         run.fingerprint,
         `scene ${run.sceneFingerprint || "-"}`,
-        `native ${run.nativeRuntimeStatus ?? "-"} ${run.nativeRuntimePlatform ?? "-"} ${run.nativeRuntimeCompositionStatus ?? "-"} encoders ${run.nativeRuntimeVideoEncoderBackend ?? "-"}/${run.nativeRuntimeAudioEncoderBackend ?? "-"} probe ${run.nativeRuntimeEncoderProbeStatus ?? "-"} ${run.nativeRuntimeEncoderProbeVideoBackend ?? "-"}/${run.nativeRuntimeEncoderProbeAudioBackend ?? "-"} frames ${run.nativeRuntimeSentVideoFrames}/${run.nativeRuntimeSentAudioFrames} bytes ${run.nativeRuntimeBytesWritten} publisher congested ${run.nativeRuntimeCongested ? "yes" : "no"} queue ${run.nativeRuntimeQueuedItems}/${run.nativeRuntimeCacheSize} drops ${run.nativeRuntimeDroppedVideoFrames} video ${run.nativeRuntimeDroppedAudioFrames} audio frame interval ${run.nativeRuntimeVideoFrameIntervalSampleCount} avg ${run.nativeRuntimeVideoFrameIntervalAverageMs}ms max ${run.nativeRuntimeVideoFrameIntervalMaxMs}ms jitter ${run.nativeRuntimeVideoFrameIntervalJitterMs}ms overlays applied ${run.nativeRuntimeCompositionAppliedCount}${formatKinds(run.nativeRuntimeCompositionAppliedKinds)} skipped ${run.nativeRuntimeCompositionSkippedCount}${formatKinds(run.nativeRuntimeCompositionSkippedKinds)} assets ${run.nativeRuntimeStillImageAssetLoadedCount}/${run.nativeRuntimeStillImageAssetCount} decoded ${run.nativeRuntimeStillImageAssetDecodedCount} decoded pixels ${run.nativeRuntimeStillImageAssetDecodedPixelCount} composited ${run.nativeRuntimeStillImageAssetCompositedCount} composited pixels ${run.nativeRuntimeStillImageAssetCompositedPixelCount} runtime ${run.nativeRuntimeCompositorBackend ?? "-"} ${run.nativeRuntimeCompositedFrameCount} frames ${run.nativeRuntimeDroppedFrameCount} dropped ${run.nativeRuntimeCompositionFailureCount} failures live reloads ${run.nativeRuntimeLiveRenderGraphReloadCount} rejected ${run.nativeRuntimeLiveRenderGraphRejectedUpdateCount} app-group ${run.nativeRuntimeStillImageAssetAppGroupLoadedCount}/${run.nativeRuntimeStillImageAssetAppGroupCount} loaded ${run.nativeRuntimeStillImageAssetAppGroupDecodedCount} decoded pixels ${run.nativeRuntimeStillImageAssetAppGroupDecodedPixelCount} ${run.nativeRuntimeStillImageAssetAppGroupCompositedCount} composited pixels ${run.nativeRuntimeStillImageAssetAppGroupCompositedPixelCount} missing ${run.nativeRuntimeStillImageAssetMissingCount} live2d ${run.nativeRuntimeLive2dActivePoseCount}/${run.nativeRuntimeLive2dSourceCount} payloads ${run.nativeRuntimeLive2dPosePayloadCount} missing ${run.nativeRuntimeLive2dMissingPoseCount} vrm ${run.nativeRuntimeVrmActivePoseCount}/${run.nativeRuntimeVrmSourceCount} payloads ${run.nativeRuntimeVrmPosePayloadCount} missing ${run.nativeRuntimeVrmMissingPoseCount} renderer ${run.nativeRuntimeVrmRendererStatus ?? "-"} ${run.nativeRuntimeVrmRendererBackend ?? "-"} rendered ${run.nativeRuntimeVrmRenderedSourceCount}/${run.nativeRuntimeVrmSourceCount} models ${run.nativeRuntimeVrmModelLoadedCount} versions ${run.nativeRuntimeVrmModelVersions.join("/") || "-"} bones ${run.nativeRuntimeVrmHumanoidBoneCount} expressions ${run.nativeRuntimeVrmExpressionCount} mesh primitives ${run.nativeRuntimeVrmMeshPrimitiveCount} triangles ${run.nativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${run.nativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${run.nativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${run.nativeRuntimeVrmSkinJointCount} position accessors ${run.nativeRuntimeVrmPositionAccessorCount} normals ${run.nativeRuntimeVrmNormalAccessorCount} uvs ${run.nativeRuntimeVrmTexcoordAccessorCount} vertices ${run.nativeRuntimeVrmVertexCount} indices ${run.nativeRuntimeVrmIndexCount} bounds ${run.nativeRuntimeVrmBoundsAccessorCount} skin attrs ${run.nativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${run.nativeRuntimeVrmMorphTargetCount} materials ${run.nativeRuntimeVrmMaterialCount} transparent materials ${run.nativeRuntimeVrmTransparentMaterialCount} textures ${run.nativeRuntimeVrmTextureCount} images ${run.nativeRuntimeVrmImageCount} unsupported image mimes ${run.nativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${run.nativeRuntimeVrmPoseBoneAppliedCount}/${run.nativeRuntimeVrmPoseBoneCount} unsupported ${run.nativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${run.nativeRuntimeVrmPoseExpressionAppliedCount}/${run.nativeRuntimeVrmPoseExpressionCount} unsupported ${run.nativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${run.nativeRuntimeVrmRenderMissingCount} failed ${run.nativeRuntimeVrmRenderFailureCount}`,
+        `native ${run.nativeRuntimeStatus ?? "-"} ${run.nativeRuntimePlatform ?? "-"} ${run.nativeRuntimeCompositionStatus ?? "-"} network ${formatSupportNetworkEvidence(readFlattenedSupportNetworkEvidence(run))} continuity ${run.nativeRuntimeContinuityStatus ?? "unknown"} incidents ${run.nativeRuntimeVideoStallCount} video ${run.nativeRuntimeAudioStallCount} audio max ${run.nativeRuntimeMaxVideoStallDurationMs}ms/${run.nativeRuntimeMaxAudioStallDurationMs}ms encoders ${run.nativeRuntimeVideoEncoderBackend ?? "-"}/${run.nativeRuntimeAudioEncoderBackend ?? "-"} probe ${run.nativeRuntimeEncoderProbeStatus ?? "-"} ${run.nativeRuntimeEncoderProbeVideoBackend ?? "-"}/${run.nativeRuntimeEncoderProbeAudioBackend ?? "-"} active instances ${run.nativeRuntimeEncoderProbeActiveEncoderInstancesVerified ? "verified" : "unverified"} encoded ${run.nativeRuntimeEncoderProbeVideoEncodedOutputCount}/${run.nativeRuntimeEncoderProbeAudioEncodedOutputCount} configured ${run.nativeRuntimeEncoderProbeVideoConfigured ? "video" : "no-video"}/${run.nativeRuntimeEncoderProbeAudioConfigured ? "audio" : "no-audio"} output ${run.nativeRuntimeEncoderProbeVideoWidth}x${run.nativeRuntimeEncoderProbeVideoHeight}@${run.nativeRuntimeEncoderProbeVideoFps} requested ${run.requestedVideoWidth}x${run.requestedVideoHeight}@${run.requestedVideoFps} exact ${run.nativeRuntimeEncoderProbeMatchesRequestedOutput ? "yes" : "no"} frames ${run.nativeRuntimeSentVideoFrames}/${run.nativeRuntimeSentAudioFrames} bytes ${run.nativeRuntimeBytesWritten} playback ${run.nativeRuntimePlaybackCaptureStatus ?? "-"} ${run.nativeRuntimePlaybackCaptureBackend ?? "-"} ${run.nativeRuntimePlaybackCaptureSampleRate}Hz captured ${run.nativeRuntimePlaybackCapturedFrames} dropped ${run.nativeRuntimePlaybackDroppedFrames} underrun ${run.nativeRuntimePlaybackUnderrunFrames} buffered ${run.nativeRuntimePlaybackBufferedFrames} publisher congested ${run.nativeRuntimeCongested ? "yes" : "no"} queue ${run.nativeRuntimeQueuedItems}/${run.nativeRuntimeCacheSize} drops ${run.nativeRuntimeDroppedVideoFrames} video ${run.nativeRuntimeDroppedAudioFrames} audio frame interval ${run.nativeRuntimeVideoFrameIntervalSampleCount} avg ${run.nativeRuntimeVideoFrameIntervalAverageMs}ms max ${run.nativeRuntimeVideoFrameIntervalMaxMs}ms jitter ${run.nativeRuntimeVideoFrameIntervalJitterMs}ms overlays applied ${run.nativeRuntimeCompositionAppliedCount}${formatKinds(run.nativeRuntimeCompositionAppliedKinds)} skipped ${run.nativeRuntimeCompositionSkippedCount}${formatKinds(run.nativeRuntimeCompositionSkippedKinds)} assets ${run.nativeRuntimeStillImageAssetLoadedCount}/${run.nativeRuntimeStillImageAssetCount} decoded ${run.nativeRuntimeStillImageAssetDecodedCount} decoded pixels ${run.nativeRuntimeStillImageAssetDecodedPixelCount} composited ${run.nativeRuntimeStillImageAssetCompositedCount} composited pixels ${run.nativeRuntimeStillImageAssetCompositedPixelCount} runtime ${run.nativeRuntimeCompositorBackend ?? "-"} ${run.nativeRuntimeCompositedFrameCount} frames ${run.nativeRuntimeDroppedFrameCount} dropped ${run.nativeRuntimeCompositionFailureCount} failures live reloads ${run.nativeRuntimeLiveRenderGraphReloadCount} rejected ${run.nativeRuntimeLiveRenderGraphRejectedUpdateCount} app-group ${run.nativeRuntimeStillImageAssetAppGroupLoadedCount}/${run.nativeRuntimeStillImageAssetAppGroupCount} loaded ${run.nativeRuntimeStillImageAssetAppGroupDecodedCount} decoded pixels ${run.nativeRuntimeStillImageAssetAppGroupDecodedPixelCount} ${run.nativeRuntimeStillImageAssetAppGroupCompositedCount} composited pixels ${run.nativeRuntimeStillImageAssetAppGroupCompositedPixelCount} missing ${run.nativeRuntimeStillImageAssetMissingCount} live2d ${run.nativeRuntimeLive2dActivePoseCount}/${run.nativeRuntimeLive2dSourceCount} payloads ${run.nativeRuntimeLive2dPosePayloadCount} missing ${run.nativeRuntimeLive2dMissingPoseCount} vrm ${run.nativeRuntimeVrmActivePoseCount}/${run.nativeRuntimeVrmSourceCount} payloads ${run.nativeRuntimeVrmPosePayloadCount} missing ${run.nativeRuntimeVrmMissingPoseCount} renderer ${run.nativeRuntimeVrmRendererStatus ?? "-"} ${run.nativeRuntimeVrmRendererBackend ?? "-"} rendered ${run.nativeRuntimeVrmRenderedSourceCount}/${run.nativeRuntimeVrmSourceCount} models ${run.nativeRuntimeVrmModelLoadedCount} versions ${run.nativeRuntimeVrmModelVersions.join("/") || "-"} bones ${run.nativeRuntimeVrmHumanoidBoneCount} expressions ${run.nativeRuntimeVrmExpressionCount} mesh primitives ${run.nativeRuntimeVrmMeshPrimitiveCount} triangles ${run.nativeRuntimeVrmTrianglePrimitiveCount} unsupported modes ${run.nativeRuntimeVrmUnsupportedPrimitiveModeCount} skinned ${run.nativeRuntimeVrmSkinnedMeshPrimitiveCount} skin joints ${run.nativeRuntimeVrmSkinJointCount} position accessors ${run.nativeRuntimeVrmPositionAccessorCount} normals ${run.nativeRuntimeVrmNormalAccessorCount} uvs ${run.nativeRuntimeVrmTexcoordAccessorCount} vertices ${run.nativeRuntimeVrmVertexCount} indices ${run.nativeRuntimeVrmIndexCount} bounds ${run.nativeRuntimeVrmBoundsAccessorCount} skin attrs ${run.nativeRuntimeVrmSkinningAttributePrimitiveCount} morphs ${run.nativeRuntimeVrmMorphTargetCount} materials ${run.nativeRuntimeVrmMaterialCount} transparent materials ${run.nativeRuntimeVrmTransparentMaterialCount} textures ${run.nativeRuntimeVrmTextureCount} images ${run.nativeRuntimeVrmImageCount} unsupported image mimes ${run.nativeRuntimeVrmUnsupportedImageMimeCount} pose bones ${run.nativeRuntimeVrmPoseBoneAppliedCount}/${run.nativeRuntimeVrmPoseBoneCount} unsupported ${run.nativeRuntimeVrmPoseBoneUnsupportedCount} pose expressions ${run.nativeRuntimeVrmPoseExpressionAppliedCount}/${run.nativeRuntimeVrmPoseExpressionCount} unsupported ${run.nativeRuntimeVrmPoseExpressionUnsupportedCount} missing ${run.nativeRuntimeVrmRenderMissingCount} failed ${run.nativeRuntimeVrmRenderFailureCount}`,
+        `vrm ${formatVrmRenderTelemetry(run.nativeRuntimeVrmRenderAttemptCount, run.nativeRuntimeVrmRenderSuccessCount, run.nativeRuntimeVrmRenderFailureAttemptCount, run.nativeRuntimeVrmRenderCoalescedRequestCount, run.nativeRuntimeVrmLastRenderDurationMs, run.nativeRuntimeVrmMaxRenderDurationMs, run.nativeRuntimeVrmLastRenderFailureCode)}`,
         `avatar landmarks ${Math.round(run.faceTrackingFaceLandmarkConfidence * 100)}% ${run.faceTrackingFaceLandmarkReady ? "ready" : "not-ready"} attenuation motion ${Math.round(run.faceTrackingLandmarkMotionScale * 100)}% controls ${Math.round(run.faceTrackingFaceControlScale * 100)}% prepared ${run.faceTrackingPreparedPngTuberCount} vrm ${run.faceTrackingVisibleVrmCount} renderer ${run.faceTrackingNativeVrmRendererReady ? "ready" : "not-ready"} moving ${run.faceTrackingActiveMotionCount} rig ${run.faceTrackingRigQualityScore}/100 ${run.faceTrackingRigQualityGrade ?? "blocked"} high fidelity ${run.faceTrackingRigHighFidelityScore}/100 ${run.faceTrackingRigHighFidelityGrade ?? "blocked"} parts ${run.faceTrackingRigPartSeparationScore}/100 depth ${run.faceTrackingRigDepthContinuityScore}/100 semantic ${run.faceTrackingRigSemanticSegmentScore}/100 eye-mouth ${run.faceTrackingRigEyeMouthSegmentScore}/100 anchors ${run.faceTrackingRigHorizontalAnchorScore}/100`,
         `hold ${run.monitorHoldStatus ?? "-"} samples ${run.monitorHoldSampleCount} duration ${run.monitorHoldDurationSeconds}s stability ${run.monitorHoldStability ?? "-"} bitrate ${run.monitorHoldAverageBitrateKbps}/${run.monitorHoldMinimumBitrateKbps} fps ${run.monitorHoldAverageFps}/${run.monitorHoldMinimumFps} drops ${run.monitorHoldDroppedFrameIncrease} reconnects ${run.monitorHoldObservedReconnectAttempts}`,
         `audio ${run.audioStatus ?? "-"} route ${run.audioOutputRoute ?? "-"} native ${run.audioNativeMonitorRoute || "-"} match ${run.audioNativeMonitorRouteMatchesOutput ? "yes" : "no"} monitor frames ${run.audioNativeMonitorWrittenFrames}/${run.audioNativeMonitorDroppedFrames} buffers ${run.audioNativeMonitorWrittenBuffers}/${run.audioNativeMonitorDroppedBuffers} headphones ${run.audioNativeMonitorHeadphonesConnected ? "yes" : "no"} latency ${run.audioMonitorLatencyMs === null ? "-" : `${run.audioMonitorLatencyMs}ms`}/${run.audioMonitorLatencyBudgetMs}ms ${run.audioMonitorLatencyStatus ?? "-"} source ${run.audioMonitorLatencySource || "-"} tuning ${run.audioMonitorTuningNote || "-"} bluetooth ${run.audioBluetoothRoute ? "yes" : "no"} reviewed ${run.audioBluetoothTuningReviewed ? "yes" : "no"}`,
-        `chat ${run.chatReadoutStatus ?? "-"} spoken ${run.chatReadoutSpokenMessageCount} failed ${run.chatReadoutSpeechFailureCount}`,
-        `quality ${run.qualityAutomationStatus ?? "-"} live ${run.qualityAutomationLiveUpdateCount} next ${run.qualityAutomationNextTargetCount} failed ${run.qualityAutomationFailureCount}`,
-        `dashboard ${run.platformPublishingPlatform ?? "-"} ${run.platformPublishingStatus ?? "-"}/${run.platformPublishingFreshnessStatus ?? "-"} checked ${run.platformPublishingCheckedAt || "-"} age ${run.platformPublishingFreshnessAgeMinutes ?? "-"}m observed ${run.platformPublishingObservedAgeMinutes ?? "-"}m youtube broadcast ${run.platformPublishingYoutubeHasBroadcastId ? "yes" : "no"} ${run.platformPublishingYoutubeBroadcastStatus || "-"} stream ${run.platformPublishingYoutubeHasStreamId ? "yes" : "no"} ${run.platformPublishingYoutubeStreamStatus || "-"} health ${run.platformPublishingYoutubeHealthStatus || "-"} issues ${run.platformPublishingYoutubeHealthIssueCount} twitch ${run.platformPublishingTwitchLiveStatus || "-"} started ${run.platformPublishingTwitchStartedAt || "-"} category ${run.platformPublishingTwitchHasCategoryId ? "yes" : "no"} ${run.platformPublishingTwitchChannelCategory || "-"} (${run.platformPublishingTwitchChannelCategoryId || "-"}) title ${run.platformPublishingTwitchChannelTitle || "-"} language ${run.platformPublishingTwitchChannelLanguage || "-"} viewers ${run.platformPublishingTwitchViewerCount}`
+        `chat ${run.chatReadoutStatus ?? "-"} platform ${run.chatReadoutPlatformChatEnabled ? "on" : "off"} reader ${run.chatReadoutReaderEnabled ? "on" : "off"} ${run.chatReadoutConnectionPhase || "-"} ${run.chatReadoutConnectionLabel || "-"} spoken ${run.chatReadoutSpokenMessageCount} failed ${run.chatReadoutSpeechFailureCount}`,
+        `quality ${run.qualityAutomationStatus ?? "-"} live ${run.qualityAutomationLiveUpdateCount} next ${run.qualityAutomationNextTargetCount} failed ${run.qualityAutomationFailureCount} native owner ${run.nativeRuntimeControlOwner ?? "none"} state ${run.nativeRuntimeControllerState ?? "-"} baseline/effective/floor ${run.nativeRuntimeBaselineTargetKbps ?? 0}/${run.nativeRuntimeEffectiveTargetKbps ?? 0}/${run.nativeRuntimeFloorTargetKbps ?? 0} kbps pending ${run.nativeRuntimePendingTargetKbps ?? 0} reductions ${run.nativeRuntimeAutomaticReductionCount ?? 0} restorations ${run.nativeRuntimeAutomaticRestorationCount ?? 0} decision ${run.nativeRuntimeLastDecisionAt || "-"}`,
+        `dashboard ${run.platformPublishingPlatform ?? "-"} ${run.platformPublishingStatus ?? "-"}/${run.platformPublishingFreshnessStatus ?? "-"} checked ${run.platformPublishingCheckedAt || "-"} age ${run.platformPublishingFreshnessAgeMinutes ?? "-"}m observed ${run.platformPublishingObservedAgeMinutes ?? "-"}m youtube broadcast ${run.platformPublishingYoutubeHasBroadcastId ? "yes" : "no"} ${run.platformPublishingYoutubeBroadcastStatus || "-"} bound ${run.platformPublishingYoutubeBoundStreamId || "-"} privacy ${run.platformPublishingYoutubeBroadcastPrivacyStatus || "-"} stream ${run.platformPublishingYoutubeHasStreamId ? "yes" : "no"} ${run.platformPublishingYoutubeStreamStatus || "-"} health ${run.platformPublishingYoutubeHealthStatus || "-"} issues ${run.platformPublishingYoutubeHealthIssueCount} twitch ${run.platformPublishingTwitchLiveStatus || "-"} started ${run.platformPublishingTwitchStartedAt || "-"} category ${run.platformPublishingTwitchHasCategoryId ? "yes" : "no"} ${run.platformPublishingTwitchChannelCategory || "-"} (${run.platformPublishingTwitchChannelCategoryId || "-"}) title ${run.platformPublishingTwitchChannelTitle || "-"} language ${run.platformPublishingTwitchChannelLanguage || "-"} viewers ${run.platformPublishingTwitchViewerCount}`
       ].join(" ");
     })
     .join(" | ");
@@ -1709,7 +2478,7 @@ const createChatOverlayEvidenceSummary = (
   scene: SceneDocument,
   readiness: Pick<ReadinessReport, "issues">
 ): {
-  status: "pass" | "warn" | "info";
+  status: "pass" | "warn" | "fail" | "info";
   sourceCount: number;
   visibleSourceCount: number;
   transparentVisibleSourceCount: number;
@@ -1737,15 +2506,22 @@ const createChatOverlayEvidenceSummary = (
   const avatarOverlapIssueCount = readiness.issues.filter(
     (issue) => issue.code === "scene-chat-overlay-avatar-overlap-risk"
   ).length;
-  const status =
+  const blockingIssueCount = readiness.issues.filter(
+    (issue) => issue.severity === "error" && issue.code.startsWith("scene-chat-overlay-")
+  ).length;
+  const hasChatOverlayWarning =
     opaqueBackgroundIssueCount > 0 ||
     urlRedactionDisabledCount > 0 ||
     layoutRiskIssueCount > 0 ||
     safeAreaIssueCount > 0 ||
-    avatarOverlapIssueCount > 0
-      ? "warn"
-      : visibleChatSources.length > 0
-        ? "pass"
+    avatarOverlapIssueCount > 0;
+  const status =
+    blockingIssueCount > 0
+      ? "fail"
+      : hasChatOverlayWarning
+        ? "warn"
+        : visibleChatSources.length > 0
+          ? "pass"
         : "info";
 
   return {
@@ -1761,6 +2537,7 @@ const createChatOverlayEvidenceSummary = (
     summary: createChatOverlaySummary({
       sourceCount: chatSources.length,
       visibleSourceCount: visibleChatSources.length,
+      blockingIssueCount,
       urlRedactionDisabledCount,
       opaqueBackgroundIssueCount,
       layoutRiskIssueCount,
@@ -1770,6 +2547,7 @@ const createChatOverlayEvidenceSummary = (
     recommendation: createChatOverlayRecommendation({
       sourceCount: chatSources.length,
       visibleSourceCount: visibleChatSources.length,
+      blockingIssueCount,
       urlRedactionDisabledCount,
       opaqueBackgroundIssueCount,
       layoutRiskIssueCount,
@@ -1782,6 +2560,7 @@ const createChatOverlayEvidenceSummary = (
 const createChatOverlaySummary = ({
   sourceCount,
   visibleSourceCount,
+  blockingIssueCount,
   urlRedactionDisabledCount,
   opaqueBackgroundIssueCount,
   layoutRiskIssueCount,
@@ -1790,12 +2569,16 @@ const createChatOverlaySummary = ({
 }: {
   sourceCount: number;
   visibleSourceCount: number;
+  blockingIssueCount: number;
   urlRedactionDisabledCount: number;
   opaqueBackgroundIssueCount: number;
   layoutRiskIssueCount: number;
   safeAreaIssueCount: number;
   avatarOverlapIssueCount: number;
 }): string => {
+  if (blockingIssueCount > 0) {
+    return `${blockingIssueCount} chat overlay blocker${blockingIssueCount === 1 ? " remains" : "s remain"}.`;
+  }
   if (urlRedactionDisabledCount > 0) {
     return `${urlRedactionDisabledCount} visible chat overlay${urlRedactionDisabledCount === 1 ? "" : "s"} can display raw URLs.`;
   }
@@ -1823,6 +2606,7 @@ const createChatOverlaySummary = ({
 const createChatOverlayRecommendation = ({
   sourceCount,
   visibleSourceCount,
+  blockingIssueCount,
   urlRedactionDisabledCount,
   opaqueBackgroundIssueCount,
   layoutRiskIssueCount,
@@ -1831,12 +2615,16 @@ const createChatOverlayRecommendation = ({
 }: {
   sourceCount: number;
   visibleSourceCount: number;
+  blockingIssueCount: number;
   urlRedactionDisabledCount: number;
   opaqueBackgroundIssueCount: number;
   layoutRiskIssueCount: number;
   safeAreaIssueCount: number;
   avatarOverlapIssueCount: number;
 }): string => {
+  if (blockingIssueCount > 0) {
+    return "Resolve blocking chat overlay readiness errors and export fresh launch evidence.";
+  }
   if (urlRedactionDisabledCount > 0) {
     return "Turn chat overlay URL redaction on before public streams.";
   }

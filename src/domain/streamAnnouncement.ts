@@ -1,6 +1,8 @@
 import type { StudioProfile } from "./profiles";
 import {
   createDefaultStreamAnnouncementAutoPostSettings,
+  discordWebhookContentMaxLength,
+  normalizeDiscordWebhookContent,
   normalizeStreamAnnouncementAutoPostSettings,
   type StreamAnnouncementAutoPostSettings
 } from "./streamAnnouncementAutoPost";
@@ -22,6 +24,7 @@ export interface StreamAnnouncementInput {
 export interface StreamAnnouncementPreview {
   text: string;
   sensitiveValueRemoved: boolean;
+  truncated: boolean;
   title: string;
   platform: string;
   url: string;
@@ -29,6 +32,7 @@ export interface StreamAnnouncementPreview {
 
 export const defaultStreamAnnouncementTemplate = "🔴 Live now! {title} {url}";
 export const streamAnnouncementTemplateMaxLength = 500;
+export const streamAnnouncementContentMaxLength = discordWebhookContentMaxLength;
 
 export const createDefaultStreamAnnouncementSettings = (): StreamAnnouncementSettings => ({
   template: defaultStreamAnnouncementTemplate,
@@ -57,6 +61,20 @@ export const createStreamAnnouncementText = (
   template: string = input.profile.streamAnnouncement.template
 ): string => createStreamAnnouncementPreview(input, template).text;
 
+export const formatStreamAnnouncementAuditMessage = (
+  preview: Pick<StreamAnnouncementPreview, "text" | "sensitiveValueRemoved" | "truncated">,
+  statusMessage = "Discord announcement posted."
+): string => {
+  const status = normalizeSingleLine(statusMessage) || "Discord announcement posted.";
+  const contentLength = Array.from(preview.text).length;
+  return [
+    status,
+    `Content length: ${contentLength} chars.`,
+    `Sensitive values removed: ${preview.sensitiveValueRemoved ? "yes" : "no"}.`,
+    `Shortened: ${preview.truncated ? "yes" : "no"}.`
+  ].join(" ");
+};
+
 export const createStreamAnnouncementPreview = (
   input: StreamAnnouncementInput,
   template: string = input.profile.streamAnnouncement.template
@@ -69,10 +87,12 @@ export const createStreamAnnouncementPreview = (
       .replace(/\{url\}/g, values.url)
   );
   const redacted = normalizeAnnouncementText(redactAnnouncementSecretsFromText(expanded, createStreamAnnouncementSecrets(input)));
+  const text = normalizeDiscordWebhookContent(redacted);
 
   return {
-    text: redacted,
+    text,
     sensitiveValueRemoved: redacted !== expanded,
+    truncated: Array.from(redacted).length > Array.from(text).length,
     ...values
   };
 };

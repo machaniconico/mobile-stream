@@ -1,0 +1,323 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { qualityFrameRateOptions } from "../domain/profiles";
+
+describe("MobileStudioScreen scene publication", () => {
+  it("publishes local edits through the synchronous latest-scene coordinator", () => {
+    const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain("onSceneChange: publishSceneChangeToParent");
+    expect(source).toContain("latestSceneCoordinator.observeSceneProp(scene)");
+    expect(source).toContain("latestSceneCoordinator.publish(nextScene)");
+    expect(source).toContain("publishSceneChangeToParent(nextScene)");
+    expect(source).toContain("latestSceneCoordinator.current(),");
+    expect(source).not.toContain("latestSceneRef.current");
+  });
+});
+
+describe("MobileStudioScreen start cancellation", () => {
+  it("keeps Stop available while native publishing is still preparing", () => {
+    const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain("const canCancelPendingStart =");
+    expect(source).toContain('operationStatus.action === "start"');
+    expect(source).toContain("const canPreemptPendingReconnect =");
+    expect(source).toContain('operationStatus.action === "reconnect"');
+    expect(source).toContain("const canRetryUnconfirmedStop =");
+    expect(source).toContain('operationStatus.action === "stop"');
+    expect(source).toContain('snapshot.state.status === "stopping"');
+    expect(source).toContain("canCancelPendingStart ||");
+    expect(source).toContain("canPreemptPendingReconnect ||");
+    expect(source).toContain("canRetryUnconfirmedStop;");
+    expect(source).toContain("operationBusy && !canCancelPendingStart && !canPreemptPendingReconnect");
+    expect(source).toContain('snapshot.state.status === "stopping" && !canRetryUnconfirmedStop');
+  });
+});
+
+describe("MobileStudioScreen pinned broadcast controls", () => {
+  it("renders start and stop once, outside the studio scroller on both platforms", () => {
+    const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+    const layout = source.slice(source.indexOf("<SafeAreaView style={styles.safeArea}>"));
+    const pinned = layout.slice(0, layout.indexOf("<ScrollView"));
+
+    expect(pinned).toMatch(/<SafeAreaView style=\{styles\.safeArea\}>\s*<View/);
+    expect(pinned).toContain("{startStopControls}");
+    expect(pinned).toContain('label="Back to studio"');
+    expect(pinned).toContain('label="Live Setup"');
+    expect(layout.match(/\{[^{}\n]*\bstartStopControls\b[^{}\n]*\}/g)).toHaveLength(1);
+  });
+
+  it("keeps the iOS Live Setup shortcut pinned and targets the existing setup panel", () => {
+    const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+    const layout = source.slice(source.indexOf("<SafeAreaView style={styles.safeArea}>"));
+    const pinned = layout.slice(0, layout.indexOf("<ScrollView"));
+
+    expect(source).toContain('<ActionButton label="Live Setup" onPress={jumpToIosLiveSetup} />');
+    expect(pinned).toMatch(/!stackIosSetupShortcut \? iosSetupShortcut : null/);
+    expect(pinned).toMatch(/stackIosSetupShortcut \? <View[^>]+>\{iosSetupShortcut\}/);
+    expect(source).toMatch(/<Panel\s+title="Live Setup"\s+onLayout=/);
+    expect(source).toMatch(/\.scrollTo\(\{[^}]*animated: false\s*\}\)/);
+    expect(pinned).toContain("setAndroidSetupRequested(true)");
+  });
+
+  it("offers the iOS Mixer shortcut from the Studio start without adding to the pinned controls", () => {
+    const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+    const layout = source.slice(source.indexOf("<SafeAreaView style={styles.safeArea}>"));
+    const scrollStart = layout.indexOf("<ScrollView");
+    const scenesStart = layout.indexOf('<Panel title="Scenes">');
+
+    expect(layout.slice(0, scrollStart)).not.toContain('label="Mixer"');
+    expect(layout.slice(scrollStart, scenesStart)).toMatch(/\{isIosStudio \? \([\s\S]*label="Mixer"[\s\S]*onPress=\{jumpToIosMixer\}/);
+    expect(source).toMatch(/<Panel\s+title="Mixer"\s+onLayout=[^\n]+studioLayout\.current\.mixerY[^\n]+\s+titleRef=\{isIosStudio \? mixerTitleRef/);
+    expect(source).toContain("jumpToIosStudioSection(studioLayout.current.mixerY, mixerTitleRef)");
+  });
+});
+
+describe("MobileStudioScreen Android publisher selection", () => {
+  it("switches the existing profile mode only from unlocked Android settings", () => {
+    const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+    const setup = source.slice(source.search(/<Panel\s+title="Live Setup"/), source.indexOf('<Label text="Stream title" />'));
+
+    expect(setup).toMatch(/Platform\.OS === "android"[\s\S]*?accessibilityRole="radiogroup"/);
+    expect(setup).toContain('{ mode: "mediacodec", label: "MediaCodec" }');
+    expect(setup).toContain('{ mode: "rootencoder", label: "RootEncoder" }');
+    expect(setup).toContain('accessibilityRole="radio"');
+    expect(setup).toContain("const checked = profile.androidPublisherMode === mode");
+    expect(setup).toContain("accessibilityState={{ checked, disabled: setupLocked }}");
+    expect(setup).toMatch(/if \(!setupLockedRef\.current && !checked\)\s*\{\s*onProfileChange\(\{ \.\.\.profile, androidPublisherMode: mode \}\)/);
+  });
+});
+
+describe("shared microphone DSP controls", () => {
+  const mobileSource = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+  const webSource = readFileSync(new URL("../screens/StudioScreen.tsx", import.meta.url), "utf8");
+
+  it("exposes EQ, voice pitch, and reverb controls on mobile and web", () => {
+    for (const source of [mobileSource, webSource]) {
+      expect(source).toContain("profile.micEffects.eqLowDb");
+      expect(source).toContain("profile.micEffects.eqMidDb");
+      expect(source).toContain("profile.micEffects.eqHighDb");
+      expect(source).toContain("profile.micEffects.voicePitchSemitones");
+      expect(source).toContain("profile.micEffects.reverbMix");
+      expect(source).toContain("updateMicEffects({ voicePitchSemitones })");
+      expect(source).toContain("updateMicEffects({ reverbMix })");
+    }
+  });
+
+  it("exposes the same advanced compressor controls on mobile and web", () => {
+    for (const source of [mobileSource, webSource]) {
+      expect(source).toContain("profile.micEffects.compressorAdvancedEnabled");
+      expect(source).toContain("profile.micEffects.compressorThresholdDb");
+      expect(source).toContain("profile.micEffects.compressorRatio");
+      expect(source).toContain("profile.micEffects.compressorKneeDb");
+      expect(source).toContain("profile.micEffects.compressorAttackMs");
+      expect(source).toContain("profile.micEffects.compressorReleaseMs");
+      expect(source).toContain("profile.micEffects.compressorMakeupGainDb");
+      expect(source).toContain("updateMicEffects({ compressorAdvancedEnabled: true })");
+      expect(source).toContain("updateMicEffects({ compressorAdvancedEnabled: false })");
+    }
+  });
+
+  it("exposes the same sidechain ducking controls on mobile and web", () => {
+    for (const source of [mobileSource, webSource]) {
+      expect(source).toContain("profile.micEffects.duckingEnabled");
+      expect(source).toContain("profile.micEffects.duckingThresholdDb");
+      expect(source).toContain("profile.micEffects.duckingAttenuationDb");
+      expect(source).toContain("profile.micEffects.duckingAttackMs");
+      expect(source).toContain("profile.micEffects.duckingHoldMs");
+      expect(source).toContain("profile.micEffects.duckingReleaseMs");
+      expect(source).toContain("updateMicEffects({ duckingEnabled: true })");
+      expect(source).toContain("updateMicEffects({ duckingEnabled: false })");
+    }
+  });
+});
+
+describe("MobileStudioScreen subtitle and text controls", () => {
+  const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+  const liveSetupSource = readFileSync(new URL("../screens/LiveSetupScreen.tsx", import.meta.url), "utf8");
+
+  it("exposes live-operation controls for manual subtitle and text display", () => {
+    expect(source).toContain('placeholder="配信に表示する字幕・テキスト"');
+    expect(source).toContain('label="Show text"');
+    expect(source).toContain('label="Queue text"');
+    expect(source).toContain('label="Pin text"');
+    expect(source).toContain('label="Hide text"');
+    expect(source).toContain("showTimedTextOverlay(scene, {");
+    expect(source).toContain("queueTimedTextOverlay(scene, {");
+    expect(source).toContain("showPersistentTextOverlay(scene, {");
+    expect(source).toContain("hideTextOverlays(scene, { sourceId: targetSourceId })");
+    expect(source).toContain("status.queuedPreviewText");
+    expect(source).toContain("次: {queuedPreviewText || \"待機なし\"}");
+    expect(source).toContain("createQuickTextOverlayDeck(quickTextDeckInput");
+    expect(source).toContain("applyQuickTextOverlayDeckCue(scene, cue, quickTextPresetAction");
+    expect(source).toContain("updateQuickTextOverlayDeckInput(scene, input)");
+    expect(source).toContain('text="Text deck"');
+    expect(source).toContain("quickTextDeck.map");
+  });
+
+  it("keeps preset decks and selected text-source editing available on mobile", () => {
+    expect(source).toContain("quickTextOverlayPresetGroups.map");
+    expect(source).toContain("<TextOverlayStatusStrip status={textOverlayRuntimeStatus} />");
+    expect(source).toContain("createTextOverlayPresetSource(presetId)");
+    expect(source).toContain('text="Preset style"');
+    expect(source).toContain('text="Timer"');
+    expect(source).toContain('label="Show now"');
+    expect(source).toContain('label="Show sec"');
+  });
+
+  it("surfaces announcement redaction and truncation warnings on mobile", () => {
+    expect(source).toContain("streamAnnouncementPreview.sensitiveValueRemoved");
+    expect(source).toContain("streamAnnouncementPreview.truncated");
+    expect(source).toContain("announcement shortened to Discord limit");
+  });
+
+  it("exposes preset and custom stream quality controls with accessible selection state", () => {
+    expect(source).toContain('text="Quality presets"');
+    expect(source).toContain("orientedQualityResolutionOptions.map");
+    expect(source).toContain('label="Video bitrate (kbps)"');
+    expect(source).toContain('label="Audio bitrate (kbps)"');
+    expect(source).toContain("applyCustomQualitySettings(profile, update)");
+    expect(source).toContain("selectQualityPresetPreservingOrientation(profile.quality, quality)");
+    expect(source).toContain("const selected = matchesQualityPreset(profile.quality, quality)");
+    expect(source).toContain("selected && styles.qualityChipActive");
+    expect(source).toContain("${appliedQuality.width} by ${appliedQuality.height}");
+    expect(source).toContain("{appliedQuality.width}x{appliedQuality.height}");
+    expect(source).toContain('accessibilityRole="radio"');
+    expect(source).toContain("accessibilityState={{ selected, disabled: setupLocked }}");
+    expect(source).toContain("encoderCompatibility.status");
+    expect(source).toContain('label={encoderCheckBusy ? "Checking encoders..." : "Check on this device"}');
+    expect(source).toContain("onPress={onEncoderCompatibilityCheck}");
+    expect(source).toContain("Device encoder check ${encoderCompatibility.status}");
+    expect(source).toContain("selectEffectiveEncoderOutput(");
+    expect(source).toContain(">TARGET</Text>");
+    expect(source).toContain(">ACTIVE OUTPUT</Text>");
+    expect(source).toContain("formatEffectiveEncoderOutput(effectiveEncoderOutput)");
+    expect(source).toContain("effectiveEncoderOutput.status.toUpperCase()");
+    expect(source).toContain("probe.videoMeasuredFps");
+    expect(source).toContain("probe.videoMeasuredFrameIntervalSampleCount");
+    expect(source).toContain("format ${output}");
+  });
+
+  it("shows and selects every shared frame rate on mobile and web", () => {
+    expect(qualityFrameRateOptions).toEqual([24, 25, 30, 50, 60]);
+
+    expect(source).toContain("qualityFrameRateOptions.map((fps) => {");
+    expect(source).toContain('accessibilityLabel={`${fps} frames per second`}');
+    expect(source).toContain("accessibilityState={{ selected, disabled: setupLocked }}");
+    expect(source).toContain("onPress={() => updateQuality({ fps })}");
+    expect(source).toContain("{fps} fps");
+
+    expect(liveSetupSource).toContain('<fieldset className="quality-custom-settings" disabled={locked}>');
+    expect(liveSetupSource).toContain("qualityFrameRateOptions.map((fps) => (");
+    expect(liveSetupSource).toContain("updateQuality({ fps: Number(event.target.value)");
+    expect(liveSetupSource).toContain("<option key={fps} value={fps}>");
+    expect(liveSetupSource).toContain("{fps} fps");
+  });
+
+  it("switches between accessible landscape and portrait stream output", () => {
+    expect(source).toContain("getQualityOrientation(profile.quality)");
+    expect(source).toContain("getQualityResolutionOptions(qualityOrientation)");
+    expect(source).toContain("applyQualityOrientation(profile, orientation)");
+    expect(source).toContain('accessibilityLabel={`${orientation} stream orientation`}');
+    expect(source).toContain('orientation === "landscape" ? "16:9" : "9:16"');
+    expect(source).toContain("quality={profile.quality}");
+    expect(source).toContain("portrait && styles.previewStagePortrait");
+    expect(source).toContain("aspectRatio: quality.width / quality.height");
+  });
+
+  it("exposes localized mesh controls with an explicit legacy fallback", () => {
+    expect(source).toContain('updateSelectedIllustrationRig("deformationMode", "mesh-v1")');
+    expect(source).toContain('updateSelectedIllustrationRig("deformationMode", "slices-v1")');
+    expect(source).toContain('label="Mesh columns"');
+    expect(source).toContain('label="Mesh rows"');
+    expect(source).toContain('label="Rig slices"');
+    expect(source).toContain('label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"}');
+  });
+
+  it("automatically analyzes newly prepared PNGTuber art without allowing stale async results to overwrite edits", () => {
+    expect(source).toContain("const assetOperationGenerationRef = useRef(0)");
+    expect(source).toContain("latestSceneCoordinator.current()");
+    expect(source).toContain("setupLockedRef.current");
+    expect(source).toContain("completePreparedStillImageAsset({");
+    expect(source).toContain("resolveNativeAvatarRigInferenceInput(preparedUri)");
+    expect(source).toContain("applyPreparedStillImageAssetIfCurrent(");
+    expect(source).toContain("applyStillImageAutoRigIfCurrent(");
+    expect(source).toContain("the stale result was ignored");
+    expect(source).toContain('disabled={setupLocked || assetPrepareStatus?.kind === "pending"}');
+  });
+
+  it("applies VRM picker results to the latest matching source without displaying raw native errors", () => {
+    expect(source).toContain("completePreparedVrmAsset({");
+    expect(source).toContain("applyPreparedVrmAssetIfCurrent(");
+    expect(source).toContain("The scene or VRM source changed while the model was processing");
+    expect(source).toContain('const message = "VRM model asset could not be prepared."');
+    expect(source).toContain('const message = "Still-image asset could not be prepared."');
+    expect(source).toContain('const message = "Auto rig analysis failed."');
+    expect(source).not.toContain("error instanceof Error ? error.message");
+  });
+
+  it("imports an entire Live2D model package through the native folder workflow", () => {
+    expect(source).toContain("pickLive2DModelAsset(");
+    expect(source).toContain("prepareLive2DModelAsset(");
+    expect(source).toContain("completePreparedLive2DAsset({");
+    expect(source).toContain("applyPreparedLive2DAssetIfCurrent(");
+    expect(source).toContain('label="Pick Model Folder"');
+    expect(source).toContain('label="Prepare Package"');
+    expect(source).toContain('placeholder="Live2D model folder URI"');
+    expect(source).not.toContain('model folder or .model3.json file URI');
+    expect(source).toContain("Live2D package selected, validated");
+    expect(source).toContain("The scene or Live2D source changed while the package was processing");
+    expect(source).toContain('const message = "Live2D model package could not be picked."');
+    expect(source).toContain('const message = "Live2D model package could not be prepared."');
+  });
+
+  it("shows native device resource telemetry in diagnostics", () => {
+    expect(source).toContain("deviceResourceMetricLabel");
+    expect(source).toContain('label="Device resources"');
+    expect(source).toContain("batteryLevelPercent");
+    expect(source).toContain("lowPowerMode");
+  });
+
+  it("shows encrypted evidence persistence failures and retry controls", () => {
+    expect(source).toContain("Encrypted evidence storage");
+    expect(source).toContain('label="Retry Storage"');
+    expect(source).toContain("evidencePersistence.validationRuns.pendingCount");
+    expect(source).toContain("evidencePersistence.sessionSummaries.pendingCount");
+    expect(source).toContain("createSupportBundle({ scene, profile, readiness, preflight, diagnostics, evidencePersistence })");
+  });
+
+  it("shows VRM render operation telemetry in current and retained diagnostics", () => {
+    expect(source).toContain("vrmRenderTelemetryMetricLabel(diagnostics.nativeRuntime.composition)");
+    expect(source).toContain("vrmRenderTelemetryMetricLabel(summary.nativeRuntime)");
+    expect(source).toContain("vrmRenderTelemetryMetricLabel(run.nativeRuntime)");
+    expect(source).toContain("render attempts ${metrics.vrmRenderAttemptCount ?? 0}");
+    expect(source).toContain("success ${metrics.vrmRenderSuccessCount ?? 0}");
+    expect(source).toContain("failed ${metrics.vrmRenderFailureAttemptCount ?? 0}");
+    expect(source).toContain("coalesced ${metrics.vrmRenderCoalescedRequestCount ?? 0}");
+    expect(source).toContain("last ${metrics.vrmLastRenderDurationMs ?? 0}ms");
+    expect(source).toContain("max ${metrics.vrmMaxRenderDurationMs ?? 0}ms");
+    expect(source).toContain('last failure ${metrics.vrmLastRenderFailureCode || "none"}');
+  });
+
+  it("labels real PCM evidence in mobile audio diagnostics", () => {
+    expect(source).toContain("audioSilenceGuard.evidenceSource");
+    expect(source).toContain("formatBroadcastPcmMeter(diagnostics.audio.audioGuard)");
+    expect(source).toContain('label="Audio silence"');
+  });
+
+  it("shows current and retained native media continuity evidence", () => {
+    expect(source).toContain("nativeRuntimeContinuityMetricLabel");
+    expect(source).toContain("continuity ${continuity.status} incidents");
+    expect(source).toContain("continuity ${summary.nativeRuntime.continuityStatus} incidents");
+    expect(source).toContain("continuity ${run.nativeRuntime.continuityStatus} incidents");
+  });
+
+  it("shows and applies the active platform quality recommendation", () => {
+    expect(source).toContain("createPlatformQualityRecommendation(profile)");
+    expect(source).toContain("platformQualityRecommendation.platformLabel} target");
+    expect(source).toContain("platformQualityRecommendation.status === \"matched\"");
+    expect(source).toContain("applyPlatformQualityRecommendation(profile)");
+    expect(source).toContain("platformQualityRecommendation.changes.map");
+    expect(source).toContain('accessibilityRole="summary"');
+  });
+});

@@ -1,4 +1,5 @@
 import type { SceneDocument, SceneSource, SourceKind } from "./scene";
+import { createVrmModelAssetReport } from "./vrmModel";
 
 export type NativeCompositionStatus = "pass" | "warn" | "fail";
 export type NativeCompositionCoverage =
@@ -40,9 +41,10 @@ export interface NativeCompositionReport {
 }
 
 const avatarKinds = new Set<SourceKind>(["pngtuber", "live2d", "vrm"]);
-const nativeOverlayKinds = new Set<SourceKind>(["pngtuber", "image", "solid", "text", "chat"]);
+const nativeOverlayKinds = new Set<SourceKind>(["pngtuber", "vrm", "image", "solid", "text", "chat"]);
 const nativeStillImageKinds = new Set<SourceKind>(["pngtuber", "image"]);
 const iosBroadcastAppGroup = "group.com.mobilelivecaster.app";
+const androidSceneAssetPath = /^\/data\/(?:user(?:_de)?\/\d+|data)\/com\.mobilelivecaster\/files\/scene-assets(?:\/|$)/;
 
 export const createNativeCompositionReport = (scene: SceneDocument): NativeCompositionReport => {
   const visibleSources = scene.sources.filter((source) => source.visible);
@@ -65,9 +67,18 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
     ...underlaySources.map((source) => createPreviewOnlyIssue(source, "underlay")),
     ...unsupportedOverlaySources.map((source) => createPreviewOnlyIssue(source, "unsupported"))
   ];
-  const assetIssues = nativeOverlaySources.flatMap((source) => createNativeStillImageAssetIssue(source));
+  const vrmOverlaySources = nativeOverlaySources.filter((source) => source.kind === "vrm");
+  const vrmSourceLimitIssues = vrmOverlaySources.slice(1).map(createNativeVrmSourceLimitIssue);
+  const assetIssues = [
+    ...nativeOverlaySources.flatMap((source) => createNativeOverlayAssetIssues(source)),
+    ...vrmSourceLimitIssues
+  ];
   const issues = [...previewIssues, ...assetIssues];
-  const fileBackedAssetIssueCount = assetIssues.filter((issue) => issue.code === "native-compositor-asset-file-sandbox").length;
+  const fileBackedAssetIssueCount = assetIssues.filter(
+    (issue) =>
+      issue.code === "native-compositor-asset-file-sandbox" ||
+      issue.code === "native-compositor-vrm-model-file-sandbox"
+  ).length;
   const unsupportedSourceKinds = [...new Set(previewOnlySources.map((source) => source.kind))];
 
   if (visibleSources.length === 0) {
@@ -122,7 +133,7 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
       status: "warn",
       coverage: "preview-only-overlays",
       summary: `${previewOnlySources.length} visible source${previewOnlySources.length === 1 ? "" : "s"} are not covered by the current native RTMP compositor order or source support.`,
-      recommendedNextStep: "Move supported overlays above the screen source, and keep Live2D/VRM out of release-critical output until native avatar renderers land.",
+      recommendedNextStep: "Move supported overlays above the screen source, and keep Live2D out of release-critical output until the native Cubism renderer lands.",
       visibleSourceCount: visibleSources.length,
       screenSourceCount: screenSources.length,
       avatarSourceCount: countAvatarSources(visibleSources),
@@ -145,8 +156,8 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
       return {
         status: "warn",
         coverage: "native-overlays",
-        summary: `${nativeOverlaySources.length} visible overlay source${nativeOverlaySources.length === 1 ? "" : "s"} are native-supported, but ${assetIssues.length} still-image asset${assetIssues.length === 1 ? "" : "s"} need extension-accessible local storage before iOS ReplayKit publishing.`,
-        recommendedNextStep: "Copy PNGTuber and image assets into the App Group container before physical ingest validation.",
+        summary: `${nativeOverlaySources.length} visible overlay source${nativeOverlaySources.length === 1 ? "" : "s"} are native-supported, but ${assetIssues.length} native asset${assetIssues.length === 1 ? "" : "s"} need platform-local preparation before publishing.`,
+        recommendedNextStep: "Prepare PNGTuber/image assets in the iOS App Group and VRM/GLB models in the iOS App Group or Android app-local scene-assets directory before physical ingest validation.",
         visibleSourceCount: visibleSources.length,
         screenSourceCount: screenSources.length,
         avatarSourceCount: countAvatarSources(visibleSources),
@@ -211,6 +222,11 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
 const isCaptionLikeTextSource = (source: SceneSource): boolean =>
   source.kind === "text" &&
   (source.mode === "subtitle" || source.mode === "caption" || source.contentSource === "runtime-caption");
+
+const createNativeOverlayAssetIssues = (source: SceneSource): NativeCompositionIssue[] => [
+  ...createNativeStillImageAssetIssue(source),
+  ...createNativeVrmModelAssetIssue(source)
+];
 
 const createNativeStillImageAssetIssue = (source: SceneSource): NativeCompositionIssue[] => {
   if (!nativeStillImageKinds.has(source.kind)) {
@@ -319,6 +335,83 @@ const nativeStillImageUri = (source: SceneSource): string => {
   return "";
 };
 
+const createNativeVrmModelAssetIssue = (source: SceneSource): NativeCompositionIssue[] => {
+  if (source.kind !== "vrm") {
+    return [];
+  }
+
+  const report = createVrmModelAssetReport(source);
+  const base = {
+    sourceId: source.id,
+    sourceName: source.name,
+    sourceKind: source.kind,
+    status: "warn" as const
+  };
+
+  if (report.issues.length > 0) {
+    return report.issues.map((issue) => ({
+      ...base,
+      code: `native-compositor-${issue.code}`,
+      message: issue.message,
+      action: nativeVrmModelIssueAction(issue.code)
+    }));
+  }
+
+  const scheme = uriScheme(report.modelUri);
+  if (scheme === "content") {
+    return [
+      {
+        ...base,
+        code: "native-compositor-vrm-model-uri-scheme",
+        message: `${source.name} (vrm) still uses an Android content URI that the iOS ReplayKit extension cannot load.`,
+        action: "Prepare the model through the mobile asset importer so the scene stores an iOS App Group or Android app-local .vrm/.glb file URL."
+      }
+    ];
+  }
+
+  const path = scheme === "file" ? fileUriPath(report.modelUri) : report.modelUri;
+  if (path && isNativeVrmModelPath(path)) {
+    return [];
+  }
+
+  return [
+    {
+      ...base,
+      code: "native-compositor-vrm-model-file-sandbox",
+      message: `${source.name} (vrm) points to a local model outside the iOS App Group or Android app-local scene-assets directory.`,
+      action: "Prepare the .vrm/.glb model through the mobile asset importer before streaming; native loaders reject models above the 80 MiB mobile limit."
+    }
+  ];
+};
+
+const createNativeVrmSourceLimitIssue = (source: SceneSource): NativeCompositionIssue => ({
+  code: "native-compositor-vrm-source-limit",
+  sourceId: source.id,
+  sourceName: source.name,
+  sourceKind: source.kind,
+  status: "warn",
+  message: `${source.name} exceeds the current one-VRM native renderer limit.`,
+  action: "Keep one visible VRM source in the release scene; multiple simultaneous avatars are not production-supported yet."
+});
+
+const nativeVrmModelIssueAction = (code: string): string => {
+  if (code === "vrm-model-missing") {
+    return "Select and prepare a local .vrm or .glb model before physical validation; native loaders enforce an 80 MiB mobile limit.";
+  }
+  if (code === "vrm-model-extension") {
+    return "Select a binary .vrm or .glb model; other model extensions are not accepted by the native Filament renderers.";
+  }
+  return "Import the model into the iOS App Group or Android app-local scene-assets directory; remote, inline, relative, and unsupported URIs are not release-ready.";
+};
+
+const isNativeVrmModelPath = (path: string): boolean => {
+  const normalizedPath = safeDecodeURIComponent(path);
+  if (normalizedPath.includes("\0") || normalizedPath.split(/[\\/]+/).some((segment) => segment === "..")) {
+    return false;
+  }
+  return isIosBroadcastAppGroupPath(normalizedPath) || androidSceneAssetPath.test(normalizedPath);
+};
+
 const uriScheme = (uri: string): string | null => {
   const match = uri.match(/^([a-z][a-z0-9+.-]*):/i);
   return match ? match[1].toLowerCase() : null;
@@ -393,7 +486,7 @@ const nativeCompositionAction = (kind: SourceKind): string => {
     case "live2d":
       return "Integrate a native Live2D Cubism renderer before relying on this source in production output.";
     case "vrm":
-      return "Integrate a native VRM renderer and VRM humanoid/expression mapping before relying on this source in production output.";
+      return "iOS and Android can render a prepared local .vrm/.glb model through the native Filament renderer when it is above the screen source.";
     case "image":
       return "iOS and Android can render this through native overlay filters when the asset is available to the native app or broadcast extension.";
     case "solid":

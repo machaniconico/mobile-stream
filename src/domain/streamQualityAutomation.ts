@@ -13,6 +13,7 @@ export interface StreamQualityAutomationDecision {
   action: string;
   currentTarget: StreamQualityAdvisorTarget;
   suggestedTarget: StreamQualityAdvisorTarget | null;
+  deferredArm?: { advisorySummary: string; advisoryAction: string };
 }
 
 export interface StreamQualityAutomationDecisionInput {
@@ -20,13 +21,15 @@ export interface StreamQualityAutomationDecisionInput {
   streamStatus: StreamStatus;
   elapsedSeconds: number;
   canApplyLiveTarget?: boolean;
+  allowDeferredTarget?: boolean;
 }
 
 export const createStreamQualityAutomationDecision = ({
   advisor,
   streamStatus,
   elapsedSeconds,
-  canApplyLiveTarget = false
+  canApplyLiveTarget = false,
+  allowDeferredTarget = true
 }: StreamQualityAutomationDecisionInput): StreamQualityAutomationDecision => {
   const base = {
     currentTarget: advisor.currentTarget,
@@ -47,7 +50,7 @@ export const createStreamQualityAutomationDecision = ({
   }
 
   if (streamStatus === "idle" || streamStatus === "failed") {
-    if (advisor.action === "lower-quality" && advisor.suggestedTarget) {
+    if (allowDeferredTarget && advisor.action === "lower-quality" && advisor.suggestedTarget) {
       return createDecision({
         command: "apply-next-target",
         severity: "warn",
@@ -66,7 +69,8 @@ export const createStreamQualityAutomationDecision = ({
       summary: advisor.summary,
       reason: advisor.reason,
       action: advisor.recommendation,
-      ...base
+      ...base,
+      suggestedTarget: allowDeferredTarget ? base.suggestedTarget : null
     });
   }
 
@@ -84,20 +88,27 @@ export const createStreamQualityAutomationDecision = ({
       });
     }
 
+    const advertisesDeferredTarget = allowDeferredTarget && advisor.action === "lower-quality" && advisor.suggestedTarget;
     return createDecision({
       command: "alert",
       severity: advisor.severity === "fail" ? "fail" : "warn",
-      title: advisor.action === "lower-quality" && hasRunPastStartupGrace ? "Quality downgrade armed" : "Quality alert",
+      title: advertisesDeferredTarget && hasRunPastStartupGrace
+        ? "Quality downgrade armed"
+        : "Quality alert",
       summary:
-        advisor.action === "lower-quality" && advisor.suggestedTarget
-          ? `Live quality is unstable. ${formatTarget(advisor.suggestedTarget)} is armed for the next safe restart.`
+        advertisesDeferredTarget
+          ? `Live quality is unstable. ${formatTarget(advertisesDeferredTarget)} is armed for the next safe restart.`
           : advisor.summary,
       reason: advisor.reason,
       action:
-        advisor.action === "lower-quality" && advisor.suggestedTarget
+        advertisesDeferredTarget
           ? "Keep the current encoder stable for now; the app will lower the next-start target after the live encoder stops."
           : advisor.recommendation,
-      ...base
+      ...base,
+      suggestedTarget: allowDeferredTarget ? base.suggestedTarget : null,
+      ...(advertisesDeferredTarget ? {
+        deferredArm: { advisorySummary: advisor.summary, advisoryAction: advisor.recommendation }
+      } : {})
     });
   }
 
@@ -113,6 +124,29 @@ export const createStreamQualityAutomationDecision = ({
   });
 };
 
+export const describeUnarmedStreamQualityDecision = (
+  decision: StreamQualityAutomationDecision
+): StreamQualityAutomationDecision => {
+  const { deferredArm, ...alert } = decision;
+  if (decision.command !== "alert" || !deferredArm) return decision;
+  return createDecision({
+    ...alert,
+    title: "Quality alert",
+    summary: deferredArm.advisorySummary,
+    action: deferredArm.advisoryAction,
+    key: undefined,
+    suggestedTarget: null
+  });
+};
+
+export const describeRetainedStreamQualityTarget = (
+  decision: StreamQualityAutomationDecision,
+  target: StreamQualityAdvisorTarget
+): StreamQualityAutomationDecision => ({
+  ...decision,
+  action: `${decision.action} Still queued for the next stream: ${formatTarget(target)}.`
+});
+
 export const createAppliedStreamQualityAutomationDecision = (
   pendingDecision: StreamQualityAutomationDecision,
   target: StreamQualityAdvisorTarget
@@ -127,6 +161,55 @@ export const createAppliedStreamQualityAutomationDecision = (
     currentTarget: pendingDecision.currentTarget,
     suggestedTarget: target
   });
+
+export const deferNativeOwnedBitrateDecision = (
+  decision: StreamQualityAutomationDecision,
+  nativeOwned: boolean
+): StreamQualityAutomationDecision => {
+  const target = decision.suggestedTarget;
+  const changesVideoBitrate = Boolean(
+    target && target.videoBitrateKbps !== decision.currentTarget.videoBitrateKbps
+  );
+  const bitrateOnly = Boolean(
+    target &&
+      target.width === decision.currentTarget.width &&
+      target.height === decision.currentTarget.height &&
+      target.fps === decision.currentTarget.fps &&
+      target.audioBitrateKbps === decision.currentTarget.audioBitrateKbps &&
+      target.videoBitrateKbps !== decision.currentTarget.videoBitrateKbps
+  );
+  if (!nativeOwned || decision.command !== "apply-live-target" || !target || !changesVideoBitrate) {
+    return decision;
+  }
+
+  if (bitrateOnly) {
+    return {
+      ...decision,
+      command: "none",
+      key: null,
+      severity: "info",
+      title: "Native quality control active",
+      summary: "The native publisher owns live bitrate reduction and recovery for this stream.",
+      action: "Keep observing native queue pressure and the effective bitrate target."
+    };
+  }
+
+  const suggestedTarget: StreamQualityAdvisorTarget = {
+    ...target,
+    profileId: null,
+    profileName: `${target.profileName} with native bitrate control`,
+    videoBitrateKbps: decision.currentTarget.videoBitrateKbps,
+    estimatedUploadKbps: Math.round(
+      (decision.currentTarget.videoBitrateKbps + target.audioBitrateKbps) * 1.25
+    )
+  };
+  return {
+    ...decision,
+    suggestedTarget,
+    summary: `Live encoder target will use ${formatTarget(suggestedTarget)} while native bitrate control remains active.`,
+    action: "Apply the non-bitrate quality change while the native publisher retains its effective bitrate target."
+  };
+};
 
 const createDecision = (
   decision: Omit<StreamQualityAutomationDecision, "key"> & { key?: string | null }

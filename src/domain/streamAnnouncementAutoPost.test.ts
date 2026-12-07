@@ -3,6 +3,7 @@ import type { PlatformChatFetch } from "./platformChatConnection";
 import {
   createDefaultStreamAnnouncementAutoPostSettings,
   createStreamAnnouncementAutoPostDecision,
+  discordWebhookContentMaxLength,
   formatStreamAnnouncementAutoPostError,
   isValidDiscordWebhookUrl,
   normalizeDiscordWebhookUrl,
@@ -57,6 +58,33 @@ describe("stream announcement Discord autopost", () => {
     });
   });
 
+  it("clamps Discord webhook content before sending", async () => {
+    const fetcher = vi.fn(async (..._args: Parameters<PlatformChatFetch>) => response(204));
+
+    await postDiscordStreamAnnouncement({
+      webhookUrl: validWebhookUrl,
+      content: "A".repeat(discordWebhookContentMaxLength + 100),
+      fetcher
+    });
+
+    const body = JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body ?? "{}"));
+    expect(body.content).toHaveLength(discordWebhookContentMaxLength);
+  });
+
+  it("rejects empty Discord webhook content before sending", async () => {
+    const fetcher = vi.fn(async (..._args: Parameters<PlatformChatFetch>) => response(204));
+
+    await expect(
+      postDiscordStreamAnnouncement({
+        webhookUrl: validWebhookUrl,
+        content: "   \n\t   ",
+        fetcher
+      })
+    ).rejects.toThrow("Discord announcement content is empty.");
+
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it("respects Retry-After and retries a retryable non-2xx response once", async () => {
     const fetcher = vi.fn(async () => (fetcher.mock.calls.length === 1 ? response(503, "2") : response(204)));
     const wait = vi.fn(async () => undefined);
@@ -75,6 +103,27 @@ describe("stream announcement Discord autopost", () => {
 
     expect(wait).toHaveBeenCalledWith(2000);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not hold auto-post pending through excessive Retry-After delays", async () => {
+    const fetcher = vi.fn(async () => response(429, "600"));
+    const wait = vi.fn(async () => undefined);
+
+    await expect(
+      postDiscordStreamAnnouncement({
+        webhookUrl: validWebhookUrl,
+        content: "Live now!",
+        fetcher,
+        wait
+      })
+    ).rejects.toMatchObject({
+      statusCode: 429,
+      retryAfterMs: 600000,
+      attempts: 1
+    });
+
+    expect(wait).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry more than once and returns a redacted safe error message", async () => {
@@ -103,7 +152,7 @@ describe("stream announcement Discord autopost", () => {
       }),
       validWebhookUrl
     );
-    expect(safeMessage).toContain("[redacted]");
+    expect(safeMessage).toContain("[discord webhook redacted]");
     expect(safeMessage).toContain("Retry after 3s.");
     expect(safeMessage).not.toContain(validWebhookUrl);
     expect(safeMessage).not.toContain(validWebhookUrl.split("/").at(-1));

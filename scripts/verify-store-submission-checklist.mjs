@@ -53,7 +53,54 @@ const sensitivePatterns = [
   },
   {
     label: "OAuth/access/refresh/client secret",
-    pattern: /\b(?:access_token|refresh_token|id_token|oauth_token|client_secret|api_key|private_key|device_code|stream_key|password)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/=:-]{8,}/i
+    pattern:
+      /\b(?:access_token|refresh_token|id_token|oauth_token|auth_token|bearer_token|client_secret|api_key|private_key|device_code|stream_key|accessToken|refreshToken|idToken|oauthToken|authToken|bearerToken|clientSecret|apiKey|privateKey|deviceCode|streamKey|password)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/=:-]{8,}/i
+  },
+  {
+    label: "credential header",
+    pattern:
+      /\b(?:x-api-key|api-key|client-secret|stream-key|oauth-token|auth-token|bearer-token|access-token|refresh-token|id-token|device-code|user-code)\b\s*:\s*["']?[A-Za-z0-9._~+/=:-]{8,}/i
+  },
+  {
+    label: "structured credential header",
+    pattern:
+      /(?:\b|["'])(?:Authorization|x-api-key|api-key|client-secret|stream-key|oauth-token|auth-token|bearer-token|access-token|refresh-token|id-token|device-code|user-code)(?:\b|["'])\s*\]?\s*[:=]\s*["'](?:(?:Bearer|OAuth)\s+)?[A-Za-z0-9._~+/=-]{12,}["']/i
+  },
+  {
+    label: "OAuth callback URL",
+    pattern: /\b(?:mobilelivecaster:\/\/oauth\/|com\.mobilelivecaster\.app:\/oauth\/)[^\s<>"']*[?#][^\s<>"']+/i
+  },
+  {
+    label: "OAuth authorization URL",
+    pattern: /\bhttps:\/\/(?:accounts\.google\.com\/o\/oauth2\/v2\/auth|id\.twitch\.tv\/oauth2\/authorize)\?[^\s<>"']+/i
+  },
+  {
+    label: "OAuth device activation URL",
+    pattern: /\bhttps:\/\/(?:www\.)?twitch\.tv\/activate\?[^\s<>"']+/i
+  },
+  {
+    label: "Discord webhook URL",
+    pattern: /\bhttps:\/\/(?:discord(?:app)?\.com)\/api\/webhooks\/\d{5,32}\/[A-Za-z0-9._-]{20,}/i
+  },
+  {
+    label: "Google API key",
+    pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/
+  },
+  {
+    label: "OpenAI API key",
+    pattern: /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b/
+  },
+  {
+    label: "GitHub token",
+    pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{30,}\b/
+  },
+  {
+    label: "JWT token",
+    pattern: /\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/
+  },
+  {
+    label: "private key block",
+    pattern: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----/i
   },
   {
     label: "Twitch IRC oauth token",
@@ -126,6 +173,7 @@ export function validateStoreSubmissionChecklist(
   manifest,
   {
     manifestPath = storeSubmissionChecklistPath,
+    currentCommit = "",
     allowDirty = true,
     allowCommitMismatch = true,
     requireRealDeviceScreenshots = false
@@ -140,10 +188,10 @@ export function validateStoreSubmissionChecklist(
     failures.push("Store submission checklist is not a MobileLiveCaster store-submission-checklist-manifest reportVersion 1 file.");
     return failures;
   }
-  const currentCommit = commandOutput("git", ["rev-parse", "HEAD"]);
+  const resolvedCurrentCommit = currentCommit || commandOutput("git", ["rev-parse", "HEAD"]);
   validateManifestGitProvenance(
     manifest.git,
-    { label: "Store submission checklist", currentCommit, allowDirty, allowCommitMismatch },
+    { label: "Store submission checklist", currentCommit: resolvedCurrentCommit, allowDirty, allowCommitMismatch },
     failures
   );
   if (!workspaceRelativePath(manifestPath)) {
@@ -205,7 +253,7 @@ export function collectStoreSubmissionArtifactRecords({ manifestPath = storeSubm
   return records;
 }
 
-export function validateStoreSubmissionInReport(artifacts, fail) {
+export function validateStoreSubmissionInReport(report, artifacts, options, fail) {
   const manifestArtifact = artifacts.find(
     (artifact) => artifact?.group === storeSubmissionArtifactGroup && artifact?.path === storeSubmissionChecklistPath
   );
@@ -221,7 +269,11 @@ export function validateStoreSubmissionInReport(artifacts, fail) {
     return;
   }
 
-  for (const failure of validateStoreSubmissionChecklist(manifest, { allowDirty: true, allowCommitMismatch: true })) {
+  for (const failure of validateStoreSubmissionChecklist(manifest, {
+    currentCommit: report?.git?.commit || "",
+    allowDirty: options.allowDirty,
+    allowCommitMismatch: options.allowCommitMismatch
+  })) {
     fail(failure);
   }
 

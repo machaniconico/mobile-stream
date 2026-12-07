@@ -56,6 +56,16 @@ const cleanSession = (id: number): StreamSessionSummary => ({
   chatSpeechFailureCount: 0,
   health: stableHealth,
   audioLevel: summarizeStreamAudioLevels([]),
+  micActivityProof: {
+    micExpected: false,
+    activityStatus: "not-required",
+    activitySource: "none",
+    observationCount: 0,
+    peakLevel: 0,
+    activePercent: 0,
+    observedAt: null,
+    freshAtEnd: true
+  },
   nativeRuntime: null,
   summary: "Clean session. Stream health is stable.",
   recommendation: "Keep this profile as a known-good baseline for the destination."
@@ -376,6 +386,9 @@ const readyEvidence = (overrides: Partial<StreamValidationEvidenceSummary> = {})
   fingerprint: "sve1-ready",
   runManifest: [],
   requiredSceneFingerprint: "scene1-ready",
+  requiredVideoWidth: 1280,
+  requiredVideoHeight: 720,
+  requiredVideoFps: 30,
   totalRuns: 2,
   eligibleRunCount: 2,
   staleRunCount: 0,

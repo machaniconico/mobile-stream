@@ -34,6 +34,19 @@ RCT_EXTERN_METHOD(pickVrmModelAsset:(NSString *)filenameHint
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(prepareLive2DModelAsset:(NSString *)sourceURI
+                  filenameHint:(NSString *)filenameHint
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(pickLive2DModelAsset:(NSString *)filenameHint
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(discardLive2DModelAsset:(NSString *)modelJsonURI
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(saveSessionSummaries:(NSString *)summariesJson
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)

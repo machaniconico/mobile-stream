@@ -53,7 +53,26 @@ const readyDiagnostics = (): PublicLaunchChecklistInput["diagnostics"] => ({
     micEffectsEnabled: true,
     presetId: "broadcast",
     inputGainDb: 0,
+    noiseGateDb: -46,
     compression: 0.5,
+    compressorAdvancedEnabled: false,
+    compressorThresholdDb: -12,
+    compressorRatio: 4,
+    compressorKneeDb: 6,
+    compressorAttackMs: 8,
+    compressorReleaseMs: 120,
+    compressorMakeupGainDb: 0,
+    eqLowDb: 1.5,
+    eqMidDb: 1,
+    eqHighDb: 2,
+    voicePitchSemitones: 0,
+    reverbMix: 0.04,
+    duckingEnabled: false,
+    duckingThresholdDb: -32,
+    duckingAttenuationDb: 12,
+    duckingAttackMs: 20,
+    duckingHoldMs: 180,
+    duckingReleaseMs: 350,
     monitorEnabled: true,
     monitorVolume: 0.5,
     monitorHeadphonesOnly: true,
@@ -62,8 +81,15 @@ const readyDiagnostics = (): PublicLaunchChecklistInput["diagnostics"] => ({
     audioGuard: {
       status: "pass",
       nativeProcessedSamples: 24_576,
+      nativeCompressedSamples: 6_144,
+      nativeCompressedSamplePercent: 25,
+      nativeMaximumCompressorGainReductionDb: 5.5,
       nativeLimitedSamples: 2,
       nativeLimitedSamplePercent: 0,
+      nativeMeterSampleCount: 24_576,
+      nativeClippedSamples: 0,
+      nativeClippedSamplePercent: 0,
+      nativeMeterStale: false,
       lastSessionPeakLevel: 0.82,
       lastSessionClippedSampleCount: 0,
       summary: "Native mic limiter is below threshold at 0%.",
@@ -71,6 +97,7 @@ const readyDiagnostics = (): PublicLaunchChecklistInput["diagnostics"] => ({
     },
     audioSilenceGuard: {
       status: "pass",
+      evidenceSource: "native-pcm",
       sampleCount: 12,
       activePercent: 92,
       peakLevel: 0.62,
@@ -210,6 +237,7 @@ const readyDiagnostics = (): PublicLaunchChecklistInput["diagnostics"] => ({
       readerEnabled: true,
       connectionPhase: "connected",
       connectionLabel: "YouTube Live chat",
+      connectionMessage: "YouTube Live chat is connected.",
       spokenMessageCount: 1,
       speechFailureCount: 0,
       summary: "Chat readout retained 1 spoken / 0 failed.",
@@ -540,6 +568,52 @@ describe("public launch checklist", () => {
     });
   });
 
+  it("keeps non-redundant operation warnings ahead of the already-live engine state", () => {
+    const engineLive: StreamStartPreflightReport["blocks"][number] = {
+      code: "engine-live",
+      severity: "block",
+      area: "engine",
+      label: "Engine",
+      message: "A stream is already live.",
+      recommendation: "Use the active encoder for the YouTube transition."
+    };
+    const operationFailure: StreamStartPreflightReport["warnings"][number] = {
+      code: "operation-refresh-failed",
+      severity: "warning",
+      area: "operation",
+      label: "Last operation",
+      message: "The last status refresh failed.",
+      recommendation: "Refresh YouTube status before making the broadcast public."
+    };
+    const diagnostics = readyDiagnostics();
+    const checklist = createPublicLaunchChecklist({
+      preflight: {
+        ...readyPreflight,
+        canStart: false,
+        status: "blocked",
+        blocks: [engineLive],
+        warnings: [operationFailure],
+        issues: [engineLive, operationFailure]
+      },
+      diagnostics: {
+        ...diagnostics,
+        telemetry: {
+          ...diagnostics.telemetry,
+          streamStatus: "live"
+        }
+      },
+      platformPublishingFreshness: freshDashboard,
+      profile: youtubePublicProfile()
+    });
+
+    expect(checklist.items.find((item) => item.id === "engine")).toMatchObject({
+      status: "warn",
+      sourceIssueCode: "operation-refresh-failed",
+      detail: "The last status refresh failed."
+    });
+    expect(checklist.canStart).toBe(false);
+  });
+
   it("blocks public launch when the platform dashboard timestamp is invalid", () => {
     const checklist = createPublicLaunchChecklist({
       preflight: readyPreflight,
@@ -670,6 +744,35 @@ describe("public launch checklist", () => {
       applies: true,
       blocked: true,
       action: "Raise monitor volume to an audible level and confirm the processed voice in headphones."
+    });
+  });
+
+  it("locks Twitch launch when the device encoder check failed", () => {
+    const encoderWarning: StreamStartPreflightReport["warnings"][number] = {
+      code: "quality-device-encoder-check-failed",
+      severity: "warning",
+      area: "quality",
+      label: "Device encoder",
+      message: "The native encoder check timed out.",
+      recommendation: "Run the device encoder check again before a public broadcast."
+    };
+    const checklist = createPublicLaunchChecklist({
+      preflight: {
+        ...readyPreflight,
+        status: "warning",
+        warnings: [encoderWarning],
+        issues: [encoderWarning]
+      },
+      diagnostics: readyDiagnostics(),
+      platformPublishingFreshness: freshDashboard,
+      profile: twitchProfile()
+    });
+
+    expect(checklist.canStart).toBe(false);
+    expect(checklist.startLock.blocked).toBe(true);
+    expect(checklist.items.find((item) => item.id === "destination")).toMatchObject({
+      status: "warn",
+      action: "Run the device encoder check again before a public broadcast."
     });
   });
 

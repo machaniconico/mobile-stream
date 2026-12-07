@@ -1,5 +1,5 @@
 import { AppRegistry } from "react-native";
-import { MobileApp } from "./src/mobile/MobileApp";
+import { MobileAppRoot } from "./src/mobile/MobileAppRoot";
 import { name as appName } from "./app.json";
 
-AppRegistry.registerComponent(appName, () => MobileApp);
+AppRegistry.registerComponent(appName, () => MobileAppRoot);

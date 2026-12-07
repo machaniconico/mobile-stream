@@ -1,2 +1,2 @@
-export const minimumValidationMonitorDurationSeconds = 60;
-export const minimumValidationMonitorSampleCount = 3;
+export const minimumValidationMonitorDurationSeconds = 30 * 60;
+export const minimumValidationMonitorSampleCount = 180;

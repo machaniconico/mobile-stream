@@ -28,19 +28,30 @@ import {
   type TextOverlayDiagnostics
 } from "./textOverlayDiagnostics";
 import { createNativeCompositionReport, type NativeCompositionReport } from "./nativeComposition";
+import { formatNativeSceneTransitionMetric } from "./nativeSceneTransition";
 import { assessPlatformPublishingFreshness } from "./platformPublishingFreshness";
 import type { PublicLaunchChecklist } from "./publicLaunchChecklist";
 import {
+  assessAndroidPlaybackCapture,
   isProductionNativeAudioEncoderBackend,
   isProductionNativeVideoEncoderBackend,
   isProductionVrmRendererBackend,
+  normalizeNativeRuntimeAvSync,
+  normalizeNativeRuntimeAudioProcessing,
+  normalizeNativeRuntimeBitrateAdaptation,
+  normalizeNativeRuntimeContinuity,
+  normalizeNativeVrmRenderFailureCode,
   type NativeRuntimeTelemetry
 } from "./nativeRuntime";
 import type { ReadinessReport } from "./readiness";
 import type { SceneDocument } from "./scene";
 import { createSceneCompositionFingerprint } from "./sceneFingerprint";
 import { redactSensitiveText } from "./sensitiveText";
-import { redactSecretsFromPersistedValue, redactSecretsFromText } from "./persistencePrivacy";
+import {
+  redactSecretsFromPersistedValue,
+  redactSecretsFromTextPreservingGeneratedFingerprints,
+  restoreGeneratedFingerprint
+} from "./persistencePrivacy";
 import {
   createDefaultStreamRecoveryPolicy,
   createStreamRecoveryStatus,
@@ -136,13 +147,32 @@ export interface DiagnosticCheck {
 export interface BroadcastAudioGuardDiagnostics {
   status: DiagnosticStatus;
   nativeProcessedSamples: number;
+  nativeCompressedSamples: number;
+  nativeCompressedSamplePercent: number;
+  nativeMaximumCompressorGainReductionDb: number;
   nativeLimitedSamples: number;
   nativeLimitedSamplePercent: number;
+  nativeMeterSampleCount: number;
+  nativeClippedSamples: number;
+  nativeClippedSamplePercent: number;
+  nativeMeterStale: boolean;
   lastSessionPeakLevel: number;
   lastSessionClippedSampleCount: number;
   summary: string;
   recommendation: string;
 }
+
+const formatBroadcastPcmClipPercent = (samples: number, clipped: number, roundedPercent: number): string => {
+  if (clipped > 0 && roundedPercent === 0) return "<0.01%";
+  if (clipped < samples / 100 && roundedPercent >= 1) return "<1%";
+  return `${roundedPercent}%`;
+};
+
+export const formatBroadcastPcmMeter = (guard: BroadcastAudioGuardDiagnostics): string => {
+  if (guard.nativeMeterSampleCount <= 0) return "unmeasured / clip n/a";
+  if (guard.nativeMeterStale) return "stale / clip n/a";
+  return `fresh / clip ${formatBroadcastPcmClipPercent(guard.nativeMeterSampleCount, guard.nativeClippedSamples, guard.nativeClippedSamplePercent)}`;
+};
 
 export interface StreamDiagnostics {
   summary: string;
@@ -160,6 +190,8 @@ export interface StreamDiagnostics {
   };
   quality: {
     resolution: string;
+    width: number;
+    height: number;
     fps: number;
     targetVideoBitrateKbps: number;
     targetAudioBitrateKbps: number;
@@ -197,7 +229,26 @@ export interface StreamDiagnostics {
     micEffectsEnabled: boolean;
     presetId: string;
     inputGainDb: number;
+    noiseGateDb: number;
     compression: number;
+    compressorAdvancedEnabled: boolean;
+    compressorThresholdDb: number;
+    compressorRatio: number;
+    compressorKneeDb: number;
+    compressorAttackMs: number;
+    compressorReleaseMs: number;
+    compressorMakeupGainDb: number;
+    eqLowDb: number;
+    eqMidDb: number;
+    eqHighDb: number;
+    voicePitchSemitones: number;
+    reverbMix: number;
+    duckingEnabled: boolean;
+    duckingThresholdDb: number;
+    duckingAttenuationDb: number;
+    duckingAttackMs: number;
+    duckingHoldMs: number;
+    duckingReleaseMs: number;
     monitorEnabled: boolean;
     monitorVolume: number;
     monitorHeadphonesOnly: boolean;
@@ -223,6 +274,7 @@ export interface StreamDiagnostics {
     events: StreamSessionEvent[];
     summaries: StreamSessionSummary[];
     lastSummary: StreamSessionSummary | null;
+    summaryPending: boolean;
     historySummary: StreamSessionHistorySummary;
   };
   validationEvidence: StreamValidationEvidenceSummary;
@@ -257,6 +309,8 @@ interface SnapshotLike {
 
 export interface StreamDiagnosticsOptions {
   now?: number | Date;
+  sessionSummaryPending?: boolean;
+  sessionMicExpected?: boolean;
   chatReader?: {
     enabled: boolean;
   } | null;
@@ -304,10 +358,14 @@ export const createStreamDiagnostics = (
   const estimatedUploadKbps = Math.round((targetVideoBitrateKbps + targetAudioBitrateKbps) * 1.25);
   const sanitizedHealthMessage = redactStreamKeyOccurrences(snapshot.health.message, destination.streamKey);
   const nativeRuntime = sanitizeNativeRuntime(snapshot.nativeRuntime ?? null, destination.streamKey);
+  const nowMs = toTimestampMs(options.now ?? Date.now());
   const sanitizedSessionEvents = sessionEvents.map((event) => sanitizeSessionEvent(event, destination.streamKey));
+  const sanitizedSessionSummaries = sessionSummaries.map((summary) =>
+    sanitizeSessionSummaryRecoveryReasons(summary, destination.streamKey)
+  );
   const recoveryPolicy = createDefaultStreamRecoveryPolicy();
   const recoveryStatus = createStreamRecoveryStatus(snapshot, quality, recoveryPolicy);
-  const qualityIncidents = createStreamQualityIncidents(snapshot, quality);
+  const qualityIncidents = createStreamQualityIncidents(snapshot, quality, { now: nowMs });
   const history = summarizeStreamHealthHistory(healthSamples, {
     bitrateKbps: targetVideoBitrateKbps,
     fps: quality.fps
@@ -326,17 +384,19 @@ export const createStreamDiagnostics = (
   const platformPublishing = createPlatformPublishingDiagnostics(destination.platform, profile.platformPublishing);
   const audioRoute = normalizeAudioRouteState(options.audioRoute ?? createDefaultAudioRouteState());
   const monitorSafety = createAudioMonitorSafetyStatus(micEffects, audioRoute);
-  const audioGuard = createBroadcastAudioGuardDiagnostics(nativeRuntime?.audioProcessing ?? null, sessionSummaries[0]?.audioLevel ?? null);
+  const audioGuard = createBroadcastAudioGuardDiagnostics(nativeRuntime, sanitizedSessionSummaries[0]?.audioLevel ?? null);
   const audioSilenceGuard = createBroadcastAudioSilenceGuardDiagnostics({
     samples: options.audioLevelSamples ?? [],
     healthSamples,
     broadcastMixer,
+    sessionMicExpected: options.sessionMicExpected,
     streamStatus: snapshot.state.status,
-    elapsedSeconds: snapshot.health.elapsedSeconds
+    elapsedSeconds: snapshot.health.elapsedSeconds,
+    nativeRuntime,
+    now: nowMs
   });
   const effectiveReadiness = createEffectiveReadiness(readiness, faceTracking);
   const effectiveNativeComposition = createEffectiveNativeComposition(nativeComposition, faceTracking);
-  const nowMs = toTimestampMs(options.now ?? Date.now());
   const textOverlay = createTextOverlayDiagnostics(scene, effectiveReadiness, nowMs);
   const liveCaption = createLiveCaptionDiagnostics(scene, options.liveCaption ?? null, nowMs);
   const checks = [
@@ -370,13 +430,17 @@ export const createStreamDiagnostics = (
     createRecoveryCheck(recoveryStatus)
   ];
   const status = summaryStatus(checks);
-  const sessionHistorySummary = createStreamSessionHistorySummary(sessionSummaries);
+  const sessionHistorySummary = createStreamSessionHistorySummary(sanitizedSessionSummaries);
   const targetPlatform = platformLabels[destination.platform];
   const sceneFingerprint = createSceneCompositionFingerprint(scene);
   const validationEvidence = summarizeStreamValidationEvidence(validationRuns, {
+    now: new Date(nowMs),
     requiredTargetPlatform: targetPlatform,
     requiredTransport: destination.protocol,
-    requiredSceneFingerprint: sceneFingerprint
+    requiredSceneFingerprint: sceneFingerprint,
+    requiredVideoWidth: quality.width,
+    requiredVideoHeight: quality.height,
+    requiredVideoFps: quality.fps
   });
   const validation = createStreamValidationChecklist({
     readiness: effectiveReadiness,
@@ -399,9 +463,9 @@ export const createStreamDiagnostics = (
     },
     session: {
       eventCount: sanitizedSessionEvents.length,
-      summaryCount: sessionSummaries.length,
+      summaryCount: sanitizedSessionSummaries.length,
       historySummary: sessionHistorySummary,
-      lastOutcome: sessionSummaries[0]?.outcome ?? null
+      lastOutcome: sanitizedSessionSummaries[0]?.outcome ?? null
     },
     evidence: validationEvidence,
     faceTracking
@@ -410,7 +474,26 @@ export const createStreamDiagnostics = (
     micEffectsEnabled: micEffects.enabled,
     presetId: micEffects.presetId,
     inputGainDb: micEffects.inputGainDb,
+    noiseGateDb: micEffects.noiseGateDb,
     compression: micEffects.compression,
+    compressorAdvancedEnabled: micEffects.compressorAdvancedEnabled,
+    compressorThresholdDb: micEffects.compressorThresholdDb,
+    compressorRatio: micEffects.compressorRatio,
+    compressorKneeDb: micEffects.compressorKneeDb,
+    compressorAttackMs: micEffects.compressorAttackMs,
+    compressorReleaseMs: micEffects.compressorReleaseMs,
+    compressorMakeupGainDb: micEffects.compressorMakeupGainDb,
+    eqLowDb: micEffects.eqLowDb,
+    eqMidDb: micEffects.eqMidDb,
+    eqHighDb: micEffects.eqHighDb,
+    voicePitchSemitones: micEffects.voicePitchSemitones,
+    reverbMix: micEffects.reverbMix,
+    duckingEnabled: micEffects.duckingEnabled,
+    duckingThresholdDb: micEffects.duckingThresholdDb,
+    duckingAttenuationDb: micEffects.duckingAttenuationDb,
+    duckingAttackMs: micEffects.duckingAttackMs,
+    duckingHoldMs: micEffects.duckingHoldMs,
+    duckingReleaseMs: micEffects.duckingReleaseMs,
     monitorEnabled: micEffects.monitorEnabled,
     monitorVolume: micEffects.monitorVolume,
     monitorHeadphonesOnly: micEffects.monitorHeadphonesOnly,
@@ -444,9 +527,10 @@ export const createStreamDiagnostics = (
     },
     health: history,
     session: {
-      summaryCount: sessionSummaries.length,
+      summaryCount: sanitizedSessionSummaries.length,
       historySummary: sessionHistorySummary,
-      lastOutcome: sessionSummaries[0]?.outcome ?? null
+      lastOutcome: sanitizedSessionSummaries[0]?.outcome ?? null,
+      lastHealth: sanitizedSessionSummaries[0]?.health ?? null
     },
     nativeRuntime,
     nativeComposition: effectiveNativeComposition,
@@ -489,6 +573,8 @@ export const createStreamDiagnostics = (
     },
     quality: {
       resolution: `${quality.width}x${quality.height}`,
+      width: quality.width,
+      height: quality.height,
       fps: quality.fps,
       targetVideoBitrateKbps,
       targetAudioBitrateKbps,
@@ -532,8 +618,9 @@ export const createStreamDiagnostics = (
     history,
     session: {
       events: sanitizedSessionEvents,
-      summaries: sessionSummaries,
-      lastSummary: sessionSummaries[0] ?? null,
+      summaries: sanitizedSessionSummaries,
+      lastSummary: sanitizedSessionSummaries[0] ?? null,
+      summaryPending: options.sessionSummaryPending === true,
       historySummary: sessionHistorySummary
     },
     validationEvidence,
@@ -579,6 +666,7 @@ export const formatStreamDiagnosticReport = (
   const diagnostics = report.diagnostics;
   const generatedAt = new Date(report.generatedAt);
   const platformPublishingFreshness = assessPlatformPublishingFreshness(diagnostics.platformPublishing, generatedAt);
+  const playbackCapture = assessAndroidPlaybackCapture(diagnostics.nativeRuntime?.audioProcessing);
   const formatted = [
     "MobileLiveCaster Diagnostics",
     `Generated: ${report.generatedAt}`,
@@ -632,13 +720,22 @@ export const formatStreamDiagnosticReport = (
     "Native Runtime",
     `- Platform: ${diagnostics.nativeRuntime?.platform ?? "-"}`,
     `- Runtime status: ${diagnostics.nativeRuntime?.runtimeStatus ?? "-"}`,
-    `- Publisher: ${diagnostics.nativeRuntime?.publisher.state || "-"} / cache ${diagnostics.nativeRuntime?.publisher.itemsInCache ?? 0}/${diagnostics.nativeRuntime?.publisher.cacheSize ?? 0} / congested ${diagnostics.nativeRuntime?.publisher.congested ? "yes" : "no"}`,
+    `- Publisher: ${diagnostics.nativeRuntime?.publisher.state || "-"} / generation ${diagnostics.nativeRuntime?.publisher.publishGeneration ?? 0} / current media ${diagnostics.nativeRuntime?.publisher.currentPublishVideoFrames ?? 0} video ${diagnostics.nativeRuntime?.publisher.currentPublishAudioFrames ?? 0} audio / cache ${diagnostics.nativeRuntime?.publisher.itemsInCache ?? 0}/${diagnostics.nativeRuntime?.publisher.cacheSize ?? 0} / congested ${diagnostics.nativeRuntime?.publisher.congested ? "yes" : "no"}`,
+    `- Encoder fail-closed: terminal ${diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.terminalFailureCount ?? 0} / issued ${diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.terminalFailureIssued ? "yes" : "no"} / consecutive ${diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.videoConsecutiveFailureCount ?? 0} video ${diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.audioConsecutiveFailureCount ?? 0} audio / last ${diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.lastFailureMedia || "-"} ${diagnostics.nativeRuntime?.publisher.encoderFailurePolicy?.lastFailureReason || "-"}`,
+    `- Live video bitrate: ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.status ?? "unknown"} / initial ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.initialTargetKbps ?? 0} kbps / requested ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.requestedTargetKbps ?? 0} kbps / applied ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.appliedTargetKbps ?? 0} kbps / minimum ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.minimumAppliedKbps ?? 0} kbps / updates ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.updateCount ?? 0} / failed ${diagnostics.nativeRuntime?.publisher.bitrateAdaptation?.failureCount ?? 0}`,
+    `- Adaptive bitrate controller: ${formatNativeBitrateController(diagnostics.nativeRuntime)}`,
+    `- Adaptive bitrate samples: ${formatNativeBitrateSamples(diagnostics.nativeRuntime)}`,
+    `- Adaptive bitrate last decision: ${formatNativeBitrateLastDecision(diagnostics.nativeRuntime)}`,
+    `- Media continuity: ${diagnostics.nativeRuntime?.continuity?.status ?? "unknown"} / current ${diagnostics.nativeRuntime?.continuity?.videoStallDurationMs ?? 0}ms video ${diagnostics.nativeRuntime?.continuity?.audioStallDurationMs ?? 0}ms audio / incidents ${diagnostics.nativeRuntime?.continuity?.videoStallCount ?? 0} video ${diagnostics.nativeRuntime?.continuity?.audioStallCount ?? 0} audio / max ${diagnostics.nativeRuntime?.continuity?.maxVideoStallDurationMs ?? 0}ms video ${diagnostics.nativeRuntime?.continuity?.maxAudioStallDurationMs ?? 0}ms audio`,
+    `- A/V sync: ${diagnostics.nativeRuntime?.avSync?.status ?? "unknown"} / skew ${diagnostics.nativeRuntime?.avSync?.skewMs ?? 0}ms / max ${diagnostics.nativeRuntime?.avSync?.maxAbsSkewMs ?? 0}ms / samples ${diagnostics.nativeRuntime?.avSync?.sampleCount ?? 0} / incidents ${diagnostics.nativeRuntime?.avSync?.outOfSyncIncidentCount ?? 0} / critical ${diagnostics.nativeRuntime?.avSync?.criticalIncidentCount ?? 0}`,
     `- Composition: ${diagnostics.nativeRuntime?.composition.status ?? "-"} / ${diagnostics.nativeRuntime?.composition.message || "-"}`,
+    `- Scene transition: ${formatNativeSceneTransitionMetric(diagnostics.nativeRuntime?.composition)}`,
+    `- Device resources: ${formatNativeDeviceResources(diagnostics.nativeRuntime)}`,
     `- Composition overlays: applied ${diagnostics.nativeRuntime?.composition.appliedCount ?? 0}${formatKinds(diagnostics.nativeRuntime?.composition.appliedKinds)} / skipped ${diagnostics.nativeRuntime?.composition.skippedCount ?? 0}${formatKinds(diagnostics.nativeRuntime?.composition.skippedKinds)}`,
     `- Composition assets: ${diagnostics.nativeRuntime?.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.stillImageAssetCount ?? 0} loaded / ${diagnostics.nativeRuntime?.composition.stillImageAssetDecodedCount ?? 0} decoded / decoded pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetDecodedPixelCount ?? 0} / ${diagnostics.nativeRuntime?.composition.stillImageAssetCompositedCount ?? 0} composited / composited pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetCompositedPixelCount ?? 0} / runtime ${diagnostics.nativeRuntime?.composition.runtimeCompositorBackend ?? "none"} ${diagnostics.nativeRuntime?.composition.runtimeCompositedFrameCount ?? 0} frames ${diagnostics.nativeRuntime?.composition.runtimeDroppedFrameCount ?? 0} dropped ${diagnostics.nativeRuntime?.composition.runtimeCompositionFailureCount ?? 0} failures live reloads ${diagnostics.nativeRuntime?.composition.liveRenderGraphReloadCount ?? 0} rejected ${diagnostics.nativeRuntime?.composition.liveRenderGraphRejectedUpdateCount ?? 0} / ${diagnostics.nativeRuntime?.composition.stillImageAssetMissingCount ?? 0} missing / app-group ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupCount ?? 0} loaded / ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded / decoded pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} / ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited / composited pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0}`,
     `- Composition Live2D: ${diagnostics.nativeRuntime?.composition.live2dActivePoseCount ?? 0}/${diagnostics.nativeRuntime?.composition.live2dSourceCount ?? 0} active / payloads ${diagnostics.nativeRuntime?.composition.live2dPosePayloadCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.live2dMissingPoseCount ?? 0}`,
     `- Composition VRM: ${diagnostics.nativeRuntime?.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0} active / payloads ${diagnostics.nativeRuntime?.composition.vrmPosePayloadCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.vrmMissingPoseCount ?? 0}`,
-    `- Composition VRM renderer: ${diagnostics.nativeRuntime?.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "-")} / ${diagnostics.nativeRuntime?.composition.vrmRendererBackend ?? "-"} / rendered ${diagnostics.nativeRuntime?.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0} / models ${diagnostics.nativeRuntime?.composition.vrmModelLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmModelUriCount ?? 0} / versions ${(diagnostics.nativeRuntime?.composition.vrmModelVersions ?? []).join("/") || "-"} / bones ${diagnostics.nativeRuntime?.composition.vrmHumanoidBoneCount ?? 0} / expressions ${diagnostics.nativeRuntime?.composition.vrmExpressionCount ?? 0} / primitives ${diagnostics.nativeRuntime?.composition.vrmMeshPrimitiveCount ?? 0} / triangles ${diagnostics.nativeRuntime?.composition.vrmTrianglePrimitiveCount ?? 0} / unsupported modes ${diagnostics.nativeRuntime?.composition.vrmUnsupportedPrimitiveModeCount ?? 0} / skinned ${diagnostics.nativeRuntime?.composition.vrmSkinnedMeshPrimitiveCount ?? 0} / joints ${diagnostics.nativeRuntime?.composition.vrmSkinJointCount ?? 0} / position accessors ${diagnostics.nativeRuntime?.composition.vrmPositionAccessorCount ?? 0} / normals ${diagnostics.nativeRuntime?.composition.vrmNormalAccessorCount ?? 0} / uvs ${diagnostics.nativeRuntime?.composition.vrmTexcoordAccessorCount ?? 0} / vertices ${diagnostics.nativeRuntime?.composition.vrmVertexCount ?? 0} / indices ${diagnostics.nativeRuntime?.composition.vrmIndexCount ?? 0} / bounds ${diagnostics.nativeRuntime?.composition.vrmBoundsAccessorCount ?? 0} / skin attrs ${diagnostics.nativeRuntime?.composition.vrmSkinningAttributePrimitiveCount ?? 0} / morphs ${diagnostics.nativeRuntime?.composition.vrmMorphTargetCount ?? 0} / materials ${diagnostics.nativeRuntime?.composition.vrmMaterialCount ?? 0} / transparent materials ${diagnostics.nativeRuntime?.composition.vrmTransparentMaterialCount ?? 0} / textures ${diagnostics.nativeRuntime?.composition.vrmTextureCount ?? 0} / images ${diagnostics.nativeRuntime?.composition.vrmImageCount ?? 0} / unsupported image mimes ${diagnostics.nativeRuntime?.composition.vrmUnsupportedImageMimeCount ?? 0} / pose bones ${diagnostics.nativeRuntime?.composition.vrmPoseBoneAppliedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmPoseBoneCount ?? 0} / pose expressions ${diagnostics.nativeRuntime?.composition.vrmPoseExpressionAppliedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmPoseExpressionCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.vrmRenderMissingCount ?? Math.max(0, (diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0) - (diagnostics.nativeRuntime?.composition.vrmRenderedSourceCount ?? 0))} / failed ${diagnostics.nativeRuntime?.composition.vrmRenderFailureCount ?? 0}`,
+    `- Composition VRM renderer: ${diagnostics.nativeRuntime?.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "-")} / ${diagnostics.nativeRuntime?.composition.vrmRendererBackend ?? "-"} / rendered ${diagnostics.nativeRuntime?.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0} / models ${diagnostics.nativeRuntime?.composition.vrmModelLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmModelUriCount ?? 0} / versions ${(diagnostics.nativeRuntime?.composition.vrmModelVersions ?? []).join("/") || "-"} / bones ${diagnostics.nativeRuntime?.composition.vrmHumanoidBoneCount ?? 0} / expressions ${diagnostics.nativeRuntime?.composition.vrmExpressionCount ?? 0} / primitives ${diagnostics.nativeRuntime?.composition.vrmMeshPrimitiveCount ?? 0} / triangles ${diagnostics.nativeRuntime?.composition.vrmTrianglePrimitiveCount ?? 0} / unsupported modes ${diagnostics.nativeRuntime?.composition.vrmUnsupportedPrimitiveModeCount ?? 0} / skinned ${diagnostics.nativeRuntime?.composition.vrmSkinnedMeshPrimitiveCount ?? 0} / joints ${diagnostics.nativeRuntime?.composition.vrmSkinJointCount ?? 0} / position accessors ${diagnostics.nativeRuntime?.composition.vrmPositionAccessorCount ?? 0} / normals ${diagnostics.nativeRuntime?.composition.vrmNormalAccessorCount ?? 0} / uvs ${diagnostics.nativeRuntime?.composition.vrmTexcoordAccessorCount ?? 0} / vertices ${diagnostics.nativeRuntime?.composition.vrmVertexCount ?? 0} / indices ${diagnostics.nativeRuntime?.composition.vrmIndexCount ?? 0} / bounds ${diagnostics.nativeRuntime?.composition.vrmBoundsAccessorCount ?? 0} / skin attrs ${diagnostics.nativeRuntime?.composition.vrmSkinningAttributePrimitiveCount ?? 0} / morphs ${diagnostics.nativeRuntime?.composition.vrmMorphTargetCount ?? 0} / materials ${diagnostics.nativeRuntime?.composition.vrmMaterialCount ?? 0} / transparent materials ${diagnostics.nativeRuntime?.composition.vrmTransparentMaterialCount ?? 0} / textures ${diagnostics.nativeRuntime?.composition.vrmTextureCount ?? 0} / images ${diagnostics.nativeRuntime?.composition.vrmImageCount ?? 0} / unsupported image mimes ${diagnostics.nativeRuntime?.composition.vrmUnsupportedImageMimeCount ?? 0} / pose bones ${diagnostics.nativeRuntime?.composition.vrmPoseBoneAppliedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmPoseBoneCount ?? 0} / pose expressions ${diagnostics.nativeRuntime?.composition.vrmPoseExpressionAppliedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmPoseExpressionCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.vrmRenderMissingCount ?? Math.max(0, (diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0) - (diagnostics.nativeRuntime?.composition.vrmRenderedSourceCount ?? 0))} / failed ${diagnostics.nativeRuntime?.composition.vrmRenderFailureCount ?? 0} / attempts ${diagnostics.nativeRuntime?.composition.vrmRenderAttemptCount ?? 0} success ${diagnostics.nativeRuntime?.composition.vrmRenderSuccessCount ?? 0} failed ${diagnostics.nativeRuntime?.composition.vrmRenderFailureAttemptCount ?? 0} coalesced ${diagnostics.nativeRuntime?.composition.vrmRenderCoalescedRequestCount ?? 0} / last-max ${diagnostics.nativeRuntime?.composition.vrmLastRenderDurationMs ?? 0}-${diagnostics.nativeRuntime?.composition.vrmMaxRenderDurationMs ?? 0}ms / last failure ${normalizeNativeVrmRenderFailureCode(diagnostics.nativeRuntime?.composition.vrmLastRenderFailureCode)}`,
     `- Native frames: ${diagnostics.nativeRuntime?.videoFrames ?? 0} video / ${diagnostics.nativeRuntime?.publisher.sentAudioFrames ?? 0} audio sent`,
     `- Native encoded bytes: ${diagnostics.nativeRuntime?.encodedBytes ?? 0}`,
     `- Native drops: ${diagnostics.nativeRuntime?.droppedFrames ?? 0} video / ${diagnostics.nativeRuntime?.publisher.droppedAudioFrames ?? 0} audio`,
@@ -686,10 +783,22 @@ export const formatStreamDiagnosticReport = (
     `- Recommendation: ${diagnostics.faceTracking.recommendation}`,
     "",
     "Audio Validation",
-    `- Mic effects: ${diagnostics.audio.micEffectsEnabled ? "on" : "off"} / preset ${diagnostics.audio.presetId} / gain ${diagnostics.audio.inputGainDb} dB / compression ${diagnostics.audio.compression}`,
+    `- Mic effects: ${diagnostics.audio.micEffectsEnabled ? "on" : "off"} / preset ${diagnostics.audio.presetId} / gain ${diagnostics.audio.inputGainDb} dB / gate ${diagnostics.audio.noiseGateDb} dB / compression ${diagnostics.audio.compression} / advanced ${diagnostics.audio.compressorAdvancedEnabled ? "on" : "off"} threshold ${diagnostics.audio.compressorThresholdDb} dB ratio ${diagnostics.audio.compressorRatio}:1 knee ${diagnostics.audio.compressorKneeDb} dB attack ${diagnostics.audio.compressorAttackMs} ms release ${diagnostics.audio.compressorReleaseMs} ms makeup ${diagnostics.audio.compressorMakeupGainDb} dB / EQ ${diagnostics.audio.eqLowDb}/${diagnostics.audio.eqMidDb}/${diagnostics.audio.eqHighDb} dB / pitch ${diagnostics.audio.voicePitchSemitones} st / reverb ${diagnostics.audio.reverbMix}`,
+    `- Native mic DSP: settings ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsSettingsReported === true ? "reported" : "missing"} / gain ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsInputGainDb ?? 0} dB / gate ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsNoiseGateDb ?? -60} dB / compression ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompression ?? 0} / advanced ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorAdvancedEnabled === true ? "on" : "off"} threshold ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorThresholdDb ?? -12} dB ratio ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorRatio ?? 4}:1 knee ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorKneeDb ?? 6} dB attack ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorAttackMs ?? 8} ms release ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorReleaseMs ?? 120} ms makeup ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsCompressorMakeupGainDb ?? 0} dB / EQ ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsEqLowDb ?? 0}/${diagnostics.nativeRuntime?.audioProcessing?.micEffectsEqMidDb ?? 0}/${diagnostics.nativeRuntime?.audioProcessing?.micEffectsEqHighDb ?? 0} dB / pitch ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsVoicePitchSemitones ?? 0} st / reverb ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsReverbMix ?? 0}`,
+    `- Auto duck: ${diagnostics.audio.duckingEnabled ? "on" : "off"} / threshold ${diagnostics.audio.duckingThresholdDb} dB / amount ${diagnostics.audio.duckingAttenuationDb} dB / attack ${diagnostics.audio.duckingAttackMs} ms / hold ${diagnostics.audio.duckingHoldMs} ms / release ${diagnostics.audio.duckingReleaseMs} ms`,
+    `- Native auto duck: ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingSupported === true ? "supported" : "unavailable"} / ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingBackend ?? "none"} / active ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingActive === true ? "yes" : "no"} / frames ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckedFrames ?? 0} / gain ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingCurrentGain ?? 1) * 100)}% / max reduction ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsMaximumDuckingReductionDb ?? 0} dB`,
+    `- Native mic compressor: ${diagnostics.audio.audioGuard.nativeCompressedSamples}/${diagnostics.audio.audioGuard.nativeProcessedSamples} samples (${diagnostics.audio.audioGuard.nativeCompressedSamplePercent}%) / max gain reduction ${diagnostics.audio.audioGuard.nativeMaximumCompressorGainReductionDb} dB`,
+    `- Native mic DSP latency: ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsAlgorithmicLatencyMs ?? 0} ms / warm-up ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsAlignmentWarmupFrames ?? 0} frames / app audio aligned ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsAppAudioAligned === true ? "yes" : "no"} / timestamp adjusted ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsTimestampAdjusted === true ? "yes" : "no"}`,
     `- Broadcast mix: ${diagnostics.audio.broadcastMixerSummary}`,
     `- Peak guard: ${diagnostics.audio.audioGuard.status} / ${diagnostics.audio.audioGuard.summary} Action: ${diagnostics.audio.audioGuard.recommendation}`,
-    `- Silence guard: ${diagnostics.audio.audioSilenceGuard.status} / ${diagnostics.audio.audioSilenceGuard.summary} Action: ${diagnostics.audio.audioSilenceGuard.recommendation}`,
+    `- Silence guard: ${diagnostics.audio.audioSilenceGuard.status} / evidence ${diagnostics.audio.audioSilenceGuard.evidenceSource} / ${diagnostics.audio.audioSilenceGuard.summary} Action: ${diagnostics.audio.audioSilenceGuard.recommendation}`,
+    `- Native PCM mic: RMS ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.micRmsLevel ?? 0) * 100)}% / peak ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.micPeakLevel ?? 0) * 100)}% / samples ${diagnostics.nativeRuntime?.audioProcessing?.micSampleCount ?? 0} / clipped ${diagnostics.nativeRuntime?.audioProcessing?.micClippedSampleCount ?? 0}`,
+    `- Native PCM app: RMS ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.appAudioRmsLevel ?? 0) * 100)}% / peak ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.appAudioPeakLevel ?? 0) * 100)}% / samples ${diagnostics.nativeRuntime?.audioProcessing?.appAudioSampleCount ?? 0} / clipped ${diagnostics.nativeRuntime?.audioProcessing?.appAudioClippedSampleCount ?? 0}`,
+    `- Native PCM mix: RMS ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.mixedAudioRmsLevel ?? 0) * 100)}% / peak ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.mixedAudioPeakLevel ?? 0) * 100)}% / samples ${diagnostics.nativeRuntime?.audioProcessing?.mixedAudioSampleCount ?? 0} / clipped ${diagnostics.nativeRuntime?.audioProcessing?.mixedAudioClippedSampleCount ?? 0}`,
+    `- Native audio encoder recovery: attempts ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryAttemptCount ?? 0} / recovered ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoverySuccessCount ?? 0} / failed ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryFailureCount ?? 0} / consecutive ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryConsecutiveFailureCount ?? 0} / pending ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryPending === true ? "yes" : "no"} / retry ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryRetryAfterMs ?? 0}ms / suppressed buffers ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoverySuppressedInputBufferCount ?? 0} / dropped input frames ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryDroppedInputFrameCount ?? 0} / discarded queued frames ${diagnostics.nativeRuntime?.audioProcessing?.encoderRecoveryDiscardedQueuedFrameCount ?? 0}`,
+    `- Android playback capture: ${playbackCapture.ready ? "ready" : "not-ready"} / ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureStatus ?? "unavailable"} ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureBackend ?? "none"} / ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureSampleRate ?? 0} Hz / ${playbackCapture.durationSeconds.toFixed(1)}s / captured ${diagnostics.nativeRuntime?.audioProcessing?.playbackCapturedFrames ?? 0} / dropped ${diagnostics.nativeRuntime?.audioProcessing?.playbackDroppedFrames ?? 0} (${(playbackCapture.dropRatio * 100).toFixed(2)}%) / underrun ${diagnostics.nativeRuntime?.audioProcessing?.playbackUnderrunFrames ?? 0} (${(playbackCapture.underrunRatio * 100).toFixed(2)}%) / buffered ${diagnostics.nativeRuntime?.audioProcessing?.playbackBufferedFrames ?? 0} frames (${Number.isFinite(playbackCapture.bufferedMs) ? `${Math.round(playbackCapture.bufferedMs)}ms` : "n/a"})`,
+    `- Mic capture recovery: events ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureLifecycleEventCount ?? 0} / routes ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureRouteChangeCount ?? 0} / interruptions ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureInterruptionCount ?? 0} / recovered ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureRecoveryCount ?? 0} / failed ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureRecoveryFailureCount ?? 0} / unrecovered ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureUnrecoveredEventCount ?? 0} / suspended ${diagnostics.nativeRuntime?.audioProcessing?.micCaptureSuspended === true ? "yes" : "no"}`,
+    `- Playback capture recovery: events ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureLifecycleEventCount ?? 0} / routes ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureRouteChangeCount ?? 0} / interruptions ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureInterruptionCount ?? 0} / recovered ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureRecoveryCount ?? 0} / failed ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureRecoveryFailureCount ?? 0} / unrecovered ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureUnrecoveredEventCount ?? 0} / suspended ${diagnostics.nativeRuntime?.audioProcessing?.playbackCaptureSuspended === true ? "yes" : "no"}`,
     `- Monitor: ${diagnostics.audio.monitorEnabled ? "on" : "off"} / volume ${Math.round(diagnostics.audio.monitorVolume * 100)}% / headphones-only ${diagnostics.audio.monitorHeadphonesOnly ? "yes" : "no"}`,
     `- Monitor route: ${diagnostics.audio.monitorSafety.status} / ${diagnostics.audio.monitorSafety.outputName} / headphones ${diagnostics.audio.monitorSafety.headphonesConnected ? "yes" : "no"} / stale ${diagnostics.audio.monitorSafety.stale ? "yes" : "no"}`,
     `- Route action: ${diagnostics.audio.monitorSafety.recommendation}`,
@@ -824,7 +933,22 @@ export const formatStreamDiagnosticReport = (
   ].join("\n");
 
   return restoreDiagnosticEndpointLine(
-    redactSecretsFromText(formatted, options.secrets ?? []),
+    redactSecretsFromTextPreservingGeneratedFingerprints(
+      formatted,
+      [
+        diagnostics.scene.fingerprint,
+        diagnostics.validationEvidence.fingerprint,
+        diagnostics.validationEvidence.requiredSceneFingerprint,
+        ...diagnostics.validationEvidence.runManifest.flatMap((run) => [run.fingerprint, run.sceneFingerprint]),
+        diagnostics.validationEvidence.latestRun?.fingerprint,
+        diagnostics.validationEvidence.latestRun?.sceneFingerprint,
+        diagnostics.validationEvidence.latestEligibleRun?.fingerprint,
+        diagnostics.validationEvidence.latestEligibleRun?.sceneFingerprint,
+        diagnostics.validationEvidence.latestPassingRun?.fingerprint,
+        diagnostics.validationEvidence.latestPassingRun?.sceneFingerprint
+      ],
+      options.secrets ?? []
+    ),
     diagnostics.target.host,
     diagnostics.target.application,
     options.secrets ?? []
@@ -836,18 +960,97 @@ const restoreDiagnosticReportExportFields = (
   report: StreamDiagnosticReport,
   secrets: string[]
 ): StreamDiagnosticReport => {
-  if (!isSafeDiagnosticExportHost(report.diagnostics.target.host, secrets)) {
-    return redactedReport;
-  }
-  return {
+  const restoredReport: StreamDiagnosticReport = {
     ...redactedReport,
     diagnostics: {
       ...redactedReport.diagnostics,
+      scene: {
+        ...redactedReport.diagnostics.scene,
+        fingerprint: restoreGeneratedFingerprint(
+          redactedReport.diagnostics.scene.fingerprint,
+          report.diagnostics.scene.fingerprint,
+          secrets
+        )
+      },
+      validationEvidence: {
+        ...redactedReport.diagnostics.validationEvidence,
+        fingerprint: restoreGeneratedFingerprint(
+          redactedReport.diagnostics.validationEvidence.fingerprint,
+          report.diagnostics.validationEvidence.fingerprint,
+          secrets
+        ),
+        requiredSceneFingerprint: restoreGeneratedFingerprint(
+          redactedReport.diagnostics.validationEvidence.requiredSceneFingerprint,
+          report.diagnostics.validationEvidence.requiredSceneFingerprint,
+          secrets
+        ),
+        runManifest: restoreDiagnosticValidationManifestFingerprints(
+          redactedReport.diagnostics.validationEvidence.runManifest,
+          report.diagnostics.validationEvidence.runManifest,
+          secrets
+        ),
+        latestRun: restoreDiagnosticValidationRunFingerprints(
+          redactedReport.diagnostics.validationEvidence.latestRun,
+          report.diagnostics.validationEvidence.latestRun,
+          secrets
+        ),
+        latestEligibleRun: restoreDiagnosticValidationRunFingerprints(
+          redactedReport.diagnostics.validationEvidence.latestEligibleRun,
+          report.diagnostics.validationEvidence.latestEligibleRun,
+          secrets
+        ),
+        latestPassingRun: restoreDiagnosticValidationRunFingerprints(
+          redactedReport.diagnostics.validationEvidence.latestPassingRun,
+          report.diagnostics.validationEvidence.latestPassingRun,
+          secrets
+        )
+      }
+    }
+  };
+  if (!isSafeDiagnosticExportHost(report.diagnostics.target.host, secrets)) {
+    return restoredReport;
+  }
+  return {
+    ...restoredReport,
+    diagnostics: {
+      ...restoredReport.diagnostics,
       target: {
-        ...redactedReport.diagnostics.target,
+        ...restoredReport.diagnostics.target,
         host: report.diagnostics.target.host
       }
     }
+  };
+};
+
+const restoreDiagnosticValidationManifestFingerprints = (
+  redactedManifest: StreamDiagnostics["validationEvidence"]["runManifest"],
+  originalManifest: StreamDiagnostics["validationEvidence"]["runManifest"],
+  secrets: string[]
+): StreamDiagnostics["validationEvidence"]["runManifest"] =>
+  redactedManifest.map((run, index) => {
+    const originalRun = originalManifest[index];
+    if (!originalRun) {
+      return run;
+    }
+    return {
+      ...run,
+      fingerprint: restoreGeneratedFingerprint(run.fingerprint, originalRun.fingerprint, secrets),
+      sceneFingerprint: restoreGeneratedFingerprint(run.sceneFingerprint, originalRun.sceneFingerprint, secrets)
+    };
+  });
+
+const restoreDiagnosticValidationRunFingerprints = (
+  redactedRun: StreamDiagnostics["validationEvidence"]["latestRun"],
+  originalRun: StreamDiagnostics["validationEvidence"]["latestRun"],
+  secrets: string[]
+): StreamDiagnostics["validationEvidence"]["latestRun"] => {
+  if (!redactedRun || !originalRun) {
+    return redactedRun;
+  }
+  return {
+    ...redactedRun,
+    fingerprint: restoreGeneratedFingerprint(redactedRun.fingerprint, originalRun.fingerprint, secrets),
+    sceneFingerprint: restoreGeneratedFingerprint(redactedRun.sceneFingerprint, originalRun.sceneFingerprint, secrets)
   };
 };
 
@@ -897,11 +1100,13 @@ const allowedChatEventTitles = new Set([
 ]);
 
 const sanitizeSessionEvent = (event: StreamSessionEvent, streamKey: string): StreamSessionEvent => {
+  const redactedId = redactStreamKeyOccurrences(event.id, streamKey);
   const redactedTitle = redactStreamKeyOccurrences(event.title, streamKey);
   const redactedMessage = redactStreamKeyOccurrences(event.message, streamKey);
   if (event.kind !== "chat") {
     return {
       ...event,
+      id: redactedId,
       title: redactedTitle,
       message: redactedMessage
     };
@@ -910,6 +1115,7 @@ const sanitizeSessionEvent = (event: StreamSessionEvent, streamKey: string): Str
   const title = allowedChatEventTitles.has(redactedTitle) ? redactedTitle : "Chat readout event";
   return {
     ...event,
+    id: redactedId,
     title,
     message: chatEventPrivacyMessage(title)
   };
@@ -998,7 +1204,7 @@ const formatValidationEvidenceRunManifest = (
         `hold ${run.monitorHoldStatus ?? "-"}`,
         `audio ${run.audioStatus ?? "-"}`,
         `chat ${run.chatReadoutStatus ?? "-"}`,
-        `dashboard ${run.platformPublishingStatus ?? "-"}/${run.platformPublishingFreshnessStatus ?? "-"}`
+        `dashboard ${run.platformPublishingStatus ?? "-"}/${run.platformPublishingFreshnessStatus ?? "-"} youtube bound ${run.platformPublishingYoutubeBoundStreamId || "-"} privacy ${run.platformPublishingYoutubeBroadcastPrivacyStatus || "-"}`
       ].join(" ");
     })
     .join(" | ");
@@ -1019,7 +1225,7 @@ const formatValidationFaceTracking = (diagnostics: StreamDiagnostics): string =>
 
 const formatValidationAudio = (diagnostics: StreamDiagnostics): string =>
   diagnostics.validationEvidence.latestAudio
-    ? `${diagnostics.validationEvidence.audioRunCount} retained / ${diagnostics.validationEvidence.audioReadyCount} ready / ${diagnostics.validationEvidence.audioWarningCount} warn / iOS ${diagnostics.validationEvidence.audioIosPass ? "pass" : "missing"} / Android ${diagnostics.validationEvidence.audioAndroidPass ? "pass" : "missing"} / latest ${diagnostics.validationEvidence.latestAudio.status} ${diagnostics.validationEvidence.latestAudio.presetId} / monitor ${diagnostics.validationEvidence.latestAudio.monitorEnabled ? "on" : "off"} / headphones-only ${diagnostics.validationEvidence.latestAudio.monitorHeadphonesOnly ? "yes" : "no"} / route ${diagnostics.validationEvidence.latestAudio.monitorRouteStatus} ${diagnostics.validationEvidence.latestAudio.outputName} / native monitor ${diagnostics.validationEvidence.latestAudio.nativeMonitorReported ? (diagnostics.validationEvidence.latestAudio.nativeMonitorRunning ? "running" : "reported") : "missing"} ${diagnostics.validationEvidence.latestAudio.nativeMonitorWrittenFrames}/${diagnostics.validationEvidence.latestAudio.nativeMonitorDroppedFrames} frames / samples ${diagnostics.validationEvidence.latestAudio.levelSampleCount} / peak ${Math.round(diagnostics.validationEvidence.latestAudio.peakLevel * 100)}%`
+    ? `${diagnostics.validationEvidence.audioRunCount} retained / ${diagnostics.validationEvidence.audioReadyCount} ready / ${diagnostics.validationEvidence.audioWarningCount} warn / iOS ${diagnostics.validationEvidence.audioIosPass ? "pass" : "missing"} / Android ${diagnostics.validationEvidence.audioAndroidPass ? "pass" : "missing"} / latest ${diagnostics.validationEvidence.latestAudio.status} ${diagnostics.validationEvidence.latestAudio.presetId} / monitor ${diagnostics.validationEvidence.latestAudio.monitorEnabled ? "on" : "off"} / headphones-only ${diagnostics.validationEvidence.latestAudio.monitorHeadphonesOnly ? "yes" : "no"} / route ${diagnostics.validationEvidence.latestAudio.monitorRouteStatus} ${diagnostics.validationEvidence.latestAudio.outputName} / native monitor ${diagnostics.validationEvidence.latestAudio.nativeMonitorReported ? (diagnostics.validationEvidence.latestAudio.nativeMonitorRunning ? "running" : "reported") : "missing"} ${diagnostics.validationEvidence.latestAudio.nativeMonitorWrittenFrames}/${diagnostics.validationEvidence.latestAudio.nativeMonitorDroppedFrames} frames / meter ${diagnostics.validationEvidence.latestAudio.levelSource} / samples ${diagnostics.validationEvidence.latestAudio.levelSampleCount} / peak ${Math.round(diagnostics.validationEvidence.latestAudio.peakLevel * 100)}%`
     : "-";
 
 const formatBroadcastMixerSummary = (mixer: BroadcastMixerProfile): string =>
@@ -1032,22 +1238,100 @@ const formatBroadcastMixerSummary = (mixer: BroadcastMixerProfile): string =>
     .join(" / ");
 
 const createBroadcastAudioGuardDiagnostics = (
-  audioProcessing: NativeRuntimeTelemetry["audioProcessing"] | null | undefined,
+  nativeRuntime: NativeRuntimeTelemetry | null | undefined,
   lastAudioLevel: StreamSessionAudioLevelSummary | null | undefined
 ): BroadcastAudioGuardDiagnostics => {
+  const audioProcessing = nativeRuntime?.audioProcessing;
   const nativeProcessedSamples = Math.max(0, Math.round(audioProcessing?.micEffectsProcessedSamples ?? 0));
+  const nativeCompressedSamples = Math.max(0, Math.round(audioProcessing?.micEffectsCompressedSamples ?? 0));
+  const nativeCompressedSamplePercent = nativeProcessedSamples > 0
+    ? Math.min(100, Math.round((nativeCompressedSamples / nativeProcessedSamples) * 1000) / 10)
+    : 0;
+  const rawMaximumCompressorGainReductionDb = audioProcessing?.micEffectsMaximumCompressorGainReductionDb ?? 0;
+  const nativeMaximumCompressorGainReductionDb = Number.isFinite(rawMaximumCompressorGainReductionDb)
+    ? Math.round(Math.min(120, Math.max(0, rawMaximumCompressorGainReductionDb)) * 10) / 10
+    : 0;
+  const nativeCompressorMetrics = {
+    nativeCompressedSamples,
+    nativeCompressedSamplePercent,
+    nativeMaximumCompressorGainReductionDb
+  };
   const nativeLimitedSamples = Math.max(0, Math.round(audioProcessing?.micEffectsLimitedSamples ?? 0));
   const nativeLimitedSamplePercent =
     nativeProcessedSamples > 0 ? Math.round((nativeLimitedSamples / nativeProcessedSamples) * 1000) / 10 : 0;
+  const mixedSampleCount = Math.max(0, Math.round(audioProcessing?.mixedAudioSampleCount ?? 0));
+  const nativeMeterSampleCount = mixedSampleCount > 0
+    ? mixedSampleCount
+    : Math.max(0, Math.round(audioProcessing?.micSampleCount ?? 0));
+  const nativeClippedSamples = mixedSampleCount > 0
+    ? Math.max(0, Math.round(audioProcessing?.mixedAudioClippedSampleCount ?? 0))
+    : Math.max(0, Math.round(audioProcessing?.micClippedSampleCount ?? 0));
+  const nativeClippedSamplePercent = nativeMeterSampleCount > 0
+    ? Math.round((nativeClippedSamples / nativeMeterSampleCount) * 10_000) / 100
+    : 0;
+  const nativeMeterUpdatedAt = mixedSampleCount > 0
+    ? Math.max(0, Math.round(audioProcessing?.mixedAudioLevelUpdatedAt ?? 0))
+    : Math.max(0, Math.round(audioProcessing?.micLevelUpdatedAt ?? 0));
+  const nativeRuntimeUpdatedAt = Math.max(0, Math.round(nativeRuntime?.updatedAt ?? 0));
+  const nativeMeterStale =
+    nativeMeterSampleCount > 0 &&
+    (nativeRuntime?.stale === true ||
+      nativeMeterUpdatedAt <= 0 ||
+      nativeRuntimeUpdatedAt - nativeMeterUpdatedAt > 3_000 ||
+      nativeMeterUpdatedAt - nativeRuntimeUpdatedAt > 3_000);
   const lastSessionPeakLevel = lastAudioLevel?.peakLevel ?? 0;
   const lastSessionClippedSampleCount = lastAudioLevel?.clippedSampleCount ?? 0;
+  const clippingFailure = nativeMeterSampleCount > 0 && nativeClippedSamples >= nativeMeterSampleCount / 100;
+  const limiterFailure = nativeProcessedSamples > 0 && nativeLimitedSamples >= nativeProcessedSamples / 20;
+  const limiterWarning = nativeProcessedSamples > 0 && nativeLimitedSamples >= nativeProcessedSamples / 100;
 
-  if (nativeProcessedSamples > 0 && nativeLimitedSamplePercent >= 5) {
+  if (nativeMeterStale) {
     return {
-      status: "fail",
+      status: "warn",
+      ...nativeCompressorMetrics,
       nativeProcessedSamples,
       nativeLimitedSamples,
       nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
+      lastSessionPeakLevel,
+      lastSessionClippedSampleCount,
+      summary: "Native broadcast PCM peak/clipping telemetry is stale.",
+      recommendation: "Restore current audio telemetry before using peak or clipping evidence for a public stream."
+    };
+  }
+
+  if (clippingFailure) {
+    return {
+      status: "fail",
+      ...nativeCompressorMetrics,
+      nativeProcessedSamples,
+      nativeLimitedSamples,
+      nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
+      lastSessionPeakLevel,
+      lastSessionClippedSampleCount,
+      summary: `Native broadcast PCM is clipping at ${nativeClippedSamplePercent}% of measured samples.`,
+      recommendation: "Lower mic or app-audio gain before continuing the public stream."
+    };
+  }
+
+  if (limiterFailure) {
+    return {
+      status: "fail",
+      ...nativeCompressorMetrics,
+      nativeProcessedSamples,
+      nativeLimitedSamples,
+      nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
       lastSessionPeakLevel,
       lastSessionClippedSampleCount,
       summary: `Native mic limiter is catching ${nativeLimitedSamplePercent}% of processed samples.`,
@@ -1055,15 +1339,38 @@ const createBroadcastAudioGuardDiagnostics = (
     };
   }
 
-  if (nativeProcessedSamples > 0 && nativeLimitedSamplePercent >= 1) {
+  if (nativeClippedSamples > 0) {
     return {
       status: "warn",
+      ...nativeCompressorMetrics,
       nativeProcessedSamples,
       nativeLimitedSamples,
       nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
       lastSessionPeakLevel,
       lastSessionClippedSampleCount,
-      summary: `Native mic limiter is catching ${nativeLimitedSamplePercent}% of processed samples.`,
+      summary: `Native broadcast PCM recorded ${nativeClippedSamples} clipped sample${nativeClippedSamples === 1 ? "" : "s"} (${formatBroadcastPcmClipPercent(nativeMeterSampleCount, nativeClippedSamples, nativeClippedSamplePercent)}).`,
+      recommendation: "Reduce the loudest broadcast mixer channel slightly and repeat the private audio check."
+    };
+  }
+
+  if (limiterWarning) {
+    return {
+      status: "warn",
+      ...nativeCompressorMetrics,
+      nativeProcessedSamples,
+      nativeLimitedSamples,
+      nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
+      lastSessionPeakLevel,
+      lastSessionClippedSampleCount,
+      summary: `Native mic limiter is catching ${nativeLimitedSamplePercent >= 5 ? "<5" : nativeLimitedSamplePercent}% of processed samples.`,
       recommendation: "Reduce gain slightly and repeat the private mic monitor check."
     };
   }
@@ -1071,9 +1378,14 @@ const createBroadcastAudioGuardDiagnostics = (
   if (lastSessionClippedSampleCount > 0) {
     return {
       status: "warn",
+      ...nativeCompressorMetrics,
       nativeProcessedSamples,
       nativeLimitedSamples,
       nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
       lastSessionPeakLevel,
       lastSessionClippedSampleCount,
       summary: `Last session peaked at ${Math.round(lastSessionPeakLevel * 100)}% with ${lastSessionClippedSampleCount} clipped meter sample${lastSessionClippedSampleCount === 1 ? "" : "s"}.`,
@@ -1081,30 +1393,42 @@ const createBroadcastAudioGuardDiagnostics = (
     };
   }
 
-  if (nativeProcessedSamples === 0 && !lastAudioLevel) {
+  if (nativeMeterSampleCount === 0) {
     return {
       status: "info",
+      ...nativeCompressorMetrics,
       nativeProcessedSamples,
       nativeLimitedSamples,
       nativeLimitedSamplePercent,
+      nativeMeterSampleCount,
+      nativeClippedSamples,
+      nativeClippedSamplePercent,
+      nativeMeterStale,
       lastSessionPeakLevel,
       lastSessionClippedSampleCount,
-      summary: "No native limiter or retained meter evidence yet.",
+      summary: lastAudioLevel && lastAudioLevel.sampleCount > 0
+        ? `No current native PCM peak measurement. Last session peak was ${Math.round(lastSessionPeakLevel * 100)}% with no clipped meter samples.`
+        : "No current native PCM peak measurement or retained meter evidence yet.",
       recommendation: "Run a private spoken audio check before approving a production stream."
     };
   }
 
   return {
     status: "pass",
+    ...nativeCompressorMetrics,
     nativeProcessedSamples,
     nativeLimitedSamples,
     nativeLimitedSamplePercent,
+    nativeMeterSampleCount,
+    nativeClippedSamples,
+    nativeClippedSamplePercent,
+    nativeMeterStale,
     lastSessionPeakLevel,
     lastSessionClippedSampleCount,
     summary:
       nativeProcessedSamples > 0
-        ? `Native mic limiter is below threshold at ${nativeLimitedSamplePercent}%.`
-        : `Last session peak was ${Math.round(lastSessionPeakLevel * 100)}% with no clipped meter samples.`,
+        ? `Native mic limiter is below threshold at ${nativeLimitedSamplePercent >= 1 ? "<1" : nativeLimitedSamplePercent}%.`
+        : "Current broadcast PCM has no measured clipping.",
     recommendation: "Keep this audio peak baseline with validation evidence."
   };
 };
@@ -1174,6 +1498,8 @@ const createYouTubePublishingDiagnostics = (
   );
   const privacyMismatch = Boolean(broadcastPrivacyStatus && broadcastPrivacyStatus !== settings.privacyStatus);
   const streamBindingMismatch = Boolean(boundStreamId && settings.youtubeStreamId && boundStreamId !== settings.youtubeStreamId);
+  const hasPrivacyProof = Boolean(broadcastPrivacyStatus && broadcastPrivacyStatus === settings.privacyStatus);
+  const hasBoundStreamProof = Boolean(boundStreamId && settings.youtubeStreamId && boundStreamId === settings.youtubeStreamId);
   const hasErrorIssue = settings.youtubeStreamHealthIssues.some((issue) => issue.trim().toLowerCase().startsWith("error:"));
   const unhealthy =
     privacyMismatch ||
@@ -1186,6 +1512,8 @@ const createYouTubePublishingDiagnostics = (
     ["live", "testing"].includes(broadcastStatus.toLowerCase()) &&
     streamStatus.toLowerCase() === "active" &&
     ["ok", "good"].includes(healthStatus.toLowerCase()) &&
+    hasPrivacyProof &&
+    hasBoundStreamProof &&
     healthIssueCount === 0;
   const status: DiagnosticStatus = !hasDashboardData ? "info" : unhealthy ? "fail" : healthy ? "pass" : "warn";
 
@@ -1338,32 +1666,147 @@ const sanitizeNativeCompositionReport = (
 const sanitizeNativeRuntime = (
   runtime: NativeRuntimeTelemetry | null,
   streamKey: string
-): NativeRuntimeTelemetry | null =>
-  runtime
-    ? {
-        ...runtime,
-        message: redactStreamKeyOccurrences(runtime.message, streamKey),
-        publisher: {
-          ...runtime.publisher,
-          lastError: redactStreamKeyOccurrences(runtime.publisher.lastError, streamKey)
-        },
-        composition: {
-          ...runtime.composition,
-          message: redactStreamKeyOccurrences(runtime.composition.message, streamKey),
-          appliedKinds: (runtime.composition.appliedKinds ?? []).map((kind) => redactStreamKeyOccurrences(kind, streamKey)),
-          skippedKinds: runtime.composition.skippedKinds.map((kind) => redactStreamKeyOccurrences(kind, streamKey)),
-          stillImageAssetMissingKinds: (runtime.composition.stillImageAssetMissingKinds ?? []).map((kind) =>
-            redactStreamKeyOccurrences(kind, streamKey)
+): NativeRuntimeTelemetry | null => {
+  if (!runtime) {
+    return null;
+  }
+
+  const bitrateAdaptation = runtime.publisher.bitrateAdaptation
+    ? normalizeNativeRuntimeBitrateAdaptation(runtime.publisher.bitrateAdaptation)
+    : undefined;
+  const sanitizedBitrateAdaptation = bitrateAdaptation
+    ? normalizeNativeRuntimeBitrateAdaptation({
+        ...bitrateAdaptation,
+        controllerState: redactStreamKeyOccurrences(bitrateAdaptation.controllerState, streamKey),
+        lastDecisionReason: redactStreamKeyOccurrences(bitrateAdaptation.lastDecisionReason, streamKey)
+      })
+    : undefined;
+  const audioProcessing = runtime.audioProcessing
+    ? normalizeNativeRuntimeAudioProcessing(runtime.audioProcessing)
+    : undefined;
+  return {
+    ...runtime,
+    message: redactStreamKeyOccurrences(runtime.message, streamKey),
+    publisher: {
+      ...runtime.publisher,
+      ...(sanitizedBitrateAdaptation ? { bitrateAdaptation: sanitizedBitrateAdaptation } : {}),
+      lastError: redactStreamKeyOccurrences(runtime.publisher.lastError, streamKey)
+    },
+    composition: {
+      ...runtime.composition,
+      message: redactStreamKeyOccurrences(runtime.composition.message, streamKey),
+      appliedKinds: (runtime.composition.appliedKinds ?? []).map((kind) => redactStreamKeyOccurrences(kind, streamKey)),
+      skippedKinds: runtime.composition.skippedKinds.map((kind) => redactStreamKeyOccurrences(kind, streamKey)),
+      stillImageAssetMissingKinds: (runtime.composition.stillImageAssetMissingKinds ?? []).map((kind) =>
+        redactStreamKeyOccurrences(kind, streamKey)
+      )
+    },
+    audioProcessing: audioProcessing
+      ? {
+          ...audioProcessing,
+          monitorLastError: redactStreamKeyOccurrences(audioProcessing.monitorLastError, streamKey),
+          monitorLastRecoveryReason: redactStreamKeyOccurrences(
+            audioProcessing.monitorLastRecoveryReason ?? "",
+            streamKey
+          ),
+          encoderRecoveryLastReason: redactStreamKeyOccurrences(
+            audioProcessing.encoderRecoveryLastReason ?? "",
+            streamKey
+          ),
+          micCaptureLastRecoveryReason: redactStreamKeyOccurrences(
+            audioProcessing.micCaptureLastRecoveryReason ?? "",
+            streamKey
+          ),
+          playbackCaptureLastRecoveryReason: redactStreamKeyOccurrences(
+            audioProcessing.playbackCaptureLastRecoveryReason ?? "",
+            streamKey
           )
-        },
-        audioProcessing: runtime.audioProcessing
-          ? {
-              ...runtime.audioProcessing,
-              monitorLastError: redactStreamKeyOccurrences(runtime.audioProcessing.monitorLastError, streamKey)
-            }
-          : undefined
-      }
-    : null;
+        }
+      : undefined
+  };
+};
+
+const sanitizeSessionSummaryRecoveryReasons = (
+  summary: StreamSessionSummary,
+  streamKey: string
+): StreamSessionSummary => {
+  if (!summary.nativeRuntime) {
+    return summary;
+  }
+
+  return {
+    ...summary,
+    nativeRuntime: {
+      ...summary.nativeRuntime,
+      monitorLastRecoveryReason: redactStreamKeyOccurrences(
+        summary.nativeRuntime.monitorLastRecoveryReason ?? "",
+        streamKey
+      ),
+      micCaptureLastRecoveryReason: redactStreamKeyOccurrences(
+        summary.nativeRuntime.micCaptureLastRecoveryReason ?? "",
+        streamKey
+      ),
+      playbackCaptureLastRecoveryReason: redactStreamKeyOccurrences(
+        summary.nativeRuntime.playbackCaptureLastRecoveryReason ?? "",
+        streamKey
+      )
+    }
+  };
+};
+
+const formatNativeBitrateController = (runtime: NativeRuntimeTelemetry | null): string => {
+  if (!runtime?.publisher.bitrateAdaptation) {
+    return "not reported";
+  }
+  const adaptation = normalizeNativeRuntimeBitrateAdaptation(runtime?.publisher.bitrateAdaptation);
+  return `owner ${adaptation.controlOwner} / state ${adaptation.controllerState} / effective ${adaptation.effectiveTargetKbps} kbps vs baseline ${adaptation.baselineTargetKbps} kbps / floor ${adaptation.floorTargetKbps} kbps / pending ${adaptation.pendingTargetKbps} kbps / reductions ${adaptation.automaticReductionCount} / restorations ${adaptation.automaticRestorationCount} / generation ${adaptation.publishGeneration} / reconnects ${adaptation.cumulativeReconnectCount}`;
+};
+
+const formatNativeBitrateSamples = (runtime: NativeRuntimeTelemetry | null): string => {
+  if (!runtime?.publisher.bitrateAdaptation) {
+    return "not reported";
+  }
+  const adaptation = normalizeNativeRuntimeBitrateAdaptation(runtime?.publisher.bitrateAdaptation);
+  return `pressure ${adaptation.pressureSampleCount} / healthy ${adaptation.healthySampleCount} / cooldown ${adaptation.cooldownRemainingMs}ms / recovery eligible in ${adaptation.recoveryEligibleInMs}ms`;
+};
+
+const formatNativeBitrateLastDecision = (runtime: NativeRuntimeTelemetry | null): string => {
+  if (!runtime?.publisher.bitrateAdaptation) {
+    return "not reported";
+  }
+  const adaptation = normalizeNativeRuntimeBitrateAdaptation(runtime?.publisher.bitrateAdaptation);
+  return `${formatNativeRuntimeTimestamp(adaptation.lastDecisionAt)} / ${adaptation.lastDecisionReason || "none"}`;
+};
+
+const formatNativeRuntimeTimestamp = (value: number): string => {
+  if (value <= 0) {
+    return "none";
+  }
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : `${value}ms`;
+};
+
+const formatNativeDeviceResources = (runtime: NativeRuntimeTelemetry | null): string => {
+  const device = runtime?.device;
+  if (!device) {
+    return "not reported";
+  }
+  const battery = device.batteryLevelPercent >= 0 ? `${device.batteryLevelPercent}%` : "unknown";
+  const sampledDate = new Date(device.sampledAt);
+  const sampledAt = device.sampledAt > 0 && Number.isFinite(sampledDate.getTime())
+    ? sampledDate.toISOString()
+    : "unknown";
+  const availableMemory = device.availableMemoryBytes >= 0
+    ? `${Math.round(device.availableMemoryBytes / (1024 * 1024))} MiB`
+    : "unknown";
+  const memoryThreshold = device.memoryThresholdBytes >= 0
+    ? `${Math.round(device.memoryThresholdBytes / (1024 * 1024))} MiB`
+    : "unknown";
+  const network = device.network
+    ? ` / network ${device.network.transport} ${device.network.status} / constrained ${device.network.constrained ? "yes" : "no"} / metered ${device.network.metered ? "yes" : "no"} / expensive ${device.network.expensive ? "yes" : "no"} / down ${device.network.downstreamKbps} kbps / up ${device.network.upstreamKbps} kbps / switches ${device.network.changeCount} / changed ${formatNativeRuntimeTimestamp(device.network.changedAt)} / network sampled ${formatNativeRuntimeTimestamp(device.network.sampledAt)}`
+    : "";
+  return `thermal ${device.thermalState} (${device.thermalStatusCode}) / memory ${device.memoryPressureState} (${availableMemory} available, ${memoryThreshold} threshold) / battery ${battery} / charging ${device.charging ? "yes" : "no"} / source ${device.powerSource} / low power ${device.lowPowerMode ? "yes" : "no"}${network} / sampled ${sampledAt}`;
+};
 
 const formatAdvisorTarget = (target: StreamQualityAdvisorRecommendation["currentTarget"]): string =>
   `${target.profileName} (${target.width}x${target.height} / ${target.fps}fps / ${target.videoBitrateKbps} kbps, upload ${target.estimatedUploadKbps} kbps)`;
@@ -1813,6 +2256,17 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
       message: "Native runtime telemetry is not available yet."
     };
   }
+  const encoderFailurePolicy = runtime.publisher.encoderFailurePolicy;
+  if (encoderFailurePolicy?.terminalFailureIssued) {
+    return {
+      code: "native-runtime-encoder-fail-closed",
+      status: "fail",
+      label: "Native runtime",
+      message: `Native ${encoderFailurePolicy.lastFailureMedia || "media"} encoder failed closed${
+        encoderFailurePolicy.lastFailureReason ? `: ${encoderFailurePolicy.lastFailureReason}` : "."
+      }`
+    };
+  }
   if (runtime.publisher.lastError || runtime.publisher.state === "failed" || runtime.runtimeStatus === "failed") {
     return {
       code: "native-runtime-failed",
@@ -1837,15 +2291,41 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
       message: `Native publisher is congested with ${runtime.publisher.itemsInCache}/${runtime.publisher.cacheSize} queued items.`
     };
   }
+  if (
+    encoderFailurePolicy &&
+    (encoderFailurePolicy.videoConsecutiveFailureCount > 0 ||
+      encoderFailurePolicy.audioConsecutiveFailureCount > 0)
+  ) {
+    return {
+      code: encoderFailurePolicy.terminalFailureIssued
+        ? "native-runtime-encoder-fail-closed"
+        : "native-runtime-encoder-transient-failure",
+      status: encoderFailurePolicy.terminalFailureIssued ? "fail" : "warn",
+      label: "Native runtime",
+      message: `Native ${encoderFailurePolicy.lastFailureMedia || "media"} encoder reported ${Math.max(
+        encoderFailurePolicy.videoConsecutiveFailureCount,
+        encoderFailurePolicy.audioConsecutiveFailureCount
+      )} consecutive failure(s)${encoderFailurePolicy.lastFailureReason ? `: ${encoderFailurePolicy.lastFailureReason}` : "."}`
+    };
+  }
+  const bitrateAdaptation = normalizeNativeRuntimeBitrateAdaptation(runtime.publisher.bitrateAdaptation);
+  if (bitrateAdaptation.failureCount > 0 || bitrateAdaptation.status === "failed") {
+    return {
+      code: "native-runtime-live-video-bitrate-failed",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native encoder rejected ${bitrateAdaptation.failureCount} live video bitrate update(s); requested ${bitrateAdaptation.requestedTargetKbps} kbps while ${bitrateAdaptation.appliedTargetKbps} kbps remained applied.`
+    };
+  }
   const invalidNativeEncoderBackends =
     !isProductionNativeVideoEncoderBackend(runtime.platform, runtime.publisher.videoEncoderBackend) ||
     !isProductionNativeAudioEncoderBackend(runtime.platform, runtime.publisher.audioEncoderBackend);
   if (invalidNativeEncoderBackends) {
     const encoderProbeMessage =
       runtime.encoderProbe?.status === "pass"
-        ? ` MediaCodec configure probe passed with ${runtime.encoderProbe.videoCodecName || "video"}/${runtime.encoderProbe.audioCodecName || "audio"}, but active publisher still reports ${runtime.publisher.videoEncoderBackend || "none"}/${runtime.publisher.audioEncoderBackend || "none"}.`
+        ? ` Active encoder output probe passed with ${runtime.encoderProbe.videoCodecName || "video"}/${runtime.encoderProbe.audioCodecName || "audio"}, but the publisher backend still reports ${runtime.publisher.videoEncoderBackend || "none"}/${runtime.publisher.audioEncoderBackend || "none"}.`
         : runtime.encoderProbe?.status === "fail"
-          ? ` MediaCodec configure probe failed: ${runtime.encoderProbe.message}`
+          ? ` Active encoder output probe failed: ${runtime.encoderProbe.message}`
           : "";
     return {
       code: "native-runtime-encoder-backend",
@@ -1965,6 +2445,119 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
                     : incompleteVrmRendering
                       ? `Native VRM renderer is ${vrmRendererStatus} (${vrmRenderedSourceCount}/${vrmSourceCount} rendered).`
                       : "Native compositor has pending or failed sources.")
+    };
+  }
+  const vrmMaxRenderDurationMs = runtime.composition.vrmMaxRenderDurationMs ?? 0;
+  const vrmRenderAttemptCount = runtime.composition.vrmRenderAttemptCount ?? 0;
+  if (vrmRenderAttemptCount > 0 && vrmMaxRenderDurationMs > 1_000) {
+    return {
+      code: "native-runtime-vrm-render-latency",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native VRM rendering reached ${vrmMaxRenderDurationMs} ms; keep render attempts at or below 1000 ms.`
+    };
+  }
+  const vrmRenderFailureAttemptCount = runtime.composition.vrmRenderFailureAttemptCount ?? 0;
+  if (vrmRenderAttemptCount > 0 && vrmRenderFailureAttemptCount > 0) {
+    return {
+      code: "native-runtime-vrm-render-recovered-failures",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native VRM rendering recovered after ${vrmRenderFailureAttemptCount} failed attempt${vrmRenderFailureAttemptCount === 1 ? "" : "s"}; last failure ${normalizeNativeVrmRenderFailureCode(runtime.composition.vrmLastRenderFailureCode)}.`
+    };
+  }
+  const continuity = normalizeNativeRuntimeContinuity(runtime.continuity);
+  const continuityExpected =
+    runtime.runtimeStatus === "live" ||
+    runtime.runtimeStatus === "reconnecting" ||
+    runtime.publisher.state === "published" ||
+    runtime.publisher.state === "reconnecting";
+  if (continuity.videoStalled || continuity.audioStalled) {
+    const stalledMedia =
+      continuity.videoStalled && continuity.audioStalled
+        ? "video and audio"
+        : continuity.videoStalled
+          ? "video"
+          : "audio";
+    return {
+      code: `native-runtime-continuity-${continuity.status}`,
+      status: "warn",
+      label: "Native runtime",
+      message: `Native publisher ${stalledMedia} has stopped advancing for ${Math.max(continuity.videoStallDurationMs, continuity.audioStallDurationMs)} ms.`
+    };
+  }
+  if (continuityExpected && (continuity.status === "unknown" || continuity.status === "inactive")) {
+    return {
+      code: "native-runtime-continuity-unavailable",
+      status: "warn",
+      label: "Native runtime",
+      message: "Native media continuity telemetry is unavailable while the publisher is active."
+    };
+  }
+  if (continuityExpected && continuity.status === "warming-up") {
+    return {
+      code: "native-runtime-continuity-warming-up",
+      status: "info",
+      label: "Native runtime",
+      message: `Native media continuity watchdog is warming up for ${continuity.stallThresholdMs} ms.`
+    };
+  }
+  if (continuity.videoStallCount > 0 || continuity.audioStallCount > 0) {
+    return {
+      code: "native-runtime-continuity-recovered",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native media recovered after ${continuity.videoStallCount} video and ${continuity.audioStallCount} audio stall incident(s); longest ${continuity.maxVideoStallDurationMs} ms video / ${continuity.maxAudioStallDurationMs} ms audio.`
+    };
+  }
+  const avSync = normalizeNativeRuntimeAvSync(runtime.avSync);
+  if (continuityExpected && avSync.status === "unknown") {
+    return {
+      code: "native-runtime-av-sync-unavailable",
+      status: "warn",
+      label: "Native runtime",
+      message: "Native RTMP A/V timestamp drift telemetry is unavailable while the publisher is active."
+    };
+  }
+  if (continuityExpected && avSync.status === "warming-up") {
+    return {
+      code: "native-runtime-av-sync-warming-up",
+      status: "info",
+      label: "Native runtime",
+      message: "Native RTMP A/V timestamp drift telemetry is waiting for both media tracks."
+    };
+  }
+  if (avSync.critical || avSync.criticalIncidentCount > 0) {
+    return {
+      code: "native-runtime-av-sync-critical",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native RTMP A/V drift reached ${avSync.maxAbsSkewMs} ms with ${avSync.criticalIncidentCount} critical incident(s); current skew ${avSync.skewMs} ms.`
+    };
+  }
+  if (avSync.status === "video-leading" || avSync.status === "audio-leading") {
+    const leadingTrack = avSync.status === "video-leading" ? "Video" : "Audio";
+    return {
+      code: `native-runtime-av-sync-${avSync.status}`,
+      status: "warn",
+      label: "Native runtime",
+      message: `${leadingTrack} RTMP timestamps lead by ${Math.abs(avSync.skewMs)} ms; warning threshold ${avSync.warningThresholdMs} ms.`
+    };
+  }
+  if (avSync.outOfSyncIncidentCount > 0) {
+    return {
+      code: "native-runtime-av-sync-recovered",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native RTMP A/V drift recovered after ${avSync.outOfSyncIncidentCount} incident(s); maximum ${avSync.maxAbsSkewMs} ms.`
+    };
+  }
+  if (avSync.outOfSyncSampleCount > 0 || avSync.maxAbsSkewMs > avSync.warningThresholdMs) {
+    return {
+      code: "native-runtime-av-sync-transient",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native RTMP A/V drift recovered without a confirmed incident, but ${avSync.outOfSyncSampleCount} paired sample(s) exceeded ${avSync.warningThresholdMs} ms; maximum ${avSync.maxAbsSkewMs} ms.`
     };
   }
   return {

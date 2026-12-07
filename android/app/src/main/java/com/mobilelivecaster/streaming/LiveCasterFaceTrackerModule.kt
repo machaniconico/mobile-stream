@@ -14,16 +14,17 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
+import android.util.Log
 import android.view.Surface
 import androidx.core.content.ContextCompat
-import com.facebook.react.modules.core.PermissionAwareActivity
-import com.facebook.react.modules.core.PermissionListener
+import com.mobilelivecaster.MainActivity
+import com.mobilelivecaster.streaming.AndroidFaceCameraOwner.StartResult
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
-import com.facebook.react.bridge.WritableMap
 import com.facebook.react.module.annotations.ReactModule
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
@@ -34,7 +35,6 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -47,70 +47,82 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
         const val NAME = "LiveCasterFaceTracker"
         private const val FRAME_WIDTH = 480
         private const val FRAME_HEIGHT = 360
-        private const val CAMERA_PERMISSION_REQUEST = 7401
+        private val moduleGate = AndroidFaceModuleGate()
     }
 
-    private val latestFrame = AtomicReference<NativeFaceFrame?>(null)
-    private val directExecutor = Executor { command -> command.run() }
-    private var startPromise: Promise? = null
-    private var cameraThread: HandlerThread? = null
-    private var cameraHandler: Handler? = null
-    private var cameraDevice: CameraDevice? = null
-    private var captureSession: CameraCaptureSession? = null
-    private var imageReader: ImageReader? = null
-    private var detector: FaceDetector? = null
-    private var cameraRotationDegrees = 0
-    private val processingFrame = AtomicBoolean(false)
-    private val permissionListener = PermissionListener { requestCode, _, _ ->
-        if (requestCode != CAMERA_PERMISSION_REQUEST) return@PermissionListener false
-        val promise = startPromise
-        startPromise = null
-        if (hasCameraPermission()) {
-            try {
-                startCamera()
-                promise?.resolve(true)
-            } catch (error: Throwable) {
-                stopCamera()
-                promise?.reject("face_tracker_start_failed", error)
-            }
-        } else {
-            promise?.reject("camera_permission_missing", "Camera permission is required for face tracking")
-        }
-        true
+    private inner class RunResources(val id: Long) {
+        var rotation = 0
+        var reader: ImageReader? = null
+        var detector: FaceDetector? = null
+        var session: CameraCaptureSession? = null
+        val imageLease = AndroidFaceImageLease { releaseResources(this) }
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val cameraThread = HandlerThread("LiveCasterFaceTracker").apply { start() }
+    private val cameraHandler = Handler(cameraThread.looper)
+    private val cameraExecutor = Executor { command -> check(cameraHandler.post(command)) }
+    private val resources = mutableMapOf<Long, RunResources>()
+    private val invalidated = AtomicBoolean(false)
+    private var invalidationDrained = false
+    private val owner = AndroidFaceCameraOwner<CameraDevice, NativeFaceFrame>(
+        object : AndroidFaceCameraOwner.Driver<CameraDevice> {
+            override fun hasPermission() = hasCameraPermission()
+            override fun requestPermission(prompt: Long) = requestCameraPermission(prompt)
+            override fun open(run: Long) = openCamera(run)
+            override fun configure(run: Long, device: CameraDevice) = createCaptureSession(run, device)
+            override fun retire(run: Long) = retireResources(run)
+            override fun close(run: Long, device: CameraDevice) {
+                runCatching { device.close() }.onFailure {
+                    Log.w(NAME, "Face camera close request failed")
+                }
+            }
+            override fun release(run: Long) {
+                resources[run]?.imageLease?.releaseAfterDeviceClose()
+            }
+        }
+    )
 
     override fun getName(): String = NAME
 
     @ReactMethod
     fun start(optionsJson: String, promise: Promise) {
-        if (!hasCameraPermission()) {
-            requestCameraPermission(promise)
-            return
+        if (!cameraHandler.post {
+            if (invalidated.get() || !moduleGate.acquire(this)) promise.resolve(false)
+            else owner.start { completeStart(promise, it) }
+        }) {
+            promise.resolve(false)
         }
+    }
 
-        if (cameraDevice != null || cameraThread != null) {
-            promise.resolve(true)
-            return
-        }
-
-        try {
-            startCamera()
-            promise.resolve(true)
-        } catch (error: Throwable) {
-            stopCamera()
-            promise.reject("face_tracker_start_failed", error)
+    private fun completeStart(promise: Promise, result: StartResult) {
+        when (result) {
+            StartResult.Started -> promise.resolve(true)
+            StartResult.Cancelled -> promise.resolve(false)
+            is StartResult.Failed -> when (result.code) {
+                "permission_activity_unavailable" ->
+                    promise.reject(result.code, "Android activity cannot request camera permission")
+                "camera_permission_missing" ->
+                    promise.reject(result.code, "Camera permission is required for face tracking")
+                else -> promise.reject(result.code, result.error)
+            }
         }
     }
 
     @ReactMethod
     fun stop(promise: Promise) {
-        stopCamera()
-        promise.resolve(true)
+        if (!cameraHandler.post {
+            if (moduleGate.canConfirmStop(this)) owner.stop { promise.resolve(true) }
+            else promise.resolve(false)
+        }) promise.resolve(false)
     }
 
     @ReactMethod
     fun getLatestFrame(promise: Promise) {
-        promise.resolve(latestFrame.get()?.toWritableMap())
+        if (!cameraHandler.post {
+            val frame = if (invalidated.get()) null else owner.readFrame()?.let { Arguments.makeNativeMap(it.bridgeValues()) }
+            promise.resolve(frame)
+        }) promise.resolve(null)
     }
 
     @ReactMethod
@@ -124,15 +136,23 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
     }
 
     override fun invalidate() {
-        stopCamera()
+        if (invalidated.compareAndSet(false, true)) {
+            cameraHandler.post {
+                owner.stop {
+                    moduleGate.release(this)
+                    invalidationDrained = true
+                    quitWorkerIfDrained()
+                }
+            }
+        }
         super.invalidate()
     }
 
     @SuppressLint("MissingPermission")
-    private fun startCamera() {
-        cameraThread = HandlerThread("LiveCasterFaceTracker").apply { start() }
-        cameraHandler = Handler(cameraThread!!.looper)
-        detector = FaceDetection.getClient(
+    private fun openCamera(id: Long) {
+        val run = RunResources(id)
+        resources[id] = run
+        run.detector = FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
@@ -145,94 +165,125 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
 
         val manager = reactContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val camera = findFrontCamera(manager)
-        cameraRotationDegrees = rotationCompensation(manager, camera.id, camera.isFrontFacing)
-        imageReader = ImageReader.newInstance(FRAME_WIDTH, FRAME_HEIGHT, ImageFormat.YUV_420_888, 2).apply {
-            setOnImageAvailableListener({ reader ->
-                val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                processImage(image)
-            }, cameraHandler)
-        }
+        run.rotation = rotationCompensation(manager, camera.id, camera.isFrontFacing)
+        val imageReader = ImageReader.newInstance(FRAME_WIDTH, FRAME_HEIGHT, ImageFormat.YUV_420_888, 2)
+        run.reader = imageReader
+        imageReader.setOnImageAvailableListener({ reader ->
+            if (!invalidated.get() && owner.isRunning(id) && run.reader === reader) {
+                val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                    ?: return@setOnImageAvailableListener
+                processImage(run, image)
+            }
+        }, cameraHandler)
 
         manager.openCamera(
             camera.id,
             object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
-                    createCaptureSession(camera)
+                    owner.deviceOpened(id, camera)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    stopCamera()
+                    if (owner.isRunning(id)) Log.w(NAME, "Face camera was disconnected")
+                    owner.deviceFailed(id, camera, IllegalStateException("Face camera disconnected"))
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    stopCamera()
+                    if (owner.isRunning(id)) Log.w(NAME, "Face camera stopped after a runtime error")
+                    owner.deviceFailed(id, camera, IllegalStateException("Face camera error: $error"))
+                }
+
+                override fun onClosed(camera: CameraDevice) {
+                    owner.deviceClosed(id, camera)
                 }
             },
             cameraHandler
         )
     }
 
-    private fun createCaptureSession(camera: CameraDevice) {
-        val reader = imageReader ?: return
+    private fun createCaptureSession(id: Long, camera: CameraDevice) {
+        val run = checkNotNull(resources[id])
+        val reader = checkNotNull(run.reader)
         camera.createCaptureSession(
             listOf(reader.surface),
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                        addTarget(reader.surface)
-                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    if (run.session === session) return
+                    if (session.device !== camera || !owner.canConfigure(id, camera)) {
+                        runCatching { session.close() }
+                        return
                     }
-                    session.setRepeatingRequest(request.build(), null, cameraHandler)
+                    run.session = session
+                    try {
+                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(reader.surface)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        }
+                        session.setRepeatingRequest(request.build(), null, cameraHandler)
+                        owner.captureReady(id, camera)
+                    } catch (error: Throwable) {
+                        owner.setupFailed(id, camera, error)
+                    }
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    stopCamera()
+                    runCatching { session.close() }
+                    if (session.device === camera) {
+                        owner.setupFailed(id, camera, IllegalStateException("Face camera configuration failed"))
+                    }
                 }
             },
             cameraHandler
         )
     }
 
-    private fun processImage(image: Image) {
-        if (!processingFrame.compareAndSet(false, true)) {
+    private fun processImage(run: RunResources, image: Image) {
+        if (!run.imageLease.begin()) {
             image.close()
             return
         }
 
-        val activeDetector = detector
-        if (activeDetector == null) {
-            image.close()
-            processingFrame.set(false)
-            return
-        }
-
-        try {
-            val input = InputImage.fromMediaImage(image, cameraRotationDegrees)
-            activeDetector.process(input)
-                .addOnSuccessListener(directExecutor) { faces ->
-                    val largestFace = faces.maxByOrNull { face -> face.boundingBox.width() * face.boundingBox.height() }
-                    val rotated = cameraRotationDegrees == 90 || cameraRotationDegrees == 270
-                    val frameWidth = if (rotated) FRAME_HEIGHT else FRAME_WIDTH
-                    val frameHeight = if (rotated) FRAME_WIDTH else FRAME_HEIGHT
-                    latestFrame.set(largestFace?.let { face -> faceToFrame(face, frameWidth, frameHeight) } ?: lostFrame())
-                }
-                .addOnFailureListener(directExecutor) {
-                    latestFrame.set(lostFrame())
-                }
-                .addOnCompleteListener(directExecutor) {
-                    image.close()
-                    processingFrame.set(false)
-                }
+        val observedAt = System.currentTimeMillis().toDouble()
+        val task = try {
+            val input = InputImage.fromMediaImage(image, run.rotation)
+            checkNotNull(run.detector).process(input)
         } catch (_: Throwable) {
-            latestFrame.set(lostFrame())
-            image.close()
-            processingFrame.set(false)
+            try {
+                if (!invalidated.get()) owner.publish(run.id, lostFrame(observedAt))
+            } finally {
+                try {
+                    image.close()
+                } finally {
+                    run.imageLease.finish()
+                }
+            }
+            return
+        }
+        task.addOnCompleteListener(cameraExecutor) { result ->
+            try {
+                try {
+                    if (!invalidated.get() && owner.isRunning(run.id)) {
+                        val frame = runCatching {
+                            val largestFace = if (result.isSuccessful) {
+                                result.result.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
+                            } else null
+                            val rotated = run.rotation == 90 || run.rotation == 270
+                            val width = if (rotated) FRAME_HEIGHT else FRAME_WIDTH
+                            val height = if (rotated) FRAME_WIDTH else FRAME_HEIGHT
+                            largestFace?.let { faceToFrame(it, width, height, observedAt) }
+                        }.getOrNull() ?: lostFrame(observedAt)
+                        owner.publish(run.id, frame)
+                    }
+                } finally {
+                    image.close()
+                }
+            } finally {
+                run.imageLease.finish()
+            }
         }
     }
 
-    private fun faceToFrame(face: Face, frameWidth: Int, frameHeight: Int): NativeFaceFrame {
+    private fun faceToFrame(face: Face, frameWidth: Int, frameHeight: Int, observedAt: Double): NativeFaceFrame {
         val box = face.boundingBox
         val confidence = clamp(max(box.width(), box.height()).toFloat() / max(FRAME_WIDTH, FRAME_HEIGHT).toFloat() * 1.9f, 0.45f, 0.98f)
         val yaw = clamp(face.headEulerAngleY / 36f, -1f, 1f)
@@ -252,12 +303,12 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
             smile = smile.toDouble(),
             browRaise = estimateBrowRaise(face).toDouble(),
             confidence = confidence.toDouble(),
-            timestamp = System.currentTimeMillis().toDouble(),
+            timestamp = observedAt,
             faceLandmarkAnalysis = faceLandmarkAnalysis(face, frameWidth, frameHeight, confidence)
         )
     }
 
-    private fun lostFrame(): NativeFaceFrame = NativeFaceFrame(
+    private fun lostFrame(observedAt: Double): NativeFaceFrame = NativeFaceFrame(
         yaw = 0.0,
         pitch = 0.0,
         roll = 0.0,
@@ -267,27 +318,29 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
         smile = 0.0,
         browRaise = 0.0,
         confidence = 0.0,
-        timestamp = System.currentTimeMillis().toDouble(),
+        timestamp = observedAt,
         faceLandmarkAnalysis = null
     )
 
-    private fun stopCamera() {
-        try {
-            captureSession?.close()
-            cameraDevice?.close()
-            imageReader?.close()
-            detector?.close()
-        } finally {
-            captureSession = null
-            cameraDevice = null
-            imageReader = null
-            detector = null
-            latestFrame.set(null)
-            cameraThread?.quitSafely()
-            cameraThread = null
-            cameraHandler = null
-            processingFrame.set(false)
-        }
+    private fun retireResources(id: Long) {
+        val run = resources[id] ?: return
+        run.imageLease.retire()
+        runCatching { run.reader?.setOnImageAvailableListener(null, null) }
+        runCatching { run.session?.close() }
+        run.session = null
+    }
+
+    private fun releaseResources(run: RunResources) {
+        if (resources.remove(run.id) !== run) return
+        runCatching { run.reader?.close() }
+        runCatching { run.detector?.close() }
+        run.reader = null
+        run.detector = null
+        quitWorkerIfDrained()
+    }
+
+    private fun quitWorkerIfDrained() {
+        if (invalidationDrained && resources.isEmpty()) cameraThread.quitSafely()
     }
 
     private fun findFrontCamera(manager: CameraManager): CameraSelection {
@@ -356,31 +409,28 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
         return clamp(0.24f + max(0f, -face.headEulerAngleX / 35f) * 0.28f, 0f, 1f)
     }
 
-    private fun faceLandmarkAnalysis(face: Face, frameWidth: Int, frameHeight: Int, confidence: Float): WritableMap {
+    private fun faceLandmarkAnalysis(face: Face, frameWidth: Int, frameHeight: Int, confidence: Float): AndroidFaceLandmarkAnalysis {
         val box = face.boundingBox
         val top = normalizeY(box.top.toFloat(), frameHeight)
         val height = clamp(box.height().toFloat() / max(1, frameHeight).toFloat(), 0f, 1f)
-        return Arguments.createMap().apply {
-            putDouble("confidence", confidence.toDouble())
-            putMap("faceCenter", normalizedPoint(box.centerX().toFloat(), box.top + box.height() * 0.54f, frameWidth, frameHeight, confidence))
-            putNullablePoint(
-                "leftEye",
+        return AndroidFaceLandmarkAnalysis(
+            confidence = confidence.toDouble(),
+            faceCenter = normalizedPoint(box.centerX().toFloat(), box.top + box.height() * 0.54f, frameWidth, frameHeight, confidence),
+            leftEye = nullablePoint(
                 averagePoint(face.getContour(FaceContour.LEFT_EYE)?.points)
                     ?: face.getLandmark(FaceLandmark.LEFT_EYE)?.position,
                 frameWidth,
                 frameHeight,
                 confidence
-            )
-            putNullablePoint(
-                "rightEye",
+            ),
+            rightEye = nullablePoint(
                 averagePoint(face.getContour(FaceContour.RIGHT_EYE)?.points)
                     ?: face.getLandmark(FaceLandmark.RIGHT_EYE)?.position,
                 frameWidth,
                 frameHeight,
                 confidence
-            )
-            putNullablePoint(
-                "mouthCenter",
+            ),
+            mouthCenter = nullablePoint(
                 averagePoint(
                     listOfNotNull(
                         face.getContour(FaceContour.UPPER_LIP_BOTTOM)?.points,
@@ -390,32 +440,26 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
                 frameWidth,
                 frameHeight,
                 confidence
-            )
-            putDouble("hairLineY", clamp(top - height * 0.18f, 0f, 1f).toDouble())
-            putDouble("shoulderLineY", clamp(top + height * 1.58f, 0f, 1f).toDouble())
-        }
+            ),
+            hairLineY = clamp(top - height * 0.18f, 0f, 1f).toDouble(),
+            shoulderLineY = clamp(top + height * 1.58f, 0f, 1f).toDouble()
+        )
     }
 
-    private fun WritableMap.putNullablePoint(
-        key: String,
+    private fun nullablePoint(
         point: android.graphics.PointF?,
         frameWidth: Int,
         frameHeight: Int,
         confidence: Float
-    ) {
-        if (point == null) {
-            putNull(key)
-        } else {
-            putMap(key, normalizedPoint(point.x, point.y, frameWidth, frameHeight, confidence))
-        }
-    }
+    ): AndroidFaceLandmarkPoint? =
+        point?.let { normalizedPoint(it.x, it.y, frameWidth, frameHeight, confidence) }
 
-    private fun normalizedPoint(x: Float, y: Float, frameWidth: Int, frameHeight: Int, confidence: Float): WritableMap =
-        Arguments.createMap().apply {
-            putDouble("x", normalizeX(x, frameWidth).toDouble())
-            putDouble("y", normalizeY(y, frameHeight).toDouble())
-            putDouble("confidence", confidence.toDouble())
-        }
+    private fun normalizedPoint(x: Float, y: Float, frameWidth: Int, frameHeight: Int, confidence: Float): AndroidFaceLandmarkPoint =
+        AndroidFaceLandmarkPoint(
+            x = normalizeX(x, frameWidth).toDouble(),
+            y = normalizeY(y, frameHeight).toDouble(),
+            confidence = confidence.toDouble()
+        )
 
     private fun normalizeX(x: Float, frameWidth: Int): Float = clamp(x / max(1, frameWidth).toFloat(), 0f, 1f)
 
@@ -440,18 +484,23 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(reactContext, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
-    private fun requestCameraPermission(promise: Promise) {
-        val activity = reactApplicationContext.currentActivity
-        if (activity !is PermissionAwareActivity) {
-            promise.reject("permission_activity_unavailable", "Android activity cannot request camera permission")
-            return
+    private fun requestCameraPermission(prompt: Long) {
+        fun deliver(granted: Boolean?) {
+            val failure = when (granted) {
+                true -> null
+                false -> StartResult.Failed("camera_permission_missing")
+                null -> StartResult.Failed("permission_activity_unavailable")
+            }
+            cameraHandler.post { owner.permissionResult(prompt, failure) }
         }
-        if (startPromise != null) {
-            promise.reject("permission_request_pending", "Camera permission request is already pending")
-            return
+        if (!mainHandler.post {
+            val activity = reactApplicationContext.currentActivity as? MainActivity
+            if (activity == null || invalidated.get()) deliver(null)
+            else runCatching { activity.requestFaceTrackingCameraPermission(::deliver) }
+                .onFailure { deliver(null) }
+        }) {
+            deliver(null)
         }
-        startPromise = promise
-        activity.requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST, permissionListener)
     }
 
     private fun clamp(value: Float, minValue: Float, maxValue: Float): Float = min(maxValue, max(minValue, value))
@@ -461,35 +510,4 @@ class LiveCasterFaceTrackerModule(private val reactContext: ReactApplicationCont
         val isFrontFacing: Boolean
     )
 
-    private data class NativeFaceFrame(
-        val yaw: Double,
-        val pitch: Double,
-        val roll: Double,
-        val mouthOpen: Double,
-        val leftBlink: Double,
-        val rightBlink: Double,
-        val smile: Double,
-        val browRaise: Double,
-        val confidence: Double,
-        val timestamp: Double,
-        val faceLandmarkAnalysis: WritableMap?
-    ) {
-        fun toWritableMap(): WritableMap = Arguments.createMap().apply {
-            putDouble("yaw", yaw)
-            putDouble("pitch", pitch)
-            putDouble("roll", roll)
-            putDouble("mouthOpen", mouthOpen)
-            putDouble("leftBlink", leftBlink)
-            putDouble("rightBlink", rightBlink)
-            putDouble("smile", smile)
-            putDouble("browRaise", browRaise)
-            putDouble("confidence", confidence)
-            putDouble("timestamp", timestamp)
-            if (faceLandmarkAnalysis == null) {
-                putNull("faceLandmarkAnalysis")
-            } else {
-                putMap("faceLandmarkAnalysis", faceLandmarkAnalysis)
-            }
-        }
-    }
 }

@@ -147,6 +147,30 @@ describe("platformChatOAuth", () => {
     expect(flow.codeVerifier).toBeNull();
   });
 
+  it.each(["youtube", "twitch"] as const)("preserves %s authorization query encoding byte for byte", (platform) => {
+    const redirectUri = "https://fixture.invalid/return?name=%E6%97%A5+text&literal=%2B#done";
+    const settings = { ...oauthSettings(), youtubeRedirectUri: redirectUri, twitchRedirectUri: redirectUri };
+    const flow = createPlatformChatOAuthFlow(platform, settings, 10);
+    const youtube = platform === "youtube";
+    const endpoint = youtube ? "https://accounts.google.com/o/oauth2/v2/auth" : "https://id.twitch.tv/oauth2/authorize";
+    const params = new URLSearchParams({
+      client_id: youtube ? settings.youtubeClientId : settings.twitchClientId,
+      redirect_uri: redirectUri,
+      response_type: youtube ? "code" : "token",
+      scope: youtube
+        ? "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl"
+        : "chat:read channel:read:stream_key channel:manage:broadcast",
+      state: flow.state
+    });
+    if (youtube && flow.codeVerifier) {
+      params.set("code_challenge", createPkceS256Challenge(flow.codeVerifier));
+      params.set("code_challenge_method", "S256");
+      params.set("access_type", "offline");
+      params.set("prompt", "consent");
+    }
+    expect(flow.authorizationUrl).toBe(`${endpoint}?${params}`);
+  });
+
   it("parses query and fragment OAuth callbacks", () => {
     expect(parseOAuthCallback("mobilelivecaster://oauth/youtube?code=yt-code&state=abc")).toMatchObject({
       code: "yt-code",
@@ -422,6 +446,39 @@ describe("platformChatOAuth", () => {
       statusCode: 429,
       retryable: true,
       retryAfterMs: 9000
+    } satisfies Partial<PlatformChatOAuthError>);
+  });
+
+  it("keeps retry metadata when Twitch device OAuth polling returns a non-JSON outage page", async () => {
+    const flow = {
+      platform: "twitch" as const,
+      deviceCode: "device-code",
+      userCode: "ABCD-EFGH",
+      verificationUri: "https://www.twitch.tv/activate",
+      expiresAt: 20000,
+      intervalMs: 5000,
+      createdAt: 1000,
+      lastPollAt: null
+    };
+    const fetcher = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === "retry-after" ? "13" : null)
+      },
+      json: async () => {
+        throw new Error("raw outage page with device-code and tw-access");
+      }
+    });
+
+    await expect(pollTwitchDeviceCodeOAuthFlow(flow, oauthSettings(), fetcher, 6000)).rejects.toThrow(
+      "Twitch device OAuth token request failed with HTTP 503."
+    );
+    await expect(pollTwitchDeviceCodeOAuthFlow(flow, oauthSettings(), fetcher, 6000)).rejects.toMatchObject({
+      name: "PlatformChatOAuthError",
+      statusCode: 503,
+      retryable: true,
+      retryAfterMs: 13000
     } satisfies Partial<PlatformChatOAuthError>);
   });
 

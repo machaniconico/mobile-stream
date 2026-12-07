@@ -1,5 +1,6 @@
 package com.mobilelivecaster.streaming
 
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +13,7 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.module.annotations.ReactModule
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 @ReactModule(name = LiveCasterSpeechModule.NAME)
 class LiveCasterSpeechModule(private val reactContext: ReactApplicationContext) :
@@ -20,13 +22,32 @@ class LiveCasterSpeechModule(private val reactContext: ReactApplicationContext) 
 
     companion object {
         const val NAME = "LiveCasterSpeech"
+        const val MAX_PENDING_UTTERANCES = 24
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val invalidated = AtomicBoolean(false)
+    private val utteranceProgressListener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) = Unit
+
+        override fun onDone(utteranceId: String?) {
+            resolveUtterance(utteranceId, true)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onError(utteranceId: String?) {
+            resolveUtterance(utteranceId, false)
+        }
+
+        override fun onError(utteranceId: String?, errorCode: Int) {
+            resolveUtterance(utteranceId, false)
+        }
+    }
     private val pendingPromises = mutableMapOf<String, Promise>()
     private val pendingRequests = mutableListOf<SpeechRequest>()
     private var textToSpeech: TextToSpeech? = null
     private var ready = false
+    private var initializationFinished = false
 
     init {
         textToSpeech = TextToSpeech(reactContext, this)
@@ -36,70 +57,93 @@ class LiveCasterSpeechModule(private val reactContext: ReactApplicationContext) 
 
     override fun initialize() {
         super.initialize()
-        textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) = Unit
-
-            override fun onDone(utteranceId: String?) {
-                resolveUtterance(utteranceId, true)
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                resolveUtterance(utteranceId, false)
-            }
-
-            override fun onError(utteranceId: String?, errorCode: Int) {
-                resolveUtterance(utteranceId, false)
-            }
-        })
+        performOnMain {
+            if (invalidated.get()) return@performOnMain
+            textToSpeech?.setOnUtteranceProgressListener(utteranceProgressListener)
+        }
     }
 
     override fun invalidate() {
-        pendingRequests.forEach { request -> request.promise.resolve(false) }
-        pendingRequests.clear()
-        pendingPromises.values.forEach { promise -> promise.resolve(false) }
-        pendingPromises.clear()
-        textToSpeech?.stop()
-        textToSpeech?.shutdown()
-        textToSpeech = null
-        ready = false
+        invalidated.set(true)
+        performOnMain {
+            clearPendingSpeech()
+            textToSpeech?.stop()
+            textToSpeech?.shutdown()
+            textToSpeech = null
+            ready = false
+            initializationFinished = true
+        }
         super.invalidate()
     }
 
     override fun onInit(status: Int) {
-        ready = status == TextToSpeech.SUCCESS
-        if (ready) {
-            textToSpeech?.language = Locale.getDefault()
-            val requests = pendingRequests.toList()
-            pendingRequests.clear()
-            requests.forEach { request ->
-                speakNow(request.text, request.rate, request.pitch, request.volume, request.promise)
+        performOnMain {
+            if (invalidated.get()) return@performOnMain
+            initializationFinished = true
+            ready = status == TextToSpeech.SUCCESS
+            if (ready) {
+                textToSpeech?.setOnUtteranceProgressListener(utteranceProgressListener)
+                textToSpeech?.language = Locale.getDefault()
+                textToSpeech?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                val requests = pendingRequests.toList()
+                pendingRequests.clear()
+                requests.forEach { request ->
+                    speakNow(request.text, request.rate, request.pitch, request.volume, request.promise)
+                }
+            } else {
+                pendingRequests.forEach { request ->
+                    request.promise.reject("speech_not_ready", "Text-to-speech engine is not available")
+                }
+                pendingRequests.clear()
             }
-        } else {
-            pendingRequests.forEach { request ->
-                request.promise.reject("speech_not_ready", "Text-to-speech engine is not available")
-            }
-            pendingRequests.clear()
         }
     }
 
     @ReactMethod
     fun speak(text: String, rate: Double, pitch: Double, volume: Double, promise: Promise) {
-        if (!ready) {
-            pendingRequests.add(SpeechRequest(text, rate, pitch, volume, promise))
-            return
+        val request = SpeechRequest(text, rate, pitch, volume, promise)
+        performOnMain {
+            if (invalidated.get()) {
+                promise.reject("speech_not_ready", "Text-to-speech engine is not ready")
+                return@performOnMain
+            }
+            if (pendingRequests.size + pendingPromises.size >= MAX_PENDING_UTTERANCES) {
+                promise.reject("speech_queue_full", "Text-to-speech queue is full")
+                return@performOnMain
+            }
+            if (!ready) {
+                if (initializationFinished) {
+                    promise.reject("speech_not_ready", "Text-to-speech engine is not available")
+                } else {
+                    pendingRequests.add(request)
+                }
+                return@performOnMain
+            }
+            speakNow(request.text, request.rate, request.pitch, request.volume, request.promise)
         }
-        speakNow(text, rate, pitch, volume, promise)
     }
 
     @ReactMethod
     fun stop(promise: Promise) {
-        textToSpeech?.stop()
-        pendingRequests.forEach { request -> request.promise.resolve(false) }
-        pendingRequests.clear()
-        pendingPromises.values.forEach { pending -> pending.resolve(false) }
-        pendingPromises.clear()
-        promise.resolve(true)
+        performOnMain {
+            clearPendingSpeech()
+            val speech = textToSpeech.takeIf { ready }
+            val acknowledged = if (speech == null) {
+                true
+            } else {
+                try {
+                    speech.stop() == TextToSpeech.SUCCESS
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            promise.resolve(acknowledged)
+        }
     }
 
     private fun speakNow(text: String, rate: Double, pitch: Double, volume: Double, promise: Promise) {
@@ -127,9 +171,24 @@ class LiveCasterSpeechModule(private val reactContext: ReactApplicationContext) 
         if (utteranceId == null) {
             return
         }
-        val promise = pendingPromises.remove(utteranceId) ?: return
-        mainHandler.post {
+        performOnMain {
+            val promise = pendingPromises.remove(utteranceId) ?: return@performOnMain
             promise.resolve(success)
+        }
+    }
+
+    private fun clearPendingSpeech() {
+        pendingRequests.forEach { request -> request.promise.resolve(false) }
+        pendingRequests.clear()
+        pendingPromises.values.forEach { pending -> pending.resolve(false) }
+        pendingPromises.clear()
+    }
+
+    private fun performOnMain(operation: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            operation()
+        } else {
+            mainHandler.post(operation)
         }
     }
 

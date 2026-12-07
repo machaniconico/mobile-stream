@@ -1,12 +1,14 @@
-import { Alert, Image, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from "react-native";
-import { useEffect, useState, type ReactNode } from "react";
+import { AccessibilityInfo, Alert, BackHandler, Image, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View, useWindowDimensions, type LayoutChangeEvent } from "react-native";
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode, type Ref } from "react";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { useCaptionLanguageEditor } from "../app/useCaptionLanguageEditor";
+import { isConfirmedAndroidIdle } from "./nativeSnapshotSequence";
 import type { AvatarExpression, AvatarRuntimeState } from "../domain/avatar";
 import {
   createAvatarIllustrationRigTuningSummary,
   type AvatarIllustrationRigQualityGrade
 } from "../domain/avatarIllustrationRigQuality";
-import type { AudioRouteState } from "../domain/audioRoute";
+import { describeAudioMonitorRoute, type AudioMonitorRouteReadout, type AudioRouteState } from "../domain/audioRoute";
 import { createDiagnosticRedactionSecrets } from "../domain/diagnosticSecrets";
 import {
   normalizeMutedWordsInput,
@@ -15,6 +17,12 @@ import {
   type ChatReaderState
 } from "../domain/chatReader";
 import type { FaceTrackingRuntimeState } from "../domain/faceTracking";
+import type { EncoderCompatibilityState } from "../domain/encoderCompatibility";
+import type { EvidencePersistenceSnapshot } from "../domain/evidencePersistence";
+import {
+  selectEffectiveEncoderOutput,
+  type EffectiveEncoderOutput
+} from "../domain/effectiveEncoderOutput";
 import type { LiveCaptionSettings, LiveCaptionState } from "../domain/liveCaption";
 import type { PlatformChatAuthSession, PlatformChatConnectionState } from "../domain/platformChatConnection";
 import type {
@@ -24,6 +32,10 @@ import type {
   TwitchDeviceCodeOAuthFlow
 } from "../domain/platformChatOAuth";
 import type { YouTubeBroadcastTransitionStatus } from "../domain/platformPublishing";
+import {
+  applyPlatformQualityRecommendation,
+  createPlatformQualityRecommendation
+} from "../domain/platformQualityRecommendation";
 import {
   assessPlatformPublishingFreshness,
   type PlatformPublishingFreshness,
@@ -39,31 +51,50 @@ import {
   createYouTubeBroadcastTransitionPreflightReport,
   type PlatformPublishingPreflightReport
 } from "../domain/platformPublishingPreflight";
-import type { BroadcastMixerChannelId, DestinationPresetId, MicEffectPresetId, StudioProfile, StreamProtocol } from "../domain/profiles";
+import type {
+  BroadcastMixerChannelId,
+  DestinationPresetId,
+  MicEffectPresetId,
+  QualityOrientation,
+  QualitySettingsUpdate,
+  StudioProfile,
+  StreamProtocol
+} from "../domain/profiles";
 import { getPlatformChatConnectionStatus, type PlatformChatSettings } from "../domain/platformChat";
 import {
+  applyCustomQualitySettings,
   applyDestinationPreset,
   applyMicEffectPreset,
+  applyQualityOrientation,
   broadcastMixerChannels,
   destinationPresets,
+  getQualityOrientation,
+  getQualityResolutionOptions,
   markDestinationCustom,
+  matchesQualityPreset,
   micEffectPresets,
+  qualityFrameRateOptions,
   qualityProfiles,
+  qualitySettingsLimits,
   redactStreamKey,
+  selectQualityPresetPreservingOrientation,
   serverUrlWithProtocol
 } from "../domain/profiles";
 import type { ReadinessIssue, ReadinessReport } from "../domain/readiness";
 import {
   addSource,
   activateTimedTextSource,
+  applyQuickTextOverlayDeckCue,
   applyQuickTextOverlayPreset,
-  applyInferredAvatarIllustrationRig,
   applyTextOverlayPresetStyle,
+  createQuickTextOverlayDeck,
   createSource,
   createTextOverlayPresetSource,
+  placeLiveCaptionPreset,
   createTextOverlayRuntimeStatus,
   defaultAvatarIllustrationRig,
   defaultAvatarMotion,
+  defaultQuickTextOverlayDeckInput,
   hideTextOverlays,
   manualTextOverlayPresets,
   quickTextOverlayDurationPresets,
@@ -76,6 +107,7 @@ import {
   showPersistentTextOverlay,
   showTimedTextOverlay,
   toRenderGraph,
+  updateQuickTextOverlayDeckInput,
   updateSource,
   updateTransform,
   type AvatarIllustrationRig,
@@ -101,6 +133,7 @@ import {
   type SourceKind
 } from "../domain/scene";
 import type { StreamOperationStatus } from "../domain/streamOperation";
+import { formatNativeSceneTransitionMetric } from "../domain/nativeSceneTransition";
 import type { StreamHealthSample } from "../domain/streamHealthHistory";
 import {
   createStreamStartPreflightReport,
@@ -109,6 +142,7 @@ import {
 import {
   createStreamDiagnosticReport,
   createStreamDiagnostics,
+  formatBroadcastPcmMeter,
   formatStreamDiagnosticReport,
   type StreamDiagnostics
 } from "../domain/streamDiagnostics";
@@ -122,6 +156,8 @@ import {
   createStreamValidationAudioMonitorPreview,
   createStreamValidationNativeRuntimePreview,
   createStreamValidationRun,
+  invalidMonitorLatencyMessage,
+  parseMonitorLatencyInput,
   formatStreamValidationRunAudioLabel,
   type StreamValidationDevicePlatform,
   type StreamValidationFeatureStatus,
@@ -129,17 +165,32 @@ import {
   type StreamValidationRunResult
 } from "../domain/streamValidationEvidence";
 import type { NativeEngineSnapshot } from "../native/LiveCasterNative";
+import { getChatSpeechStopMessage, useChatSpeechStopAnnouncement, type ChatSpeechStopStatus } from "../native/ChatSpeechEngine";
 import {
   createSupportBundle,
   formatSupportBundle
 } from "../domain/supportBundle";
 import {
   analyzeStillImageAsset,
+  discardLive2DModelAsset,
+  pickLive2DModelAsset,
   pickStillImageAsset,
   pickVrmModelAsset,
+  prepareLive2DModelAsset,
   prepareStillImageAsset,
   prepareVrmModelAsset
 } from "./sceneStore";
+import {
+  applyPreparedStillImageAssetIfCurrent,
+  applyStillImageAutoRigIfCurrent,
+  type StillImageRigInferenceInput
+} from "./stillImageAssetWorkflow";
+import { LatestSceneCoordinator } from "./latestSceneCoordinator";
+import {
+  applyPreparedLive2DAssetIfCurrent,
+  isLive2DModelAssetReferenced
+} from "./live2dAssetWorkflow";
+import { applyPreparedVrmAssetIfCurrent } from "./vrmAssetWorkflow";
 
 interface MobileStudioScreenProps {
   scene: SceneDocument;
@@ -153,10 +204,14 @@ interface MobileStudioScreenProps {
   streamSessionEvents: StreamSessionEvent[];
   streamHealthSamples: StreamHealthSample[];
   streamSessionSummaries: StreamSessionSummary[];
+  streamSessionSummaryPending: boolean;
+  streamSessionMicExpected: boolean;
   audioLevelSamples: StreamAudioLevelSample[];
   streamValidationRuns: StreamValidationRun[];
+  evidencePersistence: EvidencePersistenceSnapshot;
   qualityAutomationDecision: StreamQualityAutomationDecision;
   operationStatus: StreamOperationStatus | null;
+  encoderCompatibility: EncoderCompatibilityState;
   streamAnnouncementPromptNonce: number;
   streamAnnouncementAutoPostStatus: string;
   streamAnnouncementWebhookStorageNotice: string;
@@ -164,6 +219,7 @@ interface MobileStudioScreenProps {
   liveCaption: LiveCaptionState;
   liveCaptionCues: CaptionOverlayCue[];
   chatReader: ChatReaderState;
+  chatReadoutStopStatus: ChatSpeechStopStatus;
   platformChat: PlatformChatSettings;
   platformChatAuth: PlatformChatAuthSession;
   platformChatOAuth: PlatformChatOAuthSettings;
@@ -188,6 +244,7 @@ interface MobileStudioScreenProps {
   onMicLevelChange(level: number): void;
   onExpressionChange(expression: AvatarExpression): void;
   onFaceTrackingCalibrate(): void;
+  onEncoderCompatibilityCheck(): void | Promise<void>;
   onStart(): Promise<void>;
   onStop(): Promise<void>;
   onReconnect(): Promise<void>;
@@ -217,6 +274,7 @@ interface MobileStudioScreenProps {
   onClearStreamKey(): void | Promise<void>;
   onPrivacyShieldActivate(): void | Promise<void>;
   onClearStreamSessionSummaries(): void | Promise<void>;
+  onEvidencePersistenceRetry(): void | Promise<void>;
   onRecordStreamValidationRun(run: StreamValidationRun): void | Promise<void>;
   onClearStreamValidationRuns(): void | Promise<void>;
 }
@@ -288,6 +346,7 @@ const shareSupportBundle = async ({
   readiness,
   preflight,
   diagnostics,
+  evidencePersistence,
   secrets
 }: {
   scene: SceneDocument;
@@ -295,9 +354,10 @@ const shareSupportBundle = async ({
   readiness: ReadinessReport;
   preflight: StreamStartPreflightReport;
   diagnostics: StreamDiagnostics;
+  evidencePersistence: EvidencePersistenceSnapshot;
   secrets: string[];
 }) => {
-  const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+  const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics, evidencePersistence });
   await Share.share({
     title: "MobileLiveCaster support bundle",
     message: formatSupportBundle(bundle, { secrets })
@@ -328,6 +388,19 @@ type VrmRenderabilityLabelMetrics = {
 const vrmRenderabilityMetricLabel = (metrics: VrmRenderabilityLabelMetrics): string =>
   `primitives ${metrics.vrmMeshPrimitiveCount ?? 0} triangles ${metrics.vrmTrianglePrimitiveCount ?? 0} unsupported modes ${metrics.vrmUnsupportedPrimitiveModeCount ?? 0} skinned ${metrics.vrmSkinnedMeshPrimitiveCount ?? 0} joints ${metrics.vrmSkinJointCount ?? 0} position ${metrics.vrmPositionAccessorCount ?? 0} normals ${metrics.vrmNormalAccessorCount ?? 0} uvs ${metrics.vrmTexcoordAccessorCount ?? 0} vertices ${metrics.vrmVertexCount ?? 0} indices ${metrics.vrmIndexCount ?? 0} bounds ${metrics.vrmBoundsAccessorCount ?? 0} skin attrs ${metrics.vrmSkinningAttributePrimitiveCount ?? 0} morphs ${metrics.vrmMorphTargetCount ?? 0} materials ${metrics.vrmMaterialCount ?? 0} transparent materials ${metrics.vrmTransparentMaterialCount ?? 0} textures ${metrics.vrmTextureCount ?? 0} images ${metrics.vrmImageCount ?? 0} unsupported image mimes ${metrics.vrmUnsupportedImageMimeCount ?? 0}`;
 
+type VrmRenderTelemetryLabelMetrics = {
+  vrmRenderAttemptCount?: number;
+  vrmRenderSuccessCount?: number;
+  vrmRenderFailureAttemptCount?: number;
+  vrmRenderCoalescedRequestCount?: number;
+  vrmLastRenderDurationMs?: number;
+  vrmMaxRenderDurationMs?: number;
+  vrmLastRenderFailureCode?: string;
+};
+
+const vrmRenderTelemetryMetricLabel = (metrics: VrmRenderTelemetryLabelMetrics): string =>
+  `render attempts ${metrics.vrmRenderAttemptCount ?? 0} success ${metrics.vrmRenderSuccessCount ?? 0} failed ${metrics.vrmRenderFailureAttemptCount ?? 0} coalesced ${metrics.vrmRenderCoalescedRequestCount ?? 0} last ${metrics.vrmLastRenderDurationMs ?? 0}ms max ${metrics.vrmMaxRenderDurationMs ?? 0}ms last failure ${metrics.vrmLastRenderFailureCode || "none"}`;
+
 type Live2DPoseLabelMetrics = {
   live2dSourceCount?: number;
   live2dPosePayloadCount?: number;
@@ -355,6 +428,28 @@ const historyMetricLabel = (diagnostics: StreamDiagnostics): string =>
     ? "No samples yet"
     : `${diagnostics.history.stability} / avg ${diagnostics.history.averageBitrateKbps} kbps / ${diagnostics.history.averageFps} fps`;
 
+const encoderOutputMetricLabel = (diagnostics: StreamDiagnostics): string => {
+  const probe = diagnostics.nativeRuntime?.encoderProbe;
+  if (!probe) {
+    return "No active proof";
+  }
+  const configured = probe.videoConfigured && probe.audioConfigured;
+  const activeInstancesReady = probe.activeEncoderInstancesVerified === true;
+  const encodedOutputReady =
+    (probe.videoEncodedOutputCount ?? 0) > 0 && (probe.audioEncodedOutputCount ?? 0) > 0;
+  const formatReady = probe.videoWidth > 0 && probe.videoHeight > 0 && probe.videoFps > 0;
+  const output = formatReady ? `${probe.videoWidth}x${probe.videoHeight}@${probe.videoFps}` : "unproven";
+  const measuredOutput =
+    (probe.videoMeasuredFps ?? 0) > 0 && (probe.videoMeasuredFrameIntervalSampleCount ?? 0) > 0
+      ? `${probe.videoMeasuredFps?.toFixed(2)}fps/${probe.videoMeasuredFrameIntervalSampleCount} samples`
+      : "measuring";
+  const formatMatchesTarget =
+    configured && activeInstancesReady && encodedOutputReady &&
+    `${probe.videoWidth}x${probe.videoHeight}` === diagnostics.quality.resolution &&
+    probe.videoFps === diagnostics.quality.fps;
+  return `${probe.status} / format ${output} ${formatMatchesTarget ? "matched" : "mismatch"} / measured ${measuredOutput} / instances ${activeInstancesReady ? "verified" : "unverified"} / encoded ${probe.videoEncodedOutputCount ?? 0}/${probe.audioEncodedOutputCount ?? 0}`;
+};
+
 const sessionMetricLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.session.lastSummary
     ? `${diagnostics.session.lastSummary.outcome} / ${Math.round(diagnostics.session.lastSummary.durationSeconds)}s / ${diagnostics.session.lastSummary.eventCount} events${diagnostics.session.lastSummary.nativeRuntime ? ` / native ${diagnostics.session.lastSummary.nativeRuntime.status}` : ""}`
@@ -370,7 +465,7 @@ const liveRenderGraphMetricLabel = ({
 
 const sessionNativeRuntimeLabel = (summary: StreamSessionSummary): string =>
   summary.nativeRuntime
-    ? `${summary.nativeRuntime.status} / ${summary.nativeRuntime.platform} / ${summary.nativeRuntime.publisherState || "-"} / queue ${summary.nativeRuntime.queuedItems}/${summary.nativeRuntime.cacheSize} / ${liveRenderGraphMetricLabel(summary.nativeRuntime)} / ${live2dPoseMetricLabel(summary.nativeRuntime)} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${summary.nativeRuntime.vrmExpressionCount} ${vrmRenderabilityMetricLabel(summary.nativeRuntime)} pose ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} bones ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} expressions / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio`
+    ? `${summary.nativeRuntime.status} / ${summary.nativeRuntime.platform} / ${summary.nativeRuntime.publisherState || "-"} / queue ${summary.nativeRuntime.queuedItems}/${summary.nativeRuntime.cacheSize} / ${liveRenderGraphMetricLabel(summary.nativeRuntime)} / ${live2dPoseMetricLabel(summary.nativeRuntime)} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${summary.nativeRuntime.vrmExpressionCount} ${vrmRenderabilityMetricLabel(summary.nativeRuntime)} pose ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} bones ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} expressions / ${vrmRenderTelemetryMetricLabel(summary.nativeRuntime)} / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio / continuity ${summary.nativeRuntime.continuityStatus} incidents ${summary.nativeRuntime.videoStallCount} video ${summary.nativeRuntime.audioStallCount} audio max ${summary.nativeRuntime.maxVideoStallDurationMs}ms/${summary.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${summary.nativeRuntime.avSyncStatus} ${summary.nativeRuntime.avSyncSkewMs}ms max ${summary.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${summary.nativeRuntime.avSyncIncidentCount} critical ${summary.nativeRuntime.avSyncCriticalIncidentCount}`
     : "No native runtime evidence stored.";
 
 const sessionHistoryMetricLabel = (diagnostics: StreamDiagnostics): string =>
@@ -404,16 +499,62 @@ const nativeRuntimeMonitorMetricLabel = (diagnostics: StreamDiagnostics): string
   return ` / monitor ${monitorStatus} ${audioProcessing.monitorWrittenFrames}/${audioProcessing.monitorDroppedFrames} ${route}${latency}`;
 };
 
+const nativeRuntimeAudioEncoderRecoveryMetricLabel = (diagnostics: StreamDiagnostics): string => {
+  const audioProcessing = diagnostics.nativeRuntime?.audioProcessing;
+  if (!audioProcessing || (audioProcessing.encoderRecoveryAttemptCount ?? 0) <= 0) {
+    return "";
+  }
+  const state = audioProcessing.encoderRecoveryPending ? "pending" : "recovered";
+  return ` / audio recovery ${state} ${audioProcessing.encoderRecoverySuccessCount ?? 0}/${audioProcessing.encoderRecoveryAttemptCount ?? 0} failed ${audioProcessing.encoderRecoveryFailureCount ?? 0} dropped ${audioProcessing.encoderRecoveryDroppedInputFrameCount ?? 0}`;
+};
+
+const nativeRuntimeContinuityMetricLabel = (diagnostics: StreamDiagnostics): string => {
+  const continuity = diagnostics.nativeRuntime?.continuity;
+  if (!continuity) {
+    return " / continuity unknown";
+  }
+  return ` / continuity ${continuity.status} incidents ${continuity.videoStallCount} video ${continuity.audioStallCount} audio max ${continuity.maxVideoStallDurationMs}ms/${continuity.maxAudioStallDurationMs}ms`;
+};
+
+const nativeRuntimeAvSyncMetricLabel = (diagnostics: StreamDiagnostics): string => {
+  const avSync = diagnostics.nativeRuntime?.avSync;
+  if (!avSync) {
+    return " / A/V sync unknown";
+  }
+  return ` / A/V sync ${avSync.status} ${avSync.skewMs}ms max ${avSync.maxAbsSkewMs}ms incidents ${avSync.outOfSyncIncidentCount} critical ${avSync.criticalIncidentCount}`;
+};
+
+const nativeRuntimeBitrateMetricLabel = (diagnostics: StreamDiagnostics): string => {
+  const bitrate = diagnostics.nativeRuntime?.publisher.bitrateAdaptation;
+  if (!bitrate || bitrate.status === "unknown") {
+    return "";
+  }
+  return ` / live bitrate ${bitrate.status} ${bitrate.appliedTargetKbps}/${bitrate.requestedTargetKbps} kbps min ${bitrate.minimumAppliedKbps} updates ${bitrate.updateCount} failed ${bitrate.failureCount}`;
+};
+
 const nativeRuntimeMetricLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.nativeRuntime
-    ? `${diagnostics.nativeRuntime.platform} / ${diagnostics.nativeRuntime.publisher.state || diagnostics.nativeRuntime.runtimeStatus} / ${diagnostics.nativeRuntime.composition.status} / ${liveRenderGraphMetricLabel(diagnostics.nativeRuntime.composition)} / assets ${diagnostics.nativeRuntime.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetCount ?? 0} decoded ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedPixelCount ?? 0} composited ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedPixelCount ?? 0} / app-group ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCount ?? 0} loaded ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0} / ${live2dPoseMetricLabel(diagnostics.nativeRuntime.composition)} / vrm ${diagnostics.nativeRuntime.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} active payloads ${diagnostics.nativeRuntime.composition.vrmPosePayloadCount ?? 0} renderer ${diagnostics.nativeRuntime.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "not-required")} ${diagnostics.nativeRuntime.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} models ${diagnostics.nativeRuntime.composition.vrmModelLoadedCount ?? 0} bones ${diagnostics.nativeRuntime.composition.vrmHumanoidBoneCount ?? 0} expressions ${diagnostics.nativeRuntime.composition.vrmExpressionCount ?? 0} ${vrmRenderabilityMetricLabel(diagnostics.nativeRuntime.composition)} pose ${(diagnostics.nativeRuntime.composition.vrmPoseBoneAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseBoneCount ?? 0} bones ${(diagnostics.nativeRuntime.composition.vrmPoseExpressionAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseExpressionCount ?? 0} expressions / frame interval ${diagnostics.nativeRuntime.publisher.videoFrameIntervalSampleCount ?? 0} samples avg ${diagnostics.nativeRuntime.publisher.videoFrameIntervalAverageMs ?? 0}ms max ${diagnostics.nativeRuntime.publisher.videoFrameIntervalMaxMs ?? 0}ms jitter ${diagnostics.nativeRuntime.publisher.videoFrameIntervalJitterMs ?? 0}ms${diagnostics.nativeRuntime.audioProcessing?.micEffectsEnabled ? ` / mic fx ${diagnostics.nativeRuntime.audioProcessing.micEffectsPresetId} ${diagnostics.nativeRuntime.audioProcessing.micEffectsProcessedFrames}` : ""}${nativeRuntimeMonitorMetricLabel(diagnostics)}${diagnostics.nativeRuntime.stale ? " / stale" : ""}${diagnostics.nativeRuntime.publisher.congested ? " / congested" : ""}`
+    ? `${diagnostics.nativeRuntime.platform} / ${diagnostics.nativeRuntime.publisher.state || diagnostics.nativeRuntime.runtimeStatus} / ${diagnostics.nativeRuntime.composition.status} / ${liveRenderGraphMetricLabel(diagnostics.nativeRuntime.composition)} / ${formatNativeSceneTransitionMetric(diagnostics.nativeRuntime.composition)} / assets ${diagnostics.nativeRuntime.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetCount ?? 0} decoded ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedPixelCount ?? 0} composited ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedPixelCount ?? 0} / app-group ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCount ?? 0} loaded ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0} / ${live2dPoseMetricLabel(diagnostics.nativeRuntime.composition)} / vrm ${diagnostics.nativeRuntime.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} active payloads ${diagnostics.nativeRuntime.composition.vrmPosePayloadCount ?? 0} renderer ${diagnostics.nativeRuntime.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "not-required")} ${diagnostics.nativeRuntime.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} models ${diagnostics.nativeRuntime.composition.vrmModelLoadedCount ?? 0} bones ${diagnostics.nativeRuntime.composition.vrmHumanoidBoneCount ?? 0} expressions ${diagnostics.nativeRuntime.composition.vrmExpressionCount ?? 0} ${vrmRenderabilityMetricLabel(diagnostics.nativeRuntime.composition)} pose ${(diagnostics.nativeRuntime.composition.vrmPoseBoneAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseBoneCount ?? 0} bones ${(diagnostics.nativeRuntime.composition.vrmPoseExpressionAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseExpressionCount ?? 0} expressions / ${vrmRenderTelemetryMetricLabel(diagnostics.nativeRuntime.composition)} / frame interval ${diagnostics.nativeRuntime.publisher.videoFrameIntervalSampleCount ?? 0} samples avg ${diagnostics.nativeRuntime.publisher.videoFrameIntervalAverageMs ?? 0}ms max ${diagnostics.nativeRuntime.publisher.videoFrameIntervalMaxMs ?? 0}ms jitter ${diagnostics.nativeRuntime.publisher.videoFrameIntervalJitterMs ?? 0}ms${diagnostics.nativeRuntime.audioProcessing?.micEffectsEnabled ? ` / mic fx ${diagnostics.nativeRuntime.audioProcessing.micEffectsPresetId} ${diagnostics.nativeRuntime.audioProcessing.micEffectsProcessedFrames}` : ""}${nativeRuntimeBitrateMetricLabel(diagnostics)}${nativeRuntimeMonitorMetricLabel(diagnostics)}${nativeRuntimeAudioEncoderRecoveryMetricLabel(diagnostics)}${nativeRuntimeContinuityMetricLabel(diagnostics)}${nativeRuntimeAvSyncMetricLabel(diagnostics)}${diagnostics.nativeRuntime.stale ? " / stale" : ""}${diagnostics.nativeRuntime.publisher.congested ? " / congested" : ""}`
     : "Not linked";
 
+const deviceResourceMetricLabel = (diagnostics: StreamDiagnostics): string => {
+  const device = diagnostics.nativeRuntime?.device;
+  if (!device) {
+    return "Not reported";
+  }
+  const battery = device.batteryLevelPercent >= 0 ? `${device.batteryLevelPercent}%` : "unknown";
+  const power = device.charging ? `charging ${device.powerSource}` : device.powerSource;
+  const network = device.network
+    ? ` / network ${device.network.transport} ${device.network.status}${device.network.constrained ? " / constrained" : ""}${device.network.metered ? " / metered" : ""} / switches ${device.network.changeCount}`
+    : "";
+  return `${device.thermalState} / battery ${battery} / ${power} / ${device.lowPowerMode ? "low power" : "normal power"}${network}`;
+};
+
 const audioGuardMetricLabel = (diagnostics: StreamDiagnostics): string =>
-  `${diagnostics.audio.audioGuard.status} / limiter ${diagnostics.audio.audioGuard.nativeLimitedSamplePercent}% / peak ${Math.round(diagnostics.audio.audioGuard.lastSessionPeakLevel * 100)}%`;
+  `${diagnostics.audio.audioGuard.status} / ${formatBroadcastPcmMeter(diagnostics.audio.audioGuard)} / compressor ${diagnostics.audio.audioGuard.nativeCompressedSamplePercent}% max GR ${diagnostics.audio.audioGuard.nativeMaximumCompressorGainReductionDb} dB / limiter ${diagnostics.audio.audioGuard.nativeLimitedSamplePercent}% / duck ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingSupported === true ? `${diagnostics.nativeRuntime.audioProcessing.micEffectsDuckingActive ? "active" : "ready"} ${diagnostics.nativeRuntime.audioProcessing.micEffectsDuckedFrames ?? 0}f` : "unavailable"} / peak ${Math.round(diagnostics.audio.audioGuard.lastSessionPeakLevel * 100)}%`;
 
 const audioSilenceGuardMetricLabel = (diagnostics: StreamDiagnostics): string =>
-  `${diagnostics.audio.audioSilenceGuard.status} / samples ${diagnostics.audio.audioSilenceGuard.sampleCount} / active ${diagnostics.audio.audioSilenceGuard.activePercent}% / peak ${Math.round(diagnostics.audio.audioSilenceGuard.peakLevel * 100)}%`;
+  `${diagnostics.audio.audioSilenceGuard.status} / ${diagnostics.audio.audioSilenceGuard.evidenceSource} / samples ${diagnostics.audio.audioSilenceGuard.sampleCount} / active ${diagnostics.audio.audioSilenceGuard.activePercent}% / peak ${Math.round(diagnostics.audio.audioSilenceGuard.peakLevel * 100)}%`;
 
 const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.qualityAdvisor.suggestedTarget
@@ -432,10 +573,14 @@ export const MobileStudioScreen = ({
   streamSessionEvents,
   streamHealthSamples,
   streamSessionSummaries,
+  streamSessionSummaryPending,
+  streamSessionMicExpected,
   audioLevelSamples,
   streamValidationRuns,
+  evidencePersistence,
   qualityAutomationDecision,
   operationStatus,
+  encoderCompatibility,
   streamAnnouncementPromptNonce,
   streamAnnouncementAutoPostStatus,
   streamAnnouncementWebhookStorageNotice,
@@ -443,6 +588,7 @@ export const MobileStudioScreen = ({
   liveCaption,
   liveCaptionCues,
   chatReader,
+  chatReadoutStopStatus,
   platformChat,
   platformChatAuth,
   platformChatOAuth,
@@ -457,7 +603,7 @@ export const MobileStudioScreen = ({
   audioRoute,
   avatarRuntime,
   faceTrackingRuntime,
-  onSceneChange,
+  onSceneChange: publishSceneChangeToParent,
   onSceneSwitch,
   onSceneCreate,
   onSceneDuplicate,
@@ -467,6 +613,7 @@ export const MobileStudioScreen = ({
   onMicLevelChange,
   onExpressionChange,
   onFaceTrackingCalibrate,
+  onEncoderCompatibilityCheck,
   onStart,
   onStop,
   onReconnect,
@@ -496,6 +643,7 @@ export const MobileStudioScreen = ({
   onClearStreamKey,
   onPrivacyShieldActivate,
   onClearStreamSessionSummaries,
+  onEvidencePersistenceRetry,
   onRecordStreamValidationRun,
   onClearStreamValidationRuns
 }: MobileStudioScreenProps) => {
@@ -504,14 +652,236 @@ export const MobileStudioScreen = ({
     kind: "pending" | "success" | "error";
     message: string;
   } | null>(null);
+  const latestScenesRef = useRef(scenes);
+  latestScenesRef.current = scenes;
+  const latestSceneCoordinatorRef = useRef<LatestSceneCoordinator<SceneDocument> | null>(null);
+  if (!latestSceneCoordinatorRef.current) {
+    latestSceneCoordinatorRef.current = new LatestSceneCoordinator(scene);
+  }
+  const latestSceneCoordinator = latestSceneCoordinatorRef.current;
+  latestSceneCoordinator.observeSceneProp(scene);
+  const onSceneChange = (nextScene: SceneDocument): void => {
+    latestSceneCoordinator.publish(nextScene);
+    publishSceneChangeToParent(nextScene);
+  };
+  const assetOperationGenerationRef = useRef(0);
+  const assetOperationActiveRef = useRef(false);
+  const assetWorkflowMountedRef = useRef(true);
   const isLive = snapshot.state.status === "live" || snapshot.state.status === "reconnecting";
   const isBusy = snapshot.state.status === "preparing" || snapshot.state.status === "stopping";
   const operationBusy = operationStatus?.kind === "pending";
+  const canCancelPendingStart =
+    operationStatus?.kind === "pending" &&
+    operationStatus.action === "start";
+  const canPreemptPendingReconnect =
+    operationStatus?.kind === "pending" &&
+    operationStatus.action === "reconnect";
+  const canRetryUnconfirmedStop =
+    operationStatus?.kind === "error" &&
+    (operationStatus.action === "stop" || snapshot.state.status === "stopping");
+  const canStop =
+    isLive ||
+    snapshot.state.status === "preparing" ||
+    snapshot.state.status === "failed" ||
+    canCancelPendingStart ||
+    canPreemptPendingReconnect ||
+    canRetryUnconfirmedStop;
   const platformApiBusy = Boolean(platformApiOperationLabel);
   const setupLocked = isLive || isBusy || operationBusy || platformApiBusy;
+  const [androidSetupRequested, setAndroidSetupRequested] = useState(false);
+  const isAndroidStudio = Platform.OS === "android";
+  const isIosStudio = Platform.OS === "ios";
+  const { width, fontScale } = useWindowDimensions();
+  // Three 118-point controls, two 8-point gaps, and 24 points of padding.
+  const stackIosSetupShortcut = isIosStudio && (width < 394 || fontScale > 1.4);
+  const canShowAndroidSetup = isAndroidStudio && isConfirmedAndroidIdle(snapshot) && !operationBusy && !canRetryUnconfirmedStop;
+  const showAndroidSetup = androidSetupRequested && canShowAndroidSetup;
+  useEffect(() => {
+    if (!canShowAndroidSetup) setAndroidSetupRequested(false);
+  }, [canShowAndroidSetup]);
+  useEffect(() => {
+    if (!showAndroidSetup) return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      setAndroidSetupRequested(false);
+      return true;
+    });
+    return () => subscription.remove();
+  }, [showAndroidSetup]);
+  const setupLockedRef = useRef(setupLocked);
+  setupLockedRef.current = setupLocked;
+  const studioScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const liveSetupTitleRef = useRef<ComponentRef<typeof Text>>(null);
+  const mixerTitleRef = useRef<ComponentRef<typeof Text>>(null);
+  const studioLayout = useRef<{
+    liveSetupY: number | null;
+    mixerY: number | null;
+    contentHeight: number;
+    viewportHeight: number;
+  }>({
+    liveSetupY: null,
+    mixerY: null,
+    contentHeight: 0,
+    viewportHeight: 0
+  });
+  const studioFocusFrame = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (studioFocusFrame.current !== null) cancelAnimationFrame(studioFocusFrame.current);
+  }, []);
+
+  const jumpToIosStudioSection = (y: number | null, titleRef: typeof liveSetupTitleRef) => {
+    const scrollView = studioScrollRef.current;
+    const { contentHeight, viewportHeight } = studioLayout.current;
+    if (!isIosStudio || !scrollView || y === null) return;
+
+    const targetY = contentHeight > 0 && viewportHeight > 0
+      ? Math.min(y, Math.max(0, contentHeight - viewportHeight))
+      : y;
+    scrollView.scrollTo({ y: targetY, animated: false });
+    if (studioFocusFrame.current !== null) cancelAnimationFrame(studioFocusFrame.current);
+    studioFocusFrame.current = requestAnimationFrame(() => {
+      studioFocusFrame.current = null;
+      if (titleRef.current) {
+        AccessibilityInfo.sendAccessibilityEvent(titleRef.current, "focus");
+      }
+    });
+  };
+  const jumpToIosLiveSetup = () => jumpToIosStudioSection(studioLayout.current.liveSetupY, liveSetupTitleRef);
+  const jumpToIosMixer = () => jumpToIosStudioSection(studioLayout.current.mixerY, mixerTitleRef);
+
+  useEffect(() => {
+    assetWorkflowMountedRef.current = true;
+    return () => {
+      assetWorkflowMountedRef.current = false;
+      assetOperationActiveRef.current = false;
+      assetOperationGenerationRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    if (!setupLocked || !assetOperationActiveRef.current) {
+      return;
+    }
+    assetOperationActiveRef.current = false;
+    assetOperationGenerationRef.current += 1;
+    setAssetPrepareStatus({
+      kind: "error",
+      message: "Scene asset update was canceled because stream setup became locked."
+    });
+  }, [setupLocked]);
+  const encoderCheckBusy = encoderCompatibility.status === "checking";
+  const customQualityActive = !qualityProfiles.some((quality) => matchesQualityPreset(profile.quality, quality));
+  const qualityOrientation = getQualityOrientation(profile.quality);
+  const orientedQualityResolutionOptions = getQualityResolutionOptions(qualityOrientation);
+  const platformQualityRecommendation = createPlatformQualityRecommendation(profile);
+  const platformQualityTarget = platformQualityRecommendation.target;
+  const effectiveEncoderOutput = selectEffectiveEncoderOutput(
+    profile.quality,
+    snapshot.state.status,
+    snapshot.nativeRuntime
+  );
   const sceneSwitchLocked = isBusy || operationBusy || platformApiBusy;
   const quickSubtitleLocked = isBusy || operationBusy || platformApiBusy;
-  const updateSelectedIllustrationRig = (key: keyof AvatarIllustrationRig, value: number) => {
+  const beginAssetOperation = (message: string): number => {
+    const generation = assetOperationGenerationRef.current + 1;
+    assetOperationGenerationRef.current = generation;
+    assetOperationActiveRef.current = true;
+    setAssetPrepareStatus({ kind: "pending", message });
+    return generation;
+  };
+  const isAssetOperationCurrent = (generation: number): boolean =>
+    assetWorkflowMountedRef.current &&
+    assetOperationActiveRef.current &&
+    assetOperationGenerationRef.current === generation &&
+    !setupLockedRef.current;
+  const settleAssetOperation = (
+    generation: number,
+    status: { kind: "pending" | "success" | "error"; message: string } | null
+  ): boolean => {
+    if (!isAssetOperationCurrent(generation)) {
+      return false;
+    }
+    assetOperationActiveRef.current = false;
+    setAssetPrepareStatus(status);
+    return true;
+  };
+  const publishAssetWorkflowScene = (generation: number, nextScene: SceneDocument): boolean => {
+    if (!isAssetOperationCurrent(generation)) {
+      return false;
+    }
+    onSceneChange(nextScene);
+    return true;
+  };
+  const completePreparedStillImageAsset = async ({
+    generation,
+    sceneId,
+    sourceId,
+    sourceKind,
+    expectedUri,
+    preparedUri,
+    expectedRig,
+    readyMessage
+  }: {
+    generation: number;
+    sceneId: string;
+    sourceId: string;
+    sourceKind: "pngtuber" | "image";
+    expectedUri: string;
+    preparedUri: string;
+    expectedRig?: Readonly<AvatarIllustrationRig>;
+    readyMessage: string;
+  }): Promise<void> => {
+    let rigInput: StillImageRigInferenceInput = {};
+    if (sourceKind === "pngtuber") {
+      if (!isAssetOperationCurrent(generation)) {
+        return;
+      }
+      setAssetPrepareStatus({ kind: "pending", message: "Analyzing illustration and applying Auto rig..." });
+      rigInput = await resolveNativeAvatarRigInferenceInput(preparedUri);
+    }
+    if (!isAssetOperationCurrent(generation)) {
+      return;
+    }
+
+    const result = applyPreparedStillImageAssetIfCurrent(
+      latestSceneCoordinator.current(),
+      sourceId,
+      sceneId,
+      expectedUri,
+      preparedUri,
+      rigInput,
+      expectedRig
+    );
+    if (result.status === "stale") {
+      settleAssetOperation(generation, {
+        kind: "error",
+        message: "The source changed while the image was processing; the stale result was ignored."
+      });
+      return;
+    }
+    if (result.status === "invalid-uri") {
+      settleAssetOperation(generation, {
+        kind: "error",
+        message: "The native image workflow returned an invalid asset URI."
+      });
+      return;
+    }
+    if (!publishAssetWorkflowScene(generation, result.scene)) {
+      return;
+    }
+
+    const rigMessage =
+      result.rigStatus === "applied"
+        ? " Auto rig applied."
+        : result.rigStatus === "stale"
+          ? " Auto rig was skipped because its tuning changed during analysis."
+          : result.rigStatus === "no-evidence"
+            ? " Auto rig needs a manual retry because no image-analysis evidence was available."
+            : "";
+    settleAssetOperation(generation, { kind: "success", message: `${readyMessage}${rigMessage}` });
+  };
+  const updateSelectedIllustrationRig = <Key extends keyof AvatarIllustrationRig,>(
+    key: Key,
+    value: AvatarIllustrationRig[Key]
+  ) => {
     onSceneChange(
       updateSource(scene, selectedSource.id, (source) =>
         source.kind === "pngtuber"
@@ -530,15 +900,52 @@ export const MobileStudioScreen = ({
     if (setupLocked || selectedSource.kind !== "pngtuber") {
       return;
     }
-    const rigInput = await resolveNativeAvatarRigInferenceInput(selectedSource.imageUri);
-    onSceneChange(
-      applyInferredAvatarIllustrationRig(
-        scene,
-        selectedSource.id,
-        {},
-        rigInput
-      )
-    );
+    const sourceId = selectedSource.id;
+    const sceneId = scene.id;
+    const expectedUri = selectedSource.imageUri;
+    const expectedRig = selectedSource.illustrationRig;
+    if (!expectedUri.trim()) {
+      setAssetPrepareStatus({ kind: "error", message: "Select a PNGTuber illustration before running Auto rig." });
+      return;
+    }
+
+    const generation = beginAssetOperation("Analyzing illustration for Auto rig...");
+    try {
+      const rigInput = await resolveNativeAvatarRigInferenceInput(expectedUri);
+      if (!isAssetOperationCurrent(generation)) {
+        return;
+      }
+      const result = applyStillImageAutoRigIfCurrent(
+        latestSceneCoordinator.current(),
+        sourceId,
+        sceneId,
+        expectedUri,
+        rigInput,
+        expectedRig
+      );
+      if (result.status === "stale") {
+        settleAssetOperation(generation, {
+          kind: "error",
+          message: "The illustration or rig changed during analysis; the stale Auto rig result was ignored."
+        });
+        return;
+      }
+      if (result.status === "no-evidence") {
+        settleAssetOperation(generation, {
+          kind: "error",
+          message: "Auto rig could not obtain valid image-analysis evidence."
+        });
+        return;
+      }
+      if (publishAssetWorkflowScene(generation, result.scene)) {
+        settleAssetOperation(generation, { kind: "success", message: "Auto rig applied from native image analysis." });
+      }
+    } catch {
+      const message = "Auto rig analysis failed.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("Auto rig", message);
+      }
+    }
   };
   const chatOverlayMessages = selectChatOverlayMessages(chatReader);
   const [textOverlayClock, setTextOverlayClock] = useState(() => Date.now());
@@ -548,9 +955,15 @@ export const MobileStudioScreen = ({
   const [quickTextPresetAction, setQuickTextPresetAction] = useState<QuickTextOverlayPresetAction>("show");
   const [streamAnnouncementPromptVisible, setStreamAnnouncementPromptVisible] = useState(false);
   const [streamAnnouncementShareStatus, setStreamAnnouncementShareStatus] = useState("");
+  const quickTextDeckInput = scene.quickTextOverlayDeckInput ?? defaultQuickTextOverlayDeckInput;
+  const quickTextDeck = createQuickTextOverlayDeck(quickTextDeckInput, {
+    defaultPresetId: quickTextPresetId,
+    defaultDurationMs: quickTextDurationMs
+  });
   const canShowQuickSubtitle = quickSubtitleText.trim().length > 0 && !quickSubtitleLocked;
   const canQueueQuickSubtitle = quickSubtitleText.trim().length > 0 && !quickSubtitleLocked;
   const canPinQuickText = quickSubtitleText.trim().length > 0 && !quickSubtitleLocked;
+  const canUseQuickTextDeck = quickTextDeck.length > 0 && !quickSubtitleLocked;
   const canHideManualTextOverlay =
     !quickSubtitleLocked &&
     scene.sources.some((source) => source.kind === "text" && source.contentSource === "manual" && source.visible);
@@ -636,6 +1049,30 @@ export const MobileStudioScreen = ({
     onSceneChange(applyQuickTextOverlayPreset(scene, presetId, quickTextPresetAction, { durationMs: quickTextDurationMs, nowMs }));
     setTextOverlayClock(nowMs);
   };
+  const updateQuickTextDeckInput = (input: string) => {
+    if (quickSubtitleLocked) {
+      return;
+    }
+    onSceneChange(updateQuickTextOverlayDeckInput(scene, input));
+  };
+  const showQuickTextDeckCue = (cueId: string) => {
+    if (!canUseQuickTextDeck) {
+      return;
+    }
+    const cue = quickTextDeck.find((item) => item.id === cueId);
+    if (!cue) {
+      return;
+    }
+    const nowMs = Date.now();
+    onSceneChange(
+      applyQuickTextOverlayDeckCue(scene, cue, quickTextPresetAction, {
+        sourceId: selectedManualTextSourceId,
+        durationMs: quickTextDurationMs,
+        nowMs
+      })
+    );
+    setTextOverlayClock(nowMs);
+  };
   const diagnostics = createStreamDiagnostics(
     scene,
     profile,
@@ -650,9 +1087,12 @@ export const MobileStudioScreen = ({
       chatReader: chatReader.settings,
       platformChatConnection,
       audioRoute,
-      audioLevelSamples
+      audioLevelSamples,
+      sessionSummaryPending: streamSessionSummaryPending,
+      sessionMicExpected: streamSessionMicExpected
     }
   );
+  const monitorReadout = describeAudioMonitorRoute(profile.micEffects, diagnostics.audio.monitorSafety);
   const startPreflight = createStreamStartPreflightReport({
     readiness,
     streamStatus: snapshot.state.status,
@@ -666,7 +1106,9 @@ export const MobileStudioScreen = ({
     platformChatOAuthCredentials,
     platformChatConnection,
     audioRoute,
-    faceTracking: diagnostics.faceTracking
+    faceTracking: diagnostics.faceTracking,
+    evidencePersistence,
+    encoderCompatibility
   });
   const platformPublishingFreshness = assessPlatformPublishingFreshness(diagnostics.platformPublishing);
   const publicLaunchChecklist = createPublicLaunchChecklist({
@@ -688,7 +1130,7 @@ export const MobileStudioScreen = ({
   });
   const webhookUrlPresent = Boolean(profile.streamAnnouncement.discordWebhookUrl.trim());
   const webhookUrlValid = isValidDiscordWebhookUrl(profile.streamAnnouncement.discordWebhookUrl);
-  const canGoLive = publicLaunchChecklist.canStart;
+  const canGoLive = publicLaunchChecklist.canStart && !encoderCheckBusy;
   const youtubeTransitionReport = (transitionStatus: YouTubeBroadcastTransitionStatus) =>
     createYouTubeBroadcastTransitionPreflightReport({
       profile,
@@ -790,6 +1232,18 @@ export const MobileStudioScreen = ({
       }
     });
   };
+  const updateQuality = (update: QualitySettingsUpdate) => {
+    if (setupLocked) {
+      return;
+    }
+    onProfileChange(applyCustomQualitySettings(profile, update));
+  };
+  const updateQualityOrientation = (orientation: QualityOrientation) => {
+    if (setupLocked) {
+      return;
+    }
+    onProfileChange(applyQualityOrientation(profile, orientation));
+  };
   const updateMicEffects = (update: Partial<StudioProfile["micEffects"]>) => {
     if (setupLocked) {
       return;
@@ -852,7 +1306,7 @@ export const MobileStudioScreen = ({
     if (setupLocked) {
       return;
     }
-    const source = createTextOverlayPresetSource(presetId);
+    const source = placeLiveCaptionPreset(scene, createTextOverlayPresetSource(presetId), profile.quality);
     onSceneChange(addSource(scene, source));
     onSelectSource(source.id);
   };
@@ -861,7 +1315,12 @@ export const MobileStudioScreen = ({
     if (setupLocked || (selectedSource.kind !== "pngtuber" && selectedSource.kind !== "image")) {
       return;
     }
-    const sourceUri = selectedSource.kind === "pngtuber" ? selectedSource.imageUri : selectedSource.uri;
+    const sourceId = selectedSource.id;
+    const sceneId = scene.id;
+    const sourceKind = selectedSource.kind;
+    const sourceName = selectedSource.name;
+    const sourceUri = sourceKind === "pngtuber" ? selectedSource.imageUri : selectedSource.uri;
+    const expectedRig = sourceKind === "pngtuber" ? selectedSource.illustrationRig : undefined;
     if (!sourceUri.trim()) {
       const message = "Enter a still-image URI before preparing it.";
       setAssetPrepareStatus({ kind: "error", message });
@@ -869,25 +1328,24 @@ export const MobileStudioScreen = ({
       return;
     }
 
-    setAssetPrepareStatus({ kind: "pending", message: "Preparing native asset..." });
+    const generation = beginAssetOperation("Preparing native asset...");
     try {
-      const preparedUri = await prepareStillImageAsset(sourceUri, `${selectedSource.name}-${selectedSource.kind}.png`);
-      onSceneChange(
-        updateSource(scene, selectedSource.id, (source) => {
-          if (source.kind === "pngtuber") {
-            return { ...source, imageUri: preparedUri };
-          }
-          if (source.kind === "image") {
-            return { ...source, uri: preparedUri };
-          }
-          return source;
-        })
-      );
-      setAssetPrepareStatus({ kind: "success", message: "Ready for native compositor." });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Still-image asset could not be prepared.";
-      setAssetPrepareStatus({ kind: "error", message });
-      Alert.alert("Still image", message);
+      const preparedUri = await prepareStillImageAsset(sourceUri, `${sourceName}-${sourceKind}.png`);
+      await completePreparedStillImageAsset({
+        generation,
+        sceneId,
+        sourceId,
+        sourceKind,
+        expectedUri: sourceUri,
+        preparedUri,
+        expectedRig,
+        readyMessage: "Ready for native compositor."
+      });
+    } catch {
+      const message = "Still-image asset could not be prepared.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("Still image", message);
+      }
     }
   };
 
@@ -896,29 +1354,199 @@ export const MobileStudioScreen = ({
       return;
     }
 
-    setAssetPrepareStatus({ kind: "pending", message: "Opening image picker..." });
+    const sourceId = selectedSource.id;
+    const sceneId = scene.id;
+    const sourceKind = selectedSource.kind;
+    const sourceName = selectedSource.name;
+    const expectedUri = sourceKind === "pngtuber" ? selectedSource.imageUri : selectedSource.uri;
+    const expectedRig = sourceKind === "pngtuber" ? selectedSource.illustrationRig : undefined;
+    const generation = beginAssetOperation("Opening image picker...");
     try {
-      const pickedUri = await pickStillImageAsset(`${selectedSource.name}-${selectedSource.kind}.png`);
+      const pickedUri = await pickStillImageAsset(`${sourceName}-${sourceKind}.png`);
       if (!pickedUri) {
-        setAssetPrepareStatus(null);
+        settleAssetOperation(generation, null);
         return;
       }
-      onSceneChange(
-        updateSource(scene, selectedSource.id, (source) => {
-          if (source.kind === "pngtuber") {
-            return { ...source, imageUri: pickedUri };
-          }
-          if (source.kind === "image") {
-            return { ...source, uri: pickedUri };
-          }
-          return source;
-        })
+      await completePreparedStillImageAsset({
+        generation,
+        sceneId,
+        sourceId,
+        sourceKind,
+        expectedUri,
+        preparedUri: pickedUri,
+        expectedRig,
+        readyMessage: "Image selected and ready for native compositor."
+      });
+    } catch {
+      const message = "Still-image asset could not be picked.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("Still image", message);
+      }
+    }
+  };
+
+  const completePreparedLive2DAsset = ({
+    generation,
+    sceneId,
+    sourceId,
+    expectedUri,
+    preparedUri,
+    readyMessage
+  }: {
+    generation: number;
+    sceneId: string;
+    sourceId: string;
+    expectedUri: string;
+    preparedUri: string;
+    readyMessage: string;
+  }): void => {
+    const discardPreparedPackage = (uri: string): void => {
+      void discardLive2DModelAsset(uri).catch(() => undefined);
+    };
+    if (!isAssetOperationCurrent(generation)) {
+      discardPreparedPackage(preparedUri);
+      return;
+    }
+    const result = applyPreparedLive2DAssetIfCurrent(
+      latestSceneCoordinator.current(),
+      sourceId,
+      sceneId,
+      expectedUri,
+      preparedUri
+    );
+    if (result.status === "stale") {
+      discardPreparedPackage(preparedUri);
+      settleAssetOperation(generation, {
+        kind: "error",
+        message: "The scene or Live2D source changed while the package was processing; the stale result was ignored."
+      });
+      return;
+    }
+    if (result.status === "invalid-uri") {
+      discardPreparedPackage(preparedUri);
+      settleAssetOperation(generation, {
+        kind: "error",
+        message: "The native Live2D workflow returned an invalid model3.json URI."
+      });
+      return;
+    }
+    if (publishAssetWorkflowScene(generation, result.scene)) {
+      const previousPackageStillUsed = isLive2DModelAssetReferenced(
+        latestScenesRef.current,
+        expectedUri,
+        result.scene
       );
-      setAssetPrepareStatus({ kind: "success", message: "Image selected and ready for native compositor." });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Still-image asset could not be picked.";
+      if (expectedUri !== preparedUri && !previousPackageStillUsed) {
+        discardPreparedPackage(expectedUri);
+      }
+      settleAssetOperation(generation, { kind: "success", message: readyMessage });
+    }
+  };
+
+  const prepareSelectedLive2DModelAsset = async () => {
+    if (setupLocked || selectedSource.kind !== "live2d") {
+      return;
+    }
+    const sceneId = scene.id;
+    const sourceId = selectedSource.id;
+    const expectedUri = selectedSource.modelJsonUri;
+    if (!expectedUri.trim()) {
+      const message = "Enter a Live2D model folder URI before preparing it.";
       setAssetPrepareStatus({ kind: "error", message });
-      Alert.alert("Still image", message);
+      Alert.alert("Live2D model", message);
+      return;
+    }
+
+    const generation = beginAssetOperation("Preparing Live2D model package...");
+    try {
+      const preparedUri = await prepareLive2DModelAsset(expectedUri, `${sourceId}-live2d`);
+      completePreparedLive2DAsset({
+        generation,
+        sceneId,
+        sourceId,
+        expectedUri,
+        preparedUri,
+        readyMessage: "Live2D package validated and ready for the native Cubism loader."
+      });
+    } catch {
+      const message = "Live2D model package could not be prepared.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("Live2D model", message);
+      }
+    }
+  };
+
+  const pickSelectedLive2DModelAsset = async () => {
+    if (setupLocked || selectedSource.kind !== "live2d") {
+      return;
+    }
+    const sceneId = scene.id;
+    const sourceId = selectedSource.id;
+    const expectedUri = selectedSource.modelJsonUri;
+    const generation = beginAssetOperation("Opening Live2D package picker...");
+    try {
+      const pickedUri = await pickLive2DModelAsset(`${sourceId}-live2d`);
+      if (!pickedUri) {
+        settleAssetOperation(generation, null);
+        return;
+      }
+      completePreparedLive2DAsset({
+        generation,
+        sceneId,
+        sourceId,
+        expectedUri,
+        preparedUri: pickedUri,
+        readyMessage: "Live2D package selected, validated, and ready for the native Cubism loader."
+      });
+    } catch {
+      const message = "Live2D model package could not be picked.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("Live2D model", message);
+      }
+    }
+  };
+
+  const completePreparedVrmAsset = ({
+    generation,
+    sceneId,
+    sourceId,
+    expectedUri,
+    preparedUri,
+    readyMessage
+  }: {
+    generation: number;
+    sceneId: string;
+    sourceId: string;
+    expectedUri: string;
+    preparedUri: string;
+    readyMessage: string;
+  }): void => {
+    if (!isAssetOperationCurrent(generation)) {
+      return;
+    }
+    const result = applyPreparedVrmAssetIfCurrent(
+      latestSceneCoordinator.current(),
+      sourceId,
+      sceneId,
+      expectedUri,
+      preparedUri
+    );
+    if (result.status === "stale") {
+      settleAssetOperation(generation, {
+        kind: "error",
+        message: "The scene or VRM source changed while the model was processing; the stale result was ignored."
+      });
+      return;
+    }
+    if (result.status === "invalid-uri") {
+      settleAssetOperation(generation, {
+        kind: "error",
+        message: "The native VRM workflow returned an invalid asset URI."
+      });
+      return;
+    }
+    if (publishAssetWorkflowScene(generation, result.scene)) {
+      settleAssetOperation(generation, { kind: "success", message: readyMessage });
     }
   };
 
@@ -926,24 +1554,33 @@ export const MobileStudioScreen = ({
     if (setupLocked || selectedSource.kind !== "vrm") {
       return;
     }
-    if (!selectedSource.modelUri.trim()) {
+    const sceneId = scene.id;
+    const sourceId = selectedSource.id;
+    const expectedUri = selectedSource.modelUri;
+    const sourceName = selectedSource.name;
+    if (!expectedUri.trim()) {
       const message = "Enter a VRM/GLB URI before preparing it.";
       setAssetPrepareStatus({ kind: "error", message });
       Alert.alert("VRM model", message);
       return;
     }
 
-    setAssetPrepareStatus({ kind: "pending", message: "Preparing VRM model..." });
+    const generation = beginAssetOperation("Preparing VRM model...");
     try {
-      const preparedUri = await prepareVrmModelAsset(selectedSource.modelUri, `${selectedSource.name}-${selectedSource.kind}.vrm`);
-      onSceneChange(
-        updateSource(scene, selectedSource.id, (source) => (source.kind === "vrm" ? { ...source, modelUri: preparedUri } : source))
-      );
-      setAssetPrepareStatus({ kind: "success", message: "VRM model ready for native loader validation." });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "VRM model asset could not be prepared.";
-      setAssetPrepareStatus({ kind: "error", message });
-      Alert.alert("VRM model", message);
+      const preparedUri = await prepareVrmModelAsset(expectedUri, `${sourceName}-vrm.vrm`);
+      completePreparedVrmAsset({
+        generation,
+        sceneId,
+        sourceId,
+        expectedUri,
+        preparedUri,
+        readyMessage: "VRM model ready for native loader validation."
+      });
+    } catch {
+      const message = "VRM model asset could not be prepared.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("VRM model", message);
+      }
     }
   };
 
@@ -952,27 +1589,120 @@ export const MobileStudioScreen = ({
       return;
     }
 
-    setAssetPrepareStatus({ kind: "pending", message: "Opening VRM model picker..." });
+    const sceneId = scene.id;
+    const sourceId = selectedSource.id;
+    const expectedUri = selectedSource.modelUri;
+    const sourceName = selectedSource.name;
+    const generation = beginAssetOperation("Opening VRM model picker...");
     try {
-      const pickedUri = await pickVrmModelAsset(`${selectedSource.name}-${selectedSource.kind}.vrm`);
+      const pickedUri = await pickVrmModelAsset(`${sourceName}-vrm.vrm`);
       if (!pickedUri) {
-        setAssetPrepareStatus(null);
+        settleAssetOperation(generation, null);
         return;
       }
-      onSceneChange(
-        updateSource(scene, selectedSource.id, (source) => (source.kind === "vrm" ? { ...source, modelUri: pickedUri } : source))
-      );
-      setAssetPrepareStatus({ kind: "success", message: "VRM model selected and ready for native loader validation." });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "VRM model asset could not be picked.";
-      setAssetPrepareStatus({ kind: "error", message });
-      Alert.alert("VRM model", message);
+      completePreparedVrmAsset({
+        generation,
+        sceneId,
+        sourceId,
+        expectedUri,
+        preparedUri: pickedUri,
+        readyMessage: "VRM model selected and ready for native loader validation."
+      });
+    } catch {
+      const message = "VRM model asset could not be picked.";
+      if (settleAssetOperation(generation, { kind: "error", message })) {
+        Alert.alert("VRM model", message);
+      }
     }
   };
 
+  const startStopControls = (
+    <>
+      <ActionButton label="Go Live" variant="primary" disabled={!canGoLive} onPress={onStart} />
+      <ActionButton
+        label="Stop"
+        variant="danger"
+        disabled={
+          (operationBusy && !canCancelPendingStart && !canPreemptPendingReconnect) ||
+          (snapshot.state.status === "stopping" && !canRetryUnconfirmedStop) ||
+          !canStop
+        }
+        onPress={onStop}
+      />
+    </>
+  );
+
+  const iosSetupShortcut = isIosStudio
+    ? <ActionButton label="Live Setup" onPress={jumpToIosLiveSetup} />
+    : null;
+
+  const chatReaderPanel = (
+    <ChatReaderPanel
+      chatReader={chatReader}
+      chatReadoutStopStatus={chatReadoutStopStatus}
+      platformChat={platformChat}
+      view={isAndroidStudio ? (showAndroidSetup ? "setup" : "reader") : "combined"}
+      streamKeyOperationPlatform={resolvePlatformStreamKeyOperationPlatform(profile)}
+      platformChatAuth={platformChatAuth}
+      platformChatOAuth={platformChatOAuth}
+      platformChatOAuthFlow={platformChatOAuthFlow}
+      twitchDeviceOAuthFlow={twitchDeviceOAuthFlow}
+      platformChatOAuthStatus={platformChatOAuthStatus}
+      platformStreamKeyStatus={platformStreamKeyStatus}
+      platformApiOperationLabel={platformApiOperationLabel}
+      platformChatConnection={platformChatConnection}
+      onSubmit={onChatCommentSubmit}
+      onPin={onChatCommentPin}
+      onUnpin={onChatCommentUnpin}
+      onSettingsChange={onChatReaderSettingsChange}
+      onClearComments={onChatCommentsClear}
+      onPlatformChatSettingsChange={onPlatformChatSettingsChange}
+      onPlatformChatAuthChange={onPlatformChatAuthChange}
+      onPlatformChatOAuthChange={onPlatformChatOAuthChange}
+      onPlatformChatOAuthStart={onPlatformChatOAuthStart}
+      onTwitchDeviceOAuthStart={onTwitchDeviceOAuthStart}
+      onTwitchDeviceOAuthPoll={onTwitchDeviceOAuthPoll}
+      onPlatformChatOAuthCallbackApply={onPlatformChatOAuthCallbackApply}
+      onPlatformStreamKeyApply={onPlatformStreamKeyApply}
+      onPlatformChatConnect={onPlatformChatConnect}
+      onPlatformChatDisconnect={onPlatformChatDisconnect}
+      onPlatformChatSampleIngest={onPlatformChatSampleIngest}
+    />
+  );
+
   return (
     <SafeAreaView style={styles.safeArea}>
-      <ScrollView contentContainerStyle={styles.shell}>
+      <View style={styles.studioTopControls}>
+        {showAndroidSetup ? (
+          <View style={styles.grid2}>
+            <ActionButton label="Back to studio" onPress={() => setAndroidSetupRequested(false)} />
+          </View>
+        ) : (
+          <>
+            <View style={isAndroidStudio || (isIosStudio && !stackIosSetupShortcut) ? styles.grid3 : styles.grid2}>
+              {startStopControls}
+              {isAndroidStudio ? (
+                <ActionButton
+                  label="Live Setup"
+                  disabled={!canShowAndroidSetup || setupLocked}
+                  onPress={() => {
+                    if (canShowAndroidSetup && !setupLocked) setAndroidSetupRequested(true);
+                  }}
+                />
+              ) : !stackIosSetupShortcut ? iosSetupShortcut : null}
+            </View>
+            {stackIosSetupShortcut ? <View style={[styles.grid2, styles.iosSetupShortcutRow]}>{iosSetupShortcut}</View> : null}
+          </>
+        )}
+      </View>
+      <ScrollView
+        ref={isIosStudio ? studioScrollRef : undefined}
+        key={showAndroidSetup ? "setup" : "studio"}
+        contentContainerStyle={styles.shell}
+        keyboardShouldPersistTaps="handled"
+        onLayout={isIosStudio ? ({ nativeEvent }) => { studioLayout.current.viewportHeight = nativeEvent.layout.height; } : undefined}
+        onContentSizeChange={isIosStudio ? (_width, height) => { studioLayout.current.contentHeight = height; } : undefined}
+      >
         <View style={styles.header}>
           <View style={styles.brandMark}>
             <Text style={styles.brandMarkText}>ML</Text>
@@ -991,6 +1721,11 @@ export const MobileStudioScreen = ({
           {snapshot.health.reconnectAttempts > 0 ? <Metric label={`${snapshot.health.reconnectAttempts} retries`} /> : null}
         </View>
 
+        {isIosStudio ? (
+          <ActionButton label="Mixer" accessibilityHint="Jumps to the Studio mixer controls." onPress={jumpToIosMixer} />
+        ) : null}
+
+        {!showAndroidSetup ? <>
         <Panel title="Scenes">
           {scenes.map((candidate) => (
             <Pressable
@@ -1095,6 +1830,7 @@ export const MobileStudioScreen = ({
         <Panel title="Program">
           <ProgramPreview
             scene={scene}
+            quality={profile.quality}
             selectedSourceId={selectedSource.id}
             chatMessages={chatOverlayMessages}
             captions={liveCaptionCues}
@@ -1106,8 +1842,6 @@ export const MobileStudioScreen = ({
         </Panel>
 
         <View style={styles.transport}>
-          <ActionButton label="Go Live" variant="primary" disabled={!canGoLive} onPress={onStart} />
-          <ActionButton label="Stop" variant="danger" disabled={operationBusy || isBusy || !isLive} onPress={onStop} />
           <ActionButton label="Shield" variant="danger" onPress={onPrivacyShieldActivate} />
           <ActionButton label="Reconnect" disabled={operationBusy || !isLive} onPress={onReconnect} />
           <ActionButton
@@ -1127,6 +1861,9 @@ export const MobileStudioScreen = ({
                 <Text style={styles.streamAnnouncementPreviewText}>{streamAnnouncementPreview.text}</Text>
                 {streamAnnouncementPreview.sensitiveValueRemoved ? (
                   <Text style={styles.streamAnnouncementWarning}>sensitive value removed</Text>
+                ) : null}
+                {streamAnnouncementPreview.truncated ? (
+                  <Text style={styles.streamAnnouncementWarning}>announcement shortened to Discord limit</Text>
                 ) : null}
               </View>
               <View style={styles.streamAnnouncementActions}>
@@ -1205,6 +1942,34 @@ export const MobileStudioScreen = ({
               <ActionButton label="Hide text" disabled={!canHideManualTextOverlay} onPress={hideManualTextOverlay} />
             </View>
             <TextOverlayStatusStrip status={textOverlayRuntimeStatus} />
+            <View style={styles.quickTextDeckEditor}>
+              <Label text="Text deck" />
+              <TextInput
+                value={quickTextDeckInput}
+                onChangeText={updateQuickTextDeckInput}
+                style={[styles.input, styles.quickTextDeckInput]}
+                editable={!quickSubtitleLocked}
+                multiline
+                numberOfLines={4}
+                placeholder={"[subtitle] こんにちは\n[notice] 少しお待ちください"}
+                placeholderTextColor="#71717a"
+              />
+            </View>
+            {quickTextDeck.length > 0 ? (
+              <View style={styles.quickTextDeckRow}>
+                <Text style={styles.quickTextPresetGroupLabel}>Custom deck</Text>
+                <View style={styles.quickTextPresetButtons}>
+                  {quickTextDeck.map((cue) => (
+                    <ActionButton
+                      key={cue.id}
+                      label={cue.label}
+                      disabled={!canUseQuickTextDeck}
+                      onPress={() => showQuickTextDeckCue(cue.id)}
+                    />
+                  ))}
+                </View>
+              </View>
+            ) : null}
             <View style={styles.quickTextPresetRow}>
               {quickTextOverlayPresetGroups.map((group) => (
                 <View key={group.category} style={styles.quickTextPresetGroup}>
@@ -1316,9 +2081,32 @@ export const MobileStudioScreen = ({
                 }
                 style={styles.input}
                 editable={!setupLocked}
-                placeholder="file:// or absolute path to .model3.json"
+                placeholder="Live2D model folder URI"
                 placeholderTextColor="#71717a"
               />
+              <View style={styles.grid2}>
+                <ActionButton
+                  label="Pick Model Folder"
+                  disabled={setupLocked || assetPrepareStatus?.kind === "pending"}
+                  onPress={pickSelectedLive2DModelAsset}
+                />
+                <ActionButton
+                  label="Prepare Package"
+                  disabled={setupLocked || assetPrepareStatus?.kind === "pending"}
+                  onPress={prepareSelectedLive2DModelAsset}
+                />
+              </View>
+              {assetPrepareStatus ? (
+                <Text
+                  style={[
+                    styles.assetPrepareStatus,
+                    assetPrepareStatus.kind === "success" && styles.assetPrepareSuccess,
+                    assetPrepareStatus.kind === "error" && styles.assetPrepareError
+                  ]}
+                >
+                  {assetPrepareStatus.message}
+                </Text>
+              ) : null}
             </>
           ) : null}
           {selectedSource.kind === "vrm" ? (
@@ -1385,7 +2173,9 @@ export const MobileStudioScreen = ({
                     onPress={() =>
                       onSceneChange(
                         updateSource(scene, selectedSource.id, (source) =>
-                          source.kind === "text" ? applyTextOverlayPresetStyle(source, preset.presetId) : source
+                          source.kind === "text"
+                            ? placeLiveCaptionPreset(scene, applyTextOverlayPresetStyle(source, preset.presetId), profile.quality)
+                            : source
                         )
                       )
                     }
@@ -1694,8 +2484,26 @@ export const MobileStudioScreen = ({
           ) : null}
           {selectedSource.kind === "pngtuber" ? (
             <>
-              <ActionButton label="Auto rig" disabled={setupLocked} onPress={autoRigSelectedAvatar} />
+              <ActionButton
+                label="Auto rig"
+                disabled={setupLocked || assetPrepareStatus?.kind === "pending"}
+                onPress={autoRigSelectedAvatar}
+              />
               <MobileAvatarRigQualityPanel rig={selectedSource.illustrationRig} />
+              <View style={styles.grid2}>
+                <ActionButton
+                  label="Mesh"
+                  variant={selectedSource.illustrationRig.deformationMode === "mesh-v1" ? "active" : "default"}
+                  disabled={setupLocked}
+                  onPress={() => updateSelectedIllustrationRig("deformationMode", "mesh-v1")}
+                />
+                <ActionButton
+                  label="Legacy"
+                  variant={selectedSource.illustrationRig.deformationMode === "slices-v1" ? "active" : "default"}
+                  disabled={setupLocked}
+                  onPress={() => updateSelectedIllustrationRig("deformationMode", "slices-v1")}
+                />
+              </View>
               <NumberStepper
                 label="Face X"
                 value={selectedSource.illustrationRig.faceCenterX}
@@ -1786,15 +2594,38 @@ export const MobileStudioScreen = ({
                 disabled={setupLocked}
                 onChange={(mouthLineY) => updateSelectedIllustrationRig("mouthLineY", mouthLineY)}
               />
-              <NumberStepper
-                label="Rig slices"
-                value={selectedSource.illustrationRig.sliceCount}
-                min={12}
-                max={40}
-                step={1}
-                disabled={setupLocked}
-                onChange={(sliceCount) => updateSelectedIllustrationRig("sliceCount", Math.round(sliceCount))}
-              />
+              {selectedSource.illustrationRig.deformationMode === "mesh-v1" ? (
+                <>
+                  <NumberStepper
+                    label="Mesh columns"
+                    value={selectedSource.illustrationRig.meshColumns}
+                    min={4}
+                    max={16}
+                    step={1}
+                    disabled={setupLocked}
+                    onChange={(meshColumns) => updateSelectedIllustrationRig("meshColumns", Math.round(meshColumns))}
+                  />
+                  <NumberStepper
+                    label="Mesh rows"
+                    value={selectedSource.illustrationRig.meshRows}
+                    min={8}
+                    max={32}
+                    step={1}
+                    disabled={setupLocked}
+                    onChange={(meshRows) => updateSelectedIllustrationRig("meshRows", Math.round(meshRows))}
+                  />
+                </>
+              ) : (
+                <NumberStepper
+                  label="Rig slices"
+                  value={selectedSource.illustrationRig.sliceCount}
+                  min={12}
+                  max={40}
+                  step={1}
+                  disabled={setupLocked}
+                  onChange={(sliceCount) => updateSelectedIllustrationRig("sliceCount", Math.round(sliceCount))}
+                />
+              )}
             </>
           ) : null}
           {selectedSource.kind === "chat" ? (
@@ -1916,7 +2747,11 @@ export const MobileStudioScreen = ({
           />
         </Panel>
 
-        <Panel title="Mixer">
+        <Panel
+          title="Mixer"
+          onLayout={isIosStudio ? ({ nativeEvent }) => { studioLayout.current.mixerY = nativeEvent.layout.y; } : undefined}
+          titleRef={isIosStudio ? mixerTitleRef : undefined}
+        >
           <Stepper label="Lip sync" value={avatarRuntime.mouthOpen} onChange={onMicLevelChange} />
           <View style={styles.levelTrack}>
             <View style={[styles.levelFill, { width: `${Math.round(avatarRuntime.mouthOpen * 100)}%` }]} />
@@ -1989,15 +2824,199 @@ export const MobileStudioScreen = ({
             disabled={setupLocked}
             onChange={(noiseGateDb) => updateMicEffects({ noiseGateDb })}
           />
+          <Label text="Compressor mode" />
+          <View style={styles.grid2}>
+            <ActionButton
+              label="Simple"
+              variant={!profile.micEffects.compressorAdvancedEnabled ? "active" : "default"}
+              disabled={setupLocked}
+              onPress={() => updateMicEffects({ compressorAdvancedEnabled: false })}
+            />
+            <ActionButton
+              label="Advanced"
+              variant={profile.micEffects.compressorAdvancedEnabled ? "active" : "default"}
+              disabled={setupLocked}
+              onPress={() => updateMicEffects({ compressorAdvancedEnabled: true })}
+            />
+          </View>
+          {!profile.micEffects.compressorAdvancedEnabled ? (
+            <NumberStepper
+              label="Compression"
+              value={profile.micEffects.compression}
+              min={0}
+              max={1}
+              step={0.05}
+              disabled={setupLocked}
+              onChange={(compression) => updateMicEffects({ compression })}
+            />
+          ) : (
+            <>
+              <NumberStepper
+                label="Threshold dB"
+                value={profile.micEffects.compressorThresholdDb}
+                min={-40}
+                max={-3}
+                step={1}
+                disabled={setupLocked}
+                onChange={(compressorThresholdDb) => updateMicEffects({ compressorThresholdDb })}
+              />
+              <NumberStepper
+                label="Ratio :1"
+                value={profile.micEffects.compressorRatio}
+                min={1}
+                max={20}
+                step={0.5}
+                disabled={setupLocked}
+                onChange={(compressorRatio) => updateMicEffects({ compressorRatio })}
+              />
+              <NumberStepper
+                label="Knee dB"
+                value={profile.micEffects.compressorKneeDb}
+                min={0}
+                max={12}
+                step={0.5}
+                disabled={setupLocked}
+                onChange={(compressorKneeDb) => updateMicEffects({ compressorKneeDb })}
+              />
+              <NumberStepper
+                label="Attack ms"
+                value={profile.micEffects.compressorAttackMs}
+                min={1}
+                max={100}
+                step={1}
+                disabled={setupLocked}
+                onChange={(compressorAttackMs) => updateMicEffects({ compressorAttackMs })}
+              />
+              <NumberStepper
+                label="Release ms"
+                value={profile.micEffects.compressorReleaseMs}
+                min={20}
+                max={1_000}
+                step={10}
+                disabled={setupLocked}
+                onChange={(compressorReleaseMs) => updateMicEffects({ compressorReleaseMs })}
+              />
+              <NumberStepper
+                label="Makeup dB"
+                value={profile.micEffects.compressorMakeupGainDb}
+                min={0}
+                max={12}
+                step={0.5}
+                disabled={setupLocked}
+                onChange={(compressorMakeupGainDb) => updateMicEffects({ compressorMakeupGainDb })}
+              />
+            </>
+          )}
+          <Label text="3-band EQ" />
           <NumberStepper
-            label="Compression"
-            value={profile.micEffects.compression}
+            label="Low dB"
+            value={profile.micEffects.eqLowDb}
+            min={-12}
+            max={12}
+            step={0.5}
+            disabled={setupLocked}
+            onChange={(eqLowDb) => updateMicEffects({ eqLowDb })}
+          />
+          <NumberStepper
+            label="Mid dB"
+            value={profile.micEffects.eqMidDb}
+            min={-12}
+            max={12}
+            step={0.5}
+            disabled={setupLocked}
+            onChange={(eqMidDb) => updateMicEffects({ eqMidDb })}
+          />
+          <NumberStepper
+            label="High dB"
+            value={profile.micEffects.eqHighDb}
+            min={-12}
+            max={12}
+            step={0.5}
+            disabled={setupLocked}
+            onChange={(eqHighDb) => updateMicEffects({ eqHighDb })}
+          />
+          <NumberStepper
+            label="Voice pitch"
+            value={profile.micEffects.voicePitchSemitones}
+            min={-12}
+            max={12}
+            step={1}
+            disabled={setupLocked}
+            onChange={(voicePitchSemitones) => updateMicEffects({ voicePitchSemitones })}
+          />
+          <NumberStepper
+            label="Reverb"
+            value={profile.micEffects.reverbMix}
             min={0}
-            max={1}
+            max={0.5}
             step={0.05}
             disabled={setupLocked}
-            onChange={(compression) => updateMicEffects({ compression })}
+            onChange={(reverbMix) => updateMicEffects({ reverbMix })}
           />
+          <Label text="Auto duck" />
+          <View style={styles.grid2}>
+            <ActionButton
+              label="Off"
+              variant={!profile.micEffects.duckingEnabled ? "active" : "default"}
+              disabled={setupLocked}
+              onPress={() => updateMicEffects({ duckingEnabled: false })}
+            />
+            <ActionButton
+              label="Duck"
+              variant={profile.micEffects.duckingEnabled ? "active" : "default"}
+              disabled={setupLocked}
+              onPress={() => updateMicEffects({ duckingEnabled: true })}
+            />
+          </View>
+          {profile.micEffects.duckingEnabled ? (
+            <>
+              <NumberStepper
+                label="Duck threshold dB"
+                value={profile.micEffects.duckingThresholdDb}
+                min={-60}
+                max={-10}
+                step={1}
+                disabled={setupLocked}
+                onChange={(duckingThresholdDb) => updateMicEffects({ duckingThresholdDb })}
+              />
+              <NumberStepper
+                label="Duck amount dB"
+                value={profile.micEffects.duckingAttenuationDb}
+                min={0}
+                max={24}
+                step={1}
+                disabled={setupLocked}
+                onChange={(duckingAttenuationDb) => updateMicEffects({ duckingAttenuationDb })}
+              />
+              <NumberStepper
+                label="Duck attack ms"
+                value={profile.micEffects.duckingAttackMs}
+                min={5}
+                max={250}
+                step={5}
+                disabled={setupLocked}
+                onChange={(duckingAttackMs) => updateMicEffects({ duckingAttackMs })}
+              />
+              <NumberStepper
+                label="Duck hold ms"
+                value={profile.micEffects.duckingHoldMs}
+                min={0}
+                max={1_000}
+                step={10}
+                disabled={setupLocked}
+                onChange={(duckingHoldMs) => updateMicEffects({ duckingHoldMs })}
+              />
+              <NumberStepper
+                label="Duck release ms"
+                value={profile.micEffects.duckingReleaseMs}
+                min={50}
+                max={2_000}
+                step={10}
+                disabled={setupLocked}
+                onChange={(duckingReleaseMs) => updateMicEffects({ duckingReleaseMs })}
+              />
+            </>
+          ) : null}
           <View style={styles.grid2}>
             <ActionButton
               label="Monitor"
@@ -2021,6 +3040,12 @@ export const MobileStudioScreen = ({
             disabled={setupLocked || !profile.micEffects.monitorEnabled}
             onChange={(monitorVolume) => updateMicEffects({ monitorVolume })}
           />
+          <View style={[styles.audioGuardChip, audioGuardChipStyle(monitorReadout.tone)]}>
+            <Text style={styles.audioGuardTitle}>Mic monitor</Text>
+            <Text style={styles.audioGuardText} accessibilityLiveRegion="polite">
+              {monitorReadout.label}{"\n"}{monitorReadout.detail}
+            </Text>
+          </View>
           <Label text="Broadcast mix" />
           {broadcastMixerChannels.map((channel) => {
             const settings = profile.broadcastMixer[channel.id];
@@ -2046,17 +3071,6 @@ export const MobileStudioScreen = ({
               </View>
             );
           })}
-          <View style={styles.trackingReadout}>
-            <Text style={[styles.trackingCell, diagnostics.audio.monitorSafety.status === "pass" && styles.trackingCellActive]}>
-              {diagnostics.audio.monitorSafety.status}
-            </Text>
-            <Text style={styles.trackingCell} numberOfLines={1}>
-              {diagnostics.audio.monitorSafety.outputName}
-            </Text>
-            <Text style={styles.trackingCell}>
-              phones {diagnostics.audio.monitorSafety.headphonesConnected ? "yes" : "no"}
-            </Text>
-          </View>
 
           <View style={styles.sectionDivider} />
           <View style={styles.grid2}>
@@ -2258,37 +3272,15 @@ export const MobileStudioScreen = ({
           onTestCue={onLiveCaptionTestCue}
         />
 
-        <ChatReaderPanel
-          chatReader={chatReader}
-          platformChat={platformChat}
-          streamKeyOperationPlatform={resolvePlatformStreamKeyOperationPlatform(profile)}
-          platformChatAuth={platformChatAuth}
-          platformChatOAuth={platformChatOAuth}
-          platformChatOAuthFlow={platformChatOAuthFlow}
-          twitchDeviceOAuthFlow={twitchDeviceOAuthFlow}
-          platformChatOAuthStatus={platformChatOAuthStatus}
-          platformStreamKeyStatus={platformStreamKeyStatus}
-          platformApiOperationLabel={platformApiOperationLabel}
-          platformChatConnection={platformChatConnection}
-          onSubmit={onChatCommentSubmit}
-          onPin={onChatCommentPin}
-          onUnpin={onChatCommentUnpin}
-          onSettingsChange={onChatReaderSettingsChange}
-          onClearComments={onChatCommentsClear}
-          onPlatformChatSettingsChange={onPlatformChatSettingsChange}
-          onPlatformChatAuthChange={onPlatformChatAuthChange}
-          onPlatformChatOAuthChange={onPlatformChatOAuthChange}
-          onPlatformChatOAuthStart={onPlatformChatOAuthStart}
-          onTwitchDeviceOAuthStart={onTwitchDeviceOAuthStart}
-          onTwitchDeviceOAuthPoll={onTwitchDeviceOAuthPoll}
-          onPlatformChatOAuthCallbackApply={onPlatformChatOAuthCallbackApply}
-          onPlatformStreamKeyApply={onPlatformStreamKeyApply}
-          onPlatformChatConnect={onPlatformChatConnect}
-          onPlatformChatDisconnect={onPlatformChatDisconnect}
-          onPlatformChatSampleIngest={onPlatformChatSampleIngest}
-        />
+        </> : null}
 
-        <Panel title="Live Setup">
+        {!showAndroidSetup ? chatReaderPanel : null}
+
+        {!isAndroidStudio || showAndroidSetup ? <Panel
+          title="Live Setup"
+          onLayout={isIosStudio ? ({ nativeEvent }) => { studioLayout.current.liveSetupY = nativeEvent.layout.y; } : undefined}
+          titleRef={isIosStudio ? liveSetupTitleRef : undefined}
+        >
           <Label text="Destination" />
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.destinationRow}>
             {destinationPresets.map((preset) => (
@@ -2348,6 +3340,42 @@ export const MobileStudioScreen = ({
               onPress={onClearStreamKey}
             />
           </View>
+
+          {Platform.OS === "android" ? (
+            <>
+              <Label text="Android publisher" />
+              <View style={styles.grid2} accessibilityRole="radiogroup" accessibilityLabel="Android publisher">
+                {([
+                  { mode: "mediacodec", label: "MediaCodec" },
+                  { mode: "rootencoder", label: "RootEncoder" }
+                ] as const).map(({ mode, label }) => {
+                  const checked = profile.androidPublisherMode === mode;
+                  return (
+                    <Pressable
+                      key={mode}
+                      hitSlop={8}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked, disabled: setupLocked }}
+                      disabled={setupLocked}
+                      style={({ pressed }) => [
+                        styles.actionButton,
+                        checked && styles.activeButton,
+                        pressed && styles.activeButton,
+                        setupLocked && styles.disabledButton
+                      ]}
+                      onPress={() => {
+                        if (!setupLockedRef.current && !checked) {
+                          onProfileChange({ ...profile, androidPublisherMode: mode });
+                        }
+                      }}
+                    >
+                      <Text style={styles.actionText}>{label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </>
+          ) : null}
 
           <Label text="Stream title" />
           <TextInput
@@ -2430,6 +3458,9 @@ export const MobileStudioScreen = ({
             <Text style={styles.streamAnnouncementPreviewText}>{streamAnnouncementPreview.text}</Text>
             {streamAnnouncementPreview.sensitiveValueRemoved ? (
               <Text style={styles.streamAnnouncementWarning}>sensitive value removed</Text>
+            ) : null}
+            {streamAnnouncementPreview.truncated ? (
+              <Text style={styles.streamAnnouncementWarning}>announcement shortened to Discord limit</Text>
             ) : null}
           </View>
 
@@ -2609,41 +3640,314 @@ export const MobileStudioScreen = ({
             {platformApiOperationLabel ? `Running ${platformApiOperationLabel}. ${platformPublishingStatus}` : platformPublishingStatus}
           </Text>
 
-          <Label text="Quality" />
+          <Label text="Quality presets" />
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.qualityRow}>
-            {qualityProfiles.map((quality) => (
-              <Pressable
-                key={quality.id}
-                hitSlop={8}
-                style={[styles.qualityChip, quality.id === profile.quality.id && styles.qualityChipActive]}
-                disabled={setupLocked}
-                onPress={() => onProfileChange({ ...profile, quality })}
-              >
-                <Text style={styles.qualityText}>{quality.name}</Text>
-                <Text style={styles.qualityMeta}>
-                  {quality.width}x{quality.height} / {quality.fps}fps
-                </Text>
-              </Pressable>
-            ))}
+            {qualityProfiles.map((quality) => {
+              const appliedQuality = selectQualityPresetPreservingOrientation(profile.quality, quality);
+              const selected = matchesQualityPreset(profile.quality, quality);
+              return (
+                <Pressable
+                  key={quality.id}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${quality.name}, ${appliedQuality.width} by ${appliedQuality.height}, ${appliedQuality.fps} frames per second, ${appliedQuality.videoBitrateKbps} kilobits per second video, ${appliedQuality.audioBitrateKbps} kilobits per second audio`}
+                  accessibilityState={{ selected, disabled: setupLocked }}
+                  style={[
+                    styles.qualityChip,
+                    selected && styles.qualityChipActive,
+                    setupLocked && styles.disabledButton
+                  ]}
+                  disabled={setupLocked}
+                  onPress={() =>
+                    onProfileChange({
+                      ...profile,
+                      quality: appliedQuality
+                    })
+                  }
+                >
+                  <Text style={styles.qualityText}>{quality.name}</Text>
+                  <Text style={styles.qualityMeta}>
+                    {appliedQuality.width}x{appliedQuality.height} / {appliedQuality.fps}fps
+                  </Text>
+                  <Text style={styles.qualityMeta}>
+                    Video {appliedQuality.videoBitrateKbps} / Audio {appliedQuality.audioBitrateKbps} kbps
+                  </Text>
+                </Pressable>
+              );
+            })}
           </ScrollView>
 
-          <ReadinessPanel readiness={readiness} />
-        </Panel>
+          <View style={styles.qualityEditor} accessibilityLabel="custom stream quality settings">
+            <View style={styles.qualityEditorHeader}>
+              <Text style={styles.qualityEditorTitle}>Custom quality</Text>
+              <Text style={[styles.qualityModeBadge, customQualityActive && styles.qualityModeBadgeActive]}>
+                {customQualityActive ? "CUSTOM" : "PRESET"}
+              </Text>
+            </View>
 
-        <StreamDiagnosticsPanel
+            <Label text="Orientation" />
+            <View style={styles.qualityOptionRow} accessibilityRole="radiogroup">
+              {(["landscape", "portrait"] as const).map((orientation) => {
+                const selected = qualityOrientation === orientation;
+                return (
+                  <Pressable
+                    key={orientation}
+                    hitSlop={8}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`${orientation} stream orientation`}
+                    accessibilityState={{ selected, disabled: setupLocked }}
+                    disabled={setupLocked}
+                    style={[
+                      styles.qualityOption,
+                      selected && styles.qualityOptionActive,
+                      setupLocked && styles.disabledButton
+                    ]}
+                    onPress={() => updateQualityOrientation(orientation)}
+                  >
+                    <Text style={[styles.qualityOptionText, selected && styles.qualityOptionTextActive]}>
+                      {orientation === "landscape" ? "Landscape" : "Portrait"}
+                    </Text>
+                    <Text style={styles.qualityOptionMeta}>{orientation === "landscape" ? "16:9" : "9:16"}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Label text="Resolution" />
+            <View style={styles.qualityOptionRow} accessibilityRole="radiogroup">
+              {orientedQualityResolutionOptions.map((resolution) => {
+                const selected = resolution.width === profile.quality.width && resolution.height === profile.quality.height;
+                return (
+                  <Pressable
+                    key={resolution.id}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`${resolution.label} resolution`}
+                    accessibilityState={{ selected, disabled: setupLocked }}
+                    disabled={setupLocked}
+                    style={[
+                      styles.qualityOption,
+                      selected && styles.qualityOptionActive,
+                      setupLocked && styles.disabledButton
+                    ]}
+                    onPress={() => updateQuality({ width: resolution.width, height: resolution.height })}
+                  >
+                    <Text style={[styles.qualityOptionText, selected && styles.qualityOptionTextActive]}>{resolution.label}</Text>
+                    <Text style={styles.qualityOptionMeta}>
+                      {resolution.width}x{resolution.height}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Label text="Frame rate" />
+            <View style={styles.qualityOptionRow} accessibilityRole="radiogroup">
+              {qualityFrameRateOptions.map((fps) => {
+                const selected = profile.quality.fps === fps;
+                return (
+                  <Pressable
+                    key={fps}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`${fps} frames per second`}
+                    accessibilityState={{ selected, disabled: setupLocked }}
+                    disabled={setupLocked}
+                    style={[
+                      styles.qualityOption,
+                      selected && styles.qualityOptionActive,
+                      setupLocked && styles.disabledButton
+                    ]}
+                    onPress={() => updateQuality({ fps })}
+                  >
+                    <Text style={[styles.qualityOptionText, selected && styles.qualityOptionTextActive]}>{fps} fps</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <NumberStepper
+              label="Video bitrate (kbps)"
+              value={profile.quality.videoBitrateKbps}
+              min={qualitySettingsLimits.videoBitrateKbps.min}
+              max={qualitySettingsLimits.videoBitrateKbps.max}
+              step={qualitySettingsLimits.videoBitrateKbps.step}
+              disabled={setupLocked}
+              onChange={(videoBitrateKbps) => updateQuality({ videoBitrateKbps })}
+            />
+            <NumberStepper
+              label="Audio bitrate (kbps)"
+              value={profile.quality.audioBitrateKbps}
+              min={qualitySettingsLimits.audioBitrateKbps.min}
+              max={qualitySettingsLimits.audioBitrateKbps.max}
+              step={qualitySettingsLimits.audioBitrateKbps.step}
+              disabled={setupLocked}
+              onChange={(audioBitrateKbps) => updateQuality({ audioBitrateKbps })}
+            />
+
+            <View style={styles.qualitySummaryRow}>
+              <View style={styles.qualitySummaryMetric}>
+                <Text style={styles.qualitySummaryLabel}>TARGET</Text>
+                <Text style={styles.qualitySummaryValue}>
+                  {profile.quality.width}x{profile.quality.height}@{profile.quality.fps}
+                </Text>
+              </View>
+              <View
+                accessible
+                accessibilityRole="summary"
+                accessibilityLabel={`Active encoder output ${effectiveEncoderOutput.status}. ${effectiveEncoderOutput.message}`}
+                style={styles.qualitySummaryMetric}
+              >
+                <Text style={styles.qualitySummaryLabel}>ACTIVE OUTPUT</Text>
+                <Text style={styles.qualitySummaryValue}>
+                  {formatEffectiveEncoderOutput(effectiveEncoderOutput)}
+                </Text>
+                <Text
+                  style={[
+                    styles.qualitySummaryStatus,
+                    effectiveEncoderOutput.status === "matched" && styles.qualitySummaryStatusMatched,
+                    effectiveEncoderOutput.status === "mismatch" && styles.qualitySummaryStatusMismatch,
+                    effectiveEncoderOutput.status === "unverified" && styles.qualitySummaryStatusUnverified
+                  ]}
+                >
+                  {effectiveEncoderOutput.status.toUpperCase()}
+                </Text>
+              </View>
+              <View style={styles.qualitySummaryMetric}>
+                <Text style={styles.qualitySummaryLabel}>UPLOAD TARGET</Text>
+                <Text style={styles.qualitySummaryValue}>
+                  {Math.round((profile.quality.videoBitrateKbps + profile.quality.audioBitrateKbps) * 1.25)} kbps
+                </Text>
+              </View>
+            </View>
+
+            <View
+              accessible
+              accessibilityRole="summary"
+              accessibilityLabel={`Device encoder check ${encoderCompatibility.status}`}
+              style={[
+                styles.encoderCompatibility,
+                encoderCompatibility.status === "supported" && styles.encoderCompatibilitySupported,
+                (encoderCompatibility.status === "unsupported" || encoderCompatibility.status === "error") &&
+                  styles.encoderCompatibilityFailed
+              ]}
+            >
+              <View style={styles.encoderCompatibilityHeader}>
+                <Text style={styles.encoderCompatibilityTitle}>Device encoder</Text>
+                <Text
+                  style={[
+                    styles.encoderCompatibilityStatus,
+                    encoderCompatibility.status === "supported" && styles.encoderCompatibilityStatusSupported,
+                    (encoderCompatibility.status === "unsupported" || encoderCompatibility.status === "error") &&
+                      styles.encoderCompatibilityStatusFailed
+                  ]}
+                >
+                  {encoderCompatibilityStatusLabel(encoderCompatibility.status)}
+                </Text>
+              </View>
+              <Text style={styles.encoderCompatibilityMessage}>{encoderCompatibility.message}</Text>
+              {encoderCompatibility.report ? (
+                <Text style={styles.encoderCompatibilityBackend}>
+                  Video {encoderCompatibility.report.video.backend} / Audio {encoderCompatibility.report.audio.backend} /{" "}
+                  {encoderCompatibility.report.video.hardwareAccelerated === true
+                    ? "Hardware acceleration"
+                    : encoderCompatibility.report.video.softwareOnly === true
+                      ? "Software encoder"
+                      : "Acceleration unconfirmed"}
+                </Text>
+              ) : null}
+              {encoderCompatibility.checkedAt > 0 ? (
+                <Text style={styles.encoderCompatibilityBackend}>
+                  Checked {new Date(encoderCompatibility.checkedAt).toLocaleString()}
+                </Text>
+              ) : null}
+            </View>
+            <ActionButton
+              label={encoderCheckBusy ? "Checking encoders..." : "Check on this device"}
+              variant={encoderCompatibility.status === "supported" ? "active" : "default"}
+              disabled={setupLocked || encoderCheckBusy}
+              onPress={onEncoderCompatibilityCheck}
+            />
+          </View>
+
+          {platformQualityTarget ? (
+            <View
+              style={[
+                styles.platformQualityRecommendation,
+                platformQualityRecommendation.status === "matched"
+                  ? styles.platformQualityRecommendationMatched
+                  : styles.platformQualityRecommendationAdjust
+              ]}
+            >
+              <View
+                accessible
+                accessibilityRole="summary"
+                accessibilityLabel={`${platformQualityRecommendation.platformLabel} quality recommendation, ${platformQualityRecommendation.status}`}
+                style={styles.platformQualityContent}
+              >
+                <View style={styles.platformQualityHeader}>
+                  <Text style={styles.platformQualityTitle}>{platformQualityRecommendation.platformLabel} target</Text>
+                  <Text
+                    style={[
+                      styles.platformQualityStatus,
+                      platformQualityRecommendation.status === "matched"
+                        ? styles.platformQualityStatusMatched
+                        : styles.platformQualityStatusAdjust
+                    ]}
+                  >
+                    {platformQualityRecommendation.status === "matched" ? "MATCHED" : "TUNE"}
+                  </Text>
+                </View>
+                <Text style={styles.platformQualityTarget}>
+                  {platformQualityTarget.width}x{platformQualityTarget.height} / {platformQualityTarget.fps}fps / Video{" "}
+                  {platformQualityTarget.videoBitrateKbps} / Audio {platformQualityTarget.audioBitrateKbps} kbps
+                </Text>
+                <Text style={styles.platformQualityUpload}>
+                  Upload target {platformQualityRecommendation.estimatedUploadKbps} kbps
+                </Text>
+                <Text style={styles.platformQualitySource}>{platformQualityRecommendation.sourceLabel}</Text>
+                <Text style={styles.platformQualitySummary}>{platformQualityRecommendation.summary}</Text>
+                {platformQualityRecommendation.changes.map((change) => (
+                  <Text key={change} style={styles.platformQualityChange}>
+                    {change}
+                  </Text>
+                ))}
+              </View>
+              <ActionButton
+                label={
+                  platformQualityRecommendation.status === "matched"
+                    ? `${platformQualityRecommendation.platformLabel} target matched`
+                    : `Apply ${platformQualityRecommendation.platformLabel} target`
+                }
+                variant={platformQualityRecommendation.status === "matched" ? "default" : "active"}
+                disabled={setupLocked || platformQualityRecommendation.status === "matched"}
+                onPress={() => onProfileChange(applyPlatformQualityRecommendation(profile))}
+              />
+            </View>
+          ) : null}
+
+          <ReadinessPanel readiness={readiness} />
+        </Panel> : null}
+
+        {showAndroidSetup ? chatReaderPanel : null}
+
+        {!showAndroidSetup ? <StreamDiagnosticsPanel
           scene={scene}
           profile={profile}
           readiness={readiness}
           preflight={startPreflight}
           diagnostics={diagnostics}
+          monitorReadout={monitorReadout}
+          evidencePersistence={evidencePersistence}
           secrets={diagnosticSecrets}
+          showEndpointDetails={!isAndroidStudio}
+          canShareDiagnostics={!isAndroidStudio || canShowAndroidSetup}
           qualityAutomationDecision={qualityAutomationDecision}
           setupLocked={setupLocked}
           onProfileChange={onProfileChange}
           onClearStreamSessionSummaries={onClearStreamSessionSummaries}
+          onEvidencePersistenceRetry={onEvidencePersistenceRetry}
           onRecordStreamValidationRun={onRecordStreamValidationRun}
           onClearStreamValidationRuns={onClearStreamValidationRuns}
-        />
+        /> : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -2651,7 +3955,6 @@ export const MobileStudioScreen = ({
 
 const MobileAvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) => {
   const summary = createAvatarIllustrationRigTuningSummary(rig);
-  const sliceScore = scoreAvatarRigSlices(rig.sliceCount);
   const primaryIssue = summary.issues[0] ?? "Ready for retained proof.";
   return (
     <View style={[styles.rigQualityPanel, rigQualityPanelStyle(summary.grade)]}>
@@ -2670,7 +3973,10 @@ const MobileAvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) =>
         <MobileRigScoreRow label="Semantic" score={summary.semanticSegmentScore} />
         <MobileRigScoreRow label="Eye/Mouth" score={summary.eyeMouthSegmentScore} />
         <MobileRigScoreRow label="Anchors" score={summary.horizontalAnchorScore} />
-        <MobileRigScoreRow label="Slices" score={sliceScore} />
+        <MobileRigScoreRow
+          label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"}
+          score={summary.meshContractScore}
+        />
       </View>
       <View style={styles.rigLineGrid}>
         <MobileRigLineValue label="Face X" value={rig.faceCenterX} />
@@ -2715,11 +4021,16 @@ const StreamDiagnosticsPanel = ({
   readiness,
   preflight,
   diagnostics,
+  monitorReadout,
+  evidencePersistence,
   secrets,
+  showEndpointDetails,
+  canShareDiagnostics,
   qualityAutomationDecision,
   setupLocked,
   onProfileChange,
   onClearStreamSessionSummaries,
+  onEvidencePersistenceRetry,
   onRecordStreamValidationRun,
   onClearStreamValidationRuns
 }: {
@@ -2728,11 +4039,16 @@ const StreamDiagnosticsPanel = ({
   readiness: ReadinessReport;
   preflight: StreamStartPreflightReport;
   diagnostics: StreamDiagnostics;
+  monitorReadout: AudioMonitorRouteReadout;
+  evidencePersistence: EvidencePersistenceSnapshot;
   secrets: string[];
+  showEndpointDetails: boolean;
+  canShareDiagnostics: boolean;
   qualityAutomationDecision: StreamQualityAutomationDecision;
   setupLocked: boolean;
   onProfileChange(profile: StudioProfile): void;
   onClearStreamSessionSummaries(): void | Promise<void>;
+  onEvidencePersistenceRetry(): void | Promise<void>;
   onRecordStreamValidationRun(run: StreamValidationRun): void | Promise<void>;
   onClearStreamValidationRuns(): void | Promise<void>;
 }) => {
@@ -2749,15 +4065,37 @@ const StreamDiagnosticsPanel = ({
     <View style={[styles.diagnosticSummary, diagnosticSummaryStyle(diagnostics.status)]}>
       <Text style={[styles.diagnosticSummaryText, diagnosticSummaryTextStyle(diagnostics.status)]}>{diagnostics.summary}</Text>
     </View>
+    <View
+      accessible
+      accessibilityRole="summary"
+      accessibilityLabel={`Encrypted evidence storage ${evidencePersistence.status}. ${evidencePersistence.summary}`}
+      style={[styles.diagnosticIncident, evidencePersistenceStyle(evidencePersistence)]}
+    >
+      <Text style={styles.diagnosticIncidentTitle}>Encrypted evidence storage</Text>
+      <Text style={styles.diagnosticIncidentText}>{evidencePersistence.summary}</Text>
+      <Text style={styles.diagnosticIncidentRecommendation}>
+        Validation {evidencePersistence.validationRuns.status} / {evidencePersistence.validationRuns.pendingCount} pending. Sessions{" "}
+        {evidencePersistence.sessionSummaries.status} / {evidencePersistence.sessionSummaries.pendingCount} pending.
+      </Text>
+      <Text style={styles.diagnosticIncidentRecommendation}>{evidencePersistence.action}</Text>
+      {evidencePersistence.status === "unavailable" ? (
+        <ActionButton label="Retry Storage" onPress={() => void onEvidencePersistenceRetry()} />
+      ) : null}
+    </View>
     <View style={styles.diagnosticActions}>
       <ActionButton
         label="Share Report"
+        disabled={!canShareDiagnostics}
         onPress={() => shareStreamDiagnosticReport(diagnostics, publicLaunchChecklist, secrets)}
       />
-      <ActionButton label="Share Bundle" onPress={() => shareSupportBundle({ scene, profile, readiness, preflight, diagnostics, secrets })} />
+      <ActionButton
+        label="Share Bundle"
+        disabled={!canShareDiagnostics}
+        onPress={() => shareSupportBundle({ scene, profile, readiness, preflight, diagnostics, evidencePersistence, secrets })}
+      />
       <ActionButton
         label="Clear History"
-        disabled={diagnostics.session.summaries.length === 0}
+        disabled={diagnostics.session.summaries.length === 0 && evidencePersistence.sessionSummaries.pendingCount === 0}
         onPress={() => {
           Alert.alert(
             "Clear stream history?",
@@ -2778,16 +4116,23 @@ const StreamDiagnosticsPanel = ({
     </View>
     <View style={styles.diagnosticGrid}>
       <DiagnosticMetric label="Target" value={diagnostics.target.platform} />
-      <DiagnosticMetric label="Endpoint" value={diagnostics.target.host} />
-      <DiagnosticMetric label="App" value={diagnostics.target.application} />
-      <DiagnosticMetric label="Publish URL" value={diagnostics.target.publishUrlPreview} />
+      {showEndpointDetails ? (
+        <>
+          <DiagnosticMetric label="Endpoint" value={diagnostics.target.host} />
+          <DiagnosticMetric label="App" value={diagnostics.target.application} />
+          <DiagnosticMetric label="Publish URL" value={diagnostics.target.publishUrlPreview} />
+        </>
+      ) : null}
       <DiagnosticMetric label="Quality" value={`${diagnostics.quality.resolution} / ${diagnostics.quality.fps}fps`} />
       <DiagnosticMetric label="Upload target" value={`${diagnostics.quality.estimatedUploadKbps} kbps`} />
       <DiagnosticMetric label="Telemetry" value={`${diagnostics.telemetry.bitrateKbps} kbps / ${diagnostics.telemetry.fps} fps`} />
+      <DiagnosticMetric label="Encoder output" value={encoderOutputMetricLabel(diagnostics)} />
       <DiagnosticMetric label="Audio guard" value={audioGuardMetricLabel(diagnostics)} />
       <DiagnosticMetric label="Audio silence" value={audioSilenceGuardMetricLabel(diagnostics)} />
-      <DiagnosticMetric label="Audio route" value={`${diagnostics.audio.monitorSafety.status} / ${diagnostics.audio.monitorSafety.outputName}`} />
+      <DiagnosticMetric label="Audio route" value={diagnostics.audio.monitorSafety.stale ? "Not confirmed" : diagnostics.audio.monitorSafety.outputName} />
+      <DiagnosticMetric label="Mic monitor" value={monitorReadout.label} />
       <DiagnosticMetric label="Native runtime" value={nativeRuntimeMetricLabel(diagnostics)} />
+      <DiagnosticMetric label="Device resources" value={deviceResourceMetricLabel(diagnostics)} />
       <DiagnosticMetric label="Recovery" value={recoveryMetricLabel(diagnostics)} />
       <DiagnosticMetric label="History" value={historyMetricLabel(diagnostics)} />
       <DiagnosticMetric label="Completed sessions" value={`${diagnostics.session.summaries.length}`} />
@@ -2863,6 +4208,7 @@ const StreamDiagnosticsPanel = ({
     </View>
     <StreamValidationRecorder
       diagnostics={diagnostics}
+      evidencePersistence={evidencePersistence}
       secrets={secrets}
       onRecordStreamValidationRun={onRecordStreamValidationRun}
       onClearStreamValidationRuns={onClearStreamValidationRuns}
@@ -2934,11 +4280,13 @@ const StreamDiagnosticsPanel = ({
 
 const StreamValidationRecorder = ({
   diagnostics,
+  evidencePersistence,
   secrets,
   onRecordStreamValidationRun,
   onClearStreamValidationRuns
 }: {
   diagnostics: StreamDiagnostics;
+  evidencePersistence: EvidencePersistenceSnapshot;
   secrets: string[];
   onRecordStreamValidationRun(run: StreamValidationRun): void | Promise<void>;
   onClearStreamValidationRuns(): void | Promise<void>;
@@ -2954,10 +4302,11 @@ const StreamValidationRecorder = ({
   const latestRun = diagnostics.validationEvidence.latestRun;
   const latestRunAudioLabel = latestRun ? formatStreamValidationRunAudioLabel(latestRun) : null;
   const nativeRuntimePreview = createStreamValidationNativeRuntimePreview(diagnostics, devicePlatform);
-  const audioMonitorPreview = createStreamValidationAudioMonitorPreview(
+  const manualLatency = parseMonitorLatencyInput(monitorLatencyMs);
+  const audioMonitorPreview = manualLatency.invalid ? null : createStreamValidationAudioMonitorPreview(
     diagnostics,
     {
-      measuredLatencyMs: parseOptionalLatencyMs(monitorLatencyMs),
+      measuredLatencyMs: manualLatency.value,
       note: monitorTuningNote
     },
     secrets
@@ -2973,6 +4322,7 @@ const StreamValidationRecorder = ({
   }, [diagnostics.validation.status]);
 
   const record = () => {
+    if (manualLatency.invalid) return;
     void onRecordStreamValidationRun(
       createStreamValidationRun({
         diagnostics,
@@ -2982,7 +4332,7 @@ const StreamValidationRecorder = ({
         appBuild,
         networkProfile,
         audioMonitorTuning: {
-          measuredLatencyMs: parseOptionalLatencyMs(monitorLatencyMs),
+          measuredLatencyMs: manualLatency.value,
           note: monitorTuningNote
         },
         result,
@@ -3064,10 +4414,10 @@ const StreamValidationRecorder = ({
           <Text style={styles.diagnosticIncidentRecommendation}>{latestDashboardFreshness.recommendation}</Text>
         </View>
       ) : null}
-      <View style={[styles.diagnosticIncident, diagnosticValidationItemStyle(audioMonitorPreview.monitorLatencyStatus)]}>
+      <View style={[styles.diagnosticIncident, diagnosticValidationItemStyle(audioMonitorPreview?.monitorLatencyStatus ?? "warn")]}>
         <Text style={styles.diagnosticIncidentTitle}>Monitor latency preview</Text>
-        <Text style={styles.diagnosticIncidentText}>{audioMonitorPreview.summary}</Text>
-        <Text style={styles.diagnosticIncidentRecommendation}>{audioMonitorPreview.recommendation}</Text>
+        <Text style={styles.diagnosticIncidentText}>{audioMonitorPreview?.summary ?? "Manual monitor latency is invalid."}</Text>
+        {audioMonitorPreview ? <Text style={styles.diagnosticIncidentRecommendation}>{audioMonitorPreview.recommendation}</Text> : null}
       </View>
       <View style={[styles.diagnosticIncident, diagnosticValidationItemStyle(nativeRuntimePreview.status)]}>
         <Text style={styles.diagnosticIncidentTitle}>Native runtime preview</Text>
@@ -3137,7 +4487,12 @@ const StreamValidationRecorder = ({
           keyboardType="number-pad"
           placeholder="120"
           placeholderTextColor="#71717a"
+          accessibilityLabel="Monitor latency ms"
+          accessibilityHint={manualLatency.invalid ? invalidMonitorLatencyMessage : undefined}
         />
+        {manualLatency.invalid ? (
+          <Text style={styles.diagnosticIncidentRecommendation} accessibilityRole="alert" accessibilityLiveRegion="polite">{invalidMonitorLatencyMessage}</Text>
+        ) : null}
         <Label text="Monitor route note" />
         <TextInput
           value={monitorTuningNote}
@@ -3151,10 +4506,12 @@ const StreamValidationRecorder = ({
             <ActionButton key={item} label={item} variant={result === item ? "active" : "default"} onPress={() => setResult(item)} />
           ))}
         </View>
-        <ActionButton label="Record Evidence" onPress={record} />
+        <ActionButton label="Record Evidence" disabled={manualLatency.invalid} onPress={record} />
         <ActionButton
           label="Clear Evidence"
-          disabled={diagnostics.validationEvidence.totalRuns === 0}
+          disabled={
+            diagnostics.validationEvidence.totalRuns === 0 && evidencePersistence.validationRuns.pendingCount === 0
+          }
           onPress={() => {
             Alert.alert(
               "Clear validation evidence?",
@@ -3196,14 +4553,9 @@ const getDefaultValidationOsVersion = (platform: StreamValidationDevicePlatform)
 const validationRunResultFromDiagnostics = (diagnostics: StreamDiagnostics): StreamValidationRunResult =>
   diagnostics.validation.status === "ready" ? "pass" : diagnostics.validation.status === "blocked" ? "fail" : "warn";
 
-const parseOptionalLatencyMs = (value: string): number | null => {
-  const normalized = Number.parseInt(value.trim(), 10);
-  return Number.isFinite(normalized) ? Math.max(0, normalized) : null;
-};
-
 const validationRunNativeRuntimeLabel = (run: StreamValidationRun): string | null =>
   run.nativeRuntime
-    ? `native ${run.nativeRuntime.status} / ${run.nativeRuntime.platform} / publisher ${run.nativeRuntime.publisherState || "-"} / queue ${run.nativeRuntime.queuedItems}/${run.nativeRuntime.cacheSize} / ${liveRenderGraphMetricLabel(run.nativeRuntime)} / ${live2dPoseMetricLabel(run.nativeRuntime)} / frame interval ${run.nativeRuntime.videoFrameIntervalSampleCount} samples avg ${run.nativeRuntime.videoFrameIntervalAverageMs}ms max ${run.nativeRuntime.videoFrameIntervalMaxMs}ms jitter ${run.nativeRuntime.videoFrameIntervalJitterMs}ms / vrm ${run.nativeRuntime.vrmActivePoseCount}/${run.nativeRuntime.vrmSourceCount} active payloads ${run.nativeRuntime.vrmPosePayloadCount} renderer ${run.nativeRuntime.vrmRendererStatus} ${run.nativeRuntime.vrmRenderedSourceCount}/${run.nativeRuntime.vrmSourceCount} models ${run.nativeRuntime.vrmModelLoadedCount} bones ${run.nativeRuntime.vrmHumanoidBoneCount} expressions ${run.nativeRuntime.vrmExpressionCount} ${vrmRenderabilityMetricLabel(run.nativeRuntime)} pose ${run.nativeRuntime.vrmPoseBoneAppliedCount}/${run.nativeRuntime.vrmPoseBoneCount} bones ${run.nativeRuntime.vrmPoseExpressionAppliedCount}/${run.nativeRuntime.vrmPoseExpressionCount} expressions`
+    ? `native ${run.nativeRuntime.status} / ${run.nativeRuntime.platform} / publisher ${run.nativeRuntime.publisherState || "-"} / queue ${run.nativeRuntime.queuedItems}/${run.nativeRuntime.cacheSize} / ${liveRenderGraphMetricLabel(run.nativeRuntime)} / ${live2dPoseMetricLabel(run.nativeRuntime)} / frame interval ${run.nativeRuntime.videoFrameIntervalSampleCount} samples avg ${run.nativeRuntime.videoFrameIntervalAverageMs}ms max ${run.nativeRuntime.videoFrameIntervalMaxMs}ms jitter ${run.nativeRuntime.videoFrameIntervalJitterMs}ms / vrm ${run.nativeRuntime.vrmActivePoseCount}/${run.nativeRuntime.vrmSourceCount} active payloads ${run.nativeRuntime.vrmPosePayloadCount} renderer ${run.nativeRuntime.vrmRendererStatus} ${run.nativeRuntime.vrmRenderedSourceCount}/${run.nativeRuntime.vrmSourceCount} models ${run.nativeRuntime.vrmModelLoadedCount} bones ${run.nativeRuntime.vrmHumanoidBoneCount} expressions ${run.nativeRuntime.vrmExpressionCount} ${vrmRenderabilityMetricLabel(run.nativeRuntime)} pose ${run.nativeRuntime.vrmPoseBoneAppliedCount}/${run.nativeRuntime.vrmPoseBoneCount} bones ${run.nativeRuntime.vrmPoseExpressionAppliedCount}/${run.nativeRuntime.vrmPoseExpressionCount} expressions / ${vrmRenderTelemetryMetricLabel(run.nativeRuntime)} / continuity ${run.nativeRuntime.continuityStatus} incidents ${run.nativeRuntime.videoStallCount} video ${run.nativeRuntime.audioStallCount} audio max ${run.nativeRuntime.maxVideoStallDurationMs}ms/${run.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${run.nativeRuntime.avSyncStatus} ${run.nativeRuntime.avSyncSkewMs}ms max ${run.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${run.nativeRuntime.avSyncIncidentCount} critical ${run.nativeRuntime.avSyncCriticalIncidentCount}`
     : null;
 
 const validationRunMonitorHoldLabel = (run: StreamValidationRun): string | null =>
@@ -3269,6 +4621,7 @@ const LiveCaptionPanel = ({
   onTestCue(): void;
 }) => {
   const latestCue = cues.at(-1);
+  const language = useCaptionLanguageEditor(liveCaption.settings.language, (value) => onSettingsChange({ language: value }));
   return (
     <Panel title="Live Captions">
       <View style={styles.grid2}>
@@ -3285,12 +4638,21 @@ const LiveCaptionPanel = ({
       </View>
       <Label text="Language" />
       <TextInput
-        value={liveCaption.settings.language}
-        onChangeText={(language) => onSettingsChange({ language })}
+        accessibilityLabel="Language"
+        value={language.value}
+        onChangeText={language.edit}
+        onSubmitEditing={(event) => language.apply(event.nativeEvent.text)}
+        returnKeyType="done"
+        autoCapitalize="none"
+        autoCorrect={false}
         style={styles.input}
         placeholder="ja-JP"
         placeholderTextColor="#71717a"
       />
+      <ActionButton label="Apply Language" disabled={!language.changed} onPress={() => language.apply()} />
+      {language.invalid ? (
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.platformConnectionMessage}>Invalid language tag.</Text>
+      ) : null}
       <NumberStepper
         label="Caption Length"
         value={liveCaption.settings.maxCueLength}
@@ -3314,7 +4676,7 @@ const LiveCaptionPanel = ({
           onPress={() => onSettingsChange({ interimResults: !liveCaption.settings.interimResults })}
         />
         <ActionButton label="Test Caption" disabled={!liveCaption.settings.enabled} onPress={onTestCue} />
-        <ActionButton label="Clear" disabled={liveCaption.cues.length === 0} onPress={onClear} />
+        <ActionButton label="Clear" disabled={liveCaption.cues.length === 0 && !liveCaption.testCue} onPress={onClear} />
       </View>
       {liveCaption.errorMessage ? <Text style={styles.platformConnectionMessage}>{liveCaption.errorMessage}</Text> : null}
       {latestCue ? (
@@ -3331,7 +4693,9 @@ const LiveCaptionPanel = ({
 
 const ChatReaderPanel = ({
   chatReader,
+  chatReadoutStopStatus,
   platformChat,
+  view,
   streamKeyOperationPlatform,
   platformChatAuth,
   platformChatOAuth,
@@ -3359,7 +4723,9 @@ const ChatReaderPanel = ({
   onPlatformChatSampleIngest
 }: {
   chatReader: ChatReaderState;
+  chatReadoutStopStatus: ChatSpeechStopStatus;
   platformChat: PlatformChatSettings;
+  view: "combined" | "reader" | "setup";
   streamKeyOperationPlatform: ReturnType<typeof resolvePlatformStreamKeyOperationPlatform>;
   platformChatAuth: PlatformChatAuthSession;
   platformChatOAuth: PlatformChatOAuthSettings;
@@ -3389,6 +4755,16 @@ const ChatReaderPanel = ({
   const [author, setAuthor] = useState("viewer");
   const [body, setBody] = useState("Nice stream!");
   const [mutedWords, setMutedWords] = useState(chatReader.settings.mutedWords.join(", "));
+  const readoutStopMessage = getChatSpeechStopMessage(chatReadoutStopStatus);
+  const readoutStopAnnouncement = useChatSpeechStopAnnouncement(chatReadoutStopStatus);
+  const canRetryReadoutStop = chatReadoutStopStatus === "unconfirmed";
+
+  useEffect(() => {
+    if (Platform.OS === "ios" && view !== "setup" && readoutStopAnnouncement &&
+      readoutStopAnnouncement !== getChatSpeechStopMessage("retrying")) {
+      AccessibilityInfo.announceForAccessibilityWithOptions(readoutStopAnnouncement, { queue: true });
+    }
+  }, [readoutStopAnnouncement, view]);
   const platformStatus = getPlatformChatConnectionStatus(platformChat);
   const isNetworkConnected = platformChatConnection.phase === "connected" || platformChatConnection.phase === "connecting";
   const oauthClientId = platformChat.platform === "youtube" ? platformChatOAuth.youtubeClientId : platformChatOAuth.twitchClientId;
@@ -3414,7 +4790,11 @@ const ChatReaderPanel = ({
   };
 
   return (
-    <Panel title="Chat Reader">
+    <Panel title={view === "setup" ? "Platform Chat" : "Chat Reader"}>
+      {view !== "setup" ? <>
+      {Platform.OS === "android" ? (
+        <Text accessibilityLiveRegion="polite" style={styles.chatReadoutAnnouncement}>{readoutStopAnnouncement}</Text>
+      ) : null}
       <View style={styles.chatStatusRow}>
         <ActionButton
           label={chatReader.settings.enabled ? "Read On" : "Read Off"}
@@ -3444,6 +4824,21 @@ const ChatReaderPanel = ({
         />
       </View>
 
+      {chatReadoutStopStatus !== "idle" ? (
+        <View style={styles.chatReadoutRecovery}>
+          <Text style={styles.chatReadoutRecoveryMessage}>
+            {readoutStopMessage}
+          </Text>
+          <ActionButton
+            label="Retry Stop"
+            variant="warn"
+            disabled={!canRetryReadoutStop}
+            accessibilityHint={chatReadoutStopStatus === "stalled" ? "Waiting on original stop" : undefined}
+            onPress={() => onSettingsChange({ enabled: false })}
+          />
+        </View>
+      ) : null}
+
       <Label text="Author" />
       <TextInput
         value={author}
@@ -3464,8 +4859,9 @@ const ChatReaderPanel = ({
       />
 
       <ActionButton label="Test Read" onPress={submit} />
+      </> : null}
 
-      <View style={styles.platformChatPanel}>
+      {view !== "reader" ? <View style={styles.platformChatPanel}>
         <View style={styles.chatStatusRow}>
           <ActionButton
             label={platformChat.enabled ? "Platform On" : "Platform Off"}
@@ -3622,8 +5018,9 @@ const ChatReaderPanel = ({
         </View>
         <Text style={styles.platformConnectionMessage}>{platformChatConnection.message}</Text>
         <ActionButton label="Test Platform Chat" disabled={!platformChat.enabled} onPress={onPlatformChatSampleIngest} />
-      </View>
+      </View> : null}
 
+      {view !== "setup" ? <>
       <NumberStepper label="Rate" value={chatReader.settings.rate} min={0.5} max={1.5} step={0.05} onChange={(rate) => onSettingsChange({ rate })} />
       <NumberStepper label="Pitch" value={chatReader.settings.pitch} min={0.5} max={1.5} step={0.05} onChange={(pitch) => onSettingsChange({ pitch })} />
       <NumberStepper label="Volume" value={chatReader.settings.volume} min={0} max={1} step={0.05} onChange={(volume) => onSettingsChange({ volume })} />
@@ -3722,6 +5119,7 @@ const ChatReaderPanel = ({
           })
         )}
       </View>
+      </> : null}
     </Panel>
   );
 };
@@ -3758,6 +5156,7 @@ const resolveNativeImageAspectRatio = (uri: string): Promise<number | null> => {
 
 const ProgramPreview = ({
   scene,
+  quality,
   selectedSourceId,
   chatMessages,
   captions,
@@ -3767,6 +5166,7 @@ const ProgramPreview = ({
   onSelectSource
 }: {
   scene: SceneDocument;
+  quality: StudioProfile["quality"];
   selectedSourceId: string;
   chatMessages: ReturnType<typeof selectChatOverlayMessages>;
   captions: CaptionOverlayCue[];
@@ -3776,8 +5176,16 @@ const ProgramPreview = ({
   onSelectSource(sourceId: string): void;
 }) => {
   const transitionOpacity = useSceneTransitionOpacity(transitionPreview);
+  const portrait = quality.height > quality.width;
   return (
-    <View style={styles.previewStage}>
+    <View
+      accessibilityLabel={`program output preview ${quality.width} by ${quality.height} ${portrait ? "portrait" : "landscape"}`}
+      style={[
+        styles.previewStage,
+        { aspectRatio: quality.width / quality.height },
+        portrait && styles.previewStagePortrait
+      ]}
+    >
       <ScenePreviewLayer
         scene={scene}
         selectedSourceId={selectedSourceId}
@@ -4041,15 +5449,21 @@ const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode
   );
 };
 
-const Panel = ({ title, children }: { title: string; children: ReactNode }) => (
-  <View style={styles.panel}>
-    <Text style={styles.panelTitle}>{title}</Text>
+const Panel = ({ title, children, onLayout, titleRef }: {
+  title: string;
+  children: ReactNode;
+  onLayout?: (event: LayoutChangeEvent) => void;
+  titleRef?: Ref<ComponentRef<typeof Text>>;
+}) => (
+  <View style={styles.panel} onLayout={onLayout}>
+    <Text ref={titleRef} style={styles.panelTitle} accessibilityRole={titleRef ? "header" : undefined}>{title}</Text>
     {children}
   </View>
 );
 
 const TextOverlayStatusStrip = ({ status }: { status: TextOverlayRuntimeStatus }) => {
   const previewText = formatTextOverlayPreview(status.previewText);
+  const queuedPreviewText = formatTextOverlayPreview(status.queuedPreviewText);
   return (
     <View accessibilityLabel="subtitle and text display status" style={styles.quickTextStatus}>
       <Text style={styles.quickTextStatusChip}>
@@ -4064,8 +5478,14 @@ const TextOverlayStatusStrip = ({ status }: { status: TextOverlayRuntimeStatus }
       <Text style={styles.quickTextStatusChip}>
         <Text style={styles.quickTextStatusStrong}>{formatTextOverlayRemaining(status.remainingMs)}</Text> 残り
       </Text>
+      <Text style={styles.quickTextStatusChip}>
+        <Text style={styles.quickTextStatusStrong}>{formatTextOverlayRemaining(status.nextQueuedRemainingMs)}</Text> 次
+      </Text>
       <Text style={styles.quickTextStatusPreview} numberOfLines={1}>
-        {previewText || "表示テキストなし"}
+        表示: {previewText || "なし"}
+      </Text>
+      <Text style={styles.quickTextStatusPreview} numberOfLines={1}>
+        次: {queuedPreviewText || "待機なし"}
       </Text>
     </View>
   );
@@ -4169,15 +5589,21 @@ const ActionButton = ({
   label,
   variant = "default",
   disabled,
+  accessibilityHint,
   onPress
 }: {
   label: string;
   variant?: "default" | "primary" | "danger" | "warn" | "active";
   disabled?: boolean;
+  accessibilityHint?: string;
   onPress(): void | Promise<void>;
 }) => (
   <Pressable
     hitSlop={8}
+    accessibilityRole="button"
+    accessibilityLabel={label}
+    accessibilityHint={accessibilityHint}
+    accessibilityState={{ disabled: Boolean(disabled) }}
     disabled={disabled}
     style={[
       styles.actionButton,
@@ -4193,8 +5619,26 @@ const ActionButton = ({
   </Pressable>
 );
 
-const IconButton = ({ label, disabled, onPress }: { label: string; disabled?: boolean; onPress(): void }) => (
-  <Pressable hitSlop={8} disabled={disabled} style={[styles.iconButton, disabled && styles.disabledButton]} onPress={onPress}>
+const IconButton = ({
+  label,
+  accessibilityLabel = label,
+  disabled,
+  onPress
+}: {
+  label: string;
+  accessibilityLabel?: string;
+  disabled?: boolean;
+  onPress(): void;
+}) => (
+  <Pressable
+    hitSlop={8}
+    accessibilityRole="button"
+    accessibilityLabel={accessibilityLabel}
+    accessibilityState={{ disabled: Boolean(disabled) }}
+    disabled={disabled}
+    style={[styles.iconButton, disabled && styles.disabledButton]}
+    onPress={onPress}
+  >
     <Text style={styles.iconButtonText}>{label}</Text>
   </Pressable>
 );
@@ -4266,11 +5710,11 @@ const NumberStepper = ({
         <Text style={styles.stepperValue}>{Number.isInteger(value) ? value : value.toFixed(2)}</Text>
       </View>
       <View style={styles.stepperControls}>
-        <IconButton label="-" disabled={disabled} onPress={() => set(-step)} />
+        <IconButton label="-" accessibilityLabel={`Decrease ${label}`} disabled={disabled} onPress={() => set(-step)} />
         <View style={styles.stepperTrack}>
           <View style={[styles.stepperFill, { width: `${Math.round(((value - min) / (max - min)) * 100)}%` }]} />
         </View>
-        <IconButton label="+" disabled={disabled} onPress={() => set(step)} />
+        <IconButton label="+" accessibilityLabel={`Increase ${label}`} disabled={disabled} onPress={() => set(step)} />
       </View>
     </View>
   );
@@ -4278,8 +5722,35 @@ const NumberStepper = ({
 
 const clampRigScore = (score: number): number => Math.max(0, Math.min(100, Number.isFinite(score) ? score : 0));
 
-const scoreAvatarRigSlices = (sliceCount: number): number =>
-  sliceCount >= 24 ? 100 : sliceCount >= 20 ? 90 : Math.max(0, Math.round((sliceCount / 20) * 80));
+const encoderCompatibilityStatusLabel = (status: EncoderCompatibilityState["status"]): string => {
+  switch (status) {
+    case "checking":
+      return "CHECKING";
+    case "supported":
+      return "SUPPORTED";
+    case "warning":
+      return "WARNING";
+    case "unsupported":
+      return "UNSUPPORTED";
+    case "error":
+      return "CHECK FAILED";
+    default:
+      return "NOT CHECKED";
+  }
+};
+
+const formatEffectiveEncoderOutput = (output: EffectiveEncoderOutput): string => {
+  if (output.activeWidth <= 0 || output.activeHeight <= 0) {
+    return "--";
+  }
+  const measuredFps = output.measuredFps;
+  const fpsLabel = measuredFps === null
+    ? "--"
+    : Number.isInteger(measuredFps)
+      ? measuredFps.toFixed(0)
+      : measuredFps.toFixed(1);
+  return `${output.activeWidth}x${output.activeHeight}@${fpsLabel}`;
+};
 
 const formatRigPercent = (value: number): string => `${Math.round(Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0)) * 100)}%`;
 
@@ -4480,6 +5951,13 @@ const diagnosticValidationItemStyle = (
   status: StreamDiagnostics["validation"]["items"][number]["status"] | StreamValidationFeatureStatus
 ) =>
   status === "fail" ? styles.diagnosticCheckFail : status === "pass" ? null : styles.diagnosticCheckWarn;
+
+const evidencePersistenceStyle = (persistence: EvidencePersistenceSnapshot) =>
+  persistence.status === "unavailable"
+    ? styles.diagnosticCheckFail
+    : persistence.status === "loading" || persistence.pendingCount > 0
+      ? styles.diagnosticCheckWarn
+      : null;
 
 const diagnosticValidationEvidenceSummaryStyle = (diagnostics: StreamDiagnostics) => {
   if (diagnostics.validationEvidence.status === "failing") {
@@ -4752,6 +6230,13 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: "#101015"
+  },
+  studioTopControls: {
+    paddingHorizontal: 12,
+    paddingTop: 8
+  },
+  iosSetupShortcutRow: {
+    marginTop: 8
   },
   shell: {
     padding: 12,
@@ -5113,10 +6598,14 @@ const styles = StyleSheet.create({
   previewStage: {
     position: "relative",
     width: "100%",
-    aspectRatio: 16 / 9,
     overflow: "hidden",
     borderRadius: 8,
     backgroundColor: "#0d0d13"
+  },
+  previewStagePortrait: {
+    width: "68%",
+    maxWidth: 420,
+    alignSelf: "center"
   },
   previewTransitionLayer: {
     position: "absolute",
@@ -5418,6 +6907,18 @@ const styles = StyleSheet.create({
     color: "#f4f4f5",
     fontSize: 12,
     fontWeight: "800"
+  },
+  quickTextDeckEditor: {
+    width: "100%",
+    gap: 6
+  },
+  quickTextDeckInput: {
+    minHeight: 92,
+    textAlignVertical: "top"
+  },
+  quickTextDeckRow: {
+    width: "100%",
+    gap: 6
   },
   quickTextPresetRow: {
     flexDirection: "row",
@@ -5821,6 +7322,24 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8
   },
+  chatReadoutRecovery: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8
+  },
+  chatReadoutAnnouncement: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    overflow: "hidden"
+  },
+  chatReadoutRecoveryMessage: {
+    flexGrow: 1,
+    flexShrink: 1,
+    color: "#fde68a",
+    fontSize: 13
+  },
   queueBadge: {
     minHeight: 46,
     justifyContent: "center",
@@ -6206,7 +7725,8 @@ const styles = StyleSheet.create({
     backgroundColor: "#20202a"
   },
   qualityChipActive: {
-    borderColor: "#2dd4bf"
+    borderColor: "#2dd4bf",
+    backgroundColor: "#0f2927"
   },
   qualityText: {
     color: "#f8fafc",
@@ -6216,5 +7736,230 @@ const styles = StyleSheet.create({
     marginTop: 4,
     color: "#a1a1aa",
     fontSize: 12
+  },
+  qualityEditor: {
+    gap: 8,
+    marginTop: 4,
+    borderTopWidth: 1,
+    borderTopColor: "#343442",
+    paddingTop: 12
+  },
+  qualityEditorHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8
+  },
+  qualityEditorTitle: {
+    color: "#f8fafc",
+    fontSize: 13,
+    fontWeight: "900"
+  },
+  qualityModeBadge: {
+    borderWidth: 1,
+    borderColor: "#343442",
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    color: "#a1a1aa",
+    backgroundColor: "#18181f",
+    fontSize: 10,
+    fontWeight: "900"
+  },
+  qualityModeBadgeActive: {
+    borderColor: "#2dd4bf",
+    color: "#99f6e4",
+    backgroundColor: "#0f2927"
+  },
+  qualityOptionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8
+  },
+  qualityOption: {
+    minWidth: 92,
+    minHeight: 46,
+    flexGrow: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#343442",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    backgroundColor: "#18181f"
+  },
+  qualityOptionActive: {
+    borderColor: "#2dd4bf",
+    backgroundColor: "#0f2927"
+  },
+  qualityOptionText: {
+    color: "#d4d4d8",
+    fontSize: 12,
+    fontWeight: "900",
+    textAlign: "center"
+  },
+  qualityOptionTextActive: {
+    color: "#ccfbf1"
+  },
+  qualityOptionMeta: {
+    marginTop: 2,
+    color: "#71717a",
+    fontSize: 10,
+    fontWeight: "700"
+  },
+  qualitySummaryRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8
+  },
+  qualitySummaryMetric: {
+    minWidth: 140,
+    minHeight: 48,
+    flex: 1,
+    justifyContent: "center",
+    borderTopWidth: 1,
+    borderTopColor: "#343442",
+    paddingTop: 7
+  },
+  qualitySummaryLabel: {
+    color: "#71717a",
+    fontSize: 9,
+    fontWeight: "900"
+  },
+  qualitySummaryValue: {
+    marginTop: 2,
+    color: "#f8fafc",
+    fontSize: 12,
+    fontWeight: "900"
+  },
+  qualitySummaryStatus: {
+    marginTop: 2,
+    color: "#a1a1aa",
+    fontSize: 9,
+    fontWeight: "900"
+  },
+  qualitySummaryStatusMatched: {
+    color: "#5eead4"
+  },
+  qualitySummaryStatusMismatch: {
+    color: "#fda4af"
+  },
+  qualitySummaryStatusUnverified: {
+    color: "#fbbf24"
+  },
+  encoderCompatibility: {
+    gap: 4,
+    marginTop: 4,
+    borderTopWidth: 1,
+    borderTopColor: "#343442",
+    paddingTop: 10
+  },
+  encoderCompatibilitySupported: {
+    borderTopColor: "#2dd4bf"
+  },
+  encoderCompatibilityFailed: {
+    borderTopColor: "#fb7185"
+  },
+  encoderCompatibilityHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8
+  },
+  encoderCompatibilityTitle: {
+    color: "#f8fafc",
+    fontSize: 12,
+    fontWeight: "900"
+  },
+  encoderCompatibilityStatus: {
+    color: "#fbbf24",
+    fontSize: 10,
+    fontWeight: "900"
+  },
+  encoderCompatibilityStatusSupported: {
+    color: "#5eead4"
+  },
+  encoderCompatibilityStatusFailed: {
+    color: "#fda4af"
+  },
+  encoderCompatibilityMessage: {
+    color: "#d4d4d8",
+    fontSize: 11,
+    lineHeight: 16
+  },
+  encoderCompatibilityBackend: {
+    color: "#71717a",
+    fontSize: 10,
+    lineHeight: 14
+  },
+  platformQualityRecommendation: {
+    gap: 7,
+    marginTop: 4,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    paddingVertical: 10
+  },
+  platformQualityRecommendationMatched: {
+    borderColor: "rgba(34, 197, 94, 0.42)"
+  },
+  platformQualityRecommendationAdjust: {
+    borderColor: "rgba(245, 158, 11, 0.48)"
+  },
+  platformQualityContent: {
+    gap: 7
+  },
+  platformQualityHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8
+  },
+  platformQualityTitle: {
+    color: "#f8fafc",
+    fontSize: 13,
+    fontWeight: "900"
+  },
+  platformQualityStatus: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    fontSize: 10,
+    fontWeight: "900"
+  },
+  platformQualityStatusMatched: {
+    borderColor: "#22c55e",
+    color: "#bbf7d0"
+  },
+  platformQualityStatusAdjust: {
+    borderColor: "#f59e0b",
+    color: "#fde68a"
+  },
+  platformQualityTarget: {
+    color: "#f8fafc",
+    fontSize: 12,
+    fontWeight: "900",
+    lineHeight: 17
+  },
+  platformQualityUpload: {
+    color: "#d4d4d8",
+    fontSize: 11,
+    fontWeight: "800"
+  },
+  platformQualitySource: {
+    color: "#a1a1aa",
+    fontSize: 11,
+    fontWeight: "700"
+  },
+  platformQualitySummary: {
+    color: "#a1a1aa",
+    fontSize: 12,
+    lineHeight: 17
+  },
+  platformQualityChange: {
+    color: "#fde68a",
+    fontSize: 11,
+    lineHeight: 16
   }
 });

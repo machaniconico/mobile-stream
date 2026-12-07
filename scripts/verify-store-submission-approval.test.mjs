@@ -2,9 +2,13 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  gitleaksHistoryBaselinePath,
+  gitleaksHistoryScanArtifactPath,
   releaseConfigArtifactPaths,
+  sourceSecretScanArtifactGroup,
+  sourceSecretScanArtifactPath,
   requiredReleaseGateLabels
 } from "./release-artifact-policy.mjs";
 import { distributionArtifactManifestPath } from "./verify-distribution-artifacts.mjs";
@@ -18,15 +22,24 @@ import {
 } from "./verify-physical-devices.mjs";
 import { validateStoreSubmissionApproval } from "./verify-store-submission-approval.mjs";
 import { createRgbaPngFixture } from "./png-test-fixtures.mjs";
-import { acquireReleaseTestLock } from "./release-test-lock.mjs";
+import { acquireReleaseTestLock, releaseTestLockHookTimeoutMs } from "./release-test-lock.mjs";
 import { requiredBrowserUiTextChecks } from "./browser-ui-required-text.mjs";
+import {
+  nativeBuildArtifactRecords,
+  nativeBuildFixturePaths,
+  writeNativeBuildFixture
+} from "./native-build-test-fixtures.mjs";
 
+const fixtureRoot = ".artifacts/store-approval-test";
+const nativeBuildPaths = nativeBuildFixturePaths(fixtureRoot);
 const generatedFiles = [
   "dist/index.html",
   "dist/assets/store-approval-test.js",
   "dist/assets/store-approval-test.css",
   ".artifacts/rn/main.ios.jsbundle",
   ".artifacts/rn/index.android.bundle",
+  gitleaksHistoryScanArtifactPath,
+  sourceSecretScanArtifactPath,
   ".artifacts/mobile-live-caster-desktop.png",
   ".artifacts/mobile-live-caster-mobile.png",
   ".artifacts/distribution-artifacts.json",
@@ -46,7 +59,8 @@ const generatedFiles = [
   ".artifacts/store-approval-test/physical-device-preflight.json",
   ".artifacts/store-approval-test/support-bundle.json",
   ".artifacts/store-approval-test/ui-evidence.json",
-  ".artifacts/store-approval-test/release-report.json"
+  ".artifacts/store-approval-test/release-report.json",
+  ...nativeBuildPaths.allPaths
 ];
 const fileBackups = new Map();
 let releaseTestUnlock = () => {};
@@ -59,6 +73,10 @@ const appBuild = "rc-1";
 const storeReleaseReportPath = ".artifacts/store-approval-test/store-release-report.json";
 const approvalReportPath = ".artifacts/store-approval-test/release-report.json";
 const physicalDevicePreflightPath = ".artifacts/store-approval-test/physical-device-preflight.json";
+const emptySceneFingerprint = "scene2-h11111111-n1-scene-topology1-h741638a5-n2";
+const visibleLive2DSceneFingerprint = "scene2-h22222222-n1-scene-topology1-h58822087-n18";
+
+vi.setConfig({ hookTimeout: releaseTestLockHookTimeoutMs });
 
 describe("store submission approval verifier", () => {
   beforeAll(() => {
@@ -78,6 +96,16 @@ describe("store submission approval verifier", () => {
 
   it("accepts a passed RC report with final real-device store-submission evidence captured", () => {
     const failures = validateStoreSubmissionApproval(createReport(), readStoreManifest(), approvalOptions());
+
+    expect(failures).toEqual([]);
+  });
+
+  it("accepts store submission approval with one visible Live2D source backed by iOS and Android release proof", () => {
+    const failures = validateStoreSubmissionApproval(
+      createReport({ includeVisibleLive2D: true }),
+      readStoreManifest(),
+      approvalOptions()
+    );
 
     expect(failures).toEqual([]);
   });
@@ -181,6 +209,18 @@ describe("store submission approval verifier", () => {
 
     expect(failures).toContain(
       "Store submission approval requires distribution manifest .artifacts/distribution-artifacts.json in the RC report."
+    );
+  });
+
+  it("rejects approval when the physical-device gate hash is detached from its artifact", () => {
+    const report = createReport();
+    const gate = report.gates.find((entry) => entry.label === "Verify physical device preflight");
+    gate.evidence.sha256 = "0".repeat(64);
+
+    const failures = validateStoreSubmissionApproval(report, readStoreManifest(), approvalOptions());
+
+    expect(failures).toContain(
+      "Physical-device preflight gate evidence SHA-256 does not match the preflight artifact record."
     );
   });
 
@@ -309,17 +349,24 @@ function approvalOptions() {
   };
 }
 
-function createReport() {
-  writeSupportBundleFixture();
+function createReport({ includeVisibleLive2D = false } = {}) {
+  const nowMs = Date.now();
+  const reportStartedAt = new Date(nowMs - 1_000).toISOString();
+  const scanGeneratedAt = new Date(nowMs - 500).toISOString();
+  const reportFinishedAt = new Date(nowMs).toISOString();
+  writeSupportBundleFixture({ generatedAt: reportStartedAt, includeVisibleLive2D });
   writeUiEvidenceFile();
+  writeGitleaksHistoryScanFixture({ generatedAt: scanGeneratedAt });
+  writeSourceSecretScanFixture({ generatedAt: scanGeneratedAt });
   const supportBundlePath = ".artifacts/store-approval-test/support-bundle.json";
   return {
     reportVersion: 1,
     app: "MobileLiveCaster",
     type: "release-candidate-verification",
     status: "passed",
-    startedAt: new Date(Date.now() - 1_000).toISOString(),
-    finishedAt: new Date().toISOString(),
+    startedAt: reportStartedAt,
+    finishedAt: reportFinishedAt,
+    durationMs: Date.parse(reportFinishedAt) - Date.parse(reportStartedAt),
     git: {
       commit: currentCommit(),
       branch: "main",
@@ -345,6 +392,9 @@ function createReport() {
         artifactRecord("web", "dist/assets/store-approval-test.css"),
         artifactRecord("react-native", ".artifacts/rn/main.ios.jsbundle"),
         artifactRecord("react-native", ".artifacts/rn/index.android.bundle"),
+        artifactRecord(sourceSecretScanArtifactGroup, gitleaksHistoryScanArtifactPath),
+        artifactRecord(sourceSecretScanArtifactGroup, sourceSecretScanArtifactPath),
+        ...nativeBuildArtifactRecords(fixtureRoot, artifactRecord),
         artifactRecord("ui", ".artifacts/mobile-live-caster-desktop.png"),
         artifactRecord("ui", ".artifacts/mobile-live-caster-mobile.png"),
         ...distributionArtifactRecords(),
@@ -416,6 +466,9 @@ function writeFixtureFiles() {
   writeFile("dist/assets/store-approval-test.css", "body { color: #111; }");
   writeFile(".artifacts/rn/main.ios.jsbundle", "ios bundle");
   writeFile(".artifacts/rn/index.android.bundle", "android bundle");
+  writeGitleaksHistoryScanFixture();
+  writeSourceSecretScanFixture();
+  writeNativeBuildFixture(fixtureRoot);
   writeFile(".artifacts/mobile-live-caster-desktop.png", pngBytes);
   writeFile(".artifacts/mobile-live-caster-mobile.png", pngBytes);
   writeDistributionFixture();
@@ -427,18 +480,107 @@ function writeFixtureFiles() {
   writeUiEvidenceFile();
 }
 
-function writeSupportBundleFixture() {
+function writeGitleaksHistoryScanFixture(patch = {}) {
   writeFile(
-    ".artifacts/store-approval-test/support-bundle.json",
+    gitleaksHistoryScanArtifactPath,
     JSON.stringify(
       {
-        app: { name: "MobileLiveCaster", reportVersion: 1, bundleVersion: 55 },
+        reportVersion: 1,
+        app: "MobileLiveCaster",
+        type: "gitleaks-history-scan",
+        status: "passed",
         generatedAt: new Date().toISOString(),
+        gitleaksVersion: "8.30.1",
+        git: {
+          commit: currentCommit(),
+          dirty: false,
+          statusShort: "",
+          shallowRepository: false
+        },
+        scannedCommits: 484,
+        baselinePath: ".gitleaks-baseline.json",
+        baselineSha256: fileSha256(gitleaksHistoryBaselinePath),
+        baselineFingerprintCount: 4,
+        baselineFingerprints: [
+          "07acf4a10f14ed7491a9f97c71cb41a74c5a7c84:src/domain/readiness.test.ts:generic-api-key:19",
+          "07acf4a10f14ed7491a9f97c71cb41a74c5a7c84:src/domain/readiness.test.ts:generic-api-key:50",
+          "801c776904f1bcec9863e59924537f45d0bbc0e1:src/domain/readiness.test.ts:generic-api-key:21",
+          "801c776904f1bcec9863e59924537f45d0bbc0e1:src/domain/readiness.test.ts:generic-api-key:38"
+        ],
+        rawReportPath: ".artifacts/gitleaks-history-raw.json",
+        findingCount: 0,
+        findings: [],
+        ...patch
+      },
+      null,
+      2
+    )
+  );
+}
+
+function writeSourceSecretScanFixture(patch = {}) {
+  writeFile(
+    sourceSecretScanArtifactPath,
+    JSON.stringify(
+      {
+        reportVersion: 1,
+        app: "MobileLiveCaster",
+        type: "source-secret-scan",
+        status: "passed",
+        generatedAt: new Date().toISOString(),
+        git: {
+          commit: currentCommit(),
+          dirty: false,
+          statusShort: ""
+        },
+        scannedFiles: ["src/mobile/MobileApp.tsx"],
+        scannedBytes: 1234,
+        findingCount: 0,
+        findings: [],
+        ...patch
+      },
+      null,
+      2
+    )
+  );
+}
+
+function writeSupportBundleFixture({
+  generatedAt = new Date().toISOString(),
+  includeVisibleLive2D = false
+} = {}) {
+  const supportBundlePath = ".artifacts/store-approval-test/support-bundle.json";
+  writeFile(
+    supportBundlePath,
+    JSON.stringify(
+      {
+        app: { name: "MobileLiveCaster", reportVersion: 1, bundleVersion: 64 },
+        generatedAt,
+        evidencePersistence: readyEvidencePersistence(),
+        quality: {
+          resolution: "1280x720",
+          width: 1280,
+          height: 720,
+          fps: 30,
+          targetVideoBitrateKbps: 3500,
+          targetAudioBitrateKbps: 128,
+          estimatedUploadKbps: 4535
+        },
         profile: {
-          androidPublisherMode: "mediacodec"
+          androidPublisherMode: "mediacodec",
+          platformPublishing: {
+            privacyStatus: "public",
+            youtubeBroadcastBoundStreamId: "stream-1"
+          }
         },
         scene: {
-          fingerprint: "scene1-ready"
+          fingerprint: emptySceneFingerprint,
+          sourceTopologyFingerprint: "scene-topology1-h741638a5-n2",
+          sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+          visibleSourceCount: 0,
+          lockedSourceCount: 0,
+          live2dSourceCount: 0,
+          sources: []
         },
         summary: {
           preflightStatus: "ready",
@@ -449,11 +591,14 @@ function writeSupportBundleFixture() {
           publicLaunchStartLockBlocked: false,
           publicLaunchStartLockSummary: "Public start lock is clear.",
           publicLaunchStartLockAction: "Go Live while dashboard freshness remains current.",
-          publicLaunchConfirmationEventCount: 0,
-          publicLaunchLastConfirmationStatus: "none",
-          publicLaunchLastConfirmationAt: null,
-          publicLaunchLastConfirmationMessage: "",
-          sceneFingerprint: "scene1-ready",
+          publicLaunchConfirmationEventCount: 1,
+          publicLaunchLastConfirmationStatus: "confirmed",
+          publicLaunchLastConfirmationAt: generatedAt,
+          publicLaunchLastConfirmationMessage:
+            "YouTube Public launch confirmation was accepted by the operator, and the confirmed stream start succeeded. Target: YouTube Live, app privacy public, dashboard privacy public, broadcast selected, stream selected, broadcast status testing. Checklist: 9 pass / 0 warn / 0 fail, Public launch checklist is ready.",
+          sceneFingerprint: emptySceneFingerprint,
+          sourceCount: 0,
+          visibleSourceCount: 0,
           textOverlayStatus: "pass",
           textOverlaySourceCount: 2,
           textOverlayVisibleSourceCount: 2,
@@ -536,15 +681,23 @@ function writeSupportBundleFixture() {
           validationEvidenceFaceTrackingAndroidPass: true,
           validationEvidenceAudioIosPass: true,
           validationEvidenceAudioAndroidPass: true,
+          validationEvidenceChatReadoutRunCount: 2,
+          validationEvidenceChatReadoutReadyCount: 2,
+          validationEvidenceChatReadoutWarningCount: 0,
           validationEvidenceChatReadoutIosPass: true,
           validationEvidenceChatReadoutAndroidPass: true,
           validationEvidencePlatformPublishingIosPass: true,
           validationEvidencePlatformPublishingAndroidPass: true,
           validationEvidencePlatformIngestIosPass: true,
           validationEvidencePlatformIngestAndroidPass: true,
+          platformPublishingFreshnessStatus: "fresh",
+          platformPublishingFreshnessCheckedAt: generatedAt,
+          platformPublishingFreshnessAgeMinutes: 0,
+          platformPublishingFreshnessSummary: "YouTube dashboard status was checked 0 minutes ago.",
+          platformPublishingFreshnessRecommendation: "Keep this fresh dashboard snapshot with the release-candidate validation run.",
           validationEvidenceRunManifest: [
-            supportBundleManifestRun("ios", "svr1-ios"),
-            supportBundleManifestRun("android", "svr1-android")
+            supportBundleManifestRun("ios", "svr1-ios", generatedAt),
+            supportBundleManifestRun("android", "svr1-android", generatedAt)
           ]
         }
       },
@@ -552,28 +705,76 @@ function writeSupportBundleFixture() {
       2
     )
   );
+  if (includeVisibleLive2D) {
+    const supportBundle = JSON.parse(readFileSync(supportBundlePath, "utf8"));
+    addVisibleLive2DReleaseProof(supportBundle);
+    writeFile(supportBundlePath, JSON.stringify(supportBundle, null, 2));
+  }
+}
+
+function readyEvidencePersistence() {
+  return {
+    status: "ready",
+    pendingCount: 0,
+    validationRuns: { status: "ready", pendingCount: 0, message: "" },
+    sessionSummaries: { status: "ready", pendingCount: 0, message: "" },
+    summary: "Validation runs and session summaries are durably retained in encrypted storage.",
+    action: "No evidence persistence action is required."
+  };
+}
+
+function addVisibleLive2DReleaseProof(bundle) {
+  bundle.scene = visibleLive2DScene();
+  bundle.summary.sceneFingerprint = visibleLive2DSceneFingerprint;
+  bundle.summary.sourceCount = 1;
+  bundle.summary.visibleSourceCount = 1;
+  bundle.summary.validationEvidenceRunManifest = bundle.summary.validationEvidenceRunManifest.map((run) => ({
+    ...run,
+    sceneFingerprint: visibleLive2DSceneFingerprint,
+    ...live2DManifestProof(run.devicePlatform)
+  }));
+}
+
+function visibleLive2DScene() {
+  return {
+    fingerprint: visibleLive2DSceneFingerprint,
+    sourceTopologyFingerprint: "scene-topology1-h58822087-n18",
+    sourceCounts: { screen: 0, pngtuber: 0, live2d: 1, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+    visibleSourceCount: 1,
+    lockedSourceCount: 0,
+    live2dSourceCount: 1,
+    sources: [{ id: "live2d-visible", kind: "live2d", visible: true, locked: false }]
+  };
+}
+
+function live2DManifestProof(devicePlatform) {
+  return {
+    nativeRuntimeLive2dSourceCount: 1,
+    nativeRuntimeLive2dPosePayloadCount: 1,
+    nativeRuntimeLive2dActivePoseCount: 1,
+    nativeRuntimeLive2dMissingPoseCount: 0,
+    nativeRuntimeLive2dRuntimeStatuses: ["active"],
+    nativeRuntimeLive2dRendererStatus: "ready",
+    nativeRuntimeLive2dRendererBackend:
+      devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+    nativeRuntimeLive2dSdkAvailable: true,
+    nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+    nativeRuntimeLive2dSdkFingerprintVerified: true,
+    nativeRuntimeLive2dSdkMode: "release",
+    nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+    nativeRuntimeLive2dModelLoadedCount: 1,
+    nativeRuntimeLive2dRenderedSourceCount: 1,
+    nativeRuntimeLive2dRenderMissingCount: 0,
+    nativeRuntimeLive2dRenderFailureCount: 0,
+    nativeRuntimeLive2dRenderAttemptCount: 120,
+    nativeRuntimeLive2dRenderSuccessCount: 120,
+    nativeRuntimeLive2dRenderedPixelCount: 921_600,
+    nativeRuntimeLive2dPoseAppliedSourceCount: 1
+  };
 }
 
 function writePhysicalDevicePreflightFixture(patch = {}) {
-  const report = createPhysicalDevicePreflightReport({
-    androidAdbOutput: `List of devices attached
-R58M123456B device product:r0q model:SM_S901B device:r0q transport_id:4
-`,
-    androidRuntimeProperties: {
-      R58M123456B: `[ro.kernel.qemu]: [0]
-[ro.boot.qemu]: [0]
-[ro.hardware]: [qcom]
-`
-    },
-    androidRuntimeCommands: {
-      R58M123456B: { ok: true, tool: "adb", stdout: "", detail: "command succeeded" }
-    },
-    iosXctraceOutput: `== Devices ==
-Release iPhone (17.5.1) (00008110-001234560E91801E)
-== Simulators ==
-iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
-`
-  });
+  const report = createPhysicalDevicePreflightReport(createPhysicalDevicePreflightFixtureInput());
   writePhysicalDevicePreflightReport(
     {
       ...report,
@@ -589,8 +790,63 @@ iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
   );
 }
 
-function supportBundleManifestRun(devicePlatform, fingerprint) {
-  const capturedAt = new Date().toISOString();
+function createPhysicalDevicePreflightFixtureInput() {
+  return {
+    androidAdbOutput: `List of devices attached
+R58M123456B device product:r0q model:SM_S901B device:r0q transport_id:4
+`,
+    androidCommand: { ok: true, tool: "adb", stdout: "", detail: "command succeeded" },
+    androidRuntimeProperties: {
+      R58M123456B: `[ro.kernel.qemu]: [0]
+[ro.boot.qemu]: [0]
+[ro.hardware]: [qcom]
+`
+    },
+    androidRuntimeCommands: {
+      R58M123456B: { ok: true, tool: "adb", stdout: "", detail: "command succeeded" }
+    },
+    iosXctraceOutput: `== Devices ==
+Release iPhone (17.5.1) (00008110-001234560E91801E)
+== Simulators ==
+iPhone 16 Pro (18.0) (B50D8051-8C22-4E18-A95B-C3AFB39F9451)
+`,
+    iosCommand: { ok: true, tool: "xcrun", stdout: "", detail: "command succeeded" },
+    toolEvidence: {
+      android: {
+        deviceList: {
+          invocation: "adb devices -l",
+          tool: "adb",
+          ok: true,
+          detail: "command succeeded"
+        },
+        version: {
+          invocation: "adb version",
+          tool: "adb",
+          ok: true,
+          detail: "command succeeded",
+          version: "Android Debug Bridge version 1.0.41 / Version 35.0.2 (r12147458)"
+        }
+      },
+      ios: {
+        deviceList: {
+          invocation: "xcrun xctrace list devices",
+          tool: "xcrun",
+          ok: true,
+          detail: "command succeeded"
+        },
+        version: {
+          invocation: "xcrun xctrace version",
+          tool: "xcrun",
+          ok: true,
+          detail: "command succeeded",
+          version: "xctrace version 16.4 (16F6)"
+        }
+      }
+    }
+  };
+}
+
+function supportBundleManifestRun(devicePlatform, fingerprint, capturedAt = new Date().toISOString()) {
   return {
     id: `validation-${devicePlatform}`,
     fingerprint,
@@ -606,15 +862,42 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     physicalDevice: true,
     physicalDeviceStatus: "pass",
     appBuild,
-    networkProfile: "private test",
-    sceneFingerprint: "scene1-ready",
+    networkProfile: "controlled weak-network throttle 2mbps",
+    sceneFingerprint: emptySceneFingerprint,
     targetPlatform: "YouTube Live",
     transport: "rtmps",
+    requestedVideoWidth: 1280,
+    requestedVideoHeight: 720,
+    requestedVideoFps: 30,
     result: "pass",
     nativeRuntimePlatform: devicePlatform,
+    nativeRuntimeSessionId: `session-${devicePlatform}`,
+    nativeRuntimeSessionStartedAt: new Date(Date.parse(capturedAt) - 5 * 60 * 1_000).toISOString(),
+    nativeRuntimeSessionEndedAt: capturedAt,
     nativeRuntimeStatus: "pass",
+    nativeRuntimePublisherState: "published",
+    nativeRuntimePublisherPublishGeneration: 1,
+    nativeRuntimeCurrentPublishVideoFrames: 120,
+    nativeRuntimeCurrentPublishAudioFrames: 190,
+    nativeRuntimeContinuityStatus: "healthy",
+    nativeRuntimeVideoStallCount: 0,
+    nativeRuntimeAudioStallCount: 0,
+    nativeRuntimeMaxVideoStallDurationMs: 0,
+    nativeRuntimeMaxAudioStallDurationMs: 0,
     nativeRuntimeVideoEncoderBackend: devicePlatform === "ios" ? "videotoolbox-h264" : "mediacodec-h264",
     nativeRuntimeAudioEncoderBackend: devicePlatform === "ios" ? "audiotoolbox-aac" : "mediacodec-aac",
+    nativeRuntimeEncoderProbeStatus: "pass",
+    nativeRuntimeEncoderProbeActiveEncoderInstancesVerified: true,
+    nativeRuntimeEncoderProbeVideoEncodedOutputCount: 120,
+    nativeRuntimeEncoderProbeAudioEncodedOutputCount: 190,
+    nativeRuntimeEncoderProbeVideoBackend: devicePlatform === "ios" ? "videotoolbox-h264" : "mediacodec-h264",
+    nativeRuntimeEncoderProbeAudioBackend: devicePlatform === "ios" ? "audiotoolbox-aac" : "mediacodec-aac",
+    nativeRuntimeEncoderProbeVideoConfigured: true,
+    nativeRuntimeEncoderProbeAudioConfigured: true,
+    nativeRuntimeEncoderProbeVideoWidth: 1280,
+    nativeRuntimeEncoderProbeVideoHeight: 720,
+    nativeRuntimeEncoderProbeVideoFps: 30,
+    nativeRuntimeEncoderProbeMatchesRequestedOutput: true,
     nativeRuntimeCongested: false,
     nativeRuntimeQueuedItems: 0,
     nativeRuntimeCacheSize: 0,
@@ -628,10 +911,48 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimeSentVideoFrames: 120,
     nativeRuntimeSentAudioFrames: 190,
     nativeRuntimeBytesWritten: 2_200_000,
+    nativeRuntimeMicCaptureStatus: devicePlatform === "android" ? "stopped" : "not-applicable",
+    nativeRuntimeMicCaptureBackend: devicePlatform === "android" ? "android-audiorecord-microphone" : "not-applicable",
+    nativeRuntimeMicCaptureSampleRate: devicePlatform === "android" ? 48_000 : 0,
+    nativeRuntimeMicCaptureFallbackFrames: 0,
+    nativeRuntimeMicCaptureLifecycleEventCount: 0,
+    nativeRuntimeMicCaptureRouteChangeCount: 0,
+    nativeRuntimeMicCaptureInterruptionCount: 0,
+    nativeRuntimeMicCaptureRecoveryCount: 0,
+    nativeRuntimeMicCaptureRecoveryFailureCount: 0,
+    nativeRuntimeMicCaptureUnrecoveredEventCount: 0,
+    nativeRuntimeMicCaptureLastRecoveryReason: "",
+    nativeRuntimeMicCaptureLastRecoveryAt: 0,
+    nativeRuntimeMicCaptureSuspended: false,
+    nativeRuntimePlaybackCaptureStatus: devicePlatform === "android" ? "stopped" : "not-applicable",
+    nativeRuntimePlaybackCaptureBackend: devicePlatform === "android" ? "android-audio-playback-capture" : "not-applicable",
+    nativeRuntimePlaybackCaptureSampleRate: devicePlatform === "android" ? 48_000 : 0,
+    nativeRuntimePlaybackCapturedFrames: devicePlatform === "android" ? 96_000 : 0,
+    nativeRuntimePlaybackDroppedFrames: devicePlatform === "android" ? 960 : 0,
+    nativeRuntimePlaybackUnderrunFrames: devicePlatform === "android" ? 4_000 : 0,
+    nativeRuntimePlaybackBufferedFrames: devicePlatform === "android" ? 4_800 : 0,
+    nativeRuntimePlaybackCaptureLifecycleEventCount: 0,
+    nativeRuntimePlaybackCaptureRouteChangeCount: 0,
+    nativeRuntimePlaybackCaptureInterruptionCount: 0,
+    nativeRuntimePlaybackCaptureRecoveryCount: 0,
+    nativeRuntimePlaybackCaptureRecoveryFailureCount: 0,
+    nativeRuntimePlaybackCaptureUnrecoveredEventCount: 0,
+    nativeRuntimePlaybackCaptureLastRecoveryReason: "",
+    nativeRuntimePlaybackCaptureLastRecoveryAt: 0,
+    nativeRuntimePlaybackCaptureSuspended: false,
     nativeRuntimeVideoFrameIntervalSampleCount: 119,
     nativeRuntimeVideoFrameIntervalAverageMs: 33.3,
     nativeRuntimeVideoFrameIntervalMaxMs: 42,
     nativeRuntimeVideoFrameIntervalJitterMs: 8.7,
+    nativeRuntimeAvSyncStatus: "in-sync",
+    nativeRuntimeAvSyncSkewMs: 8,
+    nativeRuntimeAvSyncMaxAbsSkewMs: 34,
+    nativeRuntimeAvSyncSampleCount: 3_600,
+    nativeRuntimeAvSyncOutOfSyncSampleCount: 0,
+    nativeRuntimeAvSyncIncidentCount: 0,
+    nativeRuntimeAvSyncCriticalIncidentCount: 0,
+    nativeRuntimeAvSyncMaxConsecutiveOutOfSyncSamples: 0,
+    nativeRuntimeLive2dSourceCount: 0,
     nativeRuntimeStillImageAssetCount: 1,
     nativeRuntimeStillImageAssetLoadedCount: 1,
     nativeRuntimeStillImageAssetMissingCount: 0,
@@ -652,8 +973,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     nativeRuntimeStillImageAssetAppGroupCompositedCount: devicePlatform === "ios" ? 1 : 0,
     nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: devicePlatform === "ios" ? 921_600 : 0,
     monitorHoldStatus: "pass",
-    monitorHoldSampleCount: 3,
-    monitorHoldDurationSeconds: 65,
+    monitorHoldSampleCount: 180,
+    monitorHoldDurationSeconds: 1800,
     monitorHoldStability: "stable",
     monitorHoldAverageBitrateKbps: 4_400,
     monitorHoldMinimumBitrateKbps: 4_100,
@@ -666,6 +987,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     faceTrackingRuntimeAgeMs: 120,
     faceTrackingFaceLandmarkConfidence: 0.82,
     faceTrackingFaceLandmarkReady: true,
+    faceTrackingLandmarkMotionScale: 0.892,
+    faceTrackingFaceControlScale: 0.892,
     faceTrackingPreparedPngTuberCount: 1,
     faceTrackingVisibleVrmCount: 0,
     faceTrackingNativeVrmRendererReady: false,
@@ -681,6 +1004,17 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     faceTrackingRigHighFidelityScore: 100,
     faceTrackingRigHighFidelityGrade: "ready",
     audioStatus: "pass",
+    audioMicExpected: true,
+    audioMicActivityStatus: "pass",
+    audioMicActivitySource: "native-pcm",
+    audioMicActivityObservationCount: 3,
+    audioMicActivityPeakLevel: 0.2,
+    audioMicActivityActivePercent: 100,
+    audioMicActivitySessionId: `session-${devicePlatform}`,
+    audioMicActivityObservedAt: capturedAt,
+    audioMicActivitySessionStartedAt: new Date(Date.parse(capturedAt) - 5 * 60 * 1_000).toISOString(),
+    audioMicActivitySessionEndedAt: capturedAt,
+    audioMicActivityFreshAtEnd: true,
     audioOutputRoute: "wired-headphones",
     audioMonitorHeadphonesOnly: true,
     audioNativeMonitorRoute: "wired-headphones",
@@ -690,18 +1024,45 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     audioNativeMonitorDroppedFrames: 0,
     audioNativeMonitorWrittenBuffers: 48,
     audioNativeMonitorDroppedBuffers: 0,
+    audioNativeMonitorRunning: true,
+    audioMonitorRecoveryCount: 0,
+    audioMonitorRecoveryFailureCount: 0,
+    audioMonitorLastRecoveryReason: "",
+    audioMonitorSuspended: false,
     audioMonitorLatencyStatus: "pass",
     audioMonitorLatencyMs: 92,
     audioMonitorLatencyBudgetMs: 180,
     audioMonitorLatencySource: "native-route-monitor",
     audioMonitorTuningNote: "Wired monitor route measured under release load.",
     chatReadoutStatus: "pass",
+    chatReadoutPlatformChatEnabled: true,
+    chatReadoutReaderEnabled: true,
+    chatReadoutConnectionPhase: "connected",
+    chatReadoutConnectionLabel: "Connected",
+    chatReadoutConnectionMessage: "YouTube Live chat is connected.",
     chatReadoutSpokenMessageCount: 1,
     chatReadoutSpeechFailureCount: 0,
     qualityAutomationStatus: "pass",
     qualityAutomationLiveUpdateCount: 1,
     qualityAutomationNextTargetCount: 0,
     qualityAutomationFailureCount: 0,
+    nativeRuntimeBitrateAdaptationStatus: "reduced",
+    nativeRuntimeControlOwner: "native",
+    nativeRuntimeControllerState: "reduced",
+    nativeRuntimeBaselineTargetKbps: 3_500,
+    nativeRuntimeEffectiveTargetKbps: 2_500,
+    nativeRuntimeFloorTargetKbps: 1_200,
+    nativeRuntimePendingTargetKbps: 0,
+    nativeRuntimeAutomaticReductionCount: 1,
+    nativeRuntimeAutomaticRestorationCount: 0,
+    nativeRuntimeLastDecisionAt: capturedAt,
+    nativeRuntimeInitialVideoBitrateKbps: 3_500,
+    nativeRuntimeRequestedVideoBitrateKbps: 2_500,
+    nativeRuntimeAppliedVideoBitrateKbps: 2_500,
+    nativeRuntimeMinimumAppliedVideoBitrateKbps: 2_500,
+    nativeRuntimeLiveVideoBitrateUpdateCount: 1,
+    nativeRuntimeLiveVideoBitrateUpdateFailureCount: 0,
+    nativeRuntimeLastVideoBitrateUpdateAt: capturedAt,
     platformPublishingPlatform: "youtube-live",
     platformPublishingStatus: "pass",
     platformPublishingFreshnessStatus: "fresh",
@@ -711,6 +1072,8 @@ function supportBundleManifestRun(devicePlatform, fingerprint) {
     platformPublishingYoutubeHasBroadcastId: true,
     platformPublishingYoutubeHasStreamId: true,
     platformPublishingYoutubeBroadcastStatus: "live",
+    platformPublishingYoutubeBoundStreamId: "stream-1",
+    platformPublishingYoutubeBroadcastPrivacyStatus: "public",
     platformPublishingYoutubeStreamStatus: "active",
     platformPublishingYoutubeHealthStatus: "ok",
     platformPublishingYoutubeHealthIssueCount: 0,

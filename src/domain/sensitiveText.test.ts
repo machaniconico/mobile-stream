@@ -8,12 +8,83 @@ describe("sensitive text redaction", () => {
 
     const redacted = redactSensitiveText(text);
 
-    expect(redacted).toContain("access_token=[redacted]");
+    expect(redacted).toContain("[oauth callback redacted]");
     expect(redacted).toContain("code=[redacted]");
     expect(redacted).toContain("refresh_token=[redacted]");
+    expect(redacted).not.toContain("mobilelivecaster://oauth");
     expect(redacted).not.toContain("tw-access-secret");
     expect(redacted).not.toContain("yt-code-secret");
     expect(redacted).not.toContain("yt-refresh-secret");
+  });
+
+  it("redacts credential-bearing mobile OAuth callback URLs as whole tokens", () => {
+    const text =
+      "callbacks mobilelivecaster://oauth/youtube?code=yt-code-secret. " +
+      "com.mobilelivecaster.app:/oauth/twitch#access_token=tw-access-secret, " +
+      "redirect_uri=com.mobilelivecaster.app:/oauth/youtube";
+
+    const redacted = redactSensitiveText(text);
+
+    expect(redacted).toContain("[oauth callback redacted].");
+    expect(redacted).toContain("[oauth callback redacted],");
+    expect(redacted).toContain("redirect_uri=com.mobilelivecaster.app:/oauth/youtube");
+    expect(redacted).not.toContain("yt-code-secret");
+    expect(redacted).not.toContain("tw-access-secret");
+    expect(redacted).not.toContain("mobilelivecaster://oauth/youtube?");
+    expect(redacted).not.toContain("com.mobilelivecaster.app:/oauth/twitch#");
+  });
+
+  it("redacts OAuth authorization URLs as whole tokens", () => {
+    const googleAuthorizationUrl =
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=yt-client&redirect_uri=com.mobilelivecaster.app%3A%2Foauth%2Fyoutube&response_type=code&state=oauth-state-secret&code_challenge=pkce-challenge-secret&code_challenge_method=S256";
+    const twitchAuthorizationUrl =
+      "https://id.twitch.tv/oauth2/authorize?client_id=tw-client&redirect_uri=mobilelivecaster%3A%2F%2Foauth%2Ftwitch&response_type=token&scope=chat%3Aread&state=twitch-state-secret";
+
+    const redacted = redactSensitiveText(`open ${googleAuthorizationUrl}. then ${twitchAuthorizationUrl},`);
+
+    expect(redacted).toContain("[oauth authorization redacted].");
+    expect(redacted).toContain("[oauth authorization redacted],");
+    expect(redacted).not.toContain("accounts.google.com/o/oauth2/v2/auth");
+    expect(redacted).not.toContain("id.twitch.tv/oauth2/authorize");
+    expect(redacted).not.toContain("oauth-state-secret");
+    expect(redacted).not.toContain("pkce-challenge-secret");
+    expect(redacted).not.toContain("twitch-state-secret");
+  });
+
+  it("redacts OAuth device-code values and activation URLs", () => {
+    const activationUrl = "https://www.twitch.tv/activate?public=true&device-code=ABCD-EFGH";
+    const text =
+      `${activationUrl}. device_code=device-secret user_code=user-secret ` +
+      '{"deviceCode":"camel-device-secret","userCode":"camel-user-secret","verificationUriComplete":"https://www.twitch.tv/activate?device-code=IJKL-MNOP"}';
+
+    const redacted = redactSensitiveText(text);
+
+    expect(redacted).toContain("[oauth device activation redacted].");
+    expect(redacted).toContain("device_code=[redacted]");
+    expect(redacted).toContain("user_code=[redacted]");
+    expect(redacted).toContain('"deviceCode":"[redacted]"');
+    expect(redacted).toContain('"userCode":"[redacted]"');
+    expect(redacted).toContain('"verificationUriComplete":"[redacted]"');
+    expect(redacted).not.toContain("www.twitch.tv/activate");
+    expect(redacted).not.toContain("ABCD-EFGH");
+    expect(redacted).not.toContain("user-secret");
+    expect(redacted).not.toContain("camel-device-secret");
+    expect(redacted).not.toContain("camel-user-secret");
+  });
+
+  it("redacts Discord webhook URLs as whole credential tokens", () => {
+    const webhookUrl =
+      "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz.ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890";
+    const legacyWebhookUrl =
+      "https://discordapp.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz.ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890";
+
+    const redacted = redactSensitiveText(`failed ${webhookUrl}. fallback ${legacyWebhookUrl},`);
+
+    expect(redacted).toContain("[discord webhook redacted].");
+    expect(redacted).toContain("[discord webhook redacted],");
+    expect(redacted).not.toContain("discord.com/api/webhooks/123456789012345678");
+    expect(redacted).not.toContain("discordapp.com/api/webhooks/123456789012345678");
+    expect(redacted).not.toContain("abcdefghijklmnopqrstuvwxyz");
   });
 
   it("prioritizes OAuth key redaction before phone-like number redaction", () => {
@@ -49,6 +120,83 @@ describe("sensitive text redaction", () => {
     expect(redacted).not.toContain("client-secret-value");
     expect(redacted).not.toContain("custom-oauth-token-secret");
     expect(redacted).not.toContain("bearer-token-secret");
+  });
+
+  it("redacts credential-bearing HTTP-style headers", () => {
+    const text = "X-API-Key: abc123 Client-Secret: client123 OAuth-Token: oauth123";
+
+    const redacted = redactSensitiveText(text);
+
+    expect(redacted).toContain("X-API-Key: [redacted]");
+    expect(redacted).toContain("Client-Secret: [redacted]");
+    expect(redacted).toContain("OAuth-Token: [redacted]");
+    expect(redacted).not.toContain("abc123");
+    expect(redacted).not.toContain("client123");
+    expect(redacted).not.toContain("oauth123");
+  });
+
+  it("redacts structured credential headers in JSON objects and bracket assignments", () => {
+    const text =
+      '{"X-API-Key":"alpha-alpha-alpha-1234","Authorization":"Bearer bravo-bravo-bravo-1234"} ' +
+      'headers["Client-Secret"] = "charlie-charlie-1234";';
+
+    const redacted = redactSensitiveText(text);
+
+    expect(redacted).toContain('"X-API-Key":"[redacted]"');
+    expect(redacted).toContain('"Authorization":"[redacted]"');
+    expect(redacted).toContain('headers["Client-Secret"] = "[redacted]"');
+    expect(redacted).not.toContain("alpha-alpha-alpha-1234");
+    expect(redacted).not.toContain("bravo-bravo-bravo-1234");
+    expect(redacted).not.toContain("charlie-charlie-1234");
+  });
+
+  it("redacts Twitch IRC oauth commands and RTMP publish URL stream keys", () => {
+    const text =
+      "PASS oauth:twitch-oauth-secret-1234 " +
+      "rtmps://a.rtmp.youtube.com/live2/youtube-stream-key-1234?backup=1 " +
+      "rtmp://live.twitch.tv/app/twitch-stream-key-5678";
+
+    const redacted = redactSensitiveText(text);
+
+    expect(redacted).toContain("PASS oauth:[redacted]");
+    expect(redacted).toContain("rtmps://a.rtmp.youtube.com/live2/[redacted]");
+    expect(redacted).toContain("rtmp://live.twitch.tv/app/[redacted]");
+    expect(redacted).not.toContain("twitch-oauth-secret-1234");
+    expect(redacted).not.toContain("youtube-stream-key-1234");
+    expect(redacted).not.toContain("twitch-stream-key-5678");
+  });
+
+  it("redacts high-signal API keys and tokens", () => {
+    const googleApiKey = ["AI", "za", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000"].join("");
+    const openAiKey = ["sk", "-proj-", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"].join("");
+    const githubToken = ["gh", "p_", "cccccccccccccccccccccccccccccc0000"].join("");
+    const jwtToken = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJzZW5zaXRpdmUtdGV4dCJ9",
+      "c2lnbmF0dXJlMTIzNDU2Nzg5MA"
+    ].join(".");
+
+    const redacted = redactSensitiveText(`keys ${googleApiKey} ${openAiKey} ${githubToken} ${jwtToken}`);
+
+    expect(redacted).toBe("keys [redacted] [redacted] [redacted] [redacted]");
+    expect(redacted).not.toContain(googleApiKey);
+    expect(redacted).not.toContain(openAiKey);
+    expect(redacted).not.toContain(githubToken);
+    expect(redacted).not.toContain(jwtToken);
+  });
+
+  it("redacts private key blocks", () => {
+    const privateKeyBlock = [
+      ["-----BEGIN ", "PRIVATE KEY-----"].join(""),
+      "not-a-real-key",
+      ["-----END ", "PRIVATE KEY-----"].join("")
+    ].join("\n");
+
+    const redacted = redactSensitiveText(`before ${privateKeyBlock} after`);
+
+    expect(redacted).toBe("before [redacted] after");
+    expect(redacted).not.toContain("not-a-real-key");
+    expect(redacted).not.toContain(privateKeyBlock);
   });
 
   it("redacts personal contact details and invite links", () => {
