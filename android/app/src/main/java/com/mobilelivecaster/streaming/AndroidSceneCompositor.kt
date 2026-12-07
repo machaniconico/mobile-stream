@@ -22,6 +22,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.pedro.encoder.input.gl.render.filters.`object`.BaseObjectFilterRender
 import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.library.generic.GenericStream
+import com.pedro.library.view.GlInterface
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -172,12 +173,14 @@ object AndroidSceneCompositor {
 
     fun setVrmFrameReadyListener(listener: (() -> Unit)?) {
         AndroidVrmRenderer.setFrameReadyListener(listener)
+        AndroidLive2DRenderer.setFrameReadyListener(listener)
     }
 
     fun release() {
         stillImageBitmapCache.clear()
         vrmMetadataCache.clear()
         AndroidVrmRenderer.release()
+        AndroidLive2DRenderer.release()
     }
 
     fun prepareCanvas(context: Context, renderGraphJson: String): CanvasComposition {
@@ -186,8 +189,6 @@ object AndroidSceneCompositor {
                 result = AndroidCompositionResult(appliedCount = 0, skippedCount = 0, skippedKinds = emptySet(), parseFailed = true),
                 overlays = emptyList()
             )
-        val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
-
         val primaryScreenOrder = renderNodes
             .filter { node -> node.kind == "screen" }
             .minOfOrNull { node -> node.order }
@@ -226,6 +227,7 @@ object AndroidSceneCompositor {
             renderNodes,
             AndroidVrmRenderer.evidenceFor(vrmSourceReferences(renderNodes))
         )
+        val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
 
         return CanvasComposition(
             result = AndroidCompositionResult(
@@ -254,10 +256,18 @@ object AndroidSceneCompositor {
         renderGraphJson: String,
         outputWidth: Int,
         outputHeight: Int
+    ): AndroidCompositionResult =
+        applyToGlInterface(context, stream.getGlInterface(), renderGraphJson, outputWidth, outputHeight)
+
+    internal fun applyToGlInterface(
+        context: Context,
+        glInterface: GlInterface,
+        renderGraphJson: String,
+        outputWidth: Int,
+        outputHeight: Int
     ): AndroidCompositionResult {
         val renderNodes = parseRenderGraph(renderGraphJson)
             ?: return AndroidCompositionResult(appliedCount = 0, skippedCount = 0, skippedKinds = emptySet(), parseFailed = true)
-        val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
 
         val primaryScreenOrder = renderNodes
             .filter { node -> node.kind == "screen" }
@@ -268,7 +278,7 @@ object AndroidSceneCompositor {
             .filter { node -> node.kind != "screen" && (primaryScreenOrder == null || node.order > primaryScreenOrder) }
             .sortedBy { node -> node.order }
 
-        stream.getGlInterface().clearFilters()
+        glInterface.clearFilters()
 
         var appliedCount = 0
         val appliedKinds = mutableListOf<String>()
@@ -287,7 +297,7 @@ object AndroidSceneCompositor {
             }
 
             applyTransform(filterItem, node, pngTuberMotion, outputWidth, outputHeight)
-            stream.getGlInterface().addFilter(filterItem.filter)
+            glInterface.addFilter(filterItem.filter)
             recordStillImageAssetComposited(stillImageEvidence, node)
             appliedCount += 1
             appliedKinds.add(resolveAppliedKind(node))
@@ -300,6 +310,7 @@ object AndroidSceneCompositor {
             renderNodes,
             AndroidVrmRenderer.evidenceFor(vrmSourceReferences(renderNodes))
         )
+        val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
 
         return AndroidCompositionResult(
             appliedCount = appliedCount,
@@ -328,6 +339,7 @@ object AndroidSceneCompositor {
         return when (node.kind) {
             "pngtuber" -> createPngTuberFilter(context, node, stillImageEvidence, requireNotNull(pngTuberMotion))
             "vrm" -> createVrmFilter(context, node)?.let { filter -> RootEncoderFilterItem(filter) }
+            "live2d" -> createLive2DFilter(context, node)?.let { filter -> RootEncoderFilterItem(filter) }
             "text" -> createTextFilter(node)?.let { filter -> RootEncoderFilterItem(filter) }
             "chat" -> createChatFilter(node)?.let { filter -> RootEncoderFilterItem(filter) }
             "solid" -> RootEncoderFilterItem(createSolidFilter(node))
@@ -349,6 +361,23 @@ object AndroidSceneCompositor {
             sourceId = node.id,
             modelUri = node.payload.optString("modelUri"),
             poseJson = node.payload.optString("vrmRuntimePoseJson")
+        )
+
+    private fun createLive2DFilter(context: Context, node: RenderGraphNode): ImageObjectFilterRender? {
+        val bitmap = createLive2DBitmap(context, node) ?: return null
+        // RootEncoder recycles the bitmap it uploads, so the filter needs its own copy.
+        val filterBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        return ImageObjectFilterRender().apply {
+            setImage(filterBitmap)
+        }
+    }
+
+    private fun createLive2DBitmap(context: Context, node: RenderGraphNode): Bitmap? =
+        AndroidLive2DRenderer.frameFor(
+            context = context,
+            sourceId = node.id,
+            modelJsonUri = node.payload.optString("modelJsonUri"),
+            poseJson = node.payload.optString("live2dRuntimePoseJson")
         )
 
     private fun createPngTuberFilter(
@@ -556,6 +585,7 @@ object AndroidSceneCompositor {
     ): Bitmap? =
         when (node.kind) {
             "vrm" -> createVrmBitmap(context, node)
+            "live2d" -> createLive2DBitmap(context, node)
             "text" -> createTextBitmap(node)
             "chat" -> createChatBitmap(node)
             "solid" -> createSolidBitmap(node)
@@ -1219,23 +1249,17 @@ object AndroidSceneCompositor {
                 releaseTrustVerified = false
             )
         }
-        val sdkFingerprintVerified = sdkStatus.fingerprint.matches(Regex("^[0-9a-f]{64}$"))
-
-        return AndroidLive2DPoseSummary(
+        val poseSummary = AndroidLive2DPoseSummary(
             sourceCount = live2dNodes.size,
             posePayloadCount = posePayloadCount,
             activePoseCount = activePoseCount,
             missingPoseCount = missingPoseCount,
-            runtimeStatuses = runtimeStatuses,
-            rendererStatus = if (sdkStatus.available) "sdk-bound-renderer-missing" else "unavailable",
-            rendererBackend = if (sdkStatus.available) "cubism-native-opengles-binding" else "none",
-            sdkAvailable = sdkStatus.available,
-            sdkCoreVersion = sdkStatus.coreVersion,
-            sdkFingerprintVerified = sdkFingerprintVerified,
-            sdkMode = sdkStatus.mode,
-            sdkReleaseTrustVerified = sdkStatus.releaseTrustVerified,
-            renderMissingCount = live2dNodes.size
+            runtimeStatuses = runtimeStatuses
         )
+        val sources = live2dNodes.map { node ->
+            AndroidLive2DSourceReference(node.id, node.payload.optString("modelJsonUri"))
+        }
+        return mergeLive2DRendererEvidence(poseSummary, AndroidLive2DRenderer.evidenceFor(sources), sdkStatus)
     }
 
     private fun summarizeVrmPosePayloads(

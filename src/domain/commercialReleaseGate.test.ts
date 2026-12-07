@@ -1486,7 +1486,10 @@ describe("commercial release gate", () => {
     ["missing release trust", { nativeRuntimeLive2dSdkReleaseTrustVerified: false }],
     ["missing rendered pixels", { nativeRuntimeLive2dRenderedPixelCount: 0 }],
     ["missing pose application", { nativeRuntimeLive2dPoseAppliedSourceCount: 0 }],
-    ["non-production renderer backend", { nativeRuntimeLive2dRendererBackend: "canvas-preview" }]
+    ["non-production renderer backend", { nativeRuntimeLive2dRendererBackend: "canvas-preview" }],
+    ["fake test backend", { nativeRuntimeLive2dRendererBackend: "fake-test-pattern" }],
+    ["binding-only backend", { nativeRuntimeLive2dRendererBackend: "cubism-native-opengles-binding" }],
+    ["clamped renderer status", { nativeRuntimeLive2dRendererStatus: "unavailable" as const }]
   ])("blocks Live2D native runtime claims with %s", (_label, override) => {
     const bundle = supportBundle({
       summary: {
