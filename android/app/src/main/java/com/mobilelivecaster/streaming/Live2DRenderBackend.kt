@@ -32,4 +32,4 @@ internal object Live2DRenderBackendNames {
     const val CUBISM_OPENGLES = "cubism-native-opengles"
 }
 
-internal object Live2DProductionBackendProvider { fun create(context: Context): Live2DRenderBackendFactory<Bitmap>? = null }
+internal object Live2DProductionBackendProvider { fun create(context: Context): Live2DRenderBackendFactory<Bitmap>? = CubismNativeLive2DBackendProvider.resolve(context) }

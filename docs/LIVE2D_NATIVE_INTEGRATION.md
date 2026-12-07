@@ -13,6 +13,25 @@ Framework are linked, the renderer reports decoded and composited frame evidence
 and physical iOS and Android streams pass validation. Pose-payload presence alone
 is not renderer proof.
 
+## Android OpenGL ES backend
+
+An Android build with a verified Cubism Native SDK renders imported packages
+through the existing Live2D compositor paths. The backend uses an EGL pbuffer
+and publishes 512 × 768 transparent, premultiplied frames with the model canvas
+centered and fitted to the output. It applies the resolved pose parameters and
+the optional package pose3 part configuration. A blank pose renders the
+neutral model and contributes zero pose applications to release evidence.
+Motion, expressions, physics, breathing and autonomous blinking are separate
+from this backend.
+
+The coordinator throttles draws to about 5.5 fps. On failure the overlay is
+transparent and a new request can retry after three seconds. The renderer bounds
+moc data to 32 MiB and textures to 16 images, a 2048-pixel long edge and 64 MiB
+of decoded data. CMake embeds shaders from the verified SDK into build output.
+Builds without the SDK report the renderer as unavailable. A development SDK
+build can report rendered frames while the commercial release gate still
+requires release trust.
+
 ## Official SDK boundary
 
 Cubism SDK for Native has three relevant parts:

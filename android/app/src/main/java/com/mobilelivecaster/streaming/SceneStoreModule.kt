@@ -56,7 +56,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         private const val VALIDATION_RUNS_JSON = "validation_runs_json"
         private const val VALIDATION_RUNS_ENCRYPTED = "validation_runs_encrypted_v1"
         private const val VALIDATION_RUNS_PURPOSE = "validation-runs-v1"
-        private const val SCENE_ASSETS_DIR = "scene-assets"
+        internal const val SCENE_ASSETS_DIR = "scene-assets"
         private const val STILL_IMAGE_PICK_REQUEST_CODE = 42071
         private const val VRM_MODEL_PICK_REQUEST_CODE = 42072
         private const val LIVE2D_MODEL_PICK_REQUEST_CODE = 42073

@@ -9,6 +9,8 @@ target_compile_options(live2d_package_store_posix PRIVATE -Wall -Wextra -Werror)
 
 if(ANDROID)
     add_library(livecaster_package_store SHARED
+        CubismNativeLive2DRendererJni.cpp
+        Live2DFrameReadback.cpp
         Live2DNativeSdkProbe.cpp
         Live2DPackageNativeStore.cpp)
     target_include_directories(livecaster_package_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
