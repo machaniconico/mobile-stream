@@ -1,5 +1,25 @@
 # Implementation Status
 
+## Verification Levels
+
+Every item under "Implemented Now" is at one of these levels. Unless an item says otherwise, read it as **Automated**.
+
+- **Automated**: code plus automated tests (unit, contract, CI). Says nothing about real hardware or live platforms.
+- **Device-unverified**: not yet exercised on a physical iOS/Android device or against a live YouTube/Twitch account.
+- **Not implemented**: no working code path; see "Not Implemented Yet" below.
+
+As of 2026-12-07, no feature has recorded physical-device or live-platform verification evidence in this repository, so every "Implemented Now" item is also Device-unverified. Top gaps:
+
+1. End-to-end RTMP/RTMPS publishing from physical iOS/Android devices to YouTube Live and Twitch.
+2. Live2D native pixel rendering (import, manifest validation, and the Android SDK probe exist; Live2D scenes are blocked from public streaming).
+3. VRM native rendering on physical devices (no MToon reproduction) and long-session thermal/memory behavior.
+4. iOS signed archive/export with an Apple account and real-device store screenshots.
+5. Voice changer quality and high-accuracy single-image auto-rig.
+
+Platform limit (not a gap we can close): Twitch stream-key reset is impossible because Twitch has no public API for it; only Helix channel-info sync is available.
+
+To record evidence, run the physical-device preflight and runbook (`npm run verify:physical-devices -- --report-json .artifacts/physical-device-preflight.json`, implemented in `scripts/verify-physical-devices.mjs`; setup steps are in the README next to that command), then record in-app validation evidence from the same run.
+
 ## Implemented Now
 
 - TypeScript app scaffold with Vite.
