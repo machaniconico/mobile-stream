@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -83,33 +83,38 @@ describe("Android Live2D native renderer evidence", () => {
     expect(probe).not.toContain("return JNI_TRUE;");
   });
 
-  it("keeps renderer and pixel evidence fail-closed until a real Cubism render pass exists", () => {
-    const compositor = read(
-      "android",
-      "app",
-      "src",
-      "main",
-      "java",
-      "com",
-      "mobilelivecaster",
-      "streaming",
-      "AndroidSceneCompositor.kt"
-    );
-    const module = read(
-      "android",
-      "app",
-      "src",
-      "main",
-      "java",
-      "com",
-      "mobilelivecaster",
-      "streaming",
-      "LiveCasterModule.kt"
-    );
+  it("keeps renderer evidence fail-closed without a production Live2D backend", () => {
+    const streamingFiles = listKotlinFiles(streamingMainDir);
+    const compositor = readStreaming("AndroidSceneCompositor.kt");
+    const module = readStreaming("LiveCasterModule.kt");
+    const allStreaming = streamingFiles.map((file) => readFileSync(file, "utf8"));
 
-    expect(compositor).toContain('"sdk-bound-renderer-missing"');
-    expect(compositor).toContain('"unavailable"');
-    expect(compositor).toContain("renderMissingCount = live2dNodes.size");
+    expect(
+      allStreaming.some(
+        (source) => source.includes('"sdk-bound-renderer-missing"') && source.includes('"unavailable"')
+      )
+    ).toBe(true);
+    expect(allStreaming.some((source) => /rendererStatus\s*=\s*"ready"/.test(source))).toBe(false);
+
+    const backendFile = join(streamingMainDir, "Live2DRenderBackend.kt");
+    expect(existsSync(backendFile)).toBe(true);
+    const backend = readFileSync(backendFile, "utf8");
+    const provider = backend.match(/object\s+Live2DProductionBackendProvider\s*\{[^\n]*\}/);
+    expect(provider).not.toBeNull();
+    expect(provider[0]).toMatch(/fun\s+create\([^)]*\)[^=\n]*=\s*null\b/);
+
+    const factoryImplementationPatterns = [
+      /\boverride\s+va[lr]\s+backendName\b/,
+      /\bLive2DRenderBackendFactory\s*<[^<>]*>\s+by\b/,
+      /\bimplements\b[^{]*\bLive2DRenderBackendFactory\b/
+    ];
+    const mainJavaSources = listFiles(join(repositoryRoot, "android", "app", "src", "main", "java"))
+      .filter((file) => /\.(kt|java)$/.test(file))
+      .map((file) => readFileSync(file, "utf8"));
+    for (const pattern of factoryImplementationPatterns) {
+      expect(mainJavaSources.some((source) => pattern.test(source)), String(pattern)).toBe(false);
+    }
+
     expect(compositor).not.toContain('rendererStatus = "ready"');
     expect(module).toContain('putString("live2dRendererStatus"');
     expect(module).toContain('putDouble("live2dRenderedPixelCount"');
@@ -117,4 +122,124 @@ describe("Android Live2D native renderer evidence", () => {
     expect(module).toContain('putString("live2dSdkMode"');
     expect(module).toContain('putBoolean("live2dSdkReleaseTrustVerified"');
   });
+
+  it("keeps the fake Live2D backend out of shipped sources and out of the release gate", () => {
+    const mainRoot = join(repositoryRoot, "android", "app", "src", "main");
+    const mainFiles = listFiles(mainRoot).filter((file) => /\.(kt|java|cpp|h|mm|ts|json|xml|gradle)$/.test(file));
+    const offenders = mainFiles.filter((file) => {
+      const source = readFileSync(file, "utf8");
+      return source.includes("fake-test-pattern") || /Fake\w*Live2D/.test(source);
+    });
+    expect(offenders).toEqual([]);
+
+    const installers = mainFiles.filter((file) =>
+      readFileSync(file, "utf8").includes("installBackendFactoryForTest(")
+    );
+    expect(installers.map((file) => file.split("/").pop())).toEqual(["AndroidLive2DRenderer.kt"]);
+
+    const fake = read(
+      "android",
+      "app",
+      "src",
+      "test",
+      "java",
+      "com",
+      "mobilelivecaster",
+      "streaming",
+      "FakeLive2DRenderBackend.kt"
+    );
+    const fakeName = fake.match(/const\s+val\s+BACKEND_NAME\s*=\s*"([^"]+)"/)?.[1];
+    expect(fakeName).toBeTruthy();
+    const gate = read("src", "domain", "commercialReleaseGate.ts");
+    expect(gate).toContain('"cubism-native-metal"');
+    expect(gate).toContain('"cubism-native-opengles"');
+    expect(fakeName).not.toBe("cubism-native-metal");
+    expect(fakeName).not.toBe("cubism-native-opengles");
+  });
+
+  it("routes live2d through both compositor paths and the shared lifecycle", () => {
+    const compositor = readStreaming("AndroidSceneCompositor.kt");
+    const filterBlock = functionBlock(compositor, "private fun createFilter(");
+    const canvasBlock = functionBlock(compositor, "private fun createCanvasBitmap(");
+
+    expect(filterBlock).toContain('"live2d" ->');
+    expect(filterBlock).toContain("createLive2DFilter(");
+    expect(functionBlock(compositor, "private fun createLive2DFilter(")).toContain("createLive2DBitmap(");
+    expect(canvasBlock).toContain('"live2d" ->');
+    expect(canvasBlock).toContain("createLive2DBitmap(");
+
+    expect(functionBlock(compositor, "fun release(")).toContain("AndroidLive2DRenderer.release()");
+    expect(functionBlock(compositor, "fun setVrmFrameReadyListener(")).toContain(
+      "AndroidLive2DRenderer.setFrameReadyListener("
+    );
+  });
+
+  it("adds no Cubism or JNI code to the renderer skeleton", () => {
+    const skeletonFiles = listKotlinFiles(streamingMainDir).filter((file) => {
+      const name = file.split("/").pop();
+      return /^AndroidLive2DRender.*\.kt$/.test(name) || name === "Live2DRenderBackend.kt";
+    });
+    const names = skeletonFiles.map((file) => file.split("/").pop());
+    expect(names).toContain("Live2DRenderBackend.kt");
+    expect(names).toContain("AndroidLive2DRenderCoordinator.kt");
+    expect(names).toContain("AndroidLive2DRenderer.kt");
+
+    const forbiddenPatterns = [
+      /\bexternal\s+fun\b/,
+      /\bSystem\s*\.\s*load(?:Library)?\s*\(/,
+      /\bandroid\.opengl\b/,
+      /\bjavax\.microedition\.khronos\b/,
+      /\bGLES\d{2}(?:Ext)?\b/,
+      /\bEGL(?:\d{2}|Ext|Context|Display|Surface|Config)\b/,
+      /\bGL(?:Utils|SurfaceView)\b/,
+      /\bcsm[A-Z]\w*/,
+      /\bLive2DCubism\w*/,
+      /\bcom\.live2d\b/
+    ];
+    for (const file of skeletonFiles) {
+      const source = readFileSync(file, "utf8");
+      for (const pattern of forbiddenPatterns) {
+        expect(pattern.test(source), `${file} matches ${pattern}`).toBe(false);
+      }
+    }
+    expect(readStreaming("Live2DRenderBackend.kt")).toContain(
+      'const val CUBISM_OPENGLES = "cubism-native-opengles"'
+    );
+  });
 });
+
+const streamingMainDir = join(
+  repositoryRoot,
+  "android",
+  "app",
+  "src",
+  "main",
+  "java",
+  "com",
+  "mobilelivecaster",
+  "streaming"
+);
+
+function readStreaming(name) {
+  return readFileSync(join(streamingMainDir, name), "utf8");
+}
+
+function listFiles(directory) {
+  return readdirSync(directory).flatMap((entry) => {
+    const path = join(directory, entry);
+    return statSync(path).isDirectory() ? listFiles(path) : [path];
+  });
+}
+
+function listKotlinFiles(directory) {
+  return listFiles(directory).filter((file) => file.endsWith(".kt"));
+}
+
+// Returns the source from the function header to the next top-level (4-space indented) member.
+function functionBlock(source, header) {
+  const start = source.indexOf(header);
+  expect(start, `${header} not found`).toBeGreaterThanOrEqual(0);
+  const rest = source.slice(start + header.length);
+  const next = rest.search(/\n    (?:private |internal |fun |override |data |class |object |val |var |@)/);
+  return source.slice(start, next === -1 ? source.length : start + header.length + next);
+}
