@@ -83,7 +83,7 @@ describe("Android Live2D native renderer evidence", () => {
     expect(probe).not.toContain("return JNI_TRUE;");
   });
 
-  it("keeps renderer evidence fail-closed without a production Live2D backend", () => {
+  it("exposes exactly one production Live2D backend behind the SDK availability check", () => {
     const streamingFiles = listKotlinFiles(streamingMainDir);
     const compositor = readStreaming("AndroidSceneCompositor.kt");
     const module = readStreaming("LiveCasterModule.kt");
@@ -96,24 +96,30 @@ describe("Android Live2D native renderer evidence", () => {
     ).toBe(true);
     expect(allStreaming.some((source) => /rendererStatus\s*=\s*"ready"/.test(source))).toBe(false);
 
-    const backendFile = join(streamingMainDir, "Live2DRenderBackend.kt");
-    expect(existsSync(backendFile)).toBe(true);
-    const backend = readFileSync(backendFile, "utf8");
+    const mainJavaFiles = listFiles(join(repositoryRoot, "android", "app", "src", "main", "java")).filter((file) =>
+      /\.(kt|java)$/.test(file)
+    );
+    const backendNameFiles = mainJavaFiles.filter((file) =>
+      /\boverride\s+va[lr]\s+backendName\b/.test(readFileSync(file, "utf8"))
+    );
+    expect(backendNameFiles.map((file) => file.split("/").pop())).toEqual(["CubismNativeLive2DBackend.kt"]);
+    expect(readFileSync(backendNameFiles[0], "utf8")).toMatch(
+      /override\s+va[lr]\s+backendName\b[^\n=]*=\s*Live2DRenderBackendNames\.CUBISM_OPENGLES\b/
+    );
+
+    const backend = readStreaming("Live2DRenderBackend.kt");
     const provider = backend.match(/object\s+Live2DProductionBackendProvider\s*\{[^\n]*\}/);
     expect(provider).not.toBeNull();
-    expect(provider[0]).toMatch(/fun\s+create\([^)]*\)[^=\n]*=\s*null\b/);
+    expect(provider[0]).toMatch(/fun\s+create\([^)]*\)[^=\n]*=\s*CubismNativeLive2DBackendProvider\.resolve\(/);
 
-    const factoryImplementationPatterns = [
-      /\boverride\s+va[lr]\s+backendName\b/,
-      /\bLive2DRenderBackendFactory\s*<[^<>]*>\s+by\b/,
-      /\bimplements\b[^{]*\bLive2DRenderBackendFactory\b/
-    ];
-    const mainJavaSources = listFiles(join(repositoryRoot, "android", "app", "src", "main", "java"))
-      .filter((file) => /\.(kt|java)$/.test(file))
-      .map((file) => readFileSync(file, "utf8"));
-    for (const pattern of factoryImplementationPatterns) {
-      expect(mainJavaSources.some((source) => pattern.test(source)), String(pattern)).toBe(false);
-    }
+    const mainRoot = join(repositoryRoot, "android", "app", "src", "main");
+    const literalFiles = listFiles(mainRoot).filter(
+      (file) =>
+        /\.(kt|java|cpp|hpp|h|cmake|txt|xml|gradle|pro)$/.test(file) &&
+        readFileSync(file, "utf8").includes('"cubism-native-opengles"')
+    );
+    expect(literalFiles.map((file) => file.split("/").pop())).toEqual(["Live2DRenderBackend.kt"]);
+    expect(backend.split('"cubism-native-opengles"').length - 1).toBe(1);
 
     expect(compositor).not.toContain('rendererStatus = "ready"');
     expect(module).toContain('putString("live2dRendererStatus"');

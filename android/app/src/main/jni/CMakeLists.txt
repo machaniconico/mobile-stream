@@ -169,14 +169,30 @@ if(MLC_LIVE2D_NATIVE_REQUIRED AND
     add_dependencies(Framework mlc_live2d_verify_sdk_inputs)
     target_compile_definitions(Framework PUBLIC CSM_TARGET_ANDROID_ES2)
 
+    include("${CMAKE_CURRENT_LIST_DIR}/Live2dFrameworkShaderEmbed.cmake")
+    set(MLC_LIVE2D_EMBEDDED_SHADERS_SOURCE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/Live2dEmbeddedShaders.cpp")
+    mlc_embed_live2d_shaders(
+        "${MLC_LIVE2D_NATIVE_SDK_ROOT}"
+        "${MLC_LIVE2D_EMBEDDED_SHADERS_SOURCE}")
+    target_sources(livecaster_package_store PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/../cpp/Live2DOffscreenGlTarget.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../cpp/CubismNativeLive2DRenderer.cpp"
+        "${MLC_LIVE2D_EMBEDDED_SHADERS_SOURCE}")
+
+    target_include_directories(livecaster_package_store SYSTEM PRIVATE
+        "${MLC_LIVE2D_NATIVE_SDK_ROOT}/Framework/src")
     target_compile_definitions(livecaster_package_store PRIVATE
         MLC_LIVE2D_NATIVE_SDK_ENABLED=1
         MLC_LIVE2D_NATIVE_SDK_FINGERPRINT="${MLC_LIVE2D_NATIVE_SDK_FINGERPRINT}"
         MLC_LIVE2D_NATIVE_SDK_MODE="${MLC_LIVE2D_NATIVE_SDK_MODE}"
         MLC_LIVE2D_NATIVE_SDK_RELEASE_TRUST_VERIFIED=$<BOOL:${MLC_LIVE2D_NATIVE_SDK_RELEASE_TRUST_VERIFIED}>)
+    target_link_options(livecaster_package_store PRIVATE
+        "LINKER:--wrap=glCompileShader" "LINKER:--wrap=glLinkProgram")
     target_link_libraries(livecaster_package_store PRIVATE
         Framework
         Live2DCubismCore
+        EGL
         GLESv2
         log)
 elseif(MLC_LIVE2D_NATIVE_REQUIRED)

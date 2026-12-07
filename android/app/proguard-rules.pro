@@ -19,3 +19,8 @@
 -keep class com.mobilelivecaster.streaming.Live2DPackageNativeStore {
     native <methods>;
 }
+
+# Cubism OpenGL ES backend JNI entry points bind to this class's binary and method names.
+-keep class com.mobilelivecaster.streaming.CubismNativeLive2DRenderer {
+    native <methods>;
+}
