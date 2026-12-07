@@ -1,0 +1,543 @@
+[
+  {
+    "name": "idle",
+    "fromProducer": true,
+    "poseJson": "{\"status\":\"idle\",\"confidence\":0,\"expression\":\"neutral\",\"parameters\":{\"ParamAngleX\":0,\"ParamAngleY\":0,\"ParamAngleZ\":0,\"ParamBodyAngleX\":0,\"ParamBodyAngleY\":0,\"ParamEyeLOpen\":1,\"ParamEyeROpen\":1,\"ParamMouthOpenY\":0,\"ParamMouthForm\":-0.2,\"ParamBreath\":0.5,\"ParamCheek\":0},\"lookAt\":{\"yaw\":0,\"pitch\":0}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamAngleX": 0,
+        "ParamAngleY": 0,
+        "ParamAngleZ": 0,
+        "ParamBodyAngleX": 0,
+        "ParamBodyAngleY": 0,
+        "ParamEyeLOpen": 1,
+        "ParamEyeROpen": 1,
+        "ParamMouthOpenY": 0,
+        "ParamMouthForm": -0.2,
+        "ParamBreath": 0.5,
+        "ParamCheek": 0
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    }
+  },
+  {
+    "name": "typical active",
+    "fromProducer": true,
+    "poseJson": "{\"status\":\"active\",\"confidence\":0.91,\"expression\":\"happy\",\"parameters\":{\"ParamAngleX\":15,\"ParamAngleY\":5.5,\"ParamAngleZ\":5.6,\"ParamBodyAngleX\":5,\"ParamBodyAngleY\":-4.4,\"ParamEyeLOpen\":0.55,\"ParamEyeROpen\":0.55,\"ParamMouthOpenY\":0.72,\"ParamMouthForm\":0.864,\"ParamBreath\":1,\"ParamCheek\":0.45},\"lookAt\":{\"yaw\":0.5,\"pitch\":-0.25}}",
+    "expected": {
+      "status": "active",
+      "confidence": 0.91,
+      "expression": "happy",
+      "parameters": {
+        "ParamAngleX": 15,
+        "ParamAngleY": 5.5,
+        "ParamAngleZ": 5.6,
+        "ParamBodyAngleX": 5,
+        "ParamBodyAngleY": -4.4,
+        "ParamEyeLOpen": 0.55,
+        "ParamEyeROpen": 0.55,
+        "ParamMouthOpenY": 0.72,
+        "ParamMouthForm": 0.864,
+        "ParamBreath": 1,
+        "ParamCheek": 0.45
+      },
+      "lookAt": {
+        "yaw": 0.5,
+        "pitch": -0.25
+      }
+    }
+  },
+  {
+    "name": "clamp extremes",
+    "fromProducer": true,
+    "poseJson": "{\"status\":\"active\",\"confidence\":1,\"expression\":\"surprised\",\"parameters\":{\"ParamAngleX\":30,\"ParamAngleY\":22,\"ParamAngleZ\":-28,\"ParamBodyAngleX\":15,\"ParamBodyAngleY\":-12,\"ParamEyeLOpen\":0,\"ParamEyeROpen\":0,\"ParamMouthOpenY\":1,\"ParamMouthForm\":0.06,\"ParamBreath\":0.5,\"ParamCheek\":0.117},\"lookAt\":{\"yaw\":1,\"pitch\":-1}}",
+    "expected": {
+      "status": "active",
+      "confidence": 1,
+      "expression": "surprised",
+      "parameters": {
+        "ParamAngleX": 30,
+        "ParamAngleY": 22,
+        "ParamAngleZ": -28,
+        "ParamBodyAngleX": 15,
+        "ParamBodyAngleY": -12,
+        "ParamEyeLOpen": 0,
+        "ParamEyeROpen": 0,
+        "ParamMouthOpenY": 1,
+        "ParamMouthForm": 0.06,
+        "ParamBreath": 0.5,
+        "ParamCheek": 0.117
+      },
+      "lookAt": {
+        "yaw": 1,
+        "pitch": -1
+      }
+    }
+  },
+  {
+    "name": "unknown expression",
+    "fromProducer": true,
+    "poseJson": "{\"status\":\"idle\",\"confidence\":0,\"expression\":\"neutral\",\"parameters\":{\"ParamAngleX\":0,\"ParamAngleY\":0,\"ParamAngleZ\":0,\"ParamBodyAngleX\":0,\"ParamBodyAngleY\":0,\"ParamEyeLOpen\":1,\"ParamEyeROpen\":1,\"ParamMouthOpenY\":0,\"ParamMouthForm\":-0.2,\"ParamBreath\":0.5,\"ParamCheek\":0},\"lookAt\":{\"yaw\":0,\"pitch\":0}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamAngleX": 0,
+        "ParamAngleY": 0,
+        "ParamAngleZ": 0,
+        "ParamBodyAngleX": 0,
+        "ParamBodyAngleY": 0,
+        "ParamEyeLOpen": 1,
+        "ParamEyeROpen": 1,
+        "ParamMouthOpenY": 0,
+        "ParamMouthForm": -0.2,
+        "ParamBreath": 0.5,
+        "ParamCheek": 0
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    }
+  },
+  {
+    "name": "not JSON",
+    "poseJson": "this is not JSON",
+    "expected": null,
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "non-object JSON",
+    "poseJson": "[]",
+    "expected": null,
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "trailing content",
+    "poseJson": "{\"parameters\":{}} {}",
+    "expected": null,
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "trailing comma",
+    "poseJson": "{\"parameters\":{\"ParamAngleX\":2,}}",
+    "expected": null,
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "BOM before root is invalid pose JSON",
+    "poseJson": " ﻿{}",
+    "expected": null,
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "finite values round like the TS producer",
+    "poseJson": "{\"parameters\":{\"ParamPrecise\":0.1234567890123456789012345678901234567890,\"ParamSmall\":2.225073858507201136057409796709131975934819546351645648e-308}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamPrecise": 0.12345678901234568,
+        "ParamSmall": 2.225073858507201e-308
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "unquoted NaN is invalid JSON",
+    "poseJson": "{\"parameters\":{\"ParamAngleX\":NaN}}",
+    "expected": null,
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "missing parameters",
+    "poseJson": "{\"status\":\"active\",\"confidence\":0.4,\"expression\":\"angry\",\"lookAt\":{\"yaw\":0.2,\"pitch\":-0.3}}",
+    "expected": {
+      "status": "active",
+      "confidence": 0.4,
+      "expression": "angry",
+      "parameters": {},
+      "lookAt": {
+        "yaw": 0.2,
+        "pitch": -0.3
+      }
+    },
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "broken metadata and non-object parameters",
+    "poseJson": "{\"status\":\"unknown\",\"confidence\":true,\"expression\":null,\"lookAt\":{\"yaw\":\"0.2\",\"pitch\":0.3},\"parameters\":[]}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {},
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0.3
+      }
+    },
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "string parameter",
+    "poseJson": "{\"parameters\":{\"ParamAngleX\":\"15\",\"ParamAngleY\":-1},\"expression\":\"custom\"}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamAngleY": -1
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 1
+  },
+  {
+    "name": "reject nonnumeric and overflow values",
+    "poseJson": "{\"parameters\":{\"ParamNull\":null,\"ParamNaN\":\"NaN\",\"ParamHuge\":1e400,\"ParamBoolean\":true,\"ParamArray\":[0],\"ParamObject\":{},\"ParamTiny\":1e-400,\"ParamAngleZ\":0.125}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamTiny": 0,
+        "ParamAngleZ": 0.125
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 6
+  },
+  {
+    "name": "unknown extra parameter ID",
+    "poseJson": "{\"parameters\":{\"ParamCustom\":123.125,\"ParamAngleX\":-2}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamCustom": 123.125,
+        "ParamAngleX": -2
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "escaped and duplicate object member IDs",
+    "poseJson": "{\"parameters\":{\"Param\\u0041ngleX\":2,\"ParamAngleX\":3,\"Eye\\uD83D\\uDE00\":0.5,\"Param1e400,}\":4}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamAngleX": 2,
+        "Eye😀": 0.5,
+        "Param1e400,}": 4
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 0
+  },
+  {
+    "name": "no Groups",
+    "model3Json": "{\"Version\":3}",
+    "expectedGroups": {
+      "EyeBlink": [],
+      "LipSync": []
+    }
+  },
+  {
+    "name": "malformed Groups JSON",
+    "model3Json": "{\"Groups\":[}",
+    "expectedGroups": {
+      "EyeBlink": [],
+      "LipSync": []
+    }
+  },
+  {
+    "name": "non-Parameter target",
+    "model3Json": "{\"Version\":3,\"Groups\":[{\"Name\":\"EyeBlink\",\"Target\":\"Part\",\"Ids\":[\"IgnoredEye\"]},{\"Name\":\"LipSync\",\"Target\":\"ArtMesh\",\"Ids\":[\"IgnoredMouth\"]},{\"Name\":\"EyeBlink\",\"Target\":\"Parameter\",\"Ids\":[\"KeptEye\"]},{\"Name\":\"EyeBlink\",\"Target\":\"﻿Parameter\",\"Ids\":[\"IgnoredPrefix\"]}]}",
+    "expectedGroups": {
+      "EyeBlink": [
+        "KeptEye"
+      ],
+      "LipSync": []
+    }
+  },
+  {
+    "name": "duplicate and malformed group IDs",
+    "model3Json": "{\"Version\":3,\"Groups\":[{\"Name\":\"EyeBlink\",\"Target\":\"Parameter\",\"Ids\":[\"EyeZ\",\"EyeA\",\"EyeZ\",3]},null,{\"Name\":\"EyeBlink\",\"Target\":\"Parameter\",\"Ids\":\"Ignored\"},{\"Name\":\"EyeBlink\",\"Target\":\"Parameter\",\"Ids\":[\"EyeA\",\"EyeB\"]},{\"Name\":\"LipSync\",\"Target\":\"Parameter\",\"Ids\":[\"LipZ\",\"LipZ\",null]},{\"Name\":\"LipSync\",\"Target\":\"Parameter\",\"Ids\":[\"EyeZ\",\"LipA\"]},{\"Name\":\"Other\",\"Target\":\"Parameter\",\"Ids\":[\"Ignored\"]}]}",
+    "expectedGroups": {
+      "EyeBlink": [
+        "EyeZ",
+        "EyeA",
+        "EyeB"
+      ],
+      "LipSync": [
+        "LipZ",
+        "EyeZ",
+        "LipA"
+      ]
+    }
+  },
+  {
+    "name": "ordered assignments, model filtering and direct precedence",
+    "poseJson": "{\"parameters\":{\"CustomZ\":7,\"Shared\":0.9,\"ParamMouthOpenY\":0.6,\"ParamEyeROpen\":0.3,\"ParamEyeLOpen\":0.8,\"ParamAngleX\":2,\"UnknownDirect\":3,\"CustomA\":9}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "CustomZ": 7,
+        "Shared": 0.9,
+        "ParamMouthOpenY": 0.6,
+        "ParamEyeROpen": 0.3,
+        "ParamEyeLOpen": 0.8,
+        "ParamAngleX": 2,
+        "UnknownDirect": 3,
+        "CustomA": 9
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 0,
+    "model3Json": "{\"Version\":3,\"Groups\":[{\"Name\":\"EyeBlink\",\"Target\":\"Parameter\",\"Ids\":[\"ParamEyeROpen\",\"BlinkZ\",\"UnknownFanOut\",\"Shared\",\"Both\",\"ParamEyeLOpen\"]},{\"Name\":\"LipSync\",\"Target\":\"Parameter\",\"Ids\":[\"LipZ\",\"Both\",\"ParamBreath\",\"UnknownFanOut\",\"Shared\"]}]}",
+    "expectedGroups": {
+      "EyeBlink": [
+        "ParamEyeROpen",
+        "BlinkZ",
+        "UnknownFanOut",
+        "Shared",
+        "Both",
+        "ParamEyeLOpen"
+      ],
+      "LipSync": [
+        "LipZ",
+        "Both",
+        "ParamBreath",
+        "UnknownFanOut",
+        "Shared"
+      ]
+    },
+    "modelParameterIds": [
+      "Shared",
+      "LipZ",
+      "BlinkZ",
+      "ParamEyeLOpen",
+      "ParamEyeROpen",
+      "ParamAngleX",
+      "CustomZ",
+      "Both",
+      "ParamMouthOpenY",
+      "ParamBreath",
+      "CustomA"
+    ],
+    "expectedAssignments": [
+      {
+        "id": "ParamAngleX",
+        "value": 2
+      },
+      {
+        "id": "ParamEyeLOpen",
+        "value": 0.8
+      },
+      {
+        "id": "ParamEyeROpen",
+        "value": 0.3
+      },
+      {
+        "id": "ParamMouthOpenY",
+        "value": 0.6
+      },
+      {
+        "id": "ParamBreath",
+        "value": 0.6
+      },
+      {
+        "id": "BlinkZ",
+        "value": 0.3
+      },
+      {
+        "id": "Both",
+        "value": 0.3
+      },
+      {
+        "id": "LipZ",
+        "value": 0.6
+      },
+      {
+        "id": "CustomA",
+        "value": 9
+      },
+      {
+        "id": "CustomZ",
+        "value": 7
+      },
+      {
+        "id": "Shared",
+        "value": 0.9
+      }
+    ],
+    "skippedUnknownCount": 2
+  },
+  {
+    "name": "missing fan-out inputs",
+    "poseJson": "{\"parameters\":{\"ParamEyeLOpen\":0.4}}",
+    "expected": {
+      "status": "idle",
+      "confidence": 0,
+      "expression": "neutral",
+      "parameters": {
+        "ParamEyeLOpen": 0.4
+      },
+      "lookAt": {
+        "yaw": 0,
+        "pitch": 0
+      }
+    },
+    "rejectedParameterCount": 0,
+    "model3Json": "{\"Version\":3,\"Groups\":[{\"Name\":\"EyeBlink\",\"Target\":\"Parameter\",\"Ids\":[\"ParamEyeLOpen\",\"ParamEyeROpen\",\"Blink\"]},{\"Name\":\"LipSync\",\"Target\":\"Parameter\",\"Ids\":[\"Lip\"]}]}",
+    "expectedGroups": {
+      "EyeBlink": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen",
+        "Blink"
+      ],
+      "LipSync": [
+        "Lip"
+      ]
+    },
+    "modelParameterIds": [
+      "ParamEyeLOpen",
+      "ParamEyeROpen",
+      "Blink",
+      "Lip"
+    ],
+    "expectedAssignments": [
+      {
+        "id": "ParamEyeLOpen",
+        "value": 0.4
+      }
+    ],
+    "skippedUnknownCount": 0
+  },
+  {
+    "name": "full canonical order",
+    "poseJson": "{\"status\":\"active\",\"confidence\":0.91,\"expression\":\"happy\",\"parameters\":{\"ParamAngleX\":15,\"ParamAngleY\":5.5,\"ParamAngleZ\":5.6,\"ParamBodyAngleX\":5,\"ParamBodyAngleY\":-4.4,\"ParamEyeLOpen\":0.55,\"ParamEyeROpen\":0.55,\"ParamMouthOpenY\":0.72,\"ParamMouthForm\":0.864,\"ParamBreath\":1,\"ParamCheek\":0.45},\"lookAt\":{\"yaw\":0.5,\"pitch\":-0.25}}",
+    "expected": {
+      "status": "active",
+      "confidence": 0.91,
+      "expression": "happy",
+      "parameters": {
+        "ParamAngleX": 15,
+        "ParamAngleY": 5.5,
+        "ParamAngleZ": 5.6,
+        "ParamBodyAngleX": 5,
+        "ParamBodyAngleY": -4.4,
+        "ParamEyeLOpen": 0.55,
+        "ParamEyeROpen": 0.55,
+        "ParamMouthOpenY": 0.72,
+        "ParamMouthForm": 0.864,
+        "ParamBreath": 1,
+        "ParamCheek": 0.45
+      },
+      "lookAt": {
+        "yaw": 0.5,
+        "pitch": -0.25
+      }
+    },
+    "rejectedParameterCount": 0,
+    "model3Json": "{\"Version\":3}",
+    "expectedGroups": {
+      "EyeBlink": [],
+      "LipSync": []
+    },
+    "modelParameterIds": [
+      "ParamCheek",
+      "ParamBreath",
+      "ParamMouthForm",
+      "ParamMouthOpenY",
+      "ParamEyeROpen",
+      "ParamEyeLOpen",
+      "ParamBodyAngleY",
+      "ParamBodyAngleX",
+      "ParamAngleZ",
+      "ParamAngleY",
+      "ParamAngleX"
+    ],
+    "expectedAssignments": [
+      {
+        "id": "ParamAngleX",
+        "value": 15
+      },
+      {
+        "id": "ParamAngleY",
+        "value": 5.5
+      },
+      {
+        "id": "ParamAngleZ",
+        "value": 5.6
+      },
+      {
+        "id": "ParamBodyAngleX",
+        "value": 5
+      },
+      {
+        "id": "ParamBodyAngleY",
+        "value": -4.4
+      },
+      {
+        "id": "ParamEyeLOpen",
+        "value": 0.55
+      },
+      {
+        "id": "ParamEyeROpen",
+        "value": 0.55
+      },
+      {
+        "id": "ParamMouthOpenY",
+        "value": 0.72
+      },
+      {
+        "id": "ParamMouthForm",
+        "value": 0.864
+      },
+      {
+        "id": "ParamBreath",
+        "value": 1
+      },
+      {
+        "id": "ParamCheek",
+        "value": 0.45
+      }
+    ],
+    "skippedUnknownCount": 0
+  }
+]

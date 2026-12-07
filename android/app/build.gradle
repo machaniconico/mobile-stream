@@ -181,6 +181,10 @@ android {
     }
     testOptions {
         unitTests.includeAndroidResources = true
+        unitTests.all { test ->
+            test.inputs.file(rootProject.file("../src/domain/__fixtures__/live2d-pose-contract.json"))
+                .withPathSensitivity(PathSensitivity.RELATIVE)
+        }
     }
     externalNativeBuild {
         cmake {
