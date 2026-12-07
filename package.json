@@ -17,6 +17,7 @@
     "verify:repo-automation": "node scripts/verify-repo-automation.mjs",
     "verify:gitleaks-history": "node scripts/verify-gitleaks-history.mjs --report-json=.artifacts/gitleaks-history-scan.json",
     "verify:source-secrets": "node scripts/verify-source-secrets.mjs --report-json=.artifacts/source-secret-scan.json",
+    "verify:live2d-sdk-not-committed": "node scripts/verify-live2d-sdk-not-committed.mjs --report-json=.artifacts/live2d-sdk-commit-guard.json",
     "verify:web-bundle-size": "node scripts/verify-web-bundle-size.mjs",
     "verify:release-config": "node scripts/verify-release-config.mjs",
     "verify:live2d-native-sdk": "node scripts/verify-live2d-native-sdk.mjs",

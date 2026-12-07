@@ -92,6 +92,9 @@ jobs:
       - name: Verify source and bundle secret scan
         run: npm run verify:source-secrets
 
+      - name: Verify Live2D Cubism SDK is not committed
+        run: npm run verify:live2d-sdk-not-committed
+
       # *.keystore is gitignored (commercial safety), so fresh checkouts have no
       # debug keystore. Generate the standard Android debug keystore for CI only.
       - name: Generate Android debug keystore

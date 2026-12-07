@@ -21,7 +21,7 @@ describe("repository automation verifier", () => {
     const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
 
     expect(result.failures).toEqual([]);
-    expect(result.checks).toHaveLength(18);
+    expect(result.checks).toHaveLength(19);
   });
 
   it("rejects CI fixtures that drop Android native build coverage", () => {
@@ -41,6 +41,16 @@ describe("repository automation verifier", () => {
 
     expect(result.failures).toContain(
       'CI runs unit tests, typecheck, web build, bundle size, RN bundles, and secret scan: missing "npm run verify:source-secrets"'
+    );
+  });
+
+  it("rejects CI fixtures that drop the Live2D Cubism SDK commit guard", () => {
+    writeWorkflowFixtures({ ci: ciFixture().replace("  - run: npm run verify:live2d-sdk-not-committed", "") });
+
+    const result = verifyRepoAutomation({ ciPath, iosNativePath, autoMergePath });
+
+    expect(result.failures).toContain(
+      'CI checks for tracked Live2D Cubism SDK material: missing "npm run verify:live2d-sdk-not-committed"'
     );
   });
 
@@ -223,6 +233,7 @@ function ciFixture() {
     "  - run: npm run verify:web-bundle-size",
     "  - run: npm run verify:rn",
     "  - run: npm run verify:source-secrets",
+    "  - run: npm run verify:live2d-sdk-not-committed",
     "  - run: npm run verify:android-native"
   ].join("\n");
 }
