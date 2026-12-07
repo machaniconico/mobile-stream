@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Alert, Linking } from "react-native";
+import { Alert, DeviceEventEmitter, Linking, NativeModules, Platform } from "react-native";
+import { createAndroidE2ePublishProfile, persistProfileUnlessAndroidE2e } from "./androidE2ePublish";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { createAvatarRuntimeStateFromScene, setExpression, tickAutoBlink, type AvatarExpression } from "../domain/avatar";
 import {
@@ -284,6 +285,11 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   } = useQualityProfileOwner(createDefaultStudioProfile);
   const [sceneLoaded, setSceneLoaded] = useState(false);
   const [profileLoaded, setProfileLoaded] = useState(false);
+  const [e2ePublishRequest, setE2ePublishRequest] = useState<object | null>(null);
+  const pendingE2ePublishProfile = useRef<StudioProfile | null>(null);
+  const e2eProfileActive = useRef(false);
+  const persistProfile = useCallback((nextProfile: StudioProfile) =>
+    persistProfileUnlessAndroidE2e(nextProfile, e2eProfileActive.current, saveSecureProfile), []);
   const [persistedStreamSessionSummaries, setPersistedStreamSessionSummaries] = useState<StreamSessionSummary[]>([]);
   const [streamSessionSummariesLoaded, setStreamSessionSummariesLoaded] = useState(false);
   const [streamSessionSummaryPersistenceStatus, setStreamSessionSummaryPersistenceStatus] =
@@ -1363,8 +1369,8 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     if (!profileLoaded) {
       return;
     }
-    void saveSecureProfile(profile).catch(() => undefined);
-  }, [profile, profileLoaded]);
+    void persistProfile(profile).catch(() => undefined);
+  }, [persistProfile, profile, profileLoaded]);
 
   useEffect(() => {
     if (!sceneLoaded) {
@@ -1699,6 +1705,35 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       }
     }
   };
+
+  useEffect(() => {
+    if (!__DEV__ || Platform.OS !== "android") return;
+    const subscription = DeviceEventEmitter.addListener("LiveCasterE2ePublish", (request: object) => {
+      setE2ePublishRequest(request);
+    });
+    NativeModules.LiveCasterNative?.registerE2ePublishListener?.();
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!__DEV__ || !profileLoaded || engine.getSnapshot().platform !== "android") return;
+    if (e2ePublishRequest) {
+      setE2ePublishRequest(null);
+      if (operationInFlight.current || privacyShieldInFlight.current || engine.getSnapshot().state.status !== "idle") return;
+      const next = createAndroidE2ePublishProfile(profile, e2ePublishRequest);
+      if (next) {
+        // Later profile edits can still carry the E2E destination until the app restarts.
+        e2eProfileActive.current = true;
+        pendingE2ePublishProfile.current = next;
+        setProfile(next);
+      }
+      return;
+    }
+    const pending = pendingE2ePublishProfile.current;
+    pendingE2ePublishProfile.current = null;
+    // Start after readiness has been recomputed for the committed profile.
+    if (pending && profile === pending) void startStream();
+  }, [e2ePublishRequest, engine, profile, profileLoaded, setProfile, startStream]);
 
   const runStreamOperation = useCallback(async (action: StreamControlAction, operation: () => Promise<void>) => {
     if (operationInFlight.current) {
@@ -2056,7 +2091,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     suppressNextScenePushRef.current = sceneChanged ? nextScene.id : null;
     setSceneCollection(nextCollection);
     setProfile(nextProfile);
-    void saveSecureProfile(nextProfile).catch(() => undefined);
+    void persistProfile(nextProfile).catch(() => undefined);
     clearLiveCaptions();
     recordStreamSessionEvent(
       createStreamSafetyEvent(
@@ -2123,6 +2158,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     clearChatReadout,
     clearLiveCaptions,
     engine,
+    persistProfile,
     profile,
     recordStreamSessionEvent,
     sceneCollection,
@@ -2245,7 +2281,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
             ? await rotateYouTubeStreamKey(profile, credential, fetch)
             : await syncTwitchStreamKey(profile, credential, fetch);
         setProfile(result.profile);
-        await saveSecureProfile(result.profile).catch(() => undefined);
+        await persistProfile(result.profile).catch(() => undefined);
         setPlatformStreamKeyStatus({ platform, message: result.message });
       });
     } catch (error) {
@@ -2265,7 +2301,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
             ? await createYouTubeBroadcastAndBindStream(profile, credential, fetch)
             : await applyTwitchChannelMetadata(profile, credential, fetch);
         setProfile(result.profile);
-        await saveSecureProfile(result.profile).catch(() => undefined);
+        await persistProfile(result.profile).catch(() => undefined);
         setPlatformPublishingStatus(result.message);
       });
     } catch (error) {
@@ -2333,7 +2369,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         const credential = await preparePlatformApiCredential("youtube");
         const result = await transitionYouTubeBroadcast(profile, credential, broadcastStatus, fetch);
         setProfile(result.profile);
-        await saveSecureProfile(result.profile).catch(() => undefined);
+        await persistProfile(result.profile).catch(() => undefined);
         setPlatformPublishingStatus(result.message);
         if (broadcastStatus === "live") {
           void runStreamAnnouncementAutoPost(result.profile, "youtube-live-transition");
@@ -2360,7 +2396,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         }
 
         setProfile(result.profile);
-        await saveSecureProfile(result.profile).catch(() => undefined);
+        await persistProfile(result.profile).catch(() => undefined);
         setPlatformPublishingStatus(result.message);
         if (result.profile.destination.platform === "youtube-live") {
           void runStreamAnnouncementAutoPost(result.profile, "youtube-status-refresh");
@@ -2388,7 +2424,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     }
     const nextProfile = clearStreamKey(profile);
     setProfile(nextProfile);
-    await saveSecureProfile(nextProfile).catch(() => undefined);
+    await persistProfile(nextProfile).catch(() => undefined);
   };
 
   const clearCompletedStreamSessionSummaries = () => {

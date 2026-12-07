@@ -11,6 +11,7 @@
     "typecheck:rn": "tsc -p tsconfig.rn.json --pretty false",
     "test": "vitest run",
     "test:watch": "vitest",
+    "e2e:android-emulator": "bash scripts/e2e-android-emulator.sh",
     "verify:ui": "node scripts/verify-ui.mjs",
     "verify:scripts": "node scripts/verify-scripts.mjs",
     "verify:repo-automation": "node scripts/verify-repo-automation.mjs",
