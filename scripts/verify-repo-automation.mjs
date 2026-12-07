@@ -93,6 +93,9 @@ export function verifyRepoAutomation({
       );
       expectBefore(files.ci, "npm run verify:rn", "npm run verify:source-secrets");
     }),
+    check("CI checks for tracked Live2D Cubism SDK material", () => {
+      expectIncludes(files.ci, "npm run verify:live2d-sdk-not-committed");
+    }),
     check("CI builds the Android native debug app", () => {
       expectIncludes(files.ci, "npm run verify:android-native");
     }),
