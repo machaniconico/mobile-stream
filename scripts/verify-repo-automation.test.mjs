@@ -211,7 +211,7 @@ function ciFixture() {
     "  - uses: actions/setup-java@v4",
     "    with:",
     "      java-version: 17",
-    '  - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006"',
+    '  - run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"',
     "  - run: npm ci",
     "  - run: npm run verify:repo-automation",
     "  - run: npm run verify:scripts",

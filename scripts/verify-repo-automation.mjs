@@ -72,7 +72,7 @@ export function verifyRepoAutomation({
     check("CI provisions Java and Android SDK for native builds", () => {
       expectIncludes(files.ci, "actions/setup-java@v4");
       expectIncludes(files.ci, "java-version: 17");
-      expectIncludes(files.ci, 'sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006"');
+      expectIncludes(files.ci, 'sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"');
     }),
     check("CI runs repository automation safety audit", () => {
       expectIncludes(files.ci, "npm run verify:repo-automation");
