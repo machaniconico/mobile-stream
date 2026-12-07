@@ -22,6 +22,8 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.module.annotations.ReactModule
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.mobilelivecaster.BuildConfig
+import com.mobilelivecaster.MainActivity
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -171,6 +173,13 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
         LiveCasterSession.removeListener(sessionListener)
         reactContext.removeActivityEventListener(activityEventListener)
         super.invalidate()
+    }
+
+    @ReactMethod
+    fun registerE2ePublishListener() {
+        if (!BuildConfig.DEBUG) return
+        val activity = reactContext.currentActivity as? MainActivity ?: return
+        activity.runOnUiThread { activity.registerE2ePublishListener(reactContext) }
     }
 
     @ReactMethod
