@@ -16,9 +16,13 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.mobilelivecaster.BuildConfig
 import com.pedro.encoder.input.gl.render.filters.`object`.BaseObjectFilterRender
 import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.library.generic.GenericStream
@@ -164,6 +168,17 @@ data class AndroidCompositionResult(
 
 object AndroidSceneCompositor {
     private const val STILL_IMAGE_CACHE_MAX_BYTES = 32L * 1024L * 1024L
+    private val live2DEvidenceLogger = if (BuildConfig.DEBUG) {
+        val handler = Handler(Looper.getMainLooper())
+        Live2DEvidenceLogger(
+            nowMs = SystemClock::uptimeMillis,
+            schedule = { task, delayMs -> handler.postDelayed(task, delayMs) },
+            cancel = handler::removeCallbacks,
+            log = { json -> Log.i("LiveCasterLive2DEvidence", json) }
+        )
+    } else {
+        null
+    }
 
     private val vrmMetadataCache = ConcurrentHashMap<String, AndroidVrmMetadataCacheEntry>()
     private val stillImageBitmapCache = SynchronizedByteLruCache<StillImageCacheKey, Bitmap>(
@@ -177,6 +192,7 @@ object AndroidSceneCompositor {
     }
 
     fun release() {
+        if (BuildConfig.DEBUG) live2DEvidenceLogger?.flush()
         stillImageBitmapCache.clear()
         vrmMetadataCache.clear()
         AndroidVrmRenderer.release()
@@ -1259,7 +1275,34 @@ object AndroidSceneCompositor {
         val sources = live2dNodes.map { node ->
             AndroidLive2DSourceReference(node.id, node.payload.optString("modelJsonUri"))
         }
-        return mergeLive2DRendererEvidence(poseSummary, AndroidLive2DRenderer.evidenceFor(sources), sdkStatus)
+        val summary = mergeLive2DRendererEvidence(poseSummary, AndroidLive2DRenderer.evidenceFor(sources), sdkStatus)
+        if (BuildConfig.DEBUG) logLive2DEvidence(summary)
+        return summary
+    }
+
+    private fun logLive2DEvidence(summary: AndroidLive2DPoseSummary) {
+        val json = JSONObject()
+            .put("sourceCount", summary.sourceCount)
+            .put("posePayloadCount", summary.posePayloadCount)
+            .put("activePoseCount", summary.activePoseCount)
+            .put("missingPoseCount", summary.missingPoseCount)
+            .put("rendererStatus", summary.rendererStatus)
+            .put("rendererBackend", summary.rendererBackend)
+            .put("sdkAvailable", summary.sdkAvailable)
+            .put("sdkCoreVersion", summary.sdkCoreVersion)
+            .put("sdkFingerprintVerified", summary.sdkFingerprintVerified)
+            .put("sdkMode", summary.sdkMode)
+            .put("sdkReleaseTrustVerified", summary.sdkReleaseTrustVerified)
+            .put("modelLoadedCount", summary.modelLoadedCount)
+            .put("renderedSourceCount", summary.renderedSourceCount)
+            .put("renderMissingCount", summary.renderMissingCount)
+            .put("renderFailureCount", summary.renderFailureCount)
+            .put("renderAttemptCount", summary.renderAttemptCount)
+            .put("renderSuccessCount", summary.renderSuccessCount)
+            .put("renderedPixelCount", summary.renderedPixelCount)
+            .put("poseAppliedSourceCount", summary.poseAppliedSourceCount)
+            .toString()
+        live2DEvidenceLogger?.submit(json)
     }
 
     private fun summarizeVrmPosePayloads(

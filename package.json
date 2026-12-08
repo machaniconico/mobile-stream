@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e:android-emulator": "bash scripts/e2e-android-emulator.sh",
+    "e2e:android-live2d-emulator": "bash scripts/e2e-android-live2d-emulator.sh",
     "test:android-live2d-native": "bash scripts/test-android-live2d-native.sh",
     "verify:ui": "node scripts/verify-ui.mjs",
     "verify:scripts": "node scripts/verify-scripts.mjs",

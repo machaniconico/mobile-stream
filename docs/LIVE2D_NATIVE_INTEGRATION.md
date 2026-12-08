@@ -32,6 +32,43 @@ Builds without the SDK report the renderer as unavailable. A development SDK
 build can report rendered frames while the commercial release gate still
 requires release trust.
 
+### Android emulator RTMP proof
+
+With the licensed Cubism Native SDK already available locally, run:
+
+```sh
+MLC_LIVE2D_SDK_ROOT=/path/to/CubismSdkForNative \
+  MLC_LIVE2D_SDK_LICENSE_ACCEPTED=1 npm run e2e:android-live2d-emulator
+```
+
+The runner starts its own `Medium_Phone_API_36.1` AVD on emulator port 5580 by default.
+If the port is occupied, set `E2E_ANDROID_EMULATOR_PORT` to a free emulator port.
+It reinstalls the debug app, stages Haru in private app storage, and checks at
+least 30 seconds of local RTMP ingest. After capture, the runner stops the stream
+to flush pending evidence, stops the app and live logcat, and dumps a PID-filtered
+snapshot to `evidence-logcat.txt`. It clears app data and removes the staged sample
+on exit. The capture, logcat files, and report are under
+`.artifacts/e2e-android-live2d/run.*`.
+
+Live2D renders are on demand. The evidence reflects startup and later pose
+renders, including automatic blinks. The captured video shows continued
+compositing during the stream.
+
+The verifier applies the Live2D gate criteria to the last `ready` record and
+requires at least one such record. Every record must have status `ready` or
+`loading` and must report no positive render failure count. The final record
+may have at most one pending render (attempts minus successes), and its SDK
+mode, availability, Core version, fingerprint verification, release trust, and
+renderer backend must match the selected record. The JSON report gives the
+selected record's one-based index, total record count, and reasons for each rule.
+
+`.artifacts/e2e-android-live2d/` is gitignored and contains renderings of the
+licensed sample. Keep it private and delete it after review.
+
+`PASS: live2d e2e pipeline-proof-release-blocked` confirms the Android Live2D
+pipeline and every Live2D gate criterion except the release SDK mode and release
+trust checks. Physical-device validation and release-mode SDK proof remain pending.
+
 ## Official SDK boundary
 
 Cubism SDK for Native has three relevant parts:
