@@ -186,13 +186,17 @@ final class BroadcastDeviceResourceMonitor {
     private var batteryObserverTokens: [NSObjectProtocol] = []
     private let memoryPressureLock = NSLock()
     private let memoryPressureQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.memory-pressure")
+    private let memoryPressureQueueKey = DispatchSpecificKey<Void>()
     private var memoryPressureEventState = MemoryPressureState.unknown
     private var availableMemoryState = MemoryPressureState.unknown
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var live2dMemoryPressureHandler: ((BroadcastLive2DMemoryPressureLevel) -> Void)?
     private let networkPathMonitor = BroadcastNetworkPathMonitor()
     private var started = false
 
-    private init() {}
+    private init() {
+        memoryPressureQueue.setSpecific(key: memoryPressureQueueKey, value: ())
+    }
 
     func start(
         networkPathUpdateHandler: ((BroadcastNetworkPathSnapshot) -> Void)? = nil
@@ -331,21 +335,60 @@ final class BroadcastDeviceResourceMonitor {
         source?.cancel()
     }
 
-    private func recordMemoryPressureEvent() {
-        let state = memoryPressureLock.performLocked { () -> MemoryPressureState in
-            guard let event = memoryPressureSource?.data else {
-                return MemoryPressureState.worse(memoryPressureEventState, availableMemoryState)
+    func setLive2DMemoryPressureHandler(_ handler: ((BroadcastLive2DMemoryPressureLevel) -> Void)?) {
+        performOnMemoryPressureQueue {
+            let level = memoryPressureLock.performLocked {
+                live2dMemoryPressureHandler = handler
+                return Self.live2dMemoryPressureLevel(for: memoryPressureEventState)
             }
-            if event.contains(.critical) {
-                memoryPressureEventState = .critical
-            } else if event.contains(.warning) {
-                memoryPressureEventState = .warning
-            } else if event.contains(.normal) {
-                memoryPressureEventState = .normal
-            }
-            return MemoryPressureState.worse(memoryPressureEventState, availableMemoryState)
+            handler?(level)
         }
-        BroadcastStillImageCache.shared.setStorageEnabled(Self.allowsStillImageCaching(for: state))
+    }
+
+    private func performOnMemoryPressureQueue(_ action: () -> Void) {
+        // Keep registration replay ordered with new events and allow callbacks to reenter the monitor.
+        if DispatchQueue.getSpecific(key: memoryPressureQueueKey) != nil {
+            action()
+        } else {
+            memoryPressureQueue.sync(execute: action)
+        }
+    }
+
+    private static func live2dMemoryPressureLevel(for state: MemoryPressureState) -> BroadcastLive2DMemoryPressureLevel {
+        switch state {
+        case .critical:
+            return .critical
+        case .warning:
+            return .warning
+        case .normal, .unknown:
+            return .normal
+        }
+    }
+
+    // `injectedEvent` stands in for the dispatch source's data (used by the Swift behavioral tests); nil reads the source.
+    func recordMemoryPressureEvent(_ injectedEvent: DispatchSource.MemoryPressureEvent? = nil) {
+        performOnMemoryPressureQueue {
+            let (state, eventState, live2dHandler) = memoryPressureLock.performLocked {
+                () -> (MemoryPressureState, MemoryPressureState, ((BroadcastLive2DMemoryPressureLevel) -> Void)?) in
+                if let event = injectedEvent ?? memoryPressureSource?.data {
+                    if event.contains(.critical) {
+                        memoryPressureEventState = .critical
+                    } else if event.contains(.warning) {
+                        memoryPressureEventState = .warning
+                    } else if event.contains(.normal) {
+                        memoryPressureEventState = .normal
+                    }
+                }
+                return (
+                    MemoryPressureState.worse(memoryPressureEventState, availableMemoryState),
+                    memoryPressureEventState,
+                    live2dMemoryPressureHandler
+                )
+            }
+            BroadcastStillImageCache.shared.setStorageEnabled(Self.allowsStillImageCaching(for: state))
+            // Live2D follows the OS pressure event only; its own floor check uses os_proc_available_memory.
+            live2dHandler?(Self.live2dMemoryPressureLevel(for: eventState))
+        }
     }
 
     private func memoryPressureSnapshot() -> (state: MemoryPressureState, availableBytes: UInt64) {
@@ -9384,6 +9427,10 @@ struct BroadcastSceneCompositionSummary: Equatable {
             "live2dRenderSuccessCount": live2dPoseSummary.renderSuccessCount,
             "live2dRenderedPixelCount": live2dPoseSummary.renderedPixelCount,
             "live2dPoseAppliedSourceCount": live2dPoseSummary.poseAppliedSourceCount,
+            "live2dRenderCoalescedRequestCount": live2dPoseSummary.renderCoalescedRequestCount,
+            "live2dLastRenderDurationMs": live2dPoseSummary.lastRenderDurationMs,
+            "live2dMaxRenderDurationMs": live2dPoseSummary.maxRenderDurationMs,
+            "live2dLastRenderFailureCode": live2dPoseSummary.lastRenderFailureCode,
             "vrmSourceCount": vrmPoseSummary.sourceCount,
             "vrmPosePayloadCount": vrmPoseSummary.posePayloadCount,
             "vrmActivePoseCount": vrmPoseSummary.activePoseCount,
@@ -9458,6 +9505,10 @@ struct BroadcastLive2DPoseSummary: Equatable {
     let renderSuccessCount: Int
     let renderedPixelCount: Int
     let poseAppliedSourceCount: Int
+    let renderCoalescedRequestCount: Int
+    let lastRenderDurationMs: Int
+    let maxRenderDurationMs: Int
+    let lastRenderFailureCode: String
 
     static let empty = BroadcastLive2DPoseSummary(
         sourceCount: 0,
@@ -9479,7 +9530,11 @@ struct BroadcastLive2DPoseSummary: Equatable {
         renderAttemptCount: 0,
         renderSuccessCount: 0,
         renderedPixelCount: 0,
-        poseAppliedSourceCount: 0
+        poseAppliedSourceCount: 0,
+        renderCoalescedRequestCount: 0,
+        lastRenderDurationMs: 0,
+        maxRenderDurationMs: 0,
+        lastRenderFailureCode: "none"
     )
 
     static func rendererUnavailable(
@@ -9509,7 +9564,40 @@ struct BroadcastLive2DPoseSummary: Equatable {
             renderAttemptCount: 0,
             renderSuccessCount: 0,
             renderedPixelCount: 0,
-            poseAppliedSourceCount: 0
+            poseAppliedSourceCount: 0,
+            renderCoalescedRequestCount: 0,
+            lastRenderDurationMs: 0,
+            maxRenderDurationMs: 0,
+            lastRenderFailureCode: "none"
+        )
+    }
+
+    func applying(_ fields: BroadcastLive2DRendererSummaryFields) -> BroadcastLive2DPoseSummary {
+        BroadcastLive2DPoseSummary(
+            sourceCount: sourceCount,
+            posePayloadCount: posePayloadCount,
+            activePoseCount: activePoseCount,
+            missingPoseCount: missingPoseCount,
+            runtimeStatuses: runtimeStatuses,
+            rendererStatus: fields.rendererStatus,
+            rendererBackend: fields.rendererBackend,
+            sdkAvailable: fields.sdkAvailable,
+            sdkCoreVersion: fields.sdkCoreVersion,
+            sdkFingerprintVerified: fields.sdkFingerprintVerified,
+            sdkMode: fields.sdkMode,
+            sdkReleaseTrustVerified: fields.sdkReleaseTrustVerified,
+            modelLoadedCount: fields.modelLoadedCount,
+            renderedSourceCount: fields.renderedSourceCount,
+            renderMissingCount: fields.renderMissingCount,
+            renderFailureCount: fields.renderFailureCount,
+            renderAttemptCount: fields.renderAttemptCount,
+            renderSuccessCount: fields.renderSuccessCount,
+            renderedPixelCount: fields.renderedPixelCount,
+            poseAppliedSourceCount: fields.poseAppliedSourceCount,
+            renderCoalescedRequestCount: fields.renderCoalescedRequestCount,
+            lastRenderDurationMs: fields.lastRenderDurationMs,
+            maxRenderDurationMs: fields.maxRenderDurationMs,
+            lastRenderFailureCode: fields.lastRenderFailureCode
         )
     }
 
@@ -9519,7 +9607,14 @@ struct BroadcastLive2DPoseSummary: Equatable {
         }
         let statusSuffix = runtimeStatuses.isEmpty ? "" : ", statuses \(runtimeStatuses.joined(separator: "/"))"
         let rendererEvidence = "renderer \(rendererStatus), backend \(rendererBackend), SDK available \(sdkAvailable), core version \(sdkCoreVersion), fingerprint verified \(sdkFingerprintVerified), models \(modelLoadedCount), rendered \(renderedSourceCount)/\(sourceCount), render missing \(renderMissingCount), failures \(renderFailureCount), attempts \(renderAttemptCount), successes \(renderSuccessCount), pixels \(renderedPixelCount), pose applied \(poseAppliedSourceCount)"
-        return "Live2D poses \(activePoseCount)/\(sourceCount) active, payloads \(posePayloadCount), missing \(missingPoseCount)\(statusSuffix); \(rendererEvidence); fail-closed: Cubism SDK unavailable, fingerprint unverified, no native Live2D render pass attempted, and no Live2D pixels rendered"
+        var failClosed = "fail-closed: Cubism SDK unavailable, fingerprint unverified"
+        if renderAttemptCount == 0 {
+            failClosed += ", no native Live2D render pass attempted"
+        }
+        if renderedPixelCount == 0 {
+            failClosed += ", and no Live2D pixels rendered"
+        }
+        return "Live2D poses \(activePoseCount)/\(sourceCount) active, payloads \(posePayloadCount), missing \(missingPoseCount)\(statusSuffix); \(rendererEvidence); \(failClosed)"
     }
 }
 
@@ -9836,10 +9931,12 @@ final class BroadcastSceneCompositor {
     private let pixelBufferPool: BroadcastPixelBufferPool
     private let vrmRenderer: BroadcastVrmRenderer
     private let ownsVrmRenderer: Bool
+    private let live2dRenderer: BroadcastLive2DRenderer?
     private let targetWidth: Int
     private let targetHeight: Int
     private let overlayNodes: [BroadcastRenderNode]
     private let vrmSources: [BroadcastVrmSourceReference]
+    private let live2dSources: [BroadcastLive2DSourceReference]
     private let skippedCount: Int
     private let skippedKinds: [String]
     private let parseFailed: Bool
@@ -9897,22 +9994,42 @@ final class BroadcastSceneCompositor {
             stillImageAssetAppGroupDecodedPixelCount: appGroupDecodedPixelCount,
             stillImageAssetAppGroupCompositedCount: appGroupCompositedCount,
             stillImageAssetAppGroupCompositedPixelCount: appGroupCompositedPixelCount,
-            live2dPoseSummary: live2dPoseSummary,
+            live2dPoseSummary: live2dPoseSummary.applying(live2dRendererFields()),
             vrmPoseSummary: effectiveVrmPoseSummary
+        )
+    }
+
+    var live2dEvidenceJSONLine: String {
+        BroadcastLive2DEvidenceMerge.jsonLine(
+            fields: live2dRendererFields(),
+            sourceCount: live2dPoseSummary.sourceCount,
+            posePayloadCount: live2dPoseSummary.posePayloadCount,
+            activePoseCount: live2dPoseSummary.activePoseCount,
+            missingPoseCount: live2dPoseSummary.missingPoseCount
+        )
+    }
+
+    private func live2dRendererFields() -> BroadcastLive2DRendererSummaryFields {
+        BroadcastLive2DEvidenceMerge.merge(
+            sourceCount: live2dPoseSummary.sourceCount,
+            evidence: live2dRenderer?.evidence(for: live2dSources) ?? BroadcastLive2DRendererEvidence(),
+            sdk: .none
         )
     }
 
     convenience init(
         configuration: BroadcastUploadConfiguration,
         pixelBufferPool: BroadcastPixelBufferPool? = nil,
-        vrmRenderer: BroadcastVrmRenderer? = nil
+        vrmRenderer: BroadcastVrmRenderer? = nil,
+        live2dRenderer: BroadcastLive2DRenderer? = nil
     ) {
         self.init(
             width: configuration.width,
             height: configuration.height,
             renderGraphJSON: configuration.renderGraphJSON,
             pixelBufferPool: pixelBufferPool,
-            vrmRenderer: vrmRenderer
+            vrmRenderer: vrmRenderer,
+            live2dRenderer: live2dRenderer
         )
     }
 
@@ -9921,8 +10038,10 @@ final class BroadcastSceneCompositor {
         height: Int,
         renderGraphJSON: String?,
         pixelBufferPool: BroadcastPixelBufferPool? = nil,
-        vrmRenderer: BroadcastVrmRenderer? = nil
+        vrmRenderer: BroadcastVrmRenderer? = nil,
+        live2dRenderer: BroadcastLive2DRenderer? = nil
     ) {
+        self.live2dRenderer = live2dRenderer
         targetWidth = width
         targetHeight = height
         self.pixelBufferPool = pixelBufferPool ?? BroadcastPixelBufferPool(width: width, height: height)
@@ -9937,6 +10056,7 @@ final class BroadcastSceneCompositor {
         guard let renderGraphJSON, !renderGraphJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             overlayNodes = []
             vrmSources = []
+            live2dSources = []
             skippedCount = 0
             skippedKinds = []
             parseFailed = false
@@ -9948,6 +10068,7 @@ final class BroadcastSceneCompositor {
         guard let renderNodes = Self.parseRenderGraph(renderGraphJSON) else {
             overlayNodes = []
             vrmSources = []
+            live2dSources = []
             skippedCount = 0
             skippedKinds = []
             parseFailed = true
@@ -9979,8 +10100,26 @@ final class BroadcastSceneCompositor {
             }
             .sorted { $0.order < $1.order }
         let supportedKinds: Set<String> = ["pngtuber", "vrm", "text", "chat", "solid", "image"]
-        let supportedOverlays = overlays.filter { supportedKinds.contains($0.kind) }
-        let skippedNodes = underlays + overlays.filter { !supportedKinds.contains($0.kind) }
+        let live2dNodes = renderNodes.filter { $0.kind == "live2d" }
+        live2dSources = live2dNodes.map {
+            BroadcastLive2DSourceReference(id: $0.id, modelURI: BroadcastLive2DScenePayload.parse($0.payload)?.modelURI ?? "")
+        }
+        // A live2d node is a render target only when the injected renderer has a backend for that node's own model.
+        let isSupported = { (node: BroadcastRenderNode) in
+            supportedKinds.contains(node.kind) || (
+                node.kind == "live2d" &&
+                    live2dRenderer?.canRender(modelURI: BroadcastLive2DScenePayload.parse(node.payload)?.modelURI ?? "") == true
+            )
+        }
+        var supportedOverlays: [BroadcastRenderNode] = []
+        var skippedNodes = underlays
+        for node in overlays {
+            if isSupported(node) {
+                supportedOverlays.append(node)
+            } else {
+                skippedNodes.append(node)
+            }
+        }
 
         overlayNodes = supportedOverlays
         skippedCount = skippedNodes.count
@@ -10101,6 +10240,8 @@ final class BroadcastSceneCompositor {
             drawPngTuber(node, in: context, rect: localRect)
         case "vrm":
             drawVrm(node, in: context, rect: localRect)
+        case "live2d":
+            drawLive2D(node, in: context, rect: localRect)
         case "text":
             drawText(node, in: context, rect: localRect)
         case "chat":
@@ -10122,6 +10263,18 @@ final class BroadcastSceneCompositor {
             modelURI: node.payload.stringValue("modelUri"),
             poseJSON: node.payload.stringValue("vrmRuntimePoseJson")
         ) else {
+            return
+        }
+        UIGraphicsPushContext(context)
+        UIImage(cgImage: image).draw(in: rect)
+        UIGraphicsPopContext()
+    }
+
+    private func drawLive2D(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
+        guard
+            let payload = BroadcastLive2DScenePayload.parse(node.payload),
+            let image = live2dRenderer?.frame(sourceID: node.id, modelURI: payload.modelURI, poseJSON: payload.poseJSON)
+        else {
             return
         }
         UIGraphicsPushContext(context)
@@ -11555,6 +11708,10 @@ final class BroadcastUploadPipeline {
     private var sceneCompositor: BroadcastSceneCompositor?
     private var outgoingSceneCompositor: BroadcastSceneCompositor?
     private var vrmRenderer: BroadcastVrmRenderer?
+    private var live2dRenderer: BroadcastLive2DRenderer?
+    #if DEBUG
+    private var live2dEvidenceLogger: BroadcastLive2DEvidenceLogger?
+    #endif
     private var sceneTransitionBlender: BroadcastSceneTransitionFrameBlender?
     private var scenePixelBufferPool: BroadcastPixelBufferPool?
     private let sceneTransitionLock = NSLock()
@@ -11665,10 +11822,13 @@ final class BroadcastUploadPipeline {
                 height: nextConfiguration.height
             )
             let nextVrmRenderer = BroadcastVrmRenderer()
+            // D-PR5a: no backend resolver yet, so Live2D nodes stay skipped exactly as before.
+            let nextLive2DRenderer = BroadcastLive2DRenderer(resolver: nil)
             let nextSceneCompositor = BroadcastSceneCompositor(
                 configuration: nextConfiguration,
                 pixelBufferPool: nextScenePixelBufferPool,
-                vrmRenderer: nextVrmRenderer
+                vrmRenderer: nextVrmRenderer,
+                live2dRenderer: nextLive2DRenderer
             )
             let nextSceneTransitionBlender = BroadcastSceneTransitionFrameBlender(
                 width: nextConfiguration.width,
@@ -11682,6 +11842,13 @@ final class BroadcastUploadPipeline {
             sceneCompositor = nextSceneCompositor
             outgoingSceneCompositor = nil
             vrmRenderer = nextVrmRenderer
+            live2dRenderer = nextLive2DRenderer
+            BroadcastDeviceResourceMonitor.shared.setLive2DMemoryPressureHandler { [weak nextLive2DRenderer] level in
+                nextLive2DRenderer?.handleMemoryPressure(level)
+            }
+            #if DEBUG
+            live2dEvidenceLogger = BroadcastLive2DEvidenceLogger()
+            #endif
             sceneTransitionBlender = nextSceneTransitionBlender
             scenePixelBufferPool = nextScenePixelBufferPool
             sceneTransitionLock.performLocked {
@@ -11732,6 +11899,13 @@ final class BroadcastUploadPipeline {
             outgoingSceneCompositor = nil
             vrmRenderer?.releaseResources()
             vrmRenderer = nil
+            BroadcastDeviceResourceMonitor.shared.setLive2DMemoryPressureHandler(nil)
+            live2dRenderer?.releaseResources()
+            live2dRenderer = nil
+            #if DEBUG
+            live2dEvidenceLogger?.flush()
+            live2dEvidenceLogger = nil
+            #endif
             sceneTransitionBlender = nil
             scenePixelBufferPool = nil
             sceneTransitionLock.performLocked {
@@ -11852,6 +12026,13 @@ final class BroadcastUploadPipeline {
         outgoingSceneCompositor = nil
         vrmRenderer?.releaseResources()
         vrmRenderer = nil
+        BroadcastDeviceResourceMonitor.shared.setLive2DMemoryPressureHandler(nil)
+        live2dRenderer?.releaseResources()
+        live2dRenderer = nil
+        #if DEBUG
+        live2dEvidenceLogger?.flush()
+        live2dEvidenceLogger = nil
+        #endif
         sceneTransitionBlender = nil
         scenePixelBufferPool = nil
         sceneTransitionLock.performLocked {
@@ -12401,9 +12582,13 @@ final class BroadcastUploadPipeline {
     }
 
     private func sceneCompositionSummary() -> BroadcastSceneCompositionSummary? {
-        guard let summary = sceneCompositor?.summary else {
+        guard let compositor = sceneCompositor else {
             return nil
         }
+        let summary = compositor.summary
+        #if DEBUG
+        live2dEvidenceLogger?.submit(compositor.live2dEvidenceJSONLine)
+        #endif
         let transitionSnapshot = sceneTransitionLock.performLocked {
             (
                 telemetry: sceneTransitionState.telemetry,
@@ -12505,7 +12690,8 @@ final class BroadcastUploadPipeline {
             let candidate = BroadcastSceneCompositor(
                 configuration: nextConfiguration,
                 pixelBufferPool: scenePixelBufferPool,
-                vrmRenderer: vrmRenderer
+                vrmRenderer: vrmRenderer,
+                live2dRenderer: live2dRenderer
             )
             guard !candidate.summary.parseFailed else {
                 recordRejectedLiveConfigurationUpdate(
@@ -12693,7 +12879,8 @@ final class BroadcastUploadPipeline {
                 height: configuration.height,
                 renderGraphJSON: transition.outgoingRenderGraphJSON,
                 pixelBufferPool: scenePixelBufferPool,
-                vrmRenderer: vrmRenderer
+                vrmRenderer: vrmRenderer,
+                live2dRenderer: live2dRenderer
             )
             sceneTransitionLock.performLocked {
                 lastTransitionTelemetryProgressBucket = -1

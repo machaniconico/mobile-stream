@@ -44,6 +44,12 @@
 		BC0000000000000000000001 /* BroadcastVideoFrameRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */; };
 		BD0000000000000000000001 /* BroadcastPixelBufferPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */; };
 		BE0000000000000000000001 /* BroadcastVrmRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000000003 /* BroadcastVrmRenderer.swift */; };
+		C60000000000000000000001 /* BroadcastLive2DPoseContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60000000000000000000003 /* BroadcastLive2DPoseContract.swift */; };
+		C70000000000000000000001 /* BroadcastLive2DRenderBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70000000000000000000003 /* BroadcastLive2DRenderBackend.swift */; };
+		C80000000000000000000001 /* BroadcastLive2DRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80000000000000000000003 /* BroadcastLive2DRenderer.swift */; };
+		C90000000000000000000001 /* BroadcastLive2DRendererEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = C90000000000000000000003 /* BroadcastLive2DRendererEvidence.swift */; };
+		CA0000000000000000000001 /* BroadcastLive2DMemoryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0000000000000000000003 /* BroadcastLive2DMemoryPolicy.swift */; };
+		CB0000000000000000000001 /* BroadcastLive2DEvidenceLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB0000000000000000000003 /* BroadcastLive2DEvidenceLogger.swift */; };
 		BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */; };
 		C10000000000000000000001 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
 		C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
@@ -128,6 +134,12 @@
 		BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVideoFrameRenderer.swift; sourceTree = "<group>"; };
 		BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPixelBufferPool.swift; sourceTree = "<group>"; };
 		BE0000000000000000000003 /* BroadcastVrmRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVrmRenderer.swift; sourceTree = "<group>"; };
+		C60000000000000000000003 /* BroadcastLive2DPoseContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DPoseContract.swift; sourceTree = "<group>"; };
+		C70000000000000000000003 /* BroadcastLive2DRenderBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DRenderBackend.swift; sourceTree = "<group>"; };
+		C80000000000000000000003 /* BroadcastLive2DRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DRenderer.swift; sourceTree = "<group>"; };
+		C90000000000000000000003 /* BroadcastLive2DRendererEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DRendererEvidence.swift; sourceTree = "<group>"; };
+		CA0000000000000000000003 /* BroadcastLive2DMemoryPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DMemoryPolicy.swift; sourceTree = "<group>"; };
+		CB0000000000000000000003 /* BroadcastLive2DEvidenceLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DEvidenceLogger.swift; sourceTree = "<group>"; };
 		BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = BroadcastVrmRendererBridge.mm; sourceTree = "<group>"; };
 		BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BroadcastVrmRendererBridge.h; sourceTree = "<group>"; };
 		C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterBroadcastCredentialStore.swift; path = MobileLiveCaster/LiveCasterBroadcastCredentialStore.swift; sourceTree = "<group>"; };
@@ -260,6 +272,12 @@
 				BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */,
 				BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */,
 				BE0000000000000000000003 /* BroadcastVrmRenderer.swift */,
+				C60000000000000000000003 /* BroadcastLive2DPoseContract.swift */,
+				C70000000000000000000003 /* BroadcastLive2DRenderBackend.swift */,
+				C80000000000000000000003 /* BroadcastLive2DRenderer.swift */,
+				C90000000000000000000003 /* BroadcastLive2DRendererEvidence.swift */,
+				CA0000000000000000000003 /* BroadcastLive2DMemoryPolicy.swift */,
+				CB0000000000000000000003 /* BroadcastLive2DEvidenceLogger.swift */,
 				BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */,
 				BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */,
 				B10000000000000000000004 /* Info.plist */,
@@ -529,6 +547,12 @@
 				BC0000000000000000000001 /* BroadcastVideoFrameRenderer.swift in Sources */,
 				BD0000000000000000000001 /* BroadcastPixelBufferPool.swift in Sources */,
 				BE0000000000000000000001 /* BroadcastVrmRenderer.swift in Sources */,
+				C60000000000000000000001 /* BroadcastLive2DPoseContract.swift in Sources */,
+				C70000000000000000000001 /* BroadcastLive2DRenderBackend.swift in Sources */,
+				C80000000000000000000001 /* BroadcastLive2DRenderer.swift in Sources */,
+				C90000000000000000000001 /* BroadcastLive2DRendererEvidence.swift in Sources */,
+				CA0000000000000000000001 /* BroadcastLive2DMemoryPolicy.swift in Sources */,
+				CB0000000000000000000001 /* BroadcastLive2DEvidenceLogger.swift in Sources */,
 				BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */,
 				C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */,
 				E10000000000000000000002 /* LiveCasterBroadcastControlStore.swift in Sources */,
