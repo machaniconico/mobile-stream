@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -38,7 +40,7 @@ jobs:
         run: npm ci
 
       - name: Run iOS Swift behavioral tests
-        run: npm test -- scripts/native-ios-audio-pcm-queue.test.mjs scripts/native-audio-monitor-backpressure.test.mjs scripts/native-audio-monitor-recovery.test.mjs scripts/native-microphone-limiter.test.mjs scripts/native-microphone-noise-gate.test.mjs scripts/native-microphone-noise-gate-parity.test.mjs scripts/native-microphone-effects.test.mjs
+        run: npm test -- scripts/native-ios-audio-pcm-queue.test.mjs scripts/native-audio-monitor-backpressure.test.mjs scripts/native-audio-monitor-recovery.test.mjs scripts/native-microphone-limiter.test.mjs scripts/native-microphone-noise-gate.test.mjs scripts/native-microphone-noise-gate-parity.test.mjs scripts/native-microphone-effects.test.mjs scripts/native-ios-live2d-render-coordinator.test.mjs scripts/native-ios-live2d-evidence-merge.test.mjs scripts/native-ios-live2d-evidence-logger.test.mjs scripts/native-ios-live2d-memory-policy.test.mjs scripts/native-ios-live2d-sdkless-composition.test.mjs scripts/native-ios-live2d-pose-contract.test.mjs scripts/native-ios-live2d-renderer-evidence.test.mjs scripts/native-ios-live2d-model-package-swift.test.mjs scripts/native-ios-live2d-review-r1.test.mjs scripts/native-ios-live2d-review-r2.test.mjs
 
       - name: Install iOS pods
         run: bundle exec pod install --project-directory=ios
