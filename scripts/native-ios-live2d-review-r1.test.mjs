@@ -80,6 +80,17 @@ function buildCatalyst(directory) {
     "-I", resolve(header, ".."), "-x", "objective-c", "-c", stub, "-o", stubObject
   ], { encoding: "utf8" });
   if (clang.status !== 0) throw new Error(`clang failed for ${stub}:\n${clang.stderr}`);
+  const objects = [stubObject];
+  const live2dBridge = byName.get("BroadcastLive2DCubismBridge.mm");
+  if (live2dBridge) {
+    const bridgeObject = join(directory, "live2d-bridge.o");
+    const bridgeClang = spawnSync("xcrun", [
+      "--sdk", "macosx", "clang", "-target", target, "-isysroot", sdk, "-iframework", catalystFrameworks,
+      "-I", resolve(header, ".."), "-x", "objective-c++", "-c", resolve(live2dBridge), "-o", bridgeObject
+    ], { encoding: "utf8" });
+    if (bridgeClang.status !== 0) throw new Error(`clang failed for ${live2dBridge}:\n${bridgeClang.stderr}`);
+    objects.push(bridgeObject);
+  }
   // トップレベルのコードは main.swift という名前のファイルにだけ書ける
   mkdirSync(join(directory, "main"), { recursive: true });
   const mainPath = join(directory, "main", "main.swift");
@@ -88,7 +99,7 @@ function buildCatalyst(directory) {
   const build = spawnSync("xcrun", [
     "--sdk", "macosx", "swiftc", "-target", target, "-sdk", sdk,
     "-F", catalystFrameworks, "-I", `${sdk}/System/iOSSupport/usr/lib/swift`,
-    "-import-objc-header", header, ...swiftFiles, mainPath, stubObject, "-o", executable
+    "-import-objc-header", header, ...swiftFiles, mainPath, ...objects, "-o", executable
   ], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (build.status !== 0) throw new Error(`swiftc failed:\n${build.stderr}`);
   return executable;
