@@ -16,7 +16,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { verifyLive2dNativeSdk } from "./live2d-native-sdk.mjs";
+import { getIosCoreBindings, verifyLive2dNativeSdk } from "./live2d-native-sdk.mjs";
 
 const defaultRepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outputRelativeParts = [".artifacts", "live2d-native-sdk"];
@@ -436,7 +436,8 @@ function createOutputContents(packageRoot, report) {
     basename: report.sdkBasename,
     releaseTrustVerified: report.releaseTrustVerified,
     linkedSourceTree,
-    androidCoreBindings
+    androidCoreBindings,
+    iosCoreBindings: getIosCoreBindings(report)
   };
   const cmakeRoot = cmakeBracketArgument(packageRoot);
   const manifest = `${JSON.stringify(metadata, null, 2)}\n`;
@@ -469,6 +470,14 @@ function createOutputContents(packageRoot, report) {
       `MLC_LIVE2D_NATIVE_SDK_ROOT = ${packageRoot}`,
       `MLC_LIVE2D_NATIVE_SDK_FINGERPRINT = ${report.fingerprint}`,
       `MLC_LIVE2D_NATIVE_LINKED_SOURCE_TREE_SHA256 = ${linkedSourceTree.sha256}`,
+      ...metadata.iosCoreBindings.flatMap(({ platform, relativePath, sha256, size }) => {
+        const prefix = `MLC_LIVE2D_NATIVE_IOS_CORE_${platform.replaceAll("-", "_")}`;
+        return [
+          `${prefix}_RELATIVE_PATH = ${relativePath}`,
+          `${prefix}_SHA256 = ${sha256}`,
+          `${prefix}_SIZE = ${size}`
+        ];
+      }),
       ""
     ].join("\n");
   const ready = {

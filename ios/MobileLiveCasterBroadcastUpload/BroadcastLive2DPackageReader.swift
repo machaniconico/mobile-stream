@@ -49,7 +49,7 @@ struct BroadcastLive2DPackageReader {
         throw BroadcastLive2DRenderError.assetAccess
     }
 
-    func read(_ reference: BroadcastLive2DPackageReference) throws -> BroadcastLive2DPackage {
+    func read(_ reference: BroadcastLive2DPackageReference, availableBytes: UInt64 = 0) throws -> BroadcastLive2DPackage {
         let root = try checkedDescriptor(Darwin.open(
             canonicalAssetsPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         ))
@@ -83,9 +83,16 @@ struct BroadcastLive2DPackageReader {
         let moc = try readFile(mocPath, in: package, limit: min(policy.maxMocBytes, Self.maxAssetBytes))
         let pose3 = try posePath.map { try readFile($0, in: package, limit: jsonLimit) }
         var remaining = Self.maxPackageBytes - manifest.count - moc.count - (pose3?.count ?? 0)
+        let baseCost = policy.estimatedCostBytes(mocBytes: UInt64(moc.count), decodedTextureBytes: 0)
+        guard policy.admits(estimatedCostBytes: baseCost, availableBytes: availableBytes) else {
+            throw BroadcastLive2DRenderError.memoryPressure
+        }
+        var compressedBudget = availableBytes == 0 ? UInt64.max : availableBytes - policy.reserveBytes - baseCost
         let textures = try texturePaths.map { path in
-            let data = try readFile(path, in: package, limit: min(remaining, Self.maxAssetBytes))
+            let data = try readFile(path, in: package, limit: min(remaining, Self.maxAssetBytes),
+                                    memoryBudget: compressedBudget)
             remaining -= data.count
+            compressedBudget -= UInt64(data.count)
             return data
         }
 
@@ -162,7 +169,8 @@ struct BroadcastLive2DPackageReader {
         return info
     }
 
-    private func readFile(_ components: [String], in package: Int32, limit: Int) throws -> Data {
+    private func readFile(_ components: [String], in package: Int32, limit: Int,
+                          memoryBudget: UInt64 = .max) throws -> Data {
         var directory = package
         defer {
             if directory != package { Darwin.close(directory) }
@@ -178,7 +186,13 @@ struct BroadcastLive2DPackageReader {
         defer { try? handle.close() }
         let info = try metadata(for: descriptor)
         guard info.st_mode & S_IFMT == S_IFREG else { throw BroadcastLive2DRenderError.assetAccess }
-        guard info.st_size > 0, info.st_size <= limit else {
+        guard info.st_size > 0 else {
+            throw BroadcastLive2DRenderError.invalidInput("model file size")
+        }
+        guard UInt64(info.st_size) <= memoryBudget else {
+            throw BroadcastLive2DRenderError.memoryPressure
+        }
+        guard info.st_size <= limit else {
             throw BroadcastLive2DRenderError.invalidInput("model file size")
         }
 

@@ -1,0 +1,13 @@
+#include "../Pods/Target Support Files/Pods-MobileLiveCasterBroadcastUpload/Pods-MobileLiveCasterBroadcastUpload.release.xcconfig"
+#include? "../../.artifacts/live2d-native-sdk/live2d-native-sdk.xcconfig"
+
+MLC_LIVE2D_NATIVE_REQUIRED = 0
+MLC_LIVE2D_NATIVE_DEFINITIONS_1 = MLC_LIVE2D_NATIVE_SDK_ENABLED=1
+MLC_LIVE2D_NATIVE_HEADERS_1 = "$(MLC_LIVE2D_NATIVE_SDK_ROOT)/Core/include" "$(MLC_LIVE2D_NATIVE_SDK_ROOT)/Framework/src" "$(DERIVED_FILE_DIR)"
+MLC_LIVE2D_NATIVE_LINK_FLAGS_1 = "$(DERIVED_FILE_DIR)/libMLCLive2DCubism.a" -framework Metal -framework MetalKit -framework QuartzCore
+MLC_LIVE2D_NATIVE_EXCLUDED_ARCHS_1 = x86_64
+
+GCC_PREPROCESSOR_DEFINITIONS = $(inherited) $(MLC_LIVE2D_NATIVE_DEFINITIONS_$(MLC_LIVE2D_NATIVE_REQUIRED))
+HEADER_SEARCH_PATHS = $(inherited) $(MLC_LIVE2D_NATIVE_HEADERS_$(MLC_LIVE2D_NATIVE_REQUIRED))
+OTHER_LDFLAGS = $(inherited) $(MLC_LIVE2D_NATIVE_LINK_FLAGS_$(MLC_LIVE2D_NATIVE_REQUIRED))
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = $(inherited) $(MLC_LIVE2D_NATIVE_EXCLUDED_ARCHS_$(MLC_LIVE2D_NATIVE_REQUIRED))

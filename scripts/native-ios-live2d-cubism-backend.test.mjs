@@ -37,6 +37,12 @@
 //  - F13 は height ではなく spec どおり width を範囲外にする。上限ちょうどの width 2048 は受理する。
 //  - F7 は負の側(-1e300)も -Float.greatestFiniteMagnitude に丸める。
 //  - 失敗コードは BroadcastLive2DRenderError.failureCode(for:) で判定する(bridge 自体が投げたエラーの型は問わない)。
+//
+// D-PR5c の追加(F17、追補 S8 2(a))で仮定したこと:
+//  - BroadcastLive2DCubismBackend の init などの公開 API は変えない。backend が availableMemoryBytes() の値を reader に渡す。
+//  - 入場判定は「estimatedCostBytes(moc, 展開後テクスチャ) + C <= available − reserve」(C は圧縮テクスチャのファイルサイズ合計)、
+//    テクスチャ予算は available − reserve − estimatedCostBytes(moc, 0) − C。available == 0 は従来どおり。
+//  - F17 は 8192² のテクスチャ(縮小率 8 でしか上限に収まらない)を使い、縮小で C の分を吸収できないようにする。
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,7 +83,8 @@ const cases = [
   ["F13", "outOfRangeOutputSizeIsRejected"],
   ["F14", "resolverGatesOnSdkAbiAndReferenceKind"],
   ["F15", "decoderProducesPremultipliedRgba"],
-  ["F16", "decoderDownsamplesAndRejectsGarbage"]
+  ["F16", "decoderDownsamplesAndRejectsGarbage"],
+  ["F17", "admissionCountsCompressedTextureBytes"]
 ];
 
 describe.skipIf(!hasSwiftToolchain)("iOS Live2D Cubism backend (Swift)", () => {
@@ -547,6 +554,42 @@ cases["F16"] = {
     })
     eq(failureCode { _ = try decoder.decode(garbage, sampleSize: 1) }, "invalid-input", "decode of random bytes")
     eq(failureCode { _ = try decoder.bounds(of: garbage) }, "invalid-input", "bounds of random bytes")
+}
+
+cases["F17"] = {
+    let uri = makePackage("a")
+    for path in texturePaths {
+        write(Data(repeating: 0x11, count: Int(MiB)), root.appendingPathComponent("live2d-package-a/\(path)"))
+    }
+    let policy = BroadcastLive2DMemoryPolicy()
+    let compressedTotal = 2 * MiB
+    let decodedTotal = 2 * 1024 * 1024 * 4 as UInt64
+    let exact = policy.reserveBytes
+        + policy.estimatedCostBytes(mocBytes: UInt64(mocData("a").count), decodedTextureBytes: decodedTotal)
+        + compressedTotal
+
+    func attempt(_ available: UInt64) throws -> (code: String, bridge: FakeBridge, decoder: FakeDecoder) {
+        let bridge = FakeBridge()
+        let decoder = FakeDecoder()
+        decoder.edge = 8192
+        let backend = try makeBackend(bridge, decoder, available: available)
+        let code = failureCode { _ = try backend.render(request(uri)) }
+        backend.destroy()
+        return (code, bridge, decoder)
+    }
+
+    let short = try attempt(exact - 1)
+    eq(short.code, "memory-pressure", "one byte short once the compressed bytes are counted")
+    eq(short.bridge.loadCount, 0, "loadModel count")
+    eq(short.decoder.sampleSizes.count, 0, "decode count")
+
+    let enough = try attempt(exact)
+    eq(enough.code, "no error", "exactly enough")
+    eq(enough.decoder.sampleSizes, [8, 8], "sample size at the boundary")
+
+    let unknown = try attempt(0)
+    eq(unknown.code, "no error", "unknown available memory")
+    eq(unknown.bridge.loadCount, 1, "loadModel count with unknown available memory")
 }
 
 guard let run = cases[CommandLine.arguments[1]] else {

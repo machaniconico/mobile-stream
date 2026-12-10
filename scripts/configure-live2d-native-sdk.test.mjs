@@ -90,6 +90,7 @@ describe("Live2D Native SDK local build configuration", () => {
       schemaVersion: 2,
       mode: "development",
       sdkRoot: packageRoot,
+      iosCoreBindings: expect.any(Array),
       fingerprint: result.fingerprint,
       basename: result.basename,
       releaseTrustVerified: false,
@@ -849,3 +850,117 @@ function createMachObject(architecture) {
   header.writeUInt32LE(cpuType, 4);
   return Buffer.concat([header, Buffer.from("\0csmGetVersion\0")]);
 }
+
+// D-PR5c 受け入れテスト H6 / H7(spec: ~/.omc/plans/mobile-stream-d-pr5-spec-fable-2026-12-09.md、追補 S8 が優先)。
+//
+// 仮定した xcconfig キー名と manifest の形(spec は「相対パス・SHA256・サイズのキー」とだけ指定。Android 側の命名に合わせた):
+//  - xcconfig: MLC_LIVE2D_NATIVE_IOS_CORE_<token>_RELATIVE_PATH / _SHA256 / _SIZE。<token> は iphoneos と iphonesimulator_arm64。
+//  - manifest.json: iosCoreBindings: [{ platform, relativePath, size, sha256 }]。
+//    platform は "iphoneos"、"iphonesimulator-arm64" の順(x86_64 のシミュレータは対象外)。
+const iosCoreSlices = [
+  { platform: "iphoneos", token: "iphoneos", directory: "Release-iphoneos" },
+  { platform: "iphonesimulator-arm64", token: "iphonesimulator_arm64", directory: "Release-iphonesimulator-arm64" }
+];
+
+// 2 つのスライスの中身を変えて、取り違えを検出できるようにする
+function createDistinctIosCoreFixture() {
+  const fixture = createSdkFixture();
+  const expected = iosCoreSlices.map(({ platform, directory }) => {
+    const contents = createMachArchiveWithMarker(`slice:${platform}`);
+    writeFixtureFile(fixture.packageRoot, ["Core", "lib", "ios", directory, "libLive2DCubismCore.a"], contents);
+    return {
+      platform,
+      relativePath: `Core/lib/ios/${directory}/libLive2DCubismCore.a`,
+      size: contents.length,
+      sha256: sha256(contents)
+    };
+  });
+  return { fixture, expected };
+}
+
+function createMachArchiveWithMarker(marker) {
+  const object = Buffer.concat([createMachObject("arm64"), Buffer.from(`${marker}\0`)]);
+  const header = Buffer.from(
+    ["core.o/".padEnd(16), "0".padEnd(12), "0".padEnd(6), "0".padEnd(6), "100644".padEnd(8), String(object.length).padEnd(10), "`\n"].join(""),
+    "ascii"
+  );
+  const padding = object.length % 2 === 0 ? Buffer.alloc(0) : Buffer.from("\n");
+  return Buffer.concat([Buffer.from("!<arch>\n", "ascii"), header, object, padding]);
+}
+
+describe("Live2D Native SDK iOS Core bindings (D-PR5c)", () => {
+  test("H6 configureEmitsIosCoreBindings", () => {
+    const { fixture, expected } = createDistinctIosCoreFixture();
+    configureLive2dNativeSdk({
+      sdkRoot: fixture.packageRoot,
+      env: acceptedEnv(fixture.packageRoot),
+      repoRoot: fixture.repoRoot
+    });
+    const contents = readOutputs(outputPath(fixture.repoRoot));
+    const manifest = JSON.parse(contents.manifest);
+    const ready = JSON.parse(contents.ready);
+    const lines = contents.iosXcconfig.split("\n");
+
+    for (const [index, { token }] of iosCoreSlices.entries()) {
+      const prefix = `MLC_LIVE2D_NATIVE_IOS_CORE_${token}`;
+      expect(lines).toContain(`${prefix}_RELATIVE_PATH = ${expected[index].relativePath}`);
+      expect(lines).toContain(`${prefix}_SHA256 = ${expected[index].sha256}`);
+      expect(lines).toContain(`${prefix}_SIZE = ${expected[index].size}`);
+    }
+    expect(manifest.iosCoreBindings).toEqual(expected);
+    expect(ready.iosXcconfigSha256).toBe(sha256(contents.iosXcconfig));
+    expect(ready.manifestSha256).toBe(sha256(contents.manifest));
+    expect(manifest.schemaVersion).toBe(2);
+    expect(ready.schemaVersion).toBe(3);
+    // 相対パスのキーだけが増え、SDK の絶対パスは SDK_ROOT の 1 行のまま
+    expect(lines.filter((line) => line.includes(realpathSync(fixture.packageRoot)))).toEqual([
+      `MLC_LIVE2D_NATIVE_SDK_ROOT = ${realpathSync(fixture.packageRoot)}`
+    ]);
+  });
+
+  test("H7 androidConfigurationStillValidates", () => {
+    const { fixture } = createDistinctIosCoreFixture();
+    const env = acceptedEnv(fixture.packageRoot);
+    configureLive2dNativeSdk({ sdkRoot: fixture.packageRoot, env, repoRoot: fixture.repoRoot });
+    const outputDirectory = outputPath(fixture.repoRoot);
+    const contents = readOutputs(outputDirectory);
+    const manifest = JSON.parse(contents.manifest);
+    const ready = JSON.parse(contents.ready);
+
+    // 「同じ出力」(iOS キーを含む出力)に対して Android 側の契約が変わらないことを確かめる
+    expect(manifest.iosCoreBindings, "the output under test already has the iOS additions").toHaveLength(2);
+    expect(Object.keys(manifest).filter((key) => key !== "iosCoreBindings")).toEqual([
+      "schemaVersion",
+      "mode",
+      "sdkRoot",
+      "fingerprint",
+      "basename",
+      "releaseTrustVerified",
+      "linkedSourceTree",
+      "androidCoreBindings"
+    ]);
+    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.androidCoreBindings.map(({ abi }) => abi)).toEqual(["arm64-v8a", "x86", "x86_64"]);
+    expect(Object.keys(ready)).toEqual([
+      "schemaVersion",
+      "mode",
+      "fingerprint",
+      "basename",
+      "releaseTrustVerified",
+      "sdkRootSha256",
+      "linkedSourceTreeSha256",
+      "linkedSourceTreeFileCount",
+      "linkedSourceTreeTotalSize",
+      "manifestSha256",
+      "androidCmakeSha256",
+      "iosXcconfigSha256"
+    ]);
+    expect(ready.schemaVersion).toBe(3);
+    expect(ready.androidCmakeSha256).toBe(sha256(contents.androidCmake));
+    expect(contents.androidCmake).not.toMatch(/IOS_CORE|iphone/u);
+    expect(verifyLive2dNativeSdk({ env, repoRoot: fixture.repoRoot }).ok).toBe(true);
+
+    configureLive2dNativeSdk({ sdkRoot: fixture.packageRoot, env, repoRoot: fixture.repoRoot });
+    expect(readOutputs(outputDirectory), "outputs stay deterministic").toEqual(contents);
+  });
+});
