@@ -11822,8 +11822,13 @@ final class BroadcastUploadPipeline {
                 height: nextConfiguration.height
             )
             let nextVrmRenderer = BroadcastVrmRenderer()
-            // D-PR5a: no backend resolver yet, so Live2D nodes stay skipped exactly as before.
-            let nextLive2DRenderer = BroadcastLive2DRenderer(resolver: nil)
+            // Resolve the host's asset directory once when creating the renderer.
+            let live2DAssetsRoot = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: broadcastAppGroup)?
+                .appendingPathComponent("scene-assets", isDirectory: true)
+            let nextLive2DRenderer = BroadcastLive2DRenderer(resolver: live2DAssetsRoot.map {
+                BroadcastLive2DCubismBackendResolver.live(assetsRoot: $0)
+            })
             let nextSceneCompositor = BroadcastSceneCompositor(
                 configuration: nextConfiguration,
                 pixelBufferPool: nextScenePixelBufferPool,

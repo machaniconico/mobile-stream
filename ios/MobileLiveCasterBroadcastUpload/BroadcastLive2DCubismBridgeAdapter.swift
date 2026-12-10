@@ -4,21 +4,40 @@ final class BroadcastLive2DCubismBridgeAdapter: BroadcastLive2DCubismBridging {
     private let bridge: BroadcastLive2DCubismBridge
 
     init() throws {
-        bridge = try BroadcastLive2DCubismBridge()
+        bridge = try Self.call { try BroadcastLive2DCubismBridge() }
     }
 
     func loadModel(moc3: Data, pose3JSON: Data?, textureCount: Int) throws -> [String] {
-        try bridge.loadModel(withMoc3: moc3, pose3JSON: pose3JSON, textureCount: textureCount)
+        try Self.call {
+            try bridge.loadModel(withMoc3: moc3, pose3JSON: pose3JSON, textureCount: textureCount)
+        }
     }
 
     func bindTexture(index: Int, premultipliedRGBA: Data, width: Int, height: Int) throws {
-        try bridge.bindTexture(at: index, premultipliedRGBA: premultipliedRGBA, width: width, height: height)
+        try Self.call {
+            try bridge.bindTexture(at: index, premultipliedRGBA: premultipliedRGBA, width: width, height: height)
+        }
     }
 
     func render(width: Int, height: Int, parameterIDs: [String], values: [Float]) throws -> BroadcastLive2DCubismBridgeFrame {
         let bytes = values.withUnsafeBytes { Data($0) }
-        let frame = try bridge.render(withWidth: width, height: height, parameterIds: parameterIDs, values: bytes)
+        let frame = try Self.call {
+            try bridge.render(withWidth: width, height: height, parameterIds: parameterIDs, values: bytes)
+        }
         return BroadcastLive2DCubismBridgeFrame(image: frame.image, visiblePixelCount: frame.visiblePixelCount)
+    }
+
+    private static func call<T>(_ operation: () throws -> T) throws -> T {
+        do {
+            return try operation()
+        } catch {
+            let description = error.localizedDescription
+            switch description {
+            case "invalid-input": throw BroadcastLive2DRenderError.invalidInput(description)
+            case "memory-pressure": throw BroadcastLive2DRenderError.memoryPressure
+            default: throw BroadcastLive2DRenderError.rendererState(description)
+            }
+        }
     }
 
     func unloadModel() {

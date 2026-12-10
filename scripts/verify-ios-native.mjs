@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { argv, cwd, exit, platform } from "node:process";
+import { argv, cwd, exit } from "node:process";
 import { pathToFileURL } from "node:url";
+import { configureLive2dNativeSdk as configureSdk } from "./configure-live2d-native-sdk.mjs";
+import { live2dNativeSdkRequiredMessage } from "./live2d-native-sdk.mjs";
 import { assertWritableDirectoryPath, assertWritableRegularPath } from "./ios-release-path-safety.mjs";
 
 const defaultDerivedDataPath = ".artifacts/ios/simulator-build/DerivedData";
@@ -20,7 +22,12 @@ if (isDirectRun()) {
   exit(run(argv.slice(2)));
 }
 
-export function run(args = []) {
+export function run(args = [], {
+  env = process.env,
+  platform = process.platform,
+  spawnSync: spawn = spawnSync,
+  configureLive2dNativeSdk = configureSdk
+} = {}) {
   try {
     const options = parseArgs(args);
     if (options.help) {
@@ -31,6 +38,14 @@ export function run(args = []) {
       throw new Error("iOS native verification requires macOS with Xcode.");
     }
 
+    if (env.MLC_LIVE2D_NATIVE_REQUIRED === "1") {
+      try {
+        configureLive2dNativeSdk({ env });
+      } catch (error) {
+        throw new Error(`${live2dNativeSdkRequiredMessage} ${error.message}`);
+      }
+    }
+
     const derivedDataPath = assertWritableDirectoryPath(options.derivedDataPath, "iOS simulator derived data");
     const reportPath = assertWritableRegularPath(options.reportJsonPath, "iOS native verification report");
     const startedAt = new Date().toISOString();
@@ -39,8 +54,9 @@ export function run(args = []) {
     mkdirSync(dirname(derivedDataPath), { recursive: true });
     mkdirSync(dirname(reportPath), { recursive: true });
 
-    const buildArgs = createIosSimulatorBuildArgs({ derivedDataPath });
-    const result = spawnSync("xcodebuild", buildArgs, {
+    const buildArgs = createIosSimulatorBuildArgs({ derivedDataPath, env });
+    const result = spawn("xcodebuild", buildArgs, {
+      env,
       cwd: resolve("ios"),
       stdio: "inherit"
     });
@@ -77,7 +93,7 @@ export function run(args = []) {
   }
 }
 
-export function createIosSimulatorBuildArgs({ derivedDataPath = defaultDerivedDataPath } = {}) {
+export function createIosSimulatorBuildArgs({ derivedDataPath = defaultDerivedDataPath, env = process.env } = {}) {
   return [
     "-workspace",
     "MobileLiveCaster.xcworkspace",
@@ -92,7 +108,8 @@ export function createIosSimulatorBuildArgs({ derivedDataPath = defaultDerivedDa
     "-derivedDataPath",
     resolve(derivedDataPath),
     "-quiet",
-    "build"
+    "build",
+    ...(env.MLC_LIVE2D_NATIVE_REQUIRED === "1" ? ["MLC_LIVE2D_NATIVE_REQUIRED=1"] : [])
   ];
 }
 

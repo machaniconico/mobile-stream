@@ -86,7 +86,7 @@ function buildCatalyst(directory) {
     const bridgeObject = join(directory, "live2d-bridge.o");
     const bridgeClang = spawnSync("xcrun", [
       "--sdk", "macosx", "clang", "-target", target, "-isysroot", sdk, "-iframework", catalystFrameworks,
-      "-I", resolve(header, ".."), "-x", "objective-c++", "-c", resolve(live2dBridge), "-o", bridgeObject
+      "-I", resolve(header, ".."), "-x", "objective-c++", "-fobjc-arc", "-c", resolve(live2dBridge), "-o", bridgeObject
     ], { encoding: "utf8" });
     if (bridgeClang.status !== 0) throw new Error(`clang failed for ${live2dBridge}:\n${bridgeClang.stderr}`);
     objects.push(bridgeObject);

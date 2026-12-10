@@ -22,6 +22,14 @@
 //  - commit マーカーの内容はホスト(LiveCasterLive2DModelPackage.swift)が書く物と同じ。
 //  - E7 の「上限超の manifest」は policy.maxJsonBytes を超える model3.json。上限ちょうどの moc は受理する。
 //  - E5 は Moc に加えて Textures / Pose の参照でも同じく invalid-input とする。
+//
+// D-PR5c の追加(E11、追補 S8 2(a))で仮定した API:
+//  - func read(_ reference: BroadcastLive2DPackageReference, availableBytes: UInt64 = 0) throws -> BroadcastLive2DPackage
+//    追加の任意引数は availableBytes だけで、既定値 0 は「残量不明」(従来どおり静的上限だけ)。E1-E10 の read(_:) 呼び出しは無変更で通る。
+//  - availableBytes > 0 のとき、テクスチャの圧縮ファイルサイズ(fstat)の累計 C の予算は
+//    availableBytes − policy.reserveBytes − policy.estimatedCostBytes(mocBytes:, decodedTextureBytes: 0)(下回れば 0)。
+//    C が予算を超えるファイルは読まずに memory-pressure を投げる。afterReadHook は呼ばれない。C == 予算は受理する。
+//  - E11 は E1-E9 のビルドを壊さないように、別の実行ファイルにする。
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -102,6 +110,31 @@ describe.skipIf(!hasSwiftToolchain)("iOS Live2D package reader (Swift)", () => {
       expect(result.stdout.trim()).toBe(`OK ${id}`);
     }, 400_000);
   }
+});
+
+describe.skipIf(!hasSwiftToolchain)("iOS Live2D package reader compressed budget (Swift, D-PR5c)", () => {
+  let directory;
+
+  afterAll(() => {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("E11 compressedTextureBudgetRejectsBeforeRead", () => {
+    for (const source of sources) {
+      if (!existsSync(source)) throw new Error(`Missing implementation file: ${source}`);
+    }
+    directory = mkdtempSync(join(tmpdir(), "mlc-live2d-budget-"));
+    const main = join(directory, "main.swift");
+    const executable = join(directory, "test");
+    writeFileSync(main, budgetHarness);
+    const build = spawnSync("xcrun", [
+      "--sdk", "macosx", "swiftc", "-sdk", swiftSdk.stdout.trim(), ...sources, main, "-o", executable
+    ], { encoding: "utf8" });
+    if (build.status !== 0) throw new Error(`swiftc failed:\n${build.stderr}`);
+    const result = spawnSync(executable, [mkdtempSync(join(directory, "E11-"))], { encoding: "utf8", timeout: 60_000 });
+    if (result.status !== 0) throw new Error(`E11 failed (status ${result.status}, signal ${result.signal})\n${result.stderr}`);
+    expect(result.stdout.trim()).toBe("OK E11");
+  }, 400_000);
 });
 
 describe("iOS Live2D package reader (source contract)", () => {
@@ -389,4 +422,88 @@ do {
     fail("unexpected error: \(error)")
 }
 print("OK \(CommandLine.arguments[1])")
+`;
+
+const budgetHarness = String.raw`
+import Foundation
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(1)
+}
+func eq<T: Equatable>(_ actual: T, _ expected: T, _ name: String) {
+    if actual != expected { fail("\(name)\nExpected \(expected)\nActual \(actual)") }
+}
+
+guard CommandLine.arguments.count > 1 else { fail("usage: <work directory>") }
+let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
+    .appendingPathComponent("assets", isDirectory: true)
+let package = root.appendingPathComponent("live2d-package-x", isDirectory: true)
+let MiB: UInt64 = 1024 * 1024
+let mocData = Data("MOC3-fixture-bytes".utf8)
+
+func write(_ data: Data, _ name: String) {
+    let url = package.appendingPathComponent(name)
+    do {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url)
+    } catch {
+        fail("fixture write failed: \(url.path): \(error)")
+    }
+}
+
+let manifest: [String: Any] = [
+    "Version": 3,
+    "FileReferences": ["Moc": "X.moc3", "Textures": ["textures/a.png", "textures/b.png"]]
+]
+write(try! JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys, .withoutEscapingSlashes]), "X.model3.json")
+write(mocData, "X.moc3")
+write(Data(repeating: 0x41, count: Int(MiB)), "textures/a.png")
+write(Data(repeating: 0x42, count: Int(MiB)), "textures/b.png")
+write(Data("MobileLiveCaster Live2D package committed 1\n".utf8), ".live2d-package-committed-v1")
+
+let policy = BroadcastLive2DMemoryPolicy()
+// 圧縮テクスチャの予算が 0 になる残量
+let base = policy.reserveBytes + policy.estimatedCostBytes(mocBytes: UInt64(mocData.count), decodedTextureBytes: 0)
+
+func attempt(_ availableBytes: UInt64?) -> (code: String, hookCalls: Int, textureBytes: [Int]) {
+    var hookCalls = 0
+    var reader = BroadcastLive2DPackageReader(assetsRoot: root, policy: policy)
+    reader.afterReadHook = { hookCalls += 1 }
+    do {
+        let reference = try reader.parse(modelURI: package.appendingPathComponent("X.model3.json").absoluteString)
+        let model: BroadcastLive2DPackage
+        if let availableBytes {
+            model = try reader.read(reference, availableBytes: availableBytes)
+        } else {
+            model = try reader.read(reference)
+        }
+        return ("accepted", hookCalls, model.textures.map { $0.count })
+    } catch {
+        return (BroadcastLive2DRenderError.failureCode(for: error), hookCalls, [])
+    }
+}
+
+func expectAccepted(_ availableBytes: UInt64?, _ name: String) {
+    let result = attempt(availableBytes)
+    eq(result.code, "accepted", name)
+    eq(result.hookCalls, 1, "\(name): afterReadHook")
+    eq(result.textureBytes, [Int(MiB), Int(MiB)], "\(name): textures")
+}
+
+func expectMemoryPressure(_ availableBytes: UInt64, _ name: String) {
+    let result = attempt(availableBytes)
+    eq(result.code, "memory-pressure", name)
+    eq(result.hookCalls, 0, "\(name): afterReadHook must not run")
+}
+
+expectMemoryPressure(base + MiB + MiB / 2, "budget 1.5 MiB for 2 MiB of textures")
+expectMemoryPressure(base + 2 * MiB - 1, "budget one byte short")
+expectMemoryPressure(base + MiB - 1, "budget smaller than the first texture")
+expectMemoryPressure(base, "budget zero")
+expectMemoryPressure(1, "available below the reserve must not underflow")
+expectAccepted(base + 2 * MiB, "budget equal to the total")
+expectAccepted(0, "unknown budget")
+expectAccepted(nil, "read(_:) without the new argument")
+print("OK E11")
 `;

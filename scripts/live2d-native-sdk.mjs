@@ -95,6 +95,20 @@ const androidArtifactDefinitions = ["arm64-v8a", "x86", "x86_64"].map((abi) => (
   validation: { kind: "core-binary", architecture: abi }
 }));
 
+const iosCorePlatforms = [
+  { id: "iosDeviceArm64", platform: "iphoneos" },
+  { id: "iosSimulatorArm64", platform: "iphonesimulator-arm64" }
+];
+
+export const live2dNativeSdkRequiredMessage = "Verified Live2D native SDK configuration is required but missing.";
+
+export function getIosCoreBindings(report) {
+  return iosCorePlatforms.map(({ id, platform }) => {
+    const { relativePath, size, sha256 } = report.requiredArtifacts.find((artifact) => artifact.id === id);
+    return { platform, relativePath, size, sha256 };
+  });
+}
+
 const optionalArtifactDefinitions = [
   {
     id: "iosSimulatorX86_64",

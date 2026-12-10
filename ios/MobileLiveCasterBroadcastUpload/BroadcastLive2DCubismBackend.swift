@@ -87,20 +87,17 @@ final class BroadcastLive2DCubismBackend: BroadcastLive2DRenderBackend {
             bridge.unloadModel()
         }
 
-        let package = try reader.read(reader.parse(modelURI: uri))
-        let bounds = try package.textures.map(decoder.bounds(of:))
         let available = availableMemoryBytes()
+        let package = try reader.read(reader.parse(modelURI: uri), availableBytes: available)
+        let compressedBytes = package.textures.reduce(UInt64(0)) { $0 + UInt64($1.count) }
         let mocBytes = UInt64(package.moc.count)
-        let baseCost = policy.estimatedCostBytes(mocBytes: mocBytes, decodedTextureBytes: 0)
+        let baseCost = policy.estimatedCostBytes(mocBytes: mocBytes, decodedTextureBytes: compressedBytes)
         guard policy.admits(estimatedCostBytes: baseCost, availableBytes: available) else {
             throw BroadcastLive2DRenderError.memoryPressure
         }
         let budget = available == 0 ? UInt64.max : available - policy.reserveBytes - baseCost
+        let bounds = try package.textures.map(decoder.bounds(of:))
         let plan = try policy.planTextures(bounds: bounds, budgetBytes: budget)
-        let cost = policy.estimatedCostBytes(mocBytes: mocBytes, decodedTextureBytes: plan.totalDecodedBytes)
-        guard policy.admits(estimatedCostBytes: cost, availableBytes: available) else {
-            throw BroadcastLive2DRenderError.memoryPressure
-        }
 
         do {
             let ids = try bridge.loadModel(

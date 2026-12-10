@@ -14,6 +14,16 @@
 //    fake の backend 名は "fake-puppet"(本番名ではない物)。
 //  - S2 の「asDictionary() の値の比較」は JSON 化した値の深い比較(JSON にできない値は文字列化)。
 //  - 候補版のハーネスは S1/S3/S4 と S2 を 1 本にまとめて 1 回だけビルドする(S3/S4 が新しい型を使うので、実装が無い間は全ケースがビルドで失敗する)。
+//
+// D-PR5c の追加(S5 / S6、追補 S8)で仮定したこと:
+//  - S5 / S6 は S1-S4 と別の実行ファイルにする。
+//  - S5 は実物の stub .mm でビルドする。stub の挙動そのものは 5b から変わらないので、「新配線経由で固定する」ことを表すために
+//    SampleHandler.swift が BroadcastLive2DCubismBackendResolver.live(assetsRoot:) を使っていることを前提条件にする。
+//  - 実ブリッジの NSError は localizedDescription が失敗コードそのもの("invalid-input" / "memory-pressure" / "renderer-state")。
+//    BroadcastLive2DCubismBridgeAdapter は init / loadModel / bindTexture / render の NSError を BroadcastLive2DRenderError に写像し、
+//    "invalid-input" と "memory-pressure" 以外(stub の "live2d-sdk-unavailable" を含む)はすべて rendererState にする。
+//  - S6 の写像表は、同じ ObjC ヘッダを実装した偽の bridge(渡した入力の文字列をそのまま NSError の説明にする)で確かめ、
+//    stub の init だけは実物の stub .mm で確かめる。偽の bridge は ARC / 非 ARC のどちらでもコンパイルできる。
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -126,7 +136,7 @@ function buildCatalyst({ directory, name, swiftFiles, header, main, live2dBridge
   const compile = (source, output, language) => {
     const result = spawnSync("xcrun", [
       "--sdk", "macosx", "clang", "-target", target, "-isysroot", sdk, "-iframework", catalystFrameworks,
-      "-I", headerDirectory, "-x", language, "-c", source, "-o", output
+      "-I", headerDirectory, "-x", language, ...(language === "objective-c++" ? ["-fobjc-arc"] : []), "-c", source, "-o", output
     ], { encoding: "utf8" });
     if (result.status !== 0) throw new Error(`clang failed for ${source}:\n${result.stderr}`);
     objects.push(output);
@@ -220,6 +230,68 @@ describe.skipIf(!hasSwiftToolchain)("iOS Live2D SDK-less composition (Mac Cataly
 
   it("S4 fakeBackendPixelsAreCompositedButNeverReady", () => {
     expect(runHarness(build().candidate, "S4").trim()).toBe("OK S4");
+  }, 600_000);
+});
+
+describe.skipIf(!hasSwiftToolchain)("iOS Live2D SDK-less composition (Mac Catalyst, D-PR5c)", () => {
+  let directory;
+  const builds = new Map();
+
+  // 名前ごとに 1 回だけビルドし、失敗は同じエラーとして返す
+  function build(name, create) {
+    if (!builds.has(name)) {
+      directory ??= mkdtempSync(join(tmpdir(), "mlc-live2d-sdkless-5c-"));
+      try {
+        builds.set(name, { executable: create() });
+      } catch (error) {
+        builds.set(name, { error });
+      }
+    }
+    const built = builds.get(name);
+    if (built.error) throw built.error;
+    return built.executable;
+  }
+
+  // 実物の合成器と実物の stub .mm
+  const stubBuild = () => build("live", () => buildCatalyst({
+    directory,
+    name: "live",
+    ...candidateInputs(),
+    main: commonHarness + candidateHarness + liveResolverHarness + dispatcher,
+    live2dBridge: resolve(live2dBridgeSource)
+  }));
+
+  // Live2D の Swift だけと、指定した説明の NSError を返す偽の bridge
+  const fakeBridgeBuild = () => build("mapping", () => {
+    const inputs = candidateInputs();
+    const fakeBridge = join(directory, "fake-live2d-bridge.mm");
+    writeFileSync(fakeBridge, fakeLive2DBridge);
+    return buildCatalyst({
+      directory,
+      name: "mapping",
+      header: inputs.header,
+      swiftFiles: inputs.swiftFiles.filter((path) => basename(path).startsWith("BroadcastLive2D")),
+      main: errorMappingHarness,
+      live2dBridge: fakeBridge
+    });
+  });
+
+  afterAll(() => {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("S5 liveResolverWithoutSdkIsInert", () => {
+    const sampleHandler = readFileSync("ios/MobileLiveCasterBroadcastUpload/SampleHandler.swift", "utf8");
+    expect(
+      /BroadcastLive2DCubismBackendResolver\s*\.\s*live\(\s*assetsRoot:/u.test(sampleHandler),
+      "precondition: SampleHandler wires BroadcastLive2DCubismBackendResolver.live(assetsRoot:)"
+    ).toBe(true);
+    expect(runHarness(stubBuild(), "S5").trim()).toBe("OK S5");
+  }, 600_000);
+
+  it("S6 bridgeErrorsMapToFailureCodes", () => {
+    expect(runHarness(fakeBridgeBuild(), "S6").trim()).toBe("OK S6");
+    expect(runHarness(stubBuild(), "S6-stub").trim()).toBe("OK S6-stub");
   }, 600_000);
 });
 
@@ -532,4 +604,162 @@ guard CommandLine.arguments.count > 1, let run = cases[CommandLine.arguments[1]]
 }
 run()
 if CommandLine.arguments[1] != "S2" { print("OK \(CommandLine.arguments[1])") }
+`;
+
+// D-PR5c: 実物の stub と .live resolver を使うケース(candidateHarness の fake と ManualExecutor を再利用する)
+const liveResolverHarness = String.raw`
+func makeLiveAssetsRoot() -> (root: URL, modelURI: String) {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mlc-s5-\(UUID().uuidString)", isDirectory: true)
+    let package = root.appendingPathComponent("live2d-package-a", isDirectory: true)
+    try! FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+    let model = package.appendingPathComponent("A.model3.json")
+    try! Data(#"{"Version":3,"FileReferences":{"Moc":"A.moc3","Textures":["a.png"]}}"#.utf8).write(to: model)
+    try! Data("MobileLiveCaster Live2D package committed 1\n".utf8).write(to: package.appendingPathComponent(".live2d-package-committed-v1"))
+    return (root, model.absoluteString)
+}
+
+cases["S5"] = {
+    let assets = makeLiveAssetsRoot()
+    defer { try? FileManager.default.removeItem(at: assets.root) }
+    let resolver = BroadcastLive2DCubismBackendResolver.live(assetsRoot: assets.root)
+    expect(resolver.factory(forModelURI: assets.modelURI) == nil, "the stub bridge must not resolve a factory")
+
+    let executor = ManualExecutor()
+    let environment = BroadcastLive2DRendererEnvironment(
+        now: { 0 },
+        executeAfter: { _, work in executor.schedule(work) },
+        availableMemoryBytes: { 0 }
+    )
+    let liveRenderer = BroadcastLive2DRenderer(resolver: resolver, environment: environment)
+    let plainRenderer = BroadcastLive2DRenderer(resolver: nil, environment: environment)
+    expect(!liveRenderer.canRender(modelURI: assets.modelURI), "canRender must be false")
+
+    let node = live2dNode(modelJsonUri: assets.modelURI)
+    let scenes: [(String, String, Bool)] = [
+        ("P", graphJSON([screenNode, node]), true),
+        ("Q", graphJSON([screenNode, node, solidNode]), false)
+    ]
+    for (name, graph, returnsInput) in scenes {
+        let live = BroadcastSceneCompositor(width: side, height: side, renderGraphJSON: graph, live2dRenderer: liveRenderer)
+        let plain = BroadcastSceneCompositor(width: side, height: side, renderGraphJSON: graph, live2dRenderer: plainRenderer)
+        for (index, input) in inputs.enumerated() {
+            let a = live.compose(input)
+            let b = plain.compose(input)
+            eq(pixelHash(a), pixelHash(b), "\(name) frame \(index): .live resolver and resolver nil produce the same bytes")
+            eq(ptsValue(a), ptsValue(input), "\(name) frame \(index): PTS")
+            if returnsInput { expect(a === input, "\(name) frame \(index): must return the input CMSampleBuffer object") }
+            executor.drain()
+        }
+        let summary = live.summary
+        eq(summary.skippedKinds, ["live2d"], "\(name) skippedKinds")
+        let dictionary = summary.asDictionary()
+        eq(dictionary["live2dRendererStatus"] as? String, "unavailable", "\(name) live2dRendererStatus")
+        eq(dictionary["live2dRendererBackend"] as? String, "none", "\(name) live2dRendererBackend")
+        eq(dictionary["live2dRenderMissingCount"] as? Int, 1, "\(name) live2dRenderMissingCount")
+        eq(dictionary["live2dRenderAttemptCount"] as? Int, 0, "\(name) live2dRenderAttemptCount")
+        let was = plain.summary.asDictionary()
+        for key in was.keys where key.hasPrefix("live2d") {
+            eq(String(describing: dictionary[key]), String(describing: was[key]), "\(name) \(key) equals the resolver nil value")
+        }
+    }
+}
+
+cases["S6-stub"] = {
+    do {
+        _ = try BroadcastLive2DCubismBridgeAdapter()
+        fail("the stub adapter must not initialize")
+    } catch {
+        eq(BroadcastLive2DRenderError.failureCode(for: error), "renderer-state", "live2d-sdk-unavailable from the stub")
+    }
+}
+`;
+
+// NSError の説明を呼び出し側が指定できる偽の bridge。load は moc3、bind は rgba、render は parameterIds[0] を説明にする
+const fakeLive2DBridge = String.raw`#import "BroadcastLive2DCubismBridge.h"
+
+static void Fail(NSError **error, NSString *description) {
+    if (error != nullptr) {
+        *error = [NSError errorWithDomain:@"MobileLiveCaster.Live2D" code:1
+                                 userInfo:@{NSLocalizedDescriptionKey: description}];
+    }
+}
+
+@implementation BroadcastLive2DCubismFrame
+@synthesize image = _image;
+@synthesize visiblePixelCount = _visiblePixelCount;
+@end
+
+@implementation BroadcastLive2DCubismBridge
++ (NSInteger)rendererAbiVersion { return 1; }
++ (BOOL)compiledWithSdk { return YES; }
++ (NSInteger)sdkCoreVersion { return 1; }
++ (NSString *)sdkFingerprint { return @""; }
++ (NSString *)sdkMode { return @"development"; }
++ (BOOL)sdkReleaseTrustVerified { return NO; }
++ (NSInteger)outstandingAllocationCount { return 0; }
+- (nullable instancetype)initWithError:(NSError **)error { return [super init]; }
+- (nullable NSArray<NSString *> *)loadModelWithMoc3:(NSData *)moc3 pose3JSON:(nullable NSData *)pose3
+                                      textureCount:(NSInteger)count error:(NSError **)error {
+    Fail(error, [[NSString alloc] initWithData:moc3 encoding:NSUTF8StringEncoding]);
+    return nil;
+}
+- (BOOL)bindTextureAtIndex:(NSInteger)index premultipliedRGBA:(NSData *)rgba
+                     width:(NSInteger)width height:(NSInteger)height error:(NSError **)error {
+    Fail(error, [[NSString alloc] initWithData:rgba encoding:NSUTF8StringEncoding]);
+    return NO;
+}
+- (nullable BroadcastLive2DCubismFrame *)renderWithWidth:(NSInteger)width height:(NSInteger)height
+        parameterIds:(NSArray<NSString *> *)ids values:(NSData *)float32Values error:(NSError **)error {
+    Fail(error, ids.firstObject);
+    return nil;
+}
+- (void)unloadModel {}
+- (void)releaseResources {}
+@end
+`;
+
+const errorMappingHarness = String.raw`
+import Foundation
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(1)
+}
+
+let table: [(description: String, code: String)] = [
+    ("invalid-input", "invalid-input"),
+    ("memory-pressure", "memory-pressure"),
+    ("renderer-state", "renderer-state"),
+    ("live2d-sdk-unavailable", "renderer-state"),
+    ("something-unexpected", "renderer-state")
+]
+
+func expectCode(_ expected: String, _ name: String, _ body: () throws -> Void) {
+    do {
+        try body()
+        fail("\(name): must throw")
+    } catch {
+        let actual = BroadcastLive2DRenderError.failureCode(for: error)
+        if actual != expected { fail("\(name)\nExpected \(expected)\nActual \(actual) (\(error))") }
+    }
+}
+
+do {
+    let adapter = try BroadcastLive2DCubismBridgeAdapter()
+    for (description, code) in table {
+        let bytes = Data(description.utf8)
+        expectCode(code, "loadModel \(description)") {
+            _ = try adapter.loadModel(moc3: bytes, pose3JSON: nil, textureCount: 1)
+        }
+        expectCode(code, "bindTexture \(description)") {
+            try adapter.bindTexture(index: 0, premultipliedRGBA: bytes, width: 1, height: 1)
+        }
+        expectCode(code, "render \(description)") {
+            _ = try adapter.render(width: 1, height: 1, parameterIDs: [description], values: [0])
+        }
+    }
+} catch {
+    fail("the fake bridge adapter must initialize: \(error)")
+}
+print("OK S6")
 `;

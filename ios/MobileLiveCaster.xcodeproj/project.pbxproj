@@ -166,6 +166,8 @@
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
 		F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLive2DModelPackage.swift; path = MobileLiveCaster/LiveCasterLive2DModelPackage.swift; sourceTree = "<group>"; };
 		F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSceneAssetFile.swift; path = MobileLiveCaster/LiveCasterSceneAssetFile.swift; sourceTree = "<group>"; };
+		E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MobileLiveCasterBroadcastUpload.debug.xcconfig; sourceTree = "<group>"; };
+		E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MobileLiveCasterBroadcastUpload.release.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -265,6 +267,8 @@
 		B10000000000000000000006 /* MobileLiveCasterBroadcastUpload */ = {
 			isa = PBXGroup;
 			children = (
+				E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */,
+				E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */,
 				B10000000000000000000003 /* SampleHandler.swift */,
 				E20000000000000000000003 /* BroadcastEncoderFailurePolicy.swift */,
 				C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */,
@@ -347,9 +351,11 @@
 			buildConfigurationList = B10000000000000000000014 /* Build configuration list for PBXNativeTarget "MobileLiveCasterBroadcastUpload" */;
 			buildPhases = (
 				09CF10BA3A1A2086F05E71A0 /* [CP] Check Pods Manifest.lock */,
+				E52300000000000000000003 /* Build Live2D Native SDK */,
 				B10000000000000000000009 /* Sources */,
 				B10000000000000000000007 /* Frameworks */,
 				B10000000000000000000008 /* Resources */,
+				E52300000000000000000004 /* Clean SDK-disabled Live2D Resources */,
 			);
 			buildRules = (
 			);
@@ -510,6 +516,26 @@
 			shellPath = /bin/sh;
 			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-MobileLiveCaster/Pods-MobileLiveCaster-resources.sh\"\n";
 			showEnvVarsInLog = 0;
+		};
+		E52300000000000000000003 /* Build Live2D Native SDK */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			name = "Build Live2D Native SDK";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nif [ \"${MLC_LIVE2D_NATIVE_REQUIRED:-0}\" != \"1\" ]; then\n  exit 0\nfi\nif [ -z \"${NODE_BINARY:-}\" ]; then\n  . \"$SRCROOT/.xcode.env\"\nfi\nif [ -f \"$SRCROOT/.xcode.env.local\" ]; then\n  . \"$SRCROOT/.xcode.env.local\"\nfi\nexec \"${NODE_BINARY:-node}\" \"$SRCROOT/../scripts/build-ios-live2d-native.mjs\"\n";
+		};
+		E52300000000000000000004 /* Clean SDK-disabled Live2D Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			name = "Clean SDK-disabled Live2D Resources";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nif [ \"${MLC_LIVE2D_NATIVE_REQUIRED:-0}\" != \"1\" ] && [ -n \"$TARGET_BUILD_DIR\" ] && [ -n \"$UNLOCALIZED_RESOURCES_FOLDER_PATH\" ]; then\n  # These generated shaders may remain after switching SDK mode in the same DerivedData.\n  /bin/rm -rf -- \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/FrameworkMetallibs\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -815,7 +841,7 @@
 		};
 		B10000000000000000000012 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = C1B46427F18DF23AF8B062D8 /* Pods-MobileLiveCasterBroadcastUpload.debug.xcconfig */;
+			baseConfigurationReference = E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CLANG_ENABLE_MODULES = YES;
@@ -844,7 +870,7 @@
 		};
 		B10000000000000000000013 /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 207F251EABC71E1C3ED2DE03 /* Pods-MobileLiveCasterBroadcastUpload.release.xcconfig */;
+			baseConfigurationReference = E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CLANG_ENABLE_MODULES = YES;
