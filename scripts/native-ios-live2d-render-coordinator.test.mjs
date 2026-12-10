@@ -231,6 +231,9 @@ final class FakeFactory: BroadcastLive2DRenderBackendFactory {
 
     var renderCount: Int { lock.lock(); defer { lock.unlock() }; return requests.count }
     var destroyCount: Int { lock.lock(); defer { lock.unlock() }; return backends.reduce(0) { $0 + $1.destroyCount } }
+    var thrownCount: Int { lock.lock(); defer { lock.unlock() }; return thrown }
+    var maxInFlightCount: Int { lock.lock(); defer { lock.unlock() }; return maxInFlight }
+    func image(forPose pose: String) -> CGImage? { lock.lock(); defer { lock.unlock() }; return imageByPose[pose] }
 
     func create() throws -> BroadcastLive2DRenderBackend {
         world.noteBackendCall("\(label).create")
@@ -721,17 +724,20 @@ cases["A25"] = {
     var published: CGImage?
     let deadline = Date().addingTimeInterval(20)
     while Date() < deadline {
-        if let image = renderer.frame(sourceID: "s1", modelURI: uriA, poseJSON: finalPose) { published = image; break }
+        // 直前の pose の古いフレームも返るため、final pose 用に生成された画像そのものが公開されるまで待つ
+        let image = renderer.frame(sourceID: "s1", modelURI: uriA, poseJSON: finalPose)
+        if let image, let target = factory.image(forPose: finalPose), image === target { published = image; break }
         usleep(20_000)
     }
     guard let published else { fail("final pose frame was never published") }
     Thread.sleep(forTimeInterval: 0.5)
     let e = renderer.evidence(for: [source()])
     expect(e.renderSuccessCount >= 1, "success count must be at least 1")
-    eq(e.renderAttemptCount, e.renderSuccessCount + factory.thrown, "attempt == success + failed attempts")
+    eq(e.renderAttemptCount, e.renderSuccessCount + factory.thrownCount, "attempt == success + failed attempts")
     eq(e.status, "ready", "status")
-    expect(factory.maxInFlight <= 1, "backend renders must be serialized (max in flight \(factory.maxInFlight))")
-    guard let expected = factory.imageByPose[finalPose] else { fail("final pose was never rendered") }
+    let maxInFlight = factory.maxInFlightCount
+    expect(maxInFlight <= 1, "backend renders must be serialized (max in flight \(maxInFlight))")
+    guard let expected = factory.image(forPose: finalPose) else { fail("final pose was never rendered") }
     expect(published === expected, "published frame must be the final pose's frame")
     guard let again = renderer.frame(sourceID: "s1", modelURI: uriA, poseJSON: finalPose) else { fail("final frame disappeared") }
     expect(again === expected, "final frame must stay published")
