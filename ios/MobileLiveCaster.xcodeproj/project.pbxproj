@@ -50,6 +50,11 @@
 		C90000000000000000000001 /* BroadcastLive2DRendererEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = C90000000000000000000003 /* BroadcastLive2DRendererEvidence.swift */; };
 		CA0000000000000000000001 /* BroadcastLive2DMemoryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0000000000000000000003 /* BroadcastLive2DMemoryPolicy.swift */; };
 		CB0000000000000000000001 /* BroadcastLive2DEvidenceLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB0000000000000000000003 /* BroadcastLive2DEvidenceLogger.swift */; };
+		01908D8096345A0C8D57B4EC /* BroadcastLive2DPackageReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A979EAB6595105AFDAA3C03F /* BroadcastLive2DPackageReader.swift */; };
+		0A1D62883125BA94A00208CA /* BroadcastLive2DTextureDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30DEA7DCBE5535369F95FC1F /* BroadcastLive2DTextureDecoder.swift */; };
+		6A4E8E4905128C14E24636DE /* BroadcastLive2DCubismBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE0E89BE58C080F6AFEEAF4 /* BroadcastLive2DCubismBackend.swift */; };
+		852F141EF3911369839B14B9 /* BroadcastLive2DCubismBridgeAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F48CC83A13E477AB71D22C33 /* BroadcastLive2DCubismBridgeAdapter.swift */; };
+		94A538520BB8CA1D0E9A54FC /* BroadcastLive2DCubismBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = 38E7A4F8C7FC44BFE39D846A /* BroadcastLive2DCubismBridge.mm */; };
 		BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */; };
 		C10000000000000000000001 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
 		C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
@@ -140,6 +145,13 @@
 		C90000000000000000000003 /* BroadcastLive2DRendererEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DRendererEvidence.swift; sourceTree = "<group>"; };
 		CA0000000000000000000003 /* BroadcastLive2DMemoryPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DMemoryPolicy.swift; sourceTree = "<group>"; };
 		CB0000000000000000000003 /* BroadcastLive2DEvidenceLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DEvidenceLogger.swift; sourceTree = "<group>"; };
+		A979EAB6595105AFDAA3C03F /* BroadcastLive2DPackageReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DPackageReader.swift; sourceTree = "<group>"; };
+		30DEA7DCBE5535369F95FC1F /* BroadcastLive2DTextureDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DTextureDecoder.swift; sourceTree = "<group>"; };
+		ACE0E89BE58C080F6AFEEAF4 /* BroadcastLive2DCubismBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DCubismBackend.swift; sourceTree = "<group>"; };
+		F48CC83A13E477AB71D22C33 /* BroadcastLive2DCubismBridgeAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DCubismBridgeAdapter.swift; sourceTree = "<group>"; };
+		38E7A4F8C7FC44BFE39D846A /* BroadcastLive2DCubismBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = BroadcastLive2DCubismBridge.mm; sourceTree = "<group>"; };
+		1D34B44F685EDF2B6AD98C89 /* BroadcastLive2DCubismBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BroadcastLive2DCubismBridge.h; sourceTree = "<group>"; };
+		407B4B0B4E677F67991F92FB /* MobileLiveCasterBroadcastUpload-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MobileLiveCasterBroadcastUpload-Bridging-Header.h; sourceTree = "<group>"; };
 		BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = BroadcastVrmRendererBridge.mm; sourceTree = "<group>"; };
 		BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BroadcastVrmRendererBridge.h; sourceTree = "<group>"; };
 		C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterBroadcastCredentialStore.swift; path = MobileLiveCaster/LiveCasterBroadcastCredentialStore.swift; sourceTree = "<group>"; };
@@ -278,6 +290,13 @@
 				C90000000000000000000003 /* BroadcastLive2DRendererEvidence.swift */,
 				CA0000000000000000000003 /* BroadcastLive2DMemoryPolicy.swift */,
 				CB0000000000000000000003 /* BroadcastLive2DEvidenceLogger.swift */,
+				A979EAB6595105AFDAA3C03F /* BroadcastLive2DPackageReader.swift */,
+				30DEA7DCBE5535369F95FC1F /* BroadcastLive2DTextureDecoder.swift */,
+				ACE0E89BE58C080F6AFEEAF4 /* BroadcastLive2DCubismBackend.swift */,
+				F48CC83A13E477AB71D22C33 /* BroadcastLive2DCubismBridgeAdapter.swift */,
+				38E7A4F8C7FC44BFE39D846A /* BroadcastLive2DCubismBridge.mm */,
+				1D34B44F685EDF2B6AD98C89 /* BroadcastLive2DCubismBridge.h */,
+				407B4B0B4E677F67991F92FB /* MobileLiveCasterBroadcastUpload-Bridging-Header.h */,
 				BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */,
 				BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */,
 				B10000000000000000000004 /* Info.plist */,
@@ -553,6 +572,11 @@
 				C90000000000000000000001 /* BroadcastLive2DRendererEvidence.swift in Sources */,
 				CA0000000000000000000001 /* BroadcastLive2DMemoryPolicy.swift in Sources */,
 				CB0000000000000000000001 /* BroadcastLive2DEvidenceLogger.swift in Sources */,
+				01908D8096345A0C8D57B4EC /* BroadcastLive2DPackageReader.swift in Sources */,
+				0A1D62883125BA94A00208CA /* BroadcastLive2DTextureDecoder.swift in Sources */,
+				6A4E8E4905128C14E24636DE /* BroadcastLive2DCubismBackend.swift in Sources */,
+				852F141EF3911369839B14B9 /* BroadcastLive2DCubismBridgeAdapter.swift in Sources */,
+				94A538520BB8CA1D0E9A54FC /* BroadcastLive2DCubismBridge.mm in Sources */,
 				BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */,
 				C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */,
 				E10000000000000000000002 /* LiveCasterBroadcastControlStore.swift in Sources */,
@@ -812,7 +836,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h;
+				SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload-Bridging-Header.h;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -843,7 +867,7 @@
 				PRODUCT_BUNDLE_PACKAGE_TYPE = "XPC!";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
-				SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h;
+				SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload-Bridging-Header.h;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

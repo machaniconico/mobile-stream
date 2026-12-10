@@ -257,7 +257,7 @@ describe("native iOS VRM rendering", () => {
     expect(renderer).toContain('private static let rendererBackend = "filament-metal"');
     expect(project).toContain("BroadcastVrmRendererBridge.mm in Sources");
     expect(project).toContain(
-      "SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.h"
+      "SWIFT_OBJC_BRIDGING_HEADER = MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload-Bridging-Header.h"
     );
   });
 

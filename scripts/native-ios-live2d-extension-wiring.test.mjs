@@ -179,3 +179,105 @@ describe("iOS Live2D extension wiring (D-PR5a)", () => {
     expect(flushed, "flush() on the stop path").toBe(true);
   });
 });
+
+// D-PR5b の G1b / G2 / G5 / G7b(追補 S6b で段階化。上の 5a の期待値は変えない)。
+//
+// 仮定したこと:
+//  - G1b の「5b の Swift」は spec「変更対象ファイル」の PackageReader / TextureDecoder / CubismBackend / CubismBridgeAdapter の 4 本。
+//  - G2 の新しい bridging header は MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload-Bridging-Header.h
+//    (pbxproj の値は引用符の有無を問わない)。「2 件」は Extension の Debug / Release。
+//  - G5 の「SDK include」は、bridge 自身のヘッダ・Apple のシステムフレームワーク・C / C++ 標準ヘッダのどれでもない include。
+//    stub 側(#else)を持つので、.mm には `#if MLC_LIVE2D_NATIVE_SDK_ENABLED` が少なくとも 1 つある。
+//  - G5 の .h は spec (c) どおり Foundation と CoreGraphics だけを import する。
+const bridgingHeaderPath = "MobileLiveCasterBroadcastUpload/MobileLiveCasterBroadcastUpload-Bridging-Header.h";
+const sdkGuard = "MLC_LIVE2D_NATIVE_SDK_ENABLED";
+
+// コメントを除いた各行の #include / #import / @import を、SDK ガードの有効分岐の内側かどうかと一緒に返す
+function includeDirectives(text) {
+  const code = text.replace(/\/\*[\s\S]*?\*\//gu, (comment) => comment.replace(/[^\n]/gu, " "));
+  const guarded = [];
+  const found = [];
+  for (const line of code.split("\n")) {
+    const trimmed = line.replace(/\/\/.*$/u, "").trim();
+    if (/^#\s*if(n?def)?\b/u.test(trimmed)) {
+      guarded.push(new RegExp(`^#\\s*if\\s+${sdkGuard}$`, "u").test(trimmed));
+    } else if (/^#\s*(else|elif)\b/u.test(trimmed)) {
+      guarded[guarded.length - 1] = false;
+    } else if (/^#\s*endif\b/u.test(trimmed)) {
+      guarded.pop();
+    } else {
+      const match = trimmed.match(/^(?:#\s*(?:include|import)\s*|@import\s+)(.+?);?$/u);
+      if (match) found.push({ target: match[1].trim(), inSdkBranch: guarded.some(Boolean) });
+    }
+  }
+  return found;
+}
+
+const isPlatformInclude = (target) =>
+  target === '"BroadcastLive2DCubismBridge.h"' ||
+  /^<(Foundation|CoreFoundation|CoreGraphics|CoreVideo|Metal|MetalKit|QuartzCore|ImageIO|Accelerate|simd|os|objc|dispatch|mach|sys)\/[^>]+>$/u.test(target) ||
+  /^<[a-z0-9_]+(\.h)?>$/u.test(target) ||
+  /^(Foundation|CoreFoundation|CoreGraphics|Metal|MetalKit|QuartzCore)$/u.test(target);
+
+describe("iOS Live2D extension wiring (D-PR5b)", () => {
+  it("G1b extensionSourcesIncludeLive2DCubismFiles", () => {
+    const pbxproj = read("ios/MobileLiveCaster.xcodeproj/project.pbxproj");
+    const phases = sourcesPhases(pbxproj);
+    const extension = phases.find((phase) => phase.files.includes("SampleHandler.swift in Sources"));
+    const host = phases.find((phase) => phase.files.includes("LiveCasterSceneStore.swift in Sources"));
+    expect(extension, "Extension Sources phase").toBeDefined();
+    expect(host, "host Sources phase").toBeDefined();
+    for (const name of [
+      "BroadcastLive2DCubismBridge.mm",
+      "BroadcastLive2DPackageReader.swift",
+      "BroadcastLive2DTextureDecoder.swift",
+      "BroadcastLive2DCubismBackend.swift",
+      "BroadcastLive2DCubismBridgeAdapter.swift"
+    ]) {
+      expect(existsSync(`${iosDir}/${name}`), `${name} exists`).toBe(true);
+      includes(extension.files, `${name} in Sources`, `${name} in the Extension Sources`);
+      excludes(host.files, name, `${name} must not be in the host Sources`);
+    }
+  });
+
+  it("G2 bridgingHeaderImportsBothBridges", () => {
+    const pbxproj = read("ios/MobileLiveCaster.xcodeproj/project.pbxproj");
+    const settings = [...pbxproj.matchAll(/SWIFT_OBJC_BRIDGING_HEADER = "?([^";\n]+)"?;/gu)].map((match) => match[1]);
+    expect(settings, "SWIFT_OBJC_BRIDGING_HEADER settings").toEqual([bridgingHeaderPath, bridgingHeaderPath]);
+    const imports = includeDirectives(read(`ios/${bridgingHeaderPath}`)).map((directive) => directive.target);
+    expect(imports, "bridging header imports the VRM bridge").toContain('"BroadcastVrmRendererBridge.h"');
+    expect(imports, "bridging header imports the Live2D bridge").toContain('"BroadcastLive2DCubismBridge.h"');
+  });
+
+  it("G5 bridgeGuardsEverySdkInclude", () => {
+    const header = read(`${iosDir}/BroadcastLive2DCubismBridge.h`);
+    const implementation = read(`${iosDir}/BroadcastLive2DCubismBridge.mm`);
+
+    const headerIncludes = includeDirectives(header).map((directive) => directive.target);
+    expect(headerIncludes.filter((target) => target.includes("Cubism")), "no Cubism include in the .h").toEqual([]);
+    expect(
+      headerIncludes.filter((target) => !/^(<(Foundation|CoreGraphics)\/[^>]+>|Foundation|CoreGraphics)$/u.test(target)),
+      "the .h imports only Foundation and CoreGraphics"
+    ).toEqual([]);
+
+    expect(
+      new RegExp(`^\\s*#\\s*if\\s+${sdkGuard}\\b`, "mu").test(implementation),
+      `the .mm has #if ${sdkGuard}`
+    ).toBe(true);
+    const unguarded = includeDirectives(implementation)
+      .filter((directive) => !directive.inSdkBranch && !isPlatformInclude(directive.target))
+      .map((directive) => directive.target);
+    expect(unguarded, `SDK includes outside #if ${sdkGuard}`).toEqual([]);
+  });
+
+  it("G7b ciRunsLive2DCubismSwiftTests", () => {
+    const workflow = read(".github/workflows/ios-native.yml");
+    const npmTestSteps = workflow
+      .split("\n")
+      .filter((line) => line.includes("npm test"))
+      .join("\n");
+    for (const name of ["native-ios-live2d-package-reader", "native-ios-live2d-cubism-backend"]) {
+      includes(npmTestSteps, name, `${name} in the npm test step`);
+    }
+  });
+});
