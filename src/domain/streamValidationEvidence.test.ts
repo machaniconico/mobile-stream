@@ -5835,3 +5835,159 @@ describe("stream validation evidence", () => {
     });
   });
 });
+
+describe("live2d renderer release proof in validation evidence", () => {
+  const live2dRecommendation =
+    "Repeat validation after the licensed native Cubism renderer verifies its SDK, loads every Live2D model, applies pose data, and reports non-zero rendered pixels.";
+  type Composition = NonNullable<
+    NonNullable<Parameters<typeof createDomainStreamDiagnostics>[3]>["nativeRuntime"]
+  >["composition"];
+
+  const releaseLive2D = (platform: "ios" | "android"): Partial<Composition> => ({
+    live2dSourceCount: 1,
+    live2dPosePayloadCount: 1,
+    live2dActivePoseCount: 1,
+    live2dMissingPoseCount: 0,
+    live2dRuntimeStatuses: ["active"],
+    live2dRendererStatus: "ready",
+    live2dRendererBackend: platform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+    live2dSdkAvailable: true,
+    live2dSdkCoreVersion: 0x05030000,
+    live2dSdkFingerprintVerified: true,
+    live2dSdkMode: "release",
+    live2dSdkReleaseTrustVerified: true,
+    live2dModelLoadedCount: 1,
+    live2dRenderedSourceCount: 1,
+    live2dRenderMissingCount: 0,
+    live2dRenderFailureCount: 0,
+    live2dRenderAttemptCount: 120,
+    live2dRenderSuccessCount: 120,
+    live2dRenderedPixelCount: 921_600,
+    live2dPoseAppliedSourceCount: 1
+  });
+
+  // Live2D 以外はすべて合格する run (VRM の合格経路に Live2D テレメトリを足す)
+  const live2dRun = (platform: "ios" | "android", update: Partial<Composition> = {}) => {
+    const scene = nativeReadyVrmScene();
+    const profile = {
+      ...commercialProfileWithKey("validation-key"),
+      faceTracking: {
+        ...createDefaultStudioProfile().faceTracking,
+        enabled: true,
+        inputMode: "native-camera" as const,
+        rigMode: "still-image-2d" as const
+      }
+    };
+    const runtime = nativeVrmMonitorRuntime(platform);
+    const diagnostics = createStreamDiagnostics(
+      scene,
+      profile,
+      createReadinessReport(scene, profile),
+      {
+        state: { status: "live" },
+        health: health({ bitrateKbps: 3500, fps: 30 }),
+        nativeRuntime: {
+          ...runtime,
+          composition: { ...runtime.composition, ...releaseLive2D(platform), ...update }
+        }
+      },
+      [],
+      stableMonitorSamples(),
+      [spokenChatSessionSummary()],
+      [],
+      {
+        status: "tracking",
+        yaw: 0.16,
+        pitch: 0.04,
+        roll: 0.02,
+        mouthOpen: 0.42,
+        blink: 0,
+        smile: 0.24,
+        browRaise: 0.1,
+        confidence: 0.9,
+        faceLandmarkConfidence: 0.82,
+        expression: "neutral",
+        lastFrameAt: Date.parse("2026-06-23T00:00:00.000Z")
+      },
+      { ...connectedChatOptions, now: new Date("2026-06-23T00:00:00.500Z") }
+    );
+    const run = createStreamValidationRun({
+      diagnostics,
+      devicePlatform: platform,
+      ...physicalDeviceMeta(platform),
+      audioMonitorTuning: tunedMonitor,
+      result: "pass",
+      now: new Date("2026-06-23T00:00:00.000Z")
+    });
+    return { run, preview: createStreamValidationNativeRuntimePreview(diagnostics, platform) };
+  };
+
+  const nativeRuntimePlatformPass = (platform: "ios" | "android", run: ReturnType<typeof live2dRun>["run"]) => {
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+    return platform === "ios" ? summary.nativeRuntimeIosPass : summary.nativeRuntimeAndroidPass;
+  };
+
+  const expectReleaseProofBaseline = (platform: "ios" | "android") => {
+    const { run, preview } = live2dRun(platform);
+    expect(run.result).toBe("pass");
+    expect(preview.live2dRendererReady).toBe(true);
+    expect(nativeRuntimePlatformPass(platform, run)).toBe(true);
+  };
+
+  it.each([
+    ["ios", undefined],
+    ["ios", "unsettled"],
+    ["android", undefined],
+    ["android", "unsettled"]
+  ] as const)(
+    "downgrades a run whose live2d snapshot is loading without settled evidence (%s, verdict %s)",
+    (platform, verdict) => {
+      expectReleaseProofBaseline(platform);
+
+      const { run, preview } = live2dRun(platform, {
+        live2dRuntimeStatuses: ["loading"],
+        live2dRendererStatus: "loading",
+        live2dRenderedSourceCount: 0,
+        live2dRenderMissingCount: 1,
+        live2dRenderedPixelCount: 0,
+        live2dPoseAppliedSourceCount: 0,
+        live2dEvidenceVerdict: verdict
+      });
+
+      expect(run.result).toBe("warn");
+      expect(preview.live2dRendererReady).toBe(false);
+    }
+  );
+
+  it.each([
+    ["ios", "development", false],
+    ["ios", "release", false],
+    ["android", "development", false],
+    ["android", "release", false]
+  ] as const)(
+    "blocks live2d release proof for development sdk or missing release trust (%s, %s, trust %s)",
+    (platform, mode, trust) => {
+      expectReleaseProofBaseline(platform);
+
+      const { run, preview } = live2dRun(platform, {
+        live2dSdkMode: mode,
+        live2dSdkReleaseTrustVerified: trust
+      });
+
+      expect(run.result).toBe("warn");
+      expect(nativeRuntimePlatformPass(platform, run)).toBe(false);
+      expect(preview.recommendation).toBe(live2dRecommendation);
+    }
+  );
+
+  it.each([
+    ["ios", "cubism-native-opengles"],
+    ["android", "cubism-native-metal"]
+  ] as const)("rejects the other platform's cubism backend (%s, %s)", (platform, backend) => {
+    expectReleaseProofBaseline(platform);
+
+    const { run } = live2dRun(platform, { live2dRendererBackend: backend });
+
+    expect(run.result).toBe("warn");
+  });
+});

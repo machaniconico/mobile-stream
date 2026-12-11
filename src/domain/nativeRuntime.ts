@@ -208,6 +208,13 @@ export const isProductionVrmRendererBackend = (
   return productionVrmRendererBackendsByPlatform[platform].has(normalizeVrmRendererBackend(backend));
 };
 
+export const isProductionLive2DRendererBackend = (
+  platform: NativeRuntimePlatform | string | null | undefined,
+  backend: string | null | undefined
+): boolean =>
+  (platform === "ios" && backend === "cubism-native-metal") ||
+  (platform === "android" && backend === "cubism-native-opengles");
+
 export const normalizeNativeEncoderBackend = (backend: string | null | undefined): string =>
   typeof backend === "string" ? backend.trim().toLowerCase() : "";
 
@@ -293,6 +300,10 @@ export interface NativeRuntimeComposition {
   live2dLastRenderDurationMs?: number;
   live2dMaxRenderDurationMs?: number;
   live2dLastRenderFailureCode?: string;
+  live2dEvidenceVerdict?: "settled" | "unsettled";
+  live2dEvidenceViolations?: string[];
+  live2dEvidenceSampleCount?: number;
+  live2dEvidenceReadySampleCount?: number;
   vrmSourceCount?: number;
   vrmPosePayloadCount?: number;
   vrmActivePoseCount?: number;

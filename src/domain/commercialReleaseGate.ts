@@ -13,6 +13,7 @@ import {
 } from "./streamMicActivityProof";
 import {
   assessAndroidPlaybackCapture,
+  isProductionLive2DRendererBackend,
   isProductionNativeAudioEncoderBackend,
   isProductionNativeVideoEncoderBackend,
   isProductionVrmRendererBackend
@@ -2260,10 +2261,10 @@ const hasManifestLive2DRendererProof = (
     return true;
   }
 
-  const expectedBackend = run?.devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles";
+  // The shared backend predicate binds "cubism-native-metal" to iOS and "cubism-native-opengles" to Android.
   return (
     run?.nativeRuntimeLive2dRendererStatus === "ready" &&
-    run.nativeRuntimeLive2dRendererBackend === expectedBackend &&
+    isProductionLive2DRendererBackend(run.devicePlatform, run.nativeRuntimeLive2dRendererBackend) &&
     run.nativeRuntimeLive2dSdkAvailable === true &&
     isPositiveFiniteNumber(run.nativeRuntimeLive2dSdkCoreVersion) &&
     run.nativeRuntimeLive2dSdkFingerprintVerified === true &&

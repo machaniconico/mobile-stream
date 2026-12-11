@@ -1,5 +1,6 @@
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
+import { Live2DRendererEvidenceTracker } from "../domain/live2dRendererEvidence";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import { toAndroidRenderGraph } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
@@ -50,6 +51,7 @@ const nativeModule = NativeModules.LiveCasterNative as AndroidLiveCasterModule |
 export const canUseAndroidLiveCaster = (): boolean => Platform.OS === "android" && Boolean(nativeModule);
 
 export class AndroidLiveCaster implements LiveCasterNative {
+  private readonly live2dEvidence = new Live2DRendererEvidenceTracker();
   private listeners = new Set<Listener>();
   private eventEmitter = nativeModule ? new NativeEventEmitter(nativeModule as never) : null;
   private eventSubscription: { remove(): void } | undefined;
@@ -169,7 +171,8 @@ export class AndroidLiveCaster implements LiveCasterNative {
     if (!isNewNativeSnapshot(this.snapshot, snapshot)) {
       return;
     }
-    this.snapshot = normalizeSnapshot(snapshot);
+    const { nativeRuntime: runtime = null, ...normalized } = normalizeSnapshot(snapshot);
+    this.snapshot = { ...normalized, nativeRuntime: this.live2dEvidence.accept(runtime, Date.now()) };
     this.emit();
   }
 
