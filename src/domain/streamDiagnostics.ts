@@ -78,6 +78,7 @@ import {
   type StreamHealthSample
 } from "./streamHealthHistory";
 import type { StreamSessionEvent } from "./streamSessionLog";
+import { shouldSuppressValidatedLive2DPreviewIssue } from "./streamStartPreflight";
 import {
   createStreamSessionHistorySummary,
   type StreamAudioLevelSample,
@@ -378,7 +379,8 @@ export const createStreamDiagnostics = (
   });
   const faceTracking = createFaceTrackingDiagnostics(scene, profile, faceTrackingRuntime, {
     now: options.now ?? Date.now(),
-    nativeRuntimeComposition: nativeRuntime?.composition ?? null
+    nativeRuntimeComposition: nativeRuntime?.composition ?? null,
+    platform: nativeRuntime?.platform ?? null
   });
   const nativeComposition = sanitizeNativeCompositionReport(createNativeCompositionReport(scene), destination.streamKey);
   const platformPublishing = createPlatformPublishingDiagnostics(destination.platform, profile.platformPublishing);
@@ -395,7 +397,18 @@ export const createStreamDiagnostics = (
     nativeRuntime,
     now: nowMs
   });
-  const effectiveReadiness = createEffectiveReadiness(readiness, faceTracking);
+  const targetPlatform = platformLabels[destination.platform];
+  const sceneFingerprint = createSceneCompositionFingerprint(scene);
+  const validationEvidence = summarizeStreamValidationEvidence(validationRuns, {
+    now: new Date(nowMs),
+    requiredTargetPlatform: targetPlatform,
+    requiredTransport: destination.protocol,
+    requiredSceneFingerprint: sceneFingerprint,
+    requiredVideoWidth: quality.width,
+    requiredVideoHeight: quality.height,
+    requiredVideoFps: quality.fps
+  });
+  const effectiveReadiness = createEffectiveReadiness(readiness, faceTracking, validationEvidence);
   const effectiveNativeComposition = createEffectiveNativeComposition(nativeComposition, faceTracking);
   const textOverlay = createTextOverlayDiagnostics(scene, effectiveReadiness, nowMs);
   const liveCaption = createLiveCaptionDiagnostics(scene, options.liveCaption ?? null, nowMs);
@@ -431,17 +444,6 @@ export const createStreamDiagnostics = (
   ];
   const status = summaryStatus(checks);
   const sessionHistorySummary = createStreamSessionHistorySummary(sanitizedSessionSummaries);
-  const targetPlatform = platformLabels[destination.platform];
-  const sceneFingerprint = createSceneCompositionFingerprint(scene);
-  const validationEvidence = summarizeStreamValidationEvidence(validationRuns, {
-    now: new Date(nowMs),
-    requiredTargetPlatform: targetPlatform,
-    requiredTransport: destination.protocol,
-    requiredSceneFingerprint: sceneFingerprint,
-    requiredVideoWidth: quality.width,
-    requiredVideoHeight: quality.height,
-    requiredVideoFps: quality.fps
-  });
   const validation = createStreamValidationChecklist({
     readiness: effectiveReadiness,
     diagnosticStatus: status,
@@ -2120,10 +2122,12 @@ const createFaceTrackingCheck = (faceTracking: FaceTrackingDiagnostics): Diagnos
 
 const createEffectiveReadiness = (
   readiness: ReadinessReport,
-  faceTracking: FaceTrackingDiagnostics
+  faceTracking: FaceTrackingDiagnostics,
+  validationEvidence: StreamValidationEvidenceSummary
 ): ReadinessReport => {
   const issues = readiness.issues.filter(
     (issue) =>
+      !shouldSuppressValidatedLive2DPreviewIssue(issue, readiness.issues, validationEvidence) &&
       !(
         (issue.code === "scene-vrm-preview" || issue.code === "scene-native-composition-preview-only-overlays") &&
         faceTracking.nativeVrmRendererReady &&

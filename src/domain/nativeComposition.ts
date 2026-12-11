@@ -41,7 +41,7 @@ export interface NativeCompositionReport {
 }
 
 const avatarKinds = new Set<SourceKind>(["pngtuber", "live2d", "vrm"]);
-const nativeOverlayKinds = new Set<SourceKind>(["pngtuber", "vrm", "image", "solid", "text", "chat"]);
+const nativeOverlayKinds = new Set<SourceKind>(["pngtuber", "live2d", "vrm", "image", "solid", "text", "chat"]);
 const nativeStillImageKinds = new Set<SourceKind>(["pngtuber", "image"]);
 const iosBroadcastAppGroup = "group.com.mobilelivecaster.app";
 const androidSceneAssetPath = /^\/data\/(?:user(?:_de)?\/\d+|data)\/com\.mobilelivecaster\/files\/scene-assets(?:\/|$)/;
@@ -69,9 +69,14 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
   ];
   const vrmOverlaySources = nativeOverlaySources.filter((source) => source.kind === "vrm");
   const vrmSourceLimitIssues = vrmOverlaySources.slice(1).map(createNativeVrmSourceLimitIssue);
+  const live2dSourceLimitIssues = nativeOverlaySources
+    .filter((source) => source.kind === "live2d")
+    .slice(1)
+    .map(createNativeLive2DSourceLimitIssue);
   const assetIssues = [
     ...nativeOverlaySources.flatMap((source) => createNativeOverlayAssetIssues(source)),
-    ...vrmSourceLimitIssues
+    ...vrmSourceLimitIssues,
+    ...live2dSourceLimitIssues
   ];
   const issues = [...previewIssues, ...assetIssues];
   const fileBackedAssetIssueCount = assetIssues.filter(
@@ -133,7 +138,7 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
       status: "warn",
       coverage: "preview-only-overlays",
       summary: `${previewOnlySources.length} visible source${previewOnlySources.length === 1 ? "" : "s"} are not covered by the current native RTMP compositor order or source support.`,
-      recommendedNextStep: "Move supported overlays above the screen source, and keep Live2D out of release-critical output until the native Cubism renderer lands.",
+      recommendedNextStep: "Move supported overlays above the screen source before physical ingest validation.",
       visibleSourceCount: visibleSources.length,
       screenSourceCount: screenSources.length,
       avatarSourceCount: countAvatarSources(visibleSources),
@@ -156,8 +161,11 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
       return {
         status: "warn",
         coverage: "native-overlays",
-        summary: `${nativeOverlaySources.length} visible overlay source${nativeOverlaySources.length === 1 ? "" : "s"} are native-supported, but ${assetIssues.length} native asset${assetIssues.length === 1 ? "" : "s"} need platform-local preparation before publishing.`,
-        recommendedNextStep: "Prepare PNGTuber/image assets in the iOS App Group and VRM/GLB models in the iOS App Group or Android app-local scene-assets directory before physical ingest validation.",
+        summary: live2dSourceLimitIssues.length > 0
+          ? "The scene exceeds the native compositor limit of one visible Live2D overlay."
+          : `${nativeOverlaySources.length} visible overlay source${nativeOverlaySources.length === 1 ? "" : "s"} are native-supported, but ${assetIssues.length} native asset${assetIssues.length === 1 ? "" : "s"} need platform-local preparation before publishing.`,
+        recommendedNextStep: live2dSourceLimitIssues[0]?.action ??
+          "Prepare PNGTuber/image assets in the iOS App Group and VRM/GLB models in the iOS App Group or Android app-local scene-assets directory before physical ingest validation.",
         visibleSourceCount: visibleSources.length,
         screenSourceCount: screenSources.length,
         avatarSourceCount: countAvatarSources(visibleSources),
@@ -394,6 +402,16 @@ const createNativeVrmSourceLimitIssue = (source: SceneSource): NativeComposition
   action: "Keep one visible VRM source in the release scene; multiple simultaneous avatars are not production-supported yet."
 });
 
+const createNativeLive2DSourceLimitIssue = (source: SceneSource): NativeCompositionIssue => ({
+  code: "native-compositor-live2d-source-limit",
+  sourceId: source.id,
+  sourceName: source.name,
+  sourceKind: source.kind,
+  status: "warn",
+  message: `${source.name} exceeds the native compositor limit of one visible Live2D overlay.`,
+  action: "Keep one visible Live2D overlay above the screen source before physical ingest validation."
+});
+
 const nativeVrmModelIssueAction = (code: string): string => {
   if (code === "vrm-model-missing") {
     return "Select and prepare a local .vrm or .glb model before physical validation; native loaders enforce an 80 MiB mobile limit.";
@@ -484,7 +502,7 @@ const nativeCompositionAction = (kind: SourceKind): string => {
     case "pngtuber":
       return "iOS and Android can render this as a native still-image PNGTuber with expression, blink, lip-sync, face-motion position/rotation, 2.5D scale, tunable rig regions, and lightweight pseudo mesh deformation when it is above the screen source.";
     case "live2d":
-      return "Integrate a native Live2D Cubism renderer before relying on this source in production output.";
+      return "Place one prepared Live2D source above the screen capture layer and retain release-trusted native Cubism renderer proof.";
     case "vrm":
       return "iOS and Android can render a prepared local .vrm/.glb model through the native Filament renderer when it is above the screen source.";
     case "image":

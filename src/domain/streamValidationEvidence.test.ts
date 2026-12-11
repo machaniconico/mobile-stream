@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { Live2DRendererEvidenceTracker } from "./live2dRendererEvidence";
 import type { NativeRuntimeNetwork } from "./nativeRuntime";
 import { applyDestinationPreset, createDefaultStudioProfile, type StudioProfile } from "./profiles";
 import { createReadinessReport } from "./readiness";
@@ -5990,4 +5991,208 @@ describe("live2d renderer release proof in validation evidence", () => {
 
     expect(run.result).toBe("warn");
   });
+
+  type Runtime = NonNullable<NonNullable<Parameters<typeof createDomainStreamDiagnostics>[3]>["nativeRuntime"]>;
+
+  // 画面と、その上の可視 Live2D 1 件だけのシーン (PNGTuber / VRM / text / chat なし)
+  const live2dOnlyScene = () => {
+    const base = createDefaultScene();
+    const screenAndAvatar = base.sources
+      .filter((source) => source.kind !== "screen" && source.id !== "source-avatar")
+      .reduce((scene, source) => setVisibility(scene, source.id, false), base);
+    return updateSource(screenAndAvatar, "source-avatar", (source) => {
+      const live2d = createSource("live2d");
+      if (source.kind !== "pngtuber" || live2d.kind !== "live2d") {
+        return source;
+      }
+      return {
+        ...live2d,
+        id: source.id,
+        name: "Production Live2D",
+        visible: true,
+        transform: source.transform,
+        modelJsonUri: "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/hiyori/hiyori.model3.json",
+        motion: { ...source.motion, headYaw: 0.18, mouthDeform: 0.22, confidence: 0.9 }
+      };
+    });
+  };
+
+  const live2dOnlyRuntime = (platform: "ios" | "android", update: Partial<Composition> = {}): Runtime => {
+    const runtime = nativeMonitorRuntime(platform);
+    return {
+      ...runtime,
+      composition: {
+        ...runtime.composition,
+        appliedCount: 1,
+        appliedKinds: ["live2d"],
+        skippedCount: 0,
+        skippedKinds: [],
+        stillImageAssetCount: 0,
+        stillImageAssetLoadedCount: 0,
+        stillImageAssetDecodedCount: 0,
+        stillImageAssetDecodedPixelCount: 0,
+        stillImageAssetCompositedCount: 0,
+        stillImageAssetCompositedPixelCount: 0,
+        stillImageAssetAppGroupCount: 0,
+        stillImageAssetAppGroupLoadedCount: 0,
+        stillImageAssetAppGroupDecodedCount: 0,
+        stillImageAssetAppGroupDecodedPixelCount: 0,
+        stillImageAssetAppGroupCompositedCount: 0,
+        stillImageAssetAppGroupCompositedPixelCount: 0,
+        ...releaseLive2D(platform),
+        ...update
+      }
+    };
+  };
+
+  const live2dOnlyRun = (platform: "ios" | "android", nativeRuntime: Runtime = live2dOnlyRuntime(platform)) => {
+    const scene = live2dOnlyScene();
+    const profile = {
+      ...commercialProfileWithKey("validation-key"),
+      faceTracking: {
+        ...createDefaultStudioProfile().faceTracking,
+        enabled: true,
+        inputMode: "native-camera" as const,
+        rigMode: "still-image-2d" as const
+      }
+    };
+    const diagnostics = createStreamDiagnostics(
+      scene,
+      profile,
+      createReadinessReport(scene, profile),
+      {
+        state: { status: "live" },
+        health: health({ bitrateKbps: 3500, fps: 30 }),
+        nativeRuntime
+      },
+      [],
+      stableMonitorSamples(),
+      [spokenChatSessionSummary()],
+      [],
+      {
+        status: "tracking",
+        yaw: 0.16,
+        pitch: 0.04,
+        roll: 0.02,
+        mouthOpen: 0.42,
+        blink: 0,
+        smile: 0.24,
+        browRaise: 0.1,
+        confidence: 0.9,
+        faceLandmarkConfidence: 0.82,
+        expression: "neutral",
+        lastFrameAt: Date.parse("2026-06-23T00:00:00.000Z")
+      },
+      { ...connectedChatOptions, now: new Date("2026-06-23T00:00:00.500Z") }
+    );
+    const run = createStreamValidationRun({
+      diagnostics,
+      devicePlatform: platform,
+      ...physicalDeviceMeta(platform),
+      audioMonitorTuning: tunedMonitor,
+      result: "pass",
+      now: new Date("2026-06-23T00:00:00.000Z")
+    });
+    return { run, diagnostics };
+  };
+
+  const faceTrackingPlatformPass = (platform: "ios" | "android", run: ReturnType<typeof live2dOnlyRun>["run"]) => {
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+    return platform === "ios" ? summary.faceTrackingIosPass : summary.faceTrackingAndroidPass;
+  };
+
+  it("retains ios cubism metal live2d evidence in the run manifest", () => {
+    const { run } = live2dOnlyRun("ios");
+    const summary = summarizeStreamValidationEvidence([run], { now: validationNow });
+
+    expect(summary.nativeRuntimeIosPass).toBe(true);
+    expect(summary.runManifest[0]).toMatchObject({
+      nativeRuntimeCompositionAppliedCount: 1,
+      nativeRuntimeCompositionSkippedCount: 0,
+      nativeRuntimeLive2dSourceCount: 1,
+      nativeRuntimeLive2dRendererBackend: "cubism-native-metal",
+      nativeRuntimeLive2dRendererStatus: "ready"
+    });
+  });
+
+  it("passes validation when continuous tracking leaves the latest snapshot loading", () => {
+    const tracker = new Live2DRendererEvidenceTracker();
+    const readyAt = Date.parse("2026-06-23T00:00:03.000Z");
+    const loadingAt = Date.parse("2026-06-23T00:00:04.000Z");
+    tracker.accept({ ...live2dOnlyRuntime("ios"), updatedAt: readyAt }, readyAt);
+    const accepted = tracker.accept(
+      {
+        ...live2dOnlyRuntime("ios", {
+          live2dRuntimeStatuses: ["loading"],
+          live2dRendererStatus: "loading",
+          live2dRenderedSourceCount: 0,
+          live2dRenderMissingCount: 1,
+          live2dRenderedPixelCount: 0,
+          live2dPoseAppliedSourceCount: 0,
+          live2dRenderAttemptCount: 121
+        }),
+        updatedAt: loadingAt
+      },
+      loadingAt
+    );
+    if (!accepted) {
+      throw new Error("Expected the tracker to return a runtime snapshot.");
+    }
+    expect(accepted.composition.live2dEvidenceVerdict).toBe("settled");
+
+    const { run } = live2dOnlyRun("ios", accepted);
+
+    expect(run.result).toBe("pass");
+  });
+
+  it.each(["ios", "android"] as const)(
+    "passes avatar motion for a live2d-only scene with release-trusted renderer proof (%s)",
+    (platform) => {
+      const { run, diagnostics } = live2dOnlyRun(platform);
+
+      expect(diagnostics.faceTracking).toMatchObject({
+        status: "pass",
+        visiblePngTuberCount: 0,
+        visibleVrmCount: 0,
+        visibleLive2DCount: 1
+      });
+      expect(run.result).toBe("pass");
+      expect(faceTrackingPlatformPass(platform, run)).toBe(true);
+    }
+  );
+
+  it.each<[string, Partial<Composition>]>([
+    ["a development SDK", { live2dSdkMode: "development" }],
+    ["missing release trust", { live2dSdkReleaseTrustVerified: false }],
+    ["unsettled evidence", { live2dEvidenceVerdict: "unsettled" }],
+    ["a binding-only backend", { live2dRendererBackend: "cubism-native-metal-binding" }]
+  ])("keeps avatar motion incomplete for a live2d-only scene without release proof (%s)", (_label, update) => {
+    const baseline = live2dOnlyRun("ios");
+    expect(baseline.run.result).toBe("pass");
+    expect(faceTrackingPlatformPass("ios", baseline.run)).toBe(true);
+
+    const { run } = live2dOnlyRun("ios", live2dOnlyRuntime("ios", update));
+
+    expect(faceTrackingPlatformPass("ios", run)).toBe(false);
+    expect(run.result).toBe("warn");
+  });
+
+  it.each(["ios", "android"] as const)(
+    "downgrades native runtime proof when the compositor skipped a visible live2d source (%s)",
+    (platform) => {
+      expect(live2dOnlyRun(platform).run.nativeRuntime?.status).toBe("pass");
+
+      const { run } = live2dOnlyRun(
+        platform,
+        live2dOnlyRuntime(platform, {
+          appliedCount: 0,
+          appliedKinds: [],
+          skippedCount: 1,
+          skippedKinds: ["live2d"]
+        })
+      );
+
+      expect(run.nativeRuntime?.status).toBe("warn");
+    }
+  );
 });

@@ -1329,12 +1329,7 @@ function validationManifestIssue(bundle) {
         (run) =>
           run?.eligible === true &&
           run?.result === "pass" &&
-          run?.faceTrackingStatus === "pass" &&
-          run?.faceTrackingRuntimeFresh === true &&
-          hasReadyFaceLandmarks(run) &&
-          hasMotionAttenuationProof(run) &&
-          isPositiveNumber(run?.faceTrackingActiveMotionCount) &&
-          (hasReadyPngTuberMotionProof(run) || hasReadyVrmMotionProof(run, expectedLive2DSourceCount))
+          isManifestAvatarMotionPass(run, expectedLive2DSourceCount)
       )
       .map((run) => run.devicePlatform)
   );
@@ -1345,8 +1340,8 @@ function validationManifestIssue(bundle) {
     return fail(
       "validation-evidence-manifest-avatar-motion",
       "Validation evidence manifest",
-      "The manifest does not back claimed avatar-motion evidence with fresh tracking runtime, ready native face landmarks, retained motion/control attenuation-scale proof, active motion, and either ready high-fidelity PNGTuber rig plus semantic/eye-mouth/horizontal-anchor segment proof or ready native-rendered VRM proof.",
-      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with fresh native-camera avatar motion, retained motion/control attenuation-scale proof, and ready PNGTuber rig quality/high-fidelity/semantic/eye-mouth/horizontal-anchor segment proof or native-rendered VRM proof."
+      "The manifest does not back claimed avatar-motion evidence with fresh tracking runtime, ready native face landmarks, retained motion/control attenuation-scale proof, active motion, and one of these proofs: ready high-fidelity PNGTuber rig plus semantic/eye-mouth/horizontal-anchor segment proof, ready native VRM renderer proof, or release-trusted native Live2D renderer proof.",
+      "Export a support bundle v64 or newer after retaining iOS and Android validation runs with fresh native-camera avatar motion and retained motion/control attenuation-scale proof. Include PNGTuber rig quality and semantic/eye-mouth/horizontal-anchor segment proof, native VRM renderer proof, or release-trusted native Live2D renderer proof."
     );
   }
   const eligibleChatReadoutPlatforms = new Set(
@@ -1922,7 +1917,9 @@ function isManifestAvatarMotionPass(run, expectedLive2DSourceCount) {
     hasReadyFaceLandmarks(run) &&
     hasMotionAttenuationProof(run) &&
     isPositiveNumber(run?.faceTrackingActiveMotionCount) &&
-    (hasReadyPngTuberMotionProof(run) || hasReadyVrmMotionProof(run, expectedLive2DSourceCount))
+    (hasReadyPngTuberMotionProof(run) ||
+      hasReadyVrmMotionProof(run, expectedLive2DSourceCount) ||
+      (expectedLive2DSourceCount > 0 && hasLive2DReleaseProof(run, expectedLive2DSourceCount)))
   );
 }
 
