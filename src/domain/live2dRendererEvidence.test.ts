@@ -12,7 +12,12 @@
 //       live2dEvidenceReadySampleCount?: number
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { hasLive2DReleaseProof, Live2DRendererEvidenceTracker } from "./live2dRendererEvidence";
+import {
+  formatLive2DPoseMetricLabel,
+  formatLive2DRendererMetric,
+  hasLive2DReleaseProof,
+  Live2DRendererEvidenceTracker
+} from "./live2dRendererEvidence";
 import {
   isProductionLive2DRendererBackend,
   type NativeRuntimeComposition,
@@ -464,5 +469,31 @@ describe("live2d release proof", () => {
         "ios"
       )
     ).toBe(true);
+  });
+});
+
+describe("live2d renderer evidence tracker with untrusted native snapshots", () => {
+  it("does not throw on a non-array live2dRuntimeStatuses value and drops it", () => {
+    const malformed = { ...ready(1, 1), live2dRuntimeStatuses: {} } as unknown as NativeRuntimeComposition;
+    const tracker = new Live2DRendererEvidenceTracker();
+
+    let result: NativeRuntimeComposition | undefined;
+    expect(() => {
+      result = accept(tracker, malformed, 1_000);
+    }).not.toThrow();
+    expect(Array.isArray(result?.live2dRuntimeStatuses) || result?.live2dRuntimeStatuses === undefined).toBe(true);
+    expect(() => formatLive2DPoseMetricLabel(result)).not.toThrow();
+  });
+
+  it("keeps an omitted live2dRenderFailureCount unreported instead of treating it as zero", () => {
+    const omitted = { ...ready(1, 1), live2dRenderFailureCount: undefined };
+    const [result] = feed(new Live2DRendererEvidenceTracker(), omitted);
+
+    expect(result?.live2dRenderFailureCount).toBeUndefined();
+    expect(result?.live2dEvidenceVerdict).toBe("unsettled");
+    expect(result?.live2dEvidenceViolations).toContain("render-failure");
+    expect(hasLive2DReleaseProof(result!, "ios")).toBe(false);
+    expect(formatLive2DRendererMetric(result!)).toContain("failed unreported");
+    expect(formatLive2DRendererMetric(result!)).not.toContain("failed 0");
   });
 });

@@ -4,6 +4,14 @@ import { createDefaultLiveCaptionState, ingestLiveCaptionCue, setLiveCaptionStat
 import { applyDestinationPreset, createDefaultStudioProfile, redactStreamKey } from "./profiles";
 import { createPublicLaunchChecklist } from "./publicLaunchChecklist";
 import { createReadinessReport } from "./readiness";
+import {
+  describeLive2DRendererTelemetry,
+  formatLive2DPoseMetricLabel,
+  formatLive2DRendererMetric,
+  hasLive2DReleaseProof,
+  sanitizeLive2DExportTree
+} from "./live2dRendererEvidence";
+import { createSupportBundle, formatSupportBundle, serializeSupportBundle } from "./supportBundle";
 import { createDefaultScene, createLiveCaptionTextSource, setVisibility, updateSource } from "./scene";
 import {
   createStreamDiagnosticReport,
@@ -161,6 +169,109 @@ const nativeRuntimeWithHealthyVrm = (
     }
   };
 };
+
+const nativeRuntimeWithHealthyLive2D = (
+  platform: NativeRuntimeTelemetry["platform"] = "ios",
+  overrides: Partial<NativeRuntimeTelemetry["composition"]> = {}
+): NativeRuntimeTelemetry => {
+  const runtime = nativeRuntimeWithAudioProcessing(nativeAudioProcessing());
+  const android = platform === "android";
+  return {
+    ...runtime,
+    platform,
+    publisher: {
+      ...runtime.publisher,
+      videoEncoderBackend: android ? "mediacodec-h264" : "videotoolbox-h264",
+      audioEncoderBackend: android ? "mediacodec-aac" : "audiotoolbox-aac"
+    },
+    composition: {
+      ...runtime.composition,
+      runtimeCompositorBackend: android ? "android-canvas-mediacodec" : "ios-replaykit-coregraphics",
+      live2dSourceCount: 1,
+      live2dPosePayloadCount: 1,
+      live2dActivePoseCount: 1,
+      live2dMissingPoseCount: 0,
+      live2dRuntimeStatuses: ["active"],
+      live2dRendererStatus: "ready",
+      live2dRendererBackend: android ? "cubism-native-opengles" : "cubism-native-metal",
+      live2dSdkAvailable: true,
+      live2dSdkCoreVersion: 83_886_080,
+      live2dSdkFingerprintVerified: true,
+      live2dSdkMode: "release",
+      live2dSdkReleaseTrustVerified: true,
+      live2dModelLoadedCount: 1,
+      live2dRenderedSourceCount: 1,
+      live2dRenderMissingCount: 0,
+      live2dRenderFailureCount: 0,
+      live2dRenderAttemptCount: 3,
+      live2dRenderSuccessCount: 3,
+      live2dRenderedPixelCount: 120_000,
+      live2dPoseAppliedSourceCount: 1,
+      live2dRenderCoalescedRequestCount: 8,
+      live2dLastRenderDurationMs: 180,
+      live2dMaxRenderDurationMs: 260,
+      live2dLastRenderFailureCode: "none",
+      message: "",
+      ...overrides
+    }
+  };
+};
+
+const diagnosticsForRuntime = (nativeRuntime: NativeRuntimeTelemetry) => {
+  const scene = createDefaultScene();
+  const profile = createDefaultStudioProfile();
+  return createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+    state: { status: "live" },
+    health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+    nativeRuntime
+  });
+};
+
+const nativeRuntimeCheckFor = (nativeRuntime: NativeRuntimeTelemetry) =>
+  diagnosticsForRuntime(nativeRuntime).checks.find((check) => check.label === "Native runtime");
+
+const live2dNumericFields = [
+  "live2dSourceCount",
+  "live2dPosePayloadCount",
+  "live2dActivePoseCount",
+  "live2dMissingPoseCount",
+  "live2dSdkCoreVersion",
+  "live2dModelLoadedCount",
+  "live2dRenderedSourceCount",
+  "live2dRenderMissingCount",
+  "live2dRenderFailureCount",
+  "live2dRenderAttemptCount",
+  "live2dRenderSuccessCount",
+  "live2dRenderedPixelCount",
+  "live2dPoseAppliedSourceCount",
+  "live2dRenderCoalescedRequestCount",
+  "live2dLastRenderDurationMs",
+  "live2dMaxRenderDurationMs",
+  "live2dEvidenceSampleCount",
+  "live2dEvidenceReadySampleCount"
+] as const;
+
+// Native telemetry is untyped at runtime, so these deliberately bypass the declared field types.
+const untrustedComposition = (values: Record<string, unknown>) =>
+  values as Partial<NativeRuntimeTelemetry["composition"]>;
+
+const live2dExports = (nativeRuntime: NativeRuntimeTelemetry) => {
+  const diagnostics = diagnosticsForRuntime(nativeRuntime);
+  const report = createStreamDiagnosticReport(diagnostics);
+  const json = serializeStreamDiagnosticReport(report);
+  return {
+    check: diagnostics.checks.find((check) => check.label === "Native runtime"),
+    text: formatStreamDiagnosticReport(report),
+    json,
+    composition: JSON.parse(json).diagnostics.nativeRuntime.composition as Record<string, unknown>,
+    metric: formatLive2DRendererMetric(nativeRuntime.composition)
+  };
+};
+
+const live2dRendererReportLine = (nativeRuntime: NativeRuntimeTelemetry): string | undefined =>
+  formatStreamDiagnosticReport(createStreamDiagnosticReport(diagnosticsForRuntime(nativeRuntime)))
+    .split("\n")
+    .find((line) => line.startsWith("- Composition Live2D renderer:"));
 
 const nativeAudioProcessing = (overrides: Partial<NonNullable<NativeRuntimeTelemetry["audioProcessing"]>> = {}) => ({
   micEffectsEnabled: true,
@@ -1760,6 +1871,930 @@ describe("stream diagnostics", () => {
     );
   });
 
+  it.each([
+    ["ios", "cubism-native-metal"],
+    ["android", "cubism-native-opengles"]
+  ] as const)("passes the %s runtime with full production Cubism renderer proof", (platform, backend) => {
+    const runtime = nativeRuntimeWithHealthyLive2D(platform);
+
+    expect(runtime.composition.live2dRendererBackend).toBe(backend);
+    expect(nativeRuntimeCheckFor(runtime)).toMatchObject({ code: `native-runtime-${platform}`, status: "pass" });
+  });
+
+  it.each([
+    ["unavailable status", { live2dRendererStatus: "unavailable" }, "renderer is unavailable"],
+    ["loading status", { live2dRendererStatus: "loading" }, "renderer is loading"],
+    ["failed status", { live2dRendererStatus: "failed" }, "renderer is failed"],
+    ["missing renderer binding", { live2dRendererStatus: "sdk-bound-renderer-missing" }, "renderer is sdk-bound-renderer-missing"],
+    ["absent status", { live2dRendererStatus: undefined }, "renderer is unavailable"],
+    ["unavailable SDK", { live2dSdkAvailable: false }, "sdk unavailable"],
+    ["unloaded model", { live2dModelLoadedCount: 0 }, "models 0/1"],
+    ["unrendered source", { live2dRenderedSourceCount: 0 }, "0/1 rendered"],
+    ["reported missing render", { live2dRenderMissingCount: 1 }, "missing 1"],
+    ["failed source", { live2dRenderFailureCount: 1 }, "failed 1"],
+    ["zero rendered pixels", { live2dRenderedPixelCount: 0 }, "pixels 0"],
+    ["absent rendered pixels", { live2dRenderedPixelCount: undefined }, "pixels 0"]
+  ] as const)("warns on Live2D renderer evidence with %s", (_name, overrides, message) => {
+    expect(nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", overrides))).toMatchObject({
+      code: "native-runtime-composition-applied",
+      status: "warn",
+      message: expect.stringContaining(message)
+    });
+  });
+
+  it.each([
+    ["ios", "cubism-native-opengles"],
+    ["ios", "cubism-native-metal-binding"],
+    ["ios", "none"],
+    ["android", "cubism-native-metal"],
+    ["android", "cubism-native-opengles-binding"]
+  ] as const)("rejects the %s Live2D renderer backend %s as production evidence", (platform, backend) => {
+    expect(
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D(platform, { live2dRendererBackend: backend }))
+    ).toMatchObject({
+      status: "warn",
+      message: `Native Live2D renderer backend ${backend} is not accepted as production evidence for ${platform}.`
+    });
+  });
+
+  it("warns only when Live2D rendering exceeds the 1000 ms latency budget", () => {
+    expect(
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dMaxRenderDurationMs: 1_240 }))
+    ).toMatchObject({
+      code: "native-runtime-live2d-render-latency",
+      status: "warn",
+      message: expect.stringContaining("1240 ms")
+    });
+    expect(
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dMaxRenderDurationMs: 1_000 }))?.status
+    ).toBe("pass");
+  });
+
+  it.each([
+    ["with a later success", 5, 4],
+    ["with matching attempt and success counts", 4, 4],
+    ["followed by cancelled renders", 6, 4]
+  ] as const)("warns on a recovered Live2D failure reported by code %s", (_name, attempts, successes) => {
+    expect(
+      nativeRuntimeCheckFor(
+        nativeRuntimeWithHealthyLive2D("ios", {
+          live2dRenderAttemptCount: attempts,
+          live2dRenderSuccessCount: successes,
+          live2dLastRenderFailureCode: "model-io"
+        })
+      )
+    ).toMatchObject({
+      code: "native-runtime-live2d-render-recovered-failures",
+      status: "warn",
+      message: "Native Live2D rendering recovered from a render failure; last failure model-io."
+    });
+  });
+
+  it.each([
+    ["iOS cancelling in-flight renders on model swap", "ios", 3, 1],
+    ["a single in-flight render", "android", 5, 4]
+  ] as const)("does not infer a Live2D failure from %s", (_name, platform, attempts, successes) => {
+    const runtime = nativeRuntimeWithHealthyLive2D(platform, {
+      live2dRenderAttemptCount: attempts,
+      live2dRenderSuccessCount: successes,
+      live2dRenderFailureCount: 0,
+      live2dRenderCoalescedRequestCount: 120,
+      live2dLastRenderFailureCode: "none"
+    });
+
+    expect(nativeRuntimeCheckFor(runtime)).toMatchObject({ code: `native-runtime-${platform}`, status: "pass" });
+    expect(live2dRendererReportLine(runtime)).toContain(
+      `/ failed 0 / attempts ${attempts} success ${successes} coalesced 120 /`
+    );
+  });
+
+  it("ignores Live2D renderer telemetry when the scene has no Live2D source", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dSourceCount: 0,
+      live2dRendererStatus: "not-required",
+      live2dRendererBackend: "none",
+      live2dSdkAvailable: false,
+      live2dRenderedPixelCount: 0,
+      live2dRenderAttemptCount: 5,
+      live2dRenderSuccessCount: 0,
+      live2dMaxRenderDurationMs: 5_000
+    });
+
+    expect(nativeRuntimeCheckFor(runtime)?.status).toBe("pass");
+    expect(formatLive2DRendererMetric(runtime.composition)).toBe("");
+    expect(formatLive2DRendererMetric({})).toBe("");
+  });
+
+  it("formats Live2D renderer evidence in the diagnostic report", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dRenderAttemptCount: 5,
+      live2dRenderSuccessCount: 4,
+      live2dLastRenderFailureCode: "model-io"
+    });
+    const report = formatStreamDiagnosticReport(createStreamDiagnosticReport(diagnosticsForRuntime(runtime)));
+
+    expect(report).toContain(
+      "- Composition Live2D: 1/1 active / payloads 1 / missing 0\n- Composition Live2D renderer: ready / cubism-native-metal / sdk available version 83886080 trust release-trusted / rendered 1/1 / models 1/1 / rendered pixels 120000 / missing 0 / failed 0 / attempts 5 success 4 coalesced 8 / last-max 180-260ms / last failure model-io\n"
+    );
+  });
+
+  it.each([
+    [{ live2dSdkReleaseTrustVerified: false }, "trust release-unverified"],
+    [{ live2dSdkFingerprintVerified: false }, "trust release-unverified"],
+    [{ live2dSdkMode: "development" }, "trust development"],
+    [{ live2dSdkMode: "none" }, "trust none"]
+  ] as const)("reports the Live2D SDK trust level for %o", (overrides, expected) => {
+    expect(live2dRendererReportLine(nativeRuntimeWithHealthyLive2D("ios", overrides))).toContain(expected);
+  });
+
+  it("never echoes arbitrary Live2D renderer strings into the report, health check, or Studio label", () => {
+    const leakedPath = "/private/var/mobile/Containers/Shared/AppGroup/ABCDEF/secret.model3.json";
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dRendererStatus: leakedPath as NativeRuntimeTelemetry["composition"]["live2dRendererStatus"],
+      live2dRendererBackend: "rtmps://ingest.example/live2/private-key-value",
+      live2dLastRenderFailureCode: `open failed: ${leakedPath}`
+    });
+    const outputs = [
+      live2dRendererReportLine(runtime),
+      nativeRuntimeCheckFor(runtime)?.message,
+      formatLive2DRendererMetric(runtime.composition),
+      nativeRuntimeCheckFor({
+        ...runtime,
+        composition: { ...runtime.composition, live2dRendererStatus: "ready" }
+      })?.message
+    ];
+
+    expect(outputs[0]).toContain("unavailable / unrecognized /");
+    expect(outputs[0]).toContain("last failure render-failure");
+    expect(outputs[2]).toBe("renderer unavailable unrecognized rendered 1/1 failed 0 last failure render-failure");
+    expect(outputs[3]).toContain("backend unrecognized is not accepted");
+    for (const output of outputs) {
+      expect(output).not.toContain("secret.model3.json");
+      expect(output).not.toContain("private-key-value");
+    }
+  });
+
+  it.each(live2dNumericFields)("never leaks a runtime string in %s and fails closed", (field) => {
+    const { check, text, json, composition, metric } = live2dExports(
+      nativeRuntimeWithHealthyLive2D("ios", untrustedComposition({ [field]: "PRIVATE_MARKER" }))
+    );
+
+    expect(check).toMatchObject({
+      status: "warn",
+      message: "Native Live2D renderer telemetry has non-numeric or negative values and cannot be accepted as evidence."
+    });
+    for (const output of [check?.message, text, json, metric]) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+    }
+    expect(composition).not.toHaveProperty(field);
+  });
+
+  it.each([
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["a negative number", -7],
+    ["a numeric string", "7"],
+    ["null", null]
+  ] as const)("rejects %s in every Live2D numeric field", (_name, value) => {
+    for (const field of live2dNumericFields) {
+      const runtime = nativeRuntimeWithHealthyLive2D("ios", untrustedComposition({ [field]: value }));
+      const view = describeLive2DRendererTelemetry(runtime.composition);
+
+      expect(view.malformedTelemetry, field).toBe(true);
+      expect(Object.values(view).filter((entry) => typeof entry === "number" && !(entry >= 0)), field).toEqual([]);
+      expect(nativeRuntimeCheckFor(runtime)?.status, field).toBe("warn");
+      expect(live2dRendererReportLine(runtime), field).not.toMatch(/NaN|Infinity|-7|null/);
+    }
+  });
+
+  it("bounds every Live2D field in the JSON export", () => {
+    const marker = "PRIVATE_MARKER";
+    const { text, json, composition, metric, check } = live2dExports(
+      nativeRuntimeWithHealthyLive2D(
+        "ios",
+        untrustedComposition({
+          ...Object.fromEntries(live2dNumericFields.map((field) => [field, marker])),
+          live2dSourceCount: 1,
+          live2dRendererStatus: marker,
+          live2dRendererBackend: marker,
+          live2dLastRenderFailureCode: marker,
+          live2dSdkMode: marker,
+          live2dSdkTrustLevel: marker,
+          live2dSdkAvailable: marker,
+          live2dSdkFingerprintVerified: marker,
+          live2dSdkReleaseTrustVerified: marker,
+          live2dRuntimeStatuses: ["active", marker],
+          live2dEvidenceVerdict: marker,
+          live2dEvidenceViolations: ["pending-renders", marker],
+          live2dUnknownField: marker
+        })
+      )
+    );
+
+    for (const output of [check?.message, text, json, metric]) {
+      expect(output).not.toContain(marker);
+    }
+    expect(composition).toMatchObject({
+      live2dSourceCount: 1,
+      live2dRendererStatus: "unavailable",
+      live2dRendererBackend: "unrecognized",
+      live2dLastRenderFailureCode: "render-failure",
+      live2dSdkMode: "none",
+      live2dSdkTrustLevel: "none",
+      live2dSdkAvailable: false,
+      live2dSdkFingerprintVerified: false,
+      live2dSdkReleaseTrustVerified: false,
+      live2dRuntimeStatuses: ["active", "unrecognized"],
+      live2dEvidenceVerdict: "unsettled",
+      live2dEvidenceViolations: ["pending-renders", "unrecognized"]
+    });
+    expect(composition).not.toHaveProperty("live2dUnknownField");
+  });
+
+  it("keeps valid Live2D telemetry unchanged in the JSON export", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("android", {
+      live2dEvidenceVerdict: "settled",
+      live2dEvidenceSampleCount: 4,
+      live2dEvidenceReadySampleCount: 3
+    });
+    const diagnostics = diagnosticsForRuntime(runtime);
+    const exported = JSON.parse(serializeStreamDiagnosticReport(createStreamDiagnosticReport(diagnostics)));
+
+    expect(exported.diagnostics.nativeRuntime.composition).toEqual(
+      JSON.parse(JSON.stringify(diagnostics.nativeRuntime?.composition))
+    );
+  });
+
+  it.each([
+    ["a failed source", { live2dRenderFailureCount: 1 }, "Native Live2D renderer is ready"],
+    ["unsettled evidence", { live2dEvidenceVerdict: "unsettled" }, "evidence unsettled"],
+    ["a rejected backend", { live2dRendererBackend: "none" }, "backend none is not accepted"],
+    ["a failed composition", { status: "failed", live2dRendererStatus: "failed" }, "Native Live2D renderer is failed"],
+    ["slow rendering", { live2dMaxRenderDurationMs: 1_240 }, "rendering reached 1240 ms"],
+    ["a recovered failure", { live2dLastRenderFailureCode: "model-io" }, "recovered from a render failure"]
+  ] as const)("does not let the native message override the Live2D warning for %s", (_name, overrides, expected) => {
+    const check = nativeRuntimeCheckFor(
+      nativeRuntimeWithHealthyLive2D("ios", { ...overrides, message: "PRIVATE_MARKER raw native detail" })
+    );
+
+    expect(check?.status).toBe("warn");
+    expect(check?.message).toContain(expected);
+    expect(check?.message).not.toContain("PRIVATE_MARKER");
+  });
+
+  it.each([1, 3])("treats an omitted missing count as %i missing sources, matching the support bundle", (sources) => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dSourceCount: sources,
+      live2dPosePayloadCount: sources,
+      live2dActivePoseCount: sources,
+      live2dModelLoadedCount: sources,
+      live2dRenderedSourceCount: sources,
+      live2dPoseAppliedSourceCount: sources,
+      live2dRenderMissingCount: undefined
+    });
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime: runtime
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "live" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+
+    expect(bundle.summary.nativeRuntimeLive2dRenderMissingCount).toBe(sources);
+    expect(describeLive2DRendererTelemetry(runtime.composition).missingCount).toBe(sources);
+    expect(nativeRuntimeCheckFor(runtime)).toMatchObject({
+      status: "warn",
+      message: expect.stringContaining(`missing ${sources},`)
+    });
+  });
+
+  it.each([
+    ["unsettled evidence with no attempts", { live2dRenderAttemptCount: 0, live2dRenderSuccessCount: 0, live2dEvidenceVerdict: "unsettled" }],
+    ["unsettled evidence with successful renders", { live2dEvidenceVerdict: "unsettled" }],
+    ["no attempts or successes", { live2dRenderAttemptCount: 0, live2dRenderSuccessCount: 0 }],
+    ["no successful render", { live2dRenderSuccessCount: 0 }],
+    ["successes without attempts", { live2dRenderAttemptCount: 0 }],
+    ["an omitted attempt count", { live2dRenderAttemptCount: undefined }],
+    ["an omitted success count", { live2dRenderSuccessCount: undefined }]
+  ] as const)("warns on Live2D rendering without settled success proof: %s", (_name, overrides) => {
+    expect(nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", overrides))).toMatchObject({
+      code: "native-runtime-composition-applied",
+      status: "warn",
+      message: expect.stringContaining("Native Live2D renderer is ready")
+    });
+  });
+
+  it("passes settled Live2D evidence", () => {
+    expect(
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dEvidenceVerdict: "settled" }))?.status
+    ).toBe("pass");
+  });
+
+  it("summarizes the Live2D renderer compactly for Studio telemetry", () => {
+    expect(formatLive2DRendererMetric(nativeRuntimeWithHealthyLive2D("android").composition)).toBe(
+      "renderer ready cubism-native-opengles rendered 1/1 failed 0"
+    );
+  });
+
+  it("withholds the native composition message from text and JSON reports while Live2D rendering is failing", () => {
+    const { text, json, composition } = live2dExports(
+      nativeRuntimeWithHealthyLive2D("ios", { live2dRenderFailureCount: 1, message: "PRIVATE_MARKER" })
+    );
+
+    expect(text).not.toContain("PRIVATE_MARKER");
+    expect(json).not.toContain("PRIVATE_MARKER");
+    expect(text).toContain("- Composition: applied / Native Live2D renderer reported a failure; native message withheld.");
+    expect(composition.message).toBe("Native Live2D renderer reported a failure; native message withheld.");
+  });
+
+  it("withholds the native composition message from the runbook review item while Live2D rendering is failing", () => {
+    const nativeRuntime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dRenderFailureCount: 1,
+      message: "PRIVATE_MARKER"
+    });
+    const diagnostics = diagnosticsForRuntime(nativeRuntime);
+    const review = diagnostics.validationRunbook.items.find((item) => item.id === "runbook-native-runtime-review");
+    const { text, json } = live2dExports(nativeRuntime);
+
+    expect(review).toMatchObject({
+      status: "warn",
+      detail: "Native Live2D renderer reported a failure; native message withheld."
+    });
+    expect(diagnostics.validationRunbook.items).not.toContainEqual(expect.objectContaining({
+      id: "runbook-native-runtime-ready"
+    }));
+    expect(text).not.toContain("PRIVATE_MARKER");
+    expect(json).not.toContain("PRIVATE_MARKER");
+  });
+
+  it.each(["live2dRuntimeStatus", "live2dRuntimePoseJson"])(
+    "drops a native %s string from top-level runtime diagnostic exports",
+    (key) => {
+      const nativeRuntime = nativeRuntimeWithHealthyLive2D("ios");
+      const { text, json } = live2dExports({
+        ...nativeRuntime,
+        [key]: "PRIVATE_MARKER",
+        composition: { ...nativeRuntime.composition, [key]: "PRIVATE_MARKER" }
+      } as NativeRuntimeTelemetry);
+
+      expect(text).not.toContain("PRIVATE_MARKER");
+      expect(json).not.toContain("PRIVATE_MARKER");
+    }
+  );
+
+  it("keeps scene render-node payload pose strings while dropping the same keys elsewhere", () => {
+    const sanitized = sanitizeLive2DExportTree({
+      scene: { renderGraph: [{ kind: "live2d", payload: {
+        live2dRuntimeStatus: "active", live2dRuntimePoseJson: "{\"status\":\"active\"}"
+      } }] },
+      nativeRuntime: { live2dRuntimeStatus: "PRIVATE_MARKER", live2dRuntimePoseJson: "PRIVATE_MARKER" }
+    });
+
+    expect(sanitized.scene.renderGraph[0]?.payload).toEqual({
+      live2dRuntimeStatus: "active",
+      live2dRuntimePoseJson: "{\"status\":\"active\"}"
+    });
+    expect(sanitized.nativeRuntime).toEqual({});
+  });
+
+  it("keeps native runtime and composition messages when Live2D telemetry is healthy", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", { message: "Compositor healthy" });
+    const { text, json, composition } = live2dExports({ ...runtime, message: "Runtime healthy" });
+
+    expect(text).toContain("- Composition: applied / Compositor healthy");
+    expect(text).toContain("- Message: Runtime healthy");
+    expect(composition.message).toBe("Compositor healthy");
+    expect(JSON.parse(json).diagnostics.nativeRuntime.message).toBe("Runtime healthy");
+  });
+
+  it.each([
+    ["a fractional source count", { live2dSourceCount: 0.5 }],
+    ["a fractional failure count", { live2dRenderFailureCount: 0.5 }],
+    ["a fractional pose-applied count", { live2dPoseAppliedSourceCount: 1.5 }],
+    ["a negative duration", { live2dMaxRenderDurationMs: -1 }],
+    ["a non-finite duration", { live2dLastRenderDurationMs: Number.POSITIVE_INFINITY }],
+    ["a string duration", { live2dMaxRenderDurationMs: "260" }]
+  ] as const)("fails closed on %s instead of truncating it", (_name, overrides) => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", untrustedComposition(overrides));
+
+    expect(describeLive2DRendererTelemetry(runtime.composition).malformedTelemetry).toBe(true);
+    expect(nativeRuntimeCheckFor(runtime)).toMatchObject({
+      status: "warn",
+      message: "Native Live2D renderer telemetry has non-numeric or negative values and cannot be accepted as evidence."
+    });
+  });
+
+  it("compares the unrounded Live2D max render duration against the 1000 ms budget", () => {
+    const check = nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dMaxRenderDurationMs: 1000.9 }));
+
+    expect(check).toMatchObject({ code: "native-runtime-live2d-render-latency", status: "warn" });
+    expect(check?.message).toContain("1000.9 ms");
+    expect(
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dMaxRenderDurationMs: 999.5 }))?.status
+    ).toBe("pass");
+  });
+
+  it("requires an explicit zero Live2D render failure count before passing", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios");
+    const { live2dRenderFailureCount: _omitted, ...composition } = runtime.composition;
+    const check = nativeRuntimeCheckFor({ ...runtime, composition });
+
+    expect(check?.status).toBe("warn");
+    expect(check?.message).toContain("failed unreported");
+  });
+
+  it.each([
+    ["omitted", undefined],
+    ["zero", 0]
+  ] as const)("does not pass a Live2D source whose pose-applied count is %s", (_name, value) => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios");
+    const check = nativeRuntimeCheckFor({
+      ...runtime,
+      composition: { ...runtime.composition, live2dPoseAppliedSourceCount: value }
+    });
+
+    expect(check?.status).toBe("warn");
+    expect(check?.message).toContain("pose applied 0/1");
+  });
+
+  it.each([
+    ...live2dNumericFields.map((field) => [field, { [field]: "PRIVATE_MARKER" }] as const),
+    ["live2dRuntimeStatuses", { live2dRuntimeStatuses: ["PRIVATE_MARKER"] }] as const,
+    ["live2dRendererBackend", { live2dRendererBackend: "PRIVATE_MARKER" }] as const,
+    ["live2dRendererStatus", { live2dRendererStatus: "PRIVATE_MARKER" }] as const,
+    ["live2dSdkMode", { live2dSdkMode: "PRIVATE_MARKER" }] as const,
+    ["live2dLastRenderFailureCode", { live2dLastRenderFailureCode: "PRIVATE_MARKER" }] as const,
+    ["message", { live2dRenderFailureCount: 1, message: "PRIVATE_MARKER" }] as const
+  ])("never leaks a raw Live2D %s value into support bundle exports", (_field, overrides) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime: nativeRuntimeWithHealthyLive2D("ios", untrustedComposition(overrides))
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "live" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+
+    expect(formatSupportBundle(bundle)).not.toContain("PRIVATE_MARKER");
+    expect(serializeSupportBundle(bundle)).not.toContain("PRIVATE_MARKER");
+  });
+
+  it("keeps valid Live2D support bundle summary values", () => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime: nativeRuntimeWithHealthyLive2D("ios", { live2dRuntimeStatuses: ["active", "missing"] })
+    });
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "live" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+    const json = JSON.parse(serializeSupportBundle(bundle));
+
+    expect(bundle.summary).toMatchObject({
+      nativeRuntimeLive2dSourceCount: 1,
+      nativeRuntimeLive2dActivePoseCount: 1,
+      nativeRuntimeLive2dRuntimeStatuses: ["active", "missing"],
+      nativeRuntimeLive2dRendererBackend: "cubism-native-metal",
+      nativeRuntimeLive2dRenderFailureCount: 0,
+      nativeRuntimeLive2dPoseAppliedSourceCount: 1
+    });
+    expect(json.diagnostics.nativeRuntime.composition.live2dRuntimeStatuses).toEqual(["active", "missing"]);
+  });
+
+  const live2dSummaryFields = [
+    "live2dSourceCount",
+    "live2dPosePayloadCount",
+    "live2dActivePoseCount",
+    "live2dMissingPoseCount",
+    "live2dRuntimeStatuses",
+    "live2dRendererStatus",
+    "live2dRendererBackend",
+    "live2dSdkCoreVersion",
+    "live2dSdkMode",
+    "live2dModelLoadedCount",
+    "live2dRenderedSourceCount",
+    "live2dRenderMissingCount",
+    "live2dRenderFailureCount",
+    "live2dRenderAttemptCount",
+    "live2dRenderSuccessCount",
+    "live2dRenderedPixelCount",
+    "live2dPoseAppliedSourceCount"
+  ] as const;
+
+  type Live2DSummaryTarget = "last session" | "session summaries" | "validation evidence" | "run manifest";
+  const live2dSummaryTargets: Live2DSummaryTarget[] = [
+    "last session",
+    "session summaries",
+    "validation evidence",
+    "run manifest"
+  ];
+
+  // Builds diagnostics through the real session-summary and validation-run pipeline from raw native composition
+  // values. Persisted summaries are reloaded untrusted, so `injected` then overwrites one target's Live2D fields.
+  const diagnosticsWithLive2DSummaries = (
+    compositionOverrides: Record<string, unknown> = {},
+    injected?: { target: Live2DSummaryTarget; values: Record<string, unknown> }
+  ) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const runtime = nativeRuntimeWithHealthyLive2D(
+      "ios",
+      untrustedComposition({ live2dRuntimeStatuses: ["active", "missing"], ...compositionOverrides })
+    );
+    const summary = createStreamSessionSummary({
+      events: [],
+      healthSamples: [0, 5].map((elapsedSeconds) => ({
+        at: `2026-06-23T00:00:0${elapsedSeconds}.000Z`,
+        status: "live" as const,
+        elapsedSeconds,
+        bitrateKbps: 3500,
+        fps: 30,
+        droppedFrames: 0,
+        reconnectAttempts: 0
+      })),
+      target: { bitrateKbps: 3500, fps: 30 },
+      endReason: "stopped",
+      endedAt: new Date("2026-06-23T00:00:06.000Z"),
+      nativeRuntime: runtime
+    });
+    if (!summary?.nativeRuntime) {
+      throw new Error("Expected a native runtime session summary.");
+    }
+    const run = createStreamValidationRun({
+      diagnostics: createStreamDiagnostics(scene, profile, readiness, {
+        state: { status: "live" },
+        health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+        nativeRuntime: runtime
+      }),
+      devicePlatform: "ios",
+      result: "pass",
+      now: new Date("2026-06-23T00:00:07.000Z")
+    });
+    const diagnostics = createStreamDiagnostics(
+      scene,
+      profile,
+      readiness,
+      { state: { status: "idle" }, health: health() },
+      [],
+      [],
+      [summary],
+      [run],
+      null,
+      { now: new Date("2026-06-23T00:01:00.000Z") }
+    );
+    const lastSummary = diagnostics.session.lastSummary;
+    const manifestItem = diagnostics.validationEvidence.runManifest[0];
+    if (!lastSummary?.nativeRuntime || !diagnostics.validationEvidence.latestNativeRuntime || !manifestItem) {
+      throw new Error("Expected Live2D session, validation evidence, and manifest coverage.");
+    }
+    if (injected?.target === "last session") {
+      Object.assign(lastSummary.nativeRuntime, injected.values);
+    } else if (injected?.target === "session summaries") {
+      diagnostics.session.summaries = [
+        { ...lastSummary, nativeRuntime: { ...lastSummary.nativeRuntime, ...injected.values } }
+      ];
+    } else if (injected?.target === "validation evidence") {
+      Object.assign(diagnostics.validationEvidence.latestNativeRuntime, injected.values);
+    } else if (injected?.target === "run manifest") {
+      Object.assign(
+        manifestItem,
+        Object.fromEntries(
+          Object.entries(injected.values).map(([key, value]) => [`nativeRuntimeL${key.slice(1)}`, value])
+        )
+      );
+    }
+    return { diagnostics, scene, profile, readiness };
+  };
+
+  const supportBundleWithLive2DSummaries = (...args: Parameters<typeof diagnosticsWithLive2DSummaries>) => {
+    const { diagnostics, scene, profile, readiness } = diagnosticsWithLive2DSummaries(...args);
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+    return createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+  };
+
+  const live2dSummaryExports = (...args: Parameters<typeof diagnosticsWithLive2DSummaries>) => {
+    const { diagnostics } = diagnosticsWithLive2DSummaries(...args);
+    const report = createStreamDiagnosticReport(diagnostics);
+    const bundle = supportBundleWithLive2DSummaries(...args);
+    return [
+      formatStreamDiagnosticReport(report),
+      serializeStreamDiagnosticReport(report),
+      formatSupportBundle(bundle),
+      serializeSupportBundle(bundle)
+    ];
+  };
+
+  it("retains an omitted missing-pose count as unreported in both historical Live2D summaries", () => {
+    const bundle = supportBundleWithLive2DSummaries({ live2dMissingPoseCount: undefined });
+    const json = JSON.parse(serializeSupportBundle(bundle));
+    expect(json.summary).toMatchObject({
+      lastSessionNativeRuntimeLive2dSourceCount: 1,
+      lastSessionNativeRuntimeLive2dMissingPoseCount: null,
+      validationEvidenceLatestNativeRuntimeLive2dSourceCount: 1,
+      validationEvidenceLatestNativeRuntimeLive2dMissingPoseCount: null
+    });
+    const text = formatSupportBundle(bundle);
+    expect(text).toMatch(/Last native runtime: [^\n]*live2d 1\/1 active payloads 1 missing unreported/);
+    expect(text).toMatch(/Evidence native runtime: [^\n]*live2d 1\/1 active payloads 1 missing unreported/);
+  });
+
+  it.each([
+    ["live2dRuntimeStatuses", ["active", "PRIVATE_MARKER"]],
+    ["live2dRendererBackend", "PRIVATE_MARKER"],
+    ["live2dSdkMode", "PRIVATE_MARKER"],
+    ["live2dRendererStatus", "PRIVATE_MARKER"],
+    ["live2dRuntimeStatus", "PRIVATE_MARKER"],
+    ["live2dRuntimePoseJson", "PRIVATE_MARKER"]
+  ] as const)(
+    "never leaks a raw native composition %s through session summaries, validation runs, or the run manifest",
+    (field, marker) => {
+      for (const output of live2dSummaryExports({ [field]: marker })) {
+        expect(output).not.toContain("PRIVATE_MARKER");
+      }
+    }
+  );
+
+  it.each(
+    live2dSummaryTargets.flatMap((target) => live2dSummaryFields.map((field) => [target, field] as const))
+  )("never leaks a raw %s Live2D %s value into diagnostic report or support bundle exports", (target, field) => {
+    const marker = field === "live2dRuntimeStatuses" ? ["PRIVATE_MARKER"] : "PRIVATE_MARKER";
+    for (const output of live2dSummaryExports({}, { target, values: { [field]: marker } })) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+    }
+  });
+
+  it.each(
+    live2dSummaryTargets.flatMap((target) =>
+      ["live2dRuntimeStatus", "live2dRuntimePoseJson"].map((field) => [target, field] as const)
+    )
+  )("never leaks a raw %s native %s string into diagnostic report or support bundle exports", (target, field) => {
+    for (const output of live2dSummaryExports({}, { target, values: { [field]: "PRIVATE_MARKER" } })) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+    }
+  });
+
+  it.each([
+    ["a fractional count", { live2dActivePoseCount: 0.5 }, "lastSessionNativeRuntimeLive2dActivePoseCount", 0],
+    ["a non-array status list", { live2dRuntimeStatuses: "active" }, "lastSessionNativeRuntimeLive2dRuntimeStatuses", []]
+  ] as const)("normalizes %s in the last session Live2D summary", (_name, values, key, expected) => {
+    expect(supportBundleWithLive2DSummaries({}, { target: "last session", values }).summary[key]).toEqual(expected);
+  });
+
+  const unknownLive2DKeys = ["live2dRendererDetail", "Live2DRendererDetail", "nativeRuntimeLive2dExtra"] as const;
+
+  // Exports for a live native runtime whose top-level telemetry object is untrusted.
+  const runtimeExports = (nativeRuntime: NativeRuntimeTelemetry) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime
+    });
+    const report = createStreamDiagnosticReport(diagnostics);
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+    return { report, bundle };
+  };
+
+  it.each(unknownLive2DKeys)("never exports an unknown %s key from the top level of the native runtime", (key) => {
+    const { report, bundle } = runtimeExports({
+      ...nativeRuntimeWithHealthyLive2D("ios"),
+      [key]: "PRIVATE_MARKER"
+    } as NativeRuntimeTelemetry);
+    for (const output of [
+      formatStreamDiagnosticReport(report),
+      serializeStreamDiagnosticReport(report),
+      formatSupportBundle(bundle),
+      serializeSupportBundle(bundle)
+    ]) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+    }
+  });
+
+  it.each(unknownLive2DKeys)("never exports an unknown composition %s key", (key) => {
+    for (const output of live2dSummaryExports({ [key]: "PRIVATE_MARKER" })) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+    }
+    expect(live2dExports(nativeRuntimeWithHealthyLive2D("ios", untrustedComposition({ [key]: "PRIVATE_MARKER" }))).json)
+      .not.toContain("PRIVATE_MARKER");
+  });
+
+  it.each(live2dSummaryTargets.flatMap((target) => unknownLive2DKeys.map((key) => [target, key] as const)))(
+    "never exports an unknown %s %s key",
+    (target, key) => {
+      for (const output of live2dSummaryExports({}, { target, values: { [key]: "PRIVATE_MARKER" } })) {
+        expect(output).not.toContain("PRIVATE_MARKER");
+      }
+    }
+  );
+
+  it("never throws from either JSON serializer and never leaks on a cyclic native composition", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D(
+      "ios",
+      untrustedComposition({ live2dRendererDetail: "PRIVATE_MARKER", operatorNote: "token SECRET_TOKEN_VALUE_123" })
+    );
+    (runtime.composition as unknown as Record<string, unknown>).self = runtime.composition;
+    const { report, bundle } = runtimeExports(runtime);
+    const secrets = ["SECRET_TOKEN_VALUE_123"];
+
+    expect(formatStreamDiagnosticReport(report)).not.toContain("PRIVATE_MARKER");
+    expect(formatSupportBundle(bundle)).not.toContain("PRIVATE_MARKER");
+    expect(() => serializeStreamDiagnosticReport(report, { secrets })).not.toThrow();
+    expect(() => serializeSupportBundle(bundle, { secrets })).not.toThrow();
+    for (const output of [serializeStreamDiagnosticReport(report, { secrets }), serializeSupportBundle(bundle, { secrets })]) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+      expect(output).not.toContain("SECRET_TOKEN_VALUE_123");
+      expect(JSON.parse(output)).toBeTruthy();
+    }
+  });
+
+  it.each(["live2dRenderFailureCount", "live2dRenderMissingCount", "live2dActivePoseCount"] as const)(
+    "drops an invalid run manifest %s instead of exporting an explicit zero",
+    (field) => {
+      const { diagnostics, scene, profile, readiness } = diagnosticsWithLive2DSummaries(
+        {},
+        { target: "run manifest", values: { [field]: "invalid" } }
+      );
+      const manifestKey = `nativeRuntimeL${field.slice(1)}`;
+      const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "idle" });
+      const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+      const bundleJson = JSON.parse(serializeSupportBundle(bundle));
+      const reportJson = JSON.parse(serializeStreamDiagnosticReport(createStreamDiagnosticReport(diagnostics)));
+
+      for (const json of [bundleJson, reportJson]) {
+        const manifestItem = json.diagnostics.validationEvidence.runManifest[0];
+        expect(manifestItem).toBeDefined();
+        expect(manifestItem).not.toHaveProperty(manifestKey);
+      }
+    }
+  );
+
+  it.each(live2dSummaryTargets.filter((target) => target !== "run manifest"))(
+    "drops an invalid %s live2dRenderFailureCount instead of exporting an explicit zero",
+    (target) => {
+      const { diagnostics } = diagnosticsWithLive2DSummaries({}, { target, values: { live2dRenderFailureCount: "invalid" } });
+      const json = serializeStreamDiagnosticReport(createStreamDiagnosticReport(diagnostics));
+      expect(json).not.toContain('"invalid"');
+      const parsed = JSON.parse(json);
+      const nativeSummary =
+        target === "validation evidence"
+          ? parsed.diagnostics.validationEvidence.latestNativeRuntime
+          : target === "last session"
+            ? parsed.diagnostics.session.lastSummary.nativeRuntime
+            : parsed.diagnostics.session.summaries[0].nativeRuntime;
+      expect(nativeSummary).not.toHaveProperty("live2dRenderFailureCount");
+    }
+  );
+
+  it("reports no live failure count in the bundle summary when the composition count is invalid", () => {
+    const { bundle } = runtimeExports(
+      nativeRuntimeWithHealthyLive2D("ios", untrustedComposition({ live2dRenderFailureCount: "invalid" }))
+    );
+    expect(bundle.summary.nativeRuntimeLive2dRenderFailureCount).toBeNull();
+    expect(JSON.parse(serializeSupportBundle(bundle)).summary.nativeRuntimeLive2dRenderFailureCount).toBeNull();
+  });
+
+  const nativePayloadMarker = {
+    payload: { live2dRuntimePoseJson: "PRIVATE_MARKER", live2dRuntimeStatus: "PRIVATE_MARKER" }
+  };
+
+  it("never leaks a native composition payload.live2dRuntimePoseJson through the live composition export", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", untrustedComposition(nativePayloadMarker));
+    const exported = live2dExports(runtime);
+    const { report, bundle } = runtimeExports(runtime);
+    for (const output of [
+      exported.json,
+      exported.text,
+      serializeStreamDiagnosticReport(report),
+      formatSupportBundle(bundle),
+      serializeSupportBundle(bundle)
+    ]) {
+      expect(output).not.toContain("PRIVATE_MARKER");
+    }
+  });
+
+  it.each(live2dSummaryTargets.filter((target) => target !== "run manifest"))(
+    "never leaks a native %s payload.live2dRuntimePoseJson string",
+    (target) => {
+      for (const output of live2dSummaryExports(nativePayloadMarker, { target, values: nativePayloadMarker })) {
+        expect(output).not.toContain("PRIVATE_MARKER");
+      }
+    }
+  );
+
+  it("never leaks a run manifest native payload.live2dRuntimePoseJson string", () => {
+    const { diagnostics } = diagnosticsWithLive2DSummaries();
+    Object.assign(diagnostics.validationEvidence.runManifest[0], nativePayloadMarker);
+    const report = createStreamDiagnosticReport(diagnostics);
+    expect(serializeStreamDiagnosticReport(report)).not.toContain("PRIVATE_MARKER");
+  });
+
+  it("never throws from the formatters on a cyclic last session summary", () => {
+    const { diagnostics } = diagnosticsWithLive2DSummaries();
+    const nativeSummary = diagnostics.session.lastSummary?.nativeRuntime as unknown as Record<string, unknown>;
+    nativeSummary.self = nativeSummary;
+    const report = createStreamDiagnosticReport(diagnostics);
+
+    expect(() => formatStreamDiagnosticReport(report)).not.toThrow();
+  });
+
+  it("keeps valid last session and validation evidence Live2D summary values", () => {
+    const bundle = supportBundleWithLive2DSummaries();
+    const json = JSON.parse(serializeSupportBundle(bundle));
+
+    expect(bundle.summary).toMatchObject({
+      lastSessionNativeRuntimeLive2dSourceCount: 1,
+      lastSessionNativeRuntimeLive2dPosePayloadCount: 1,
+      lastSessionNativeRuntimeLive2dActivePoseCount: 1,
+      lastSessionNativeRuntimeLive2dMissingPoseCount: 0,
+      lastSessionNativeRuntimeLive2dRuntimeStatuses: ["active", "missing"],
+      validationEvidenceLatestNativeRuntimeLive2dSourceCount: 1,
+      validationEvidenceLatestNativeRuntimeLive2dPosePayloadCount: 1,
+      validationEvidenceLatestNativeRuntimeLive2dActivePoseCount: 1,
+      validationEvidenceLatestNativeRuntimeLive2dMissingPoseCount: 0,
+      validationEvidenceLatestNativeRuntimeLive2dRuntimeStatuses: ["active", "missing"]
+    });
+    for (const nativeSummary of [
+      json.diagnostics.session.lastSummary.nativeRuntime,
+      json.diagnostics.validationEvidence.latestNativeRuntime
+    ]) {
+      expect(nativeSummary).toMatchObject({
+        live2dSourceCount: 1,
+        live2dRuntimeStatuses: ["active", "missing"],
+        live2dRendererStatus: "ready",
+        live2dRendererBackend: "cubism-native-metal",
+        live2dSdkMode: "release",
+        live2dRenderFailureCount: 0,
+        live2dPoseAppliedSourceCount: 1
+      });
+    }
+  });
+
+  it("round-trips native missing/invalid Live2D runtime statuses in the JSON export", () => {
+    const { composition } = live2dExports(
+      nativeRuntimeWithHealthyLive2D("ios", { live2dRuntimeStatuses: ["missing", "invalid"] })
+    );
+
+    expect(composition.live2dRuntimeStatuses).toEqual(["missing", "invalid"]);
+  });
+
+  describe("formatLive2DPoseMetricLabel", () => {
+    it("keeps the existing concise format for valid telemetry", () => {
+      expect(formatLive2DPoseMetricLabel(nativeRuntimeWithHealthyLive2D("android").composition)).toBe(
+        "live2d 1/1 active payloads 1 missing 0 statuses active renderer ready cubism-native-opengles rendered 1/1 failed 0"
+      );
+      expect(formatLive2DPoseMetricLabel({})).toBe("live2d 0/0 active payloads 0 missing 0");
+    });
+
+    it("never echoes a raw active pose count", () => {
+      const label = formatLive2DPoseMetricLabel(untrustedComposition({ live2dActivePoseCount: "PRIVATE_MARKER" }));
+
+      expect(label).not.toContain("PRIVATE_MARKER");
+      expect(label).toBe("live2d invalid/0 active payloads 0 missing 0");
+    });
+
+    it("maps unknown runtime statuses to unrecognized and keeps native statuses", () => {
+      const label = formatLive2DPoseMetricLabel({ live2dRuntimeStatuses: ["PRIVATE_MARKER", "missing", "invalid"] });
+
+      expect(label).not.toContain("PRIVATE_MARKER");
+      expect(label).toBe("live2d 0/0 active payloads 0 missing 0 statuses unrecognized/missing/invalid");
+    });
+
+    it.each([null, undefined, "PRIVATE_MARKER", 7])("does not throw on non-object telemetry %s", (value) => {
+      const label = () => formatLive2DPoseMetricLabel(value as unknown as Parameters<typeof formatLive2DPoseMetricLabel>[0]);
+
+      expect(label).not.toThrow();
+      expect(label()).toBe("live2d 0/0 active payloads 0 missing 0");
+    });
+
+    it("does not throw on non-array runtime statuses", () => {
+      const label = () => formatLive2DPoseMetricLabel(untrustedComposition({ live2dRuntimeStatuses: "active" }));
+
+      expect(label).not.toThrow();
+      expect(label()).toBe("live2d 0/0 active payloads 0 missing 0 statuses unrecognized");
+    });
+
+    it.each([
+      ["a fractional count", 0.5],
+      ["a negative count", -1],
+      ["NaN", Number.NaN]
+    ] as const)("marks %s as invalid", (_name, value) => {
+      expect(formatLive2DPoseMetricLabel(untrustedComposition({ live2dSourceCount: value }))).toBe(
+        "live2d 0/invalid active payloads 0 missing 0"
+      );
+    });
+  });
+
   it("warns when VRM poses arrive but the native VRM renderer has not rendered the source", () => {
     const scene = createDefaultScene();
     const profile = createDefaultStudioProfile();
@@ -2837,5 +3872,377 @@ describe("stream diagnostics", () => {
     expect(text).toContain(redactStreamKey(demoStreamKey));
     expect(json).not.toContain(demoStreamKey);
     expect(text).not.toContain(demoStreamKey);
+  });
+});
+
+describe("Live2D native runtime health check parity with the commercial release gate", () => {
+  it("passes a release-ready Live2D composition", () => {
+    expect(nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios"))?.status).toBe("pass");
+  });
+
+  it.each([
+    ["pending", "model-io"],
+    ["failed", "model-io"],
+    ["applied", "model-io"]
+  ] as const)(
+    "never adopts a raw composition message for status %s with Live2D failure code %s",
+    (status, failureCode) => {
+      const exported = live2dExports(
+        nativeRuntimeWithHealthyLive2D(
+          "ios",
+          untrustedComposition({ status, live2dLastRenderFailureCode: failureCode, message: "PRIVATE_MARKER" })
+        )
+      );
+      expect(exported.check?.status).toBe("warn");
+      expect(exported.check?.message).not.toContain("PRIVATE_MARKER");
+      expect(exported.text).not.toContain("PRIVATE_MARKER");
+      expect(exported.json).not.toContain("PRIVATE_MARKER");
+    }
+  );
+
+  it.each([
+    ["a development SDK", { live2dSdkMode: "development" }, "development"],
+    ["an unverified release SDK", { live2dSdkReleaseTrustVerified: false }, "release-unverified"],
+    ["no SDK mode", { live2dSdkMode: "none" }, "none"]
+  ] as const)("warns on %s for a Live2D stream", (_name, overrides, trustLevel) => {
+    const check = nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", untrustedComposition(overrides)));
+    expect(check?.status).toBe("warn");
+    expect(check?.message).toContain(trustLevel);
+  });
+
+  it.each([
+    ["zero active poses", { live2dActivePoseCount: 0 }],
+    ["fewer active poses than sources", { live2dSourceCount: 2, live2dModelLoadedCount: 2, live2dRenderedSourceCount: 2, live2dPoseAppliedSourceCount: 2, live2dPosePayloadCount: 2, live2dActivePoseCount: 1 }]
+  ] as const)("warns on %s for a Live2D stream", (_name, overrides) => {
+    const check = nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", untrustedComposition(overrides)));
+    expect(check?.status).toBe("warn");
+  });
+
+  it.each(["live2dMaxRenderDurationMs", "live2dRenderFailureCount", "live2dRenderAttemptCount"] as const)(
+    "does not warn on a malformed %s when the stream has a valid zero Live2D source count",
+    (field) => {
+      const baseline = nativeRuntimeWithHealthyLive2D("ios", untrustedComposition({ live2dSourceCount: 0 }));
+      const malformed = nativeRuntimeWithHealthyLive2D(
+        "ios",
+        untrustedComposition({ live2dSourceCount: 0, [field]: "PRIVATE_MARKER" })
+      );
+      expect(nativeRuntimeCheckFor(baseline)?.status).toBe("pass");
+      expect(nativeRuntimeCheckFor(malformed)?.status).toBe("pass");
+      const exported = live2dExports(malformed);
+      expect(exported.json).not.toContain("PRIVATE_MARKER");
+      expect(exported.text).not.toContain("PRIVATE_MARKER");
+    }
+  );
+
+  it.each([0.5, -1, "1"] as const)(
+    "still warns on malformed renderer telemetry when the Live2D source count itself is invalid (%s)",
+    (sourceCount) => {
+      const check = nativeRuntimeCheckFor(
+        nativeRuntimeWithHealthyLive2D(
+          "ios",
+          untrustedComposition({ live2dSourceCount: sourceCount, live2dMaxRenderDurationMs: "bad" })
+        )
+      );
+      expect(check?.status).toBe("warn");
+    }
+  );
+});
+
+describe("Live2D export privacy and release parity regressions", () => {
+  const exportsWithSupportBundle = (nativeRuntime: NativeRuntimeTelemetry) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime
+    });
+    const report = createStreamDiagnosticReport(diagnostics);
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "live" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+    return {
+      check: diagnostics.checks.find((check) => check.label === "Native runtime"),
+      text: formatStreamDiagnosticReport(report),
+      json: serializeStreamDiagnosticReport(report),
+      bundleText: formatSupportBundle(bundle),
+      bundleJson: serializeSupportBundle(bundle)
+    };
+  };
+
+  it("drops a cyclic composition reference so the raw native message never leaks", () => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      status: "failed",
+      live2dRendererStatus: "failed",
+      message: "PRIVATE_MARKER"
+    });
+    (runtime.composition as unknown as Record<string, unknown>).self = runtime.composition;
+
+    const exported = exportsWithSupportBundle(runtime);
+
+    expect(exported.check?.message).not.toContain("PRIVATE_MARKER");
+    expect(exported.text).not.toContain("PRIVATE_MARKER");
+    expect(exported.json).not.toContain("PRIVATE_MARKER");
+    expect(exported.bundleText).not.toContain("PRIVATE_MARKER");
+    expect(exported.bundleJson).not.toContain("PRIVATE_MARKER");
+  });
+
+  it("withholds the raw native message when a Live2D pose payload is missing", () => {
+    const exported = exportsWithSupportBundle(
+      nativeRuntimeWithHealthyLive2D("ios", { live2dMissingPoseCount: 1, message: "PRIVATE_MARKER" })
+    );
+
+    expect(exported.check?.status).toBe("warn");
+    expect(exported.check?.message).toContain("missing 1 Live2D pose payload");
+    expect(exported.text).not.toContain("PRIVATE_MARKER");
+    expect(exported.json).not.toContain("PRIVATE_MARKER");
+    expect(exported.bundleJson).not.toContain("PRIVATE_MARKER");
+  });
+
+  it.each([
+    ["a zero SDK core version", { live2dSdkCoreVersion: 0 }],
+    ["zero pose payloads", { live2dPosePayloadCount: 0 }],
+    ["an omitted missing pose count", { live2dMissingPoseCount: undefined }]
+  ] as const)("does not pass a 1-source Live2D stream with %s, matching the commercial release gate", (_name, overrides) => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", { ...overrides, message: "PRIVATE_MARKER" });
+    const exported = exportsWithSupportBundle(runtime);
+
+    expect(exported.check?.status).toBe("warn");
+    expect(exported.check?.message).not.toContain("PRIVATE_MARKER");
+    expect(exported.json).not.toContain("PRIVATE_MARKER");
+  });
+});
+
+describe("Astra review regressions: Live2D export aliasing, malformed telemetry and deep nesting", () => {
+  const allExports = (nativeRuntime: NativeRuntimeTelemetry, extend?: (diagnostics: object) => void) => {
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const readiness = createReadinessReport(scene, profile);
+    const diagnostics = createStreamDiagnostics(scene, profile, readiness, {
+      state: { status: "live" },
+      health: health({ bitrateKbps: 3_500, fps: 30, message: "Live" }),
+      nativeRuntime
+    });
+    extend?.(diagnostics);
+    const report = createStreamDiagnosticReport(diagnostics);
+    const preflight = createStreamStartPreflightReport({ readiness, streamStatus: "live" });
+    const bundle = createSupportBundle({ scene, profile, readiness, preflight, diagnostics });
+    return { diagnostics, report, bundle };
+  };
+
+  it.each(["PRIVATE_MARKER", "PRIVATE_RUNTIME"])(
+    "withholds the top-level runtime message %s during a Live2D render failure",
+    (message) => {
+      const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+        live2dRenderFailureCount: 1,
+        message: "PRIVATE_MARKER"
+      });
+      const { report, bundle } = allExports({ ...runtime, message });
+      const withheld = "Native Live2D renderer reported a failure; native message withheld.";
+      expect(formatStreamDiagnosticReport(report)).toContain(`- Message: ${withheld}`);
+      for (const json of [serializeStreamDiagnosticReport(report), serializeSupportBundle(bundle)]) {
+        expect(json).not.toMatch(/PRIVATE_MARKER|PRIVATE_RUNTIME/);
+        expect(JSON.parse(json).diagnostics.nativeRuntime.message).toBe(withheld);
+      }
+    }
+  );
+
+  it("strips Live2D strings from arbitrary diagnostics payloads", () => {
+    const { report, bundle } = allExports(nativeRuntimeWithHealthyLive2D("ios"), (diagnostics) => {
+      Object.assign(diagnostics, {
+        extra: {
+          payload: { live2dRuntimePoseJson: "PRIVATE_PAYLOAD", live2dRuntimeStatus: "PRIVATE_STATUS", count: 1 },
+          scene: { renderGraph: [{ payload: { live2dRuntimePoseJson: "PRIVATE_NESTED_SCENE" } }] }
+        }
+      });
+    });
+
+    for (const json of [serializeStreamDiagnosticReport(report), serializeSupportBundle(bundle)]) {
+      expect(json).not.toMatch(/PRIVATE_PAYLOAD|PRIVATE_STATUS|PRIVATE_NESTED_SCENE/);
+      expect(JSON.parse(json).diagnostics.extra.payload).toEqual({ count: 1 });
+    }
+  });
+
+  it("exports a failed Live2D runtime with a circular class instance", () => {
+    class Box {
+      self = this;
+      message = "PRIVATE_MARKER";
+      next?: Box;
+    }
+    const extra = new Box();
+    let node = extra;
+    for (let index = 0; index < 100; index += 1) {
+      node.next = new Box();
+      node = node.next;
+    }
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dRenderFailureCount: 1,
+      message: "PRIVATE_MARKER"
+    });
+    const { report, bundle } = allExports(Object.assign(runtime, { extra }));
+    for (const json of [serializeStreamDiagnosticReport(report), serializeSupportBundle(bundle)]) {
+      expect(json).not.toContain("PRIVATE_MARKER");
+      const exported = JSON.parse(json).diagnostics.nativeRuntime.extra;
+      expect(exported.message).toContain("native message withheld");
+      expect(exported).not.toHaveProperty("self");
+      expect(exported.next).toBeDefined();
+      expect(JSON.stringify(exported).match(/"next"/g)?.length).toBeLessThan(100);
+    }
+  });
+
+  it.each([
+    ["without a self reference", false],
+    ["with runtime.self = runtime", true]
+  ] as const)("never leaks the native message through runtime.extra = runtime.composition (%s)", (_name, withSelf) => {
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      status: "failed",
+      live2dRendererStatus: "failed",
+      message: "PRIVATE_MARKER"
+    });
+    const untyped = runtime as unknown as Record<string, unknown>;
+    untyped.extra = runtime.composition;
+    if (withSelf) {
+      untyped.self = runtime;
+    }
+
+    const { report, bundle } = allExports(runtime);
+    const json = serializeStreamDiagnosticReport(report);
+    const bundleJson = serializeSupportBundle(bundle);
+
+    expect(json).not.toContain("PRIVATE_MARKER");
+    expect(bundleJson).not.toContain("PRIVATE_MARKER");
+    expect(JSON.parse(json).diagnostics.nativeRuntime.extra?.message).not.toBe("PRIVATE_MARKER");
+    expect(JSON.parse(bundleJson).diagnostics.nativeRuntime.extra?.message).not.toBe("PRIVATE_MARKER");
+  });
+
+  it("treats a non-string live2dLastRenderFailureCode as a render failure and withholds the native message", () => {
+    expect(describeLive2DRendererTelemetry(untrustedComposition({ live2dLastRenderFailureCode: 7 })).lastFailureCode).toBe(
+      "render-failure"
+    );
+    expect(describeLive2DRendererTelemetry(untrustedComposition({ live2dLastRenderFailureCode: null })).lastFailureCode).toBe(
+      "none"
+    );
+    const runtime = nativeRuntimeWithHealthyLive2D(
+      "ios",
+      untrustedComposition({ live2dLastRenderFailureCode: 7, message: "PRIVATE_MARKER" })
+    );
+    const { diagnostics, report, bundle } = allExports(runtime);
+    const check = diagnostics.checks.find((item) => item.label === "Native runtime");
+
+    expect(check?.message).not.toContain("PRIVATE_MARKER");
+    expect(formatStreamDiagnosticReport(report)).not.toContain("PRIVATE_MARKER");
+    expect(serializeStreamDiagnosticReport(report)).not.toContain("PRIVATE_MARKER");
+    expect(formatSupportBundle(bundle)).not.toContain("PRIVATE_MARKER");
+    expect(serializeSupportBundle(bundle)).not.toContain("PRIVATE_MARKER");
+    expect(JSON.parse(serializeStreamDiagnosticReport(report)).diagnostics.nativeRuntime.composition.live2dLastRenderFailureCode).toBe(
+      "render-failure"
+    );
+  });
+
+  describe("omitted Live2D failure and missing-pose counts", () => {
+    const omitted = { live2dRenderFailureCount: undefined, live2dMissingPoseCount: undefined };
+    const reportLines = (runtime: NativeRuntimeTelemetry) =>
+      formatStreamDiagnosticReport(createStreamDiagnosticReport(diagnosticsForRuntime(runtime))).split("\n");
+
+    it("reports them as unreported in the diagnostic text for an active Live2D source", () => {
+      const lines = reportLines(nativeRuntimeWithHealthyLive2D("ios", omitted));
+      const poseLine = lines.find((line) => line.startsWith("- Composition Live2D:"));
+      const rendererLine = lines.find((line) => line.startsWith("- Composition Live2D renderer:"));
+
+      expect(poseLine).toContain("missing unreported");
+      expect(poseLine).not.toContain("missing 0");
+      expect(rendererLine).toContain("failed unreported");
+      expect(rendererLine).not.toContain("failed 0");
+    });
+
+    it("keeps explicit zeros and zero-source lines as 0 in the diagnostic text", () => {
+      const healthy = reportLines(nativeRuntimeWithHealthyLive2D("ios"));
+      expect(healthy.find((line) => line.startsWith("- Composition Live2D:"))).toContain("missing 0");
+      expect(healthy.find((line) => line.startsWith("- Composition Live2D renderer:"))).toContain("failed 0");
+
+      const noSources = reportLines(nativeRuntimeWithHealthyLive2D("ios", { ...omitted, live2dSourceCount: 0 }));
+      expect(noSources.find((line) => line.startsWith("- Composition Live2D:"))).toContain("missing 0");
+      expect(noSources.find((line) => line.startsWith("- Composition Live2D renderer:"))).toContain("failed 0");
+    });
+
+    it("labels an omitted missing-pose count as unreported in the Studio pose label", () => {
+      const label = formatLive2DPoseMetricLabel(nativeRuntimeWithHealthyLive2D("ios", omitted).composition);
+      expect(label).toContain("missing unreported");
+      expect(label).not.toContain("missing 0");
+      expect(formatLive2DPoseMetricLabel({ live2dSourceCount: 0 })).toContain("missing 0");
+      expect(formatLive2DPoseMetricLabel(nativeRuntimeWithHealthyLive2D("ios").composition)).toContain("missing 0");
+    });
+
+    it("reports a null support bundle missing-pose count instead of an explicit zero", () => {
+      const { bundle } = allExports(nativeRuntimeWithHealthyLive2D("ios", omitted));
+      expect(bundle.summary.nativeRuntimeLive2dMissingPoseCount).toBeNull();
+      expect(JSON.parse(serializeSupportBundle(bundle)).summary.nativeRuntimeLive2dMissingPoseCount).toBeNull();
+      expect(formatSupportBundle(bundle)).toContain("missing unreported");
+
+      const invalid = allExports(
+        nativeRuntimeWithHealthyLive2D("ios", untrustedComposition({ live2dMissingPoseCount: "invalid" }))
+      );
+      expect(invalid.bundle.summary.nativeRuntimeLive2dMissingPoseCount).toBeNull();
+
+      expect(allExports(nativeRuntimeWithHealthyLive2D("ios")).bundle.summary.nativeRuntimeLive2dMissingPoseCount).toBe(0);
+      expect(
+        allExports(nativeRuntimeWithHealthyLive2D("ios", { ...omitted, live2dSourceCount: 0 })).bundle.summary
+          .nativeRuntimeLive2dMissingPoseCount
+      ).toBe(0);
+    });
+  });
+
+  it("rejects 2**53 Live2D counts as malformed, matching the release proof", () => {
+    const unsafe = 2 ** 53;
+    const runtime = nativeRuntimeWithHealthyLive2D("ios", {
+      live2dSourceCount: unsafe,
+      live2dModelLoadedCount: unsafe,
+      live2dRenderedSourceCount: unsafe,
+      live2dPoseAppliedSourceCount: unsafe,
+      live2dPosePayloadCount: unsafe,
+      live2dActivePoseCount: unsafe,
+      message: "PRIVATE_MARKER"
+    });
+
+    expect(hasLive2DReleaseProof(runtime.composition, runtime.platform)).toBe(false);
+    expect(describeLive2DRendererTelemetry(runtime.composition).malformedTelemetry).toBe(true);
+    const check = nativeRuntimeCheckFor(runtime);
+    expect(check?.status).not.toBe("pass");
+    expect(check?.message).not.toContain("PRIVATE_MARKER");
+    const { report } = allExports(runtime);
+    const composition = JSON.parse(serializeStreamDiagnosticReport(report)).diagnostics.nativeRuntime.composition;
+    expect(composition).not.toHaveProperty("live2dSourceCount");
+    expect(composition.message).not.toBe("PRIVATE_MARKER");
+  });
+
+  it.each([
+    ["without a cycle", false],
+    ["with a cycle back to the root", true]
+  ] as const)("serializes 20,000 nested objects under extra.next without a RangeError (%s)", (_name, withCycle) => {
+    const { report, bundle } = allExports(nativeRuntimeWithHealthyLive2D("ios"), (diagnostics) => {
+      const root: Record<string, unknown> = {};
+      let node = root;
+      for (let index = 0; index < 20_000; index += 1) {
+        const next: Record<string, unknown> = { level: index };
+        node.next = next;
+        node = next;
+      }
+      if (withCycle) {
+        node.next = root;
+      }
+      (diagnostics as Record<string, unknown>).extra = root;
+    });
+    (bundle as unknown as Record<string, unknown>).extra = (report.diagnostics as unknown as Record<string, unknown>).extra;
+
+    let json = "";
+    let bundleJson = "";
+    expect(() => {
+      json = serializeStreamDiagnosticReport(report, { secrets: ["live_secret_key"] });
+    }).not.toThrow();
+    expect(() => {
+      bundleJson = serializeSupportBundle(bundle, { secrets: ["live_secret_key"] });
+    }).not.toThrow();
+    expect(JSON.parse(json).diagnostics.extra.next.level).toBe(0);
+    expect(JSON.parse(bundleJson).generatedAt).toBe(bundle.generatedAt);
   });
 });

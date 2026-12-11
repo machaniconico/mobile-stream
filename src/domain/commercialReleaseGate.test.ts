@@ -3,7 +3,15 @@ import {
   createCommercialReleaseGate,
   formatCommercialReleaseGate
 } from "./commercialReleaseGate";
+import type { NativeRuntimeTelemetry } from "./nativeRuntime";
+import { createDefaultStudioProfile } from "./profiles";
+import { createReadinessReport } from "./readiness";
+import { createDefaultScene } from "./scene";
+import { createStreamDiagnostics } from "./streamDiagnostics";
 import { createStreamSafetyEvent } from "./streamSessionLog";
+import { createNativeRuntimeSessionSummary, normalizeNativeRuntimeSessionSummary } from "./streamSessionSummary";
+import { initialStreamState } from "./streamState";
+import { createStreamValidationRun, summarizeStreamValidationEvidence } from "./streamValidationEvidence";
 import type { SupportBundle } from "./supportBundle";
 
 const now = new Date("2026-06-23T12:00:00.000Z");
@@ -1557,6 +1565,100 @@ describe("commercial release gate", () => {
 
     expect(gate.issues.filter((issue) => issue.severity === "fail")).toEqual([]);
     expect(gate.status).toBe("ready");
+  });
+
+  it.each([
+    ["both counts reported as zero", { live2dMissingPoseCount: 0, live2dRenderFailureCount: 0 }, true],
+    ["an omitted missing-pose count", { live2dRenderFailureCount: 0 }, false],
+    ["a fractional missing-pose count", { live2dMissingPoseCount: 0.4, live2dRenderFailureCount: 0 }, false],
+    ["an omitted render-failure count", { live2dMissingPoseCount: 0 }, false],
+    ["a fractional render-failure count", { live2dMissingPoseCount: 0, live2dRenderFailureCount: 0.4 }, false]
+  ] as const)("requires explicit Live2D zeros through the retained manifest with %s", (_label, counts, canRelease) => {
+    const bundle = live2dSceneBundle();
+    const runtime: NativeRuntimeTelemetry = {
+      platform: "android",
+      runtimeStatus: "live",
+      updatedAt: now.getTime(),
+      stale: false,
+      elapsedSeconds: 4,
+      videoFrames: 120,
+      encodedBytes: 2_200_000,
+      droppedFrames: 0,
+      publisher: {
+        state: "published",
+        reconnectAttempts: 0,
+        sentVideoFrames: 120,
+        sentAudioFrames: 190,
+        droppedVideoFrames: 0,
+        droppedAudioFrames: 0,
+        bytesWritten: 2_200_000,
+        cacheSize: 120,
+        itemsInCache: 0,
+        congested: false,
+        lastError: ""
+      },
+      composition: {
+        status: "applied",
+        appliedCount: 4,
+        appliedKinds: ["caption", "chat", "live2d", "text"],
+        skippedCount: 0,
+        skippedKinds: [],
+        live2dSourceCount: 1,
+        live2dPosePayloadCount: 1,
+        live2dActivePoseCount: 1,
+        live2dRendererStatus: "ready",
+        live2dRendererBackend: "cubism-native-opengles",
+        live2dSdkAvailable: true,
+        live2dSdkCoreVersion: 0x05030000,
+        live2dSdkFingerprintVerified: true,
+        live2dSdkMode: "release",
+        live2dSdkReleaseTrustVerified: true,
+        live2dModelLoadedCount: 1,
+        live2dRenderedSourceCount: 1,
+        live2dRenderMissingCount: 0,
+        live2dRenderAttemptCount: 120,
+        live2dRenderSuccessCount: 120,
+        live2dRenderedPixelCount: 921_600,
+        live2dPoseAppliedSourceCount: 1,
+        message: "",
+        ...counts
+      },
+      message: ""
+    };
+    const scene = createDefaultScene();
+    const profile = createDefaultStudioProfile();
+    const diagnostics = createStreamDiagnostics(scene, profile, createReadinessReport(scene, profile), {
+      state: { status: "live" },
+      health: initialStreamState.health,
+      nativeRuntime: runtime
+    });
+    const run = createStreamValidationRun({ diagnostics, devicePlatform: "android", result: "warn", now });
+    const [row] = summarizeStreamValidationEvidence([run], { now }).runManifest;
+
+    // Use the generated Live2D evidence with the gate fixture's ready evidence for the other release criteria.
+    const live2dProof = Object.fromEntries(
+      Object.entries(row).filter(([key]) => key.startsWith("nativeRuntimeLive2d"))
+    );
+    bundle.summary.validationEvidenceRunManifest = bundle.summary.validationEvidenceRunManifest.map((entry) =>
+      entry.devicePlatform === "android" ? { ...entry, ...live2dProof } : entry
+    );
+    const gate = createCommercialReleaseGate(bundle, { now });
+
+    expect(gate.canRelease).toBe(canRelease);
+    if (!canRelease) {
+      expect(gate.issues).toContainEqual(
+        expect.objectContaining({ code: "validation-evidence-manifest-integrity", severity: "fail" })
+      );
+    }
+    const expectedCounts = {
+      live2dMissingPoseCount: runtime.composition.live2dMissingPoseCount === 0 ? 0 : undefined,
+      live2dRenderFailureCount: runtime.composition.live2dRenderFailureCount === 0 ? 0 : undefined
+    };
+    expect(row.nativeRuntimeLive2dMissingPoseCount).toBe(expectedCounts.live2dMissingPoseCount);
+    expect(row.nativeRuntimeLive2dRenderFailureCount).toBe(expectedCounts.live2dRenderFailureCount);
+    const nativeSummary = createNativeRuntimeSessionSummary(runtime);
+    expect(nativeSummary).toMatchObject(expectedCounts);
+    expect(normalizeNativeRuntimeSessionSummary({ ...nativeSummary, ...counts })).toMatchObject(expectedCounts);
   });
 
   it("passes avatar-motion proof for a Live2D-only scene with release proof", () => {

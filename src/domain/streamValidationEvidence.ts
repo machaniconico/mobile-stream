@@ -438,7 +438,7 @@ export interface StreamValidationEvidenceRunManifestItem {
   nativeRuntimeLive2dSourceCount: number;
   nativeRuntimeLive2dPosePayloadCount: number;
   nativeRuntimeLive2dActivePoseCount: number;
-  nativeRuntimeLive2dMissingPoseCount: number;
+  nativeRuntimeLive2dMissingPoseCount?: number;
   nativeRuntimeLive2dRuntimeStatuses: string[];
   nativeRuntimeLive2dRendererStatus?: NonNullable<StreamSessionNativeRuntimeSummary["live2dRendererStatus"]> | null;
   nativeRuntimeLive2dRendererBackend?: string | null;
@@ -4083,7 +4083,7 @@ const createEvidenceRunManifestItem = (
     nativeRuntimeLive2dSourceCount: run.nativeRuntime?.live2dSourceCount ?? 0,
     nativeRuntimeLive2dPosePayloadCount: run.nativeRuntime?.live2dPosePayloadCount ?? 0,
     nativeRuntimeLive2dActivePoseCount: run.nativeRuntime?.live2dActivePoseCount ?? 0,
-    nativeRuntimeLive2dMissingPoseCount: run.nativeRuntime?.live2dMissingPoseCount ?? 0,
+    nativeRuntimeLive2dMissingPoseCount: run.nativeRuntime ? run.nativeRuntime.live2dMissingPoseCount : 0,
     nativeRuntimeLive2dRuntimeStatuses: run.nativeRuntime?.live2dRuntimeStatuses ?? [],
     nativeRuntimeLive2dRendererStatus: run.nativeRuntime?.live2dRendererStatus ?? null,
     nativeRuntimeLive2dRendererBackend: run.nativeRuntime?.live2dRendererBackend ?? null,
@@ -4096,7 +4096,7 @@ const createEvidenceRunManifestItem = (
     nativeRuntimeLive2dModelLoadedCount: run.nativeRuntime?.live2dModelLoadedCount ?? 0,
     nativeRuntimeLive2dRenderedSourceCount: run.nativeRuntime?.live2dRenderedSourceCount ?? 0,
     nativeRuntimeLive2dRenderMissingCount: run.nativeRuntime?.live2dRenderMissingCount ?? 0,
-    nativeRuntimeLive2dRenderFailureCount: run.nativeRuntime?.live2dRenderFailureCount ?? 0,
+    nativeRuntimeLive2dRenderFailureCount: run.nativeRuntime ? run.nativeRuntime.live2dRenderFailureCount : 0,
     nativeRuntimeLive2dRenderAttemptCount: run.nativeRuntime?.live2dRenderAttemptCount ?? 0,
     nativeRuntimeLive2dRenderSuccessCount: run.nativeRuntime?.live2dRenderSuccessCount ?? 0,
     nativeRuntimeLive2dRenderedPixelCount: run.nativeRuntime?.live2dRenderedPixelCount ?? 0,

@@ -2,7 +2,7 @@ import { redactSensitiveText } from "./sensitiveText";
 
 export const redactSecretsFromPersistedValue = <T>(value: T, secrets: string[] = []): T => {
   const candidates = secretCandidates(secrets);
-  return redactValue(value, candidates) as T;
+  return redactValue(value, candidates, new WeakSet<object>(), 0) as T;
 };
 
 export const redactSecretsFromText = (value: string, secrets: string[] = []): string => {
@@ -63,19 +63,41 @@ const createUnusedFingerprintPlaceholder = (value: string, index: number): strin
   return placeholder;
 };
 
-const redactValue = (value: unknown, candidates: string[]): unknown => {
+// Persisted and exported values are a few levels deep; deeper nodes are not diagnostic data and are dropped so a
+// pathologically nested value can never exhaust the call stack.
+const maxRedactionDepth = 64;
+
+/**
+ * Cyclic references and nodes past the depth cap are dropped (undefined); only ancestors are tracked so shared,
+ * acyclic nodes are kept.
+ */
+const redactValue = (value: unknown, candidates: string[], ancestors: WeakSet<object>, depth: number): unknown => {
   if (typeof value === "string") {
     return redactText(value, candidates);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, candidates));
+  if (typeof value === "function") {
+    return undefined;
   }
-  if (value && typeof value === "object") {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (ancestors.has(value) || depth >= maxRedactionDepth) {
+    return undefined;
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return Array.from(value, (item) => redactValue(item, candidates, ancestors, depth + 1));
+    }
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, redactValue(item, candidates)])
+      Object.entries(value).flatMap(([key, item]) => {
+        const safe = redactValue(item, candidates, ancestors, depth + 1);
+        return safe === undefined && item !== undefined ? [] : [[key, safe]];
+      })
     );
+  } finally {
+    ancestors.delete(value);
   }
-  return value;
 };
 
 const redactText = (value: string, candidates: string[]): string =>

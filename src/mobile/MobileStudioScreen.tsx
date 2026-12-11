@@ -134,6 +134,7 @@ import {
 } from "../domain/scene";
 import type { StreamOperationStatus } from "../domain/streamOperation";
 import { formatNativeSceneTransitionMetric } from "../domain/nativeSceneTransition";
+import { formatLive2DPoseMetricLabel } from "../domain/live2dRendererEvidence";
 import type { StreamHealthSample } from "../domain/streamHealthHistory";
 import {
   createStreamStartPreflightReport,
@@ -401,21 +402,7 @@ type VrmRenderTelemetryLabelMetrics = {
 const vrmRenderTelemetryMetricLabel = (metrics: VrmRenderTelemetryLabelMetrics): string =>
   `render attempts ${metrics.vrmRenderAttemptCount ?? 0} success ${metrics.vrmRenderSuccessCount ?? 0} failed ${metrics.vrmRenderFailureAttemptCount ?? 0} coalesced ${metrics.vrmRenderCoalescedRequestCount ?? 0} last ${metrics.vrmLastRenderDurationMs ?? 0}ms max ${metrics.vrmMaxRenderDurationMs ?? 0}ms last failure ${metrics.vrmLastRenderFailureCode || "none"}`;
 
-type Live2DPoseLabelMetrics = {
-  live2dSourceCount?: number;
-  live2dPosePayloadCount?: number;
-  live2dActivePoseCount?: number;
-  live2dMissingPoseCount?: number;
-  live2dRuntimeStatuses?: string[];
-};
-
-const live2dPoseMetricLabel = (metrics: Live2DPoseLabelMetrics): string => {
-  const statuses =
-    metrics.live2dRuntimeStatuses && metrics.live2dRuntimeStatuses.length > 0
-      ? ` statuses ${metrics.live2dRuntimeStatuses.join("/")}`
-      : "";
-  return `live2d ${metrics.live2dActivePoseCount ?? 0}/${metrics.live2dSourceCount ?? 0} active payloads ${metrics.live2dPosePayloadCount ?? 0} missing ${metrics.live2dMissingPoseCount ?? 0}${statuses}`;
-};
+const live2dPoseMetricLabel = formatLive2DPoseMetricLabel;
 
 const recoveryMetricLabel = (diagnostics: StreamDiagnostics): string => {
   const retryDelay =

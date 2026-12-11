@@ -135,7 +135,7 @@ export interface StreamSessionNativeRuntimeSummary {
   live2dSourceCount: number;
   live2dPosePayloadCount: number;
   live2dActivePoseCount: number;
-  live2dMissingPoseCount: number;
+  live2dMissingPoseCount?: number;
   live2dRuntimeStatuses: string[];
   live2dRendererStatus: NonNullable<NativeRuntimeTelemetry["composition"]["live2dRendererStatus"]>;
   live2dRendererBackend: string;
@@ -147,7 +147,7 @@ export interface StreamSessionNativeRuntimeSummary {
   live2dModelLoadedCount: number;
   live2dRenderedSourceCount: number;
   live2dRenderMissingCount: number;
-  live2dRenderFailureCount: number;
+  live2dRenderFailureCount?: number;
   live2dRenderAttemptCount: number;
   live2dRenderSuccessCount: number;
   live2dRenderedPixelCount: number;
@@ -1134,9 +1134,12 @@ export const createNativeRuntimeSessionSummary = (
       stillImageAssetAppGroupDecodedPixelCount <= 0 ||
       stillImageAssetAppGroupCompositedCount < stillImageAssetCount ||
       stillImageAssetAppGroupCompositedPixelCount <= 0);
-  const missingLive2DPoseCount = normalizeNonNegativeInteger(runtime.composition.live2dMissingPoseCount);
   const live2dSourceCount = normalizeNonNegativeInteger(runtime.composition.live2dSourceCount);
-  const missingLive2DPoses = missingLive2DPoseCount > 0 && live2dSourceCount > 0;
+  const missingLive2DPoseCount = normalizeLive2DZeroProofCount(
+    runtime.composition.live2dMissingPoseCount,
+    live2dSourceCount
+  );
+  const missingLive2DPoses = (missingLive2DPoseCount ?? 0) > 0 && live2dSourceCount > 0;
   const live2dRendererStatus = normalizeLive2DRendererStatus(
     runtime.composition.live2dRendererStatus,
     live2dSourceCount
@@ -1145,7 +1148,10 @@ export const createNativeRuntimeSessionSummary = (
   const live2dRenderMissingCount = normalizeNonNegativeInteger(
     runtime.composition.live2dRenderMissingCount ?? Math.max(0, live2dSourceCount - live2dRenderedSourceCount)
   );
-  const live2dRenderFailureCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderFailureCount);
+  const live2dRenderFailureCount = normalizeLive2DZeroProofCount(
+    runtime.composition.live2dRenderFailureCount,
+    live2dSourceCount
+  );
   const live2dModelLoadedCount = normalizeNonNegativeInteger(runtime.composition.live2dModelLoadedCount);
   const live2dRenderAttemptCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderAttemptCount);
   const live2dRenderSuccessCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderSuccessCount);
@@ -2118,6 +2124,7 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
   if (!platform || !status || !compositionStatus) {
     return null;
   }
+  const live2dSourceCount = normalizeNonNegativeInteger(value.live2dSourceCount);
   const avSyncWarningThresholdMs = Math.max(
     1,
     normalizeNonNegativeInteger(value.avSyncWarningThresholdMs) || 150
@@ -2269,14 +2276,14 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     stillImageAssetAppGroupDecodedPixelCount: normalizeNonNegativeInteger(value.stillImageAssetAppGroupDecodedPixelCount),
     stillImageAssetAppGroupCompositedCount: normalizeNonNegativeInteger(value.stillImageAssetAppGroupCompositedCount),
     stillImageAssetAppGroupCompositedPixelCount: normalizeNonNegativeInteger(value.stillImageAssetAppGroupCompositedPixelCount),
-    live2dSourceCount: normalizeNonNegativeInteger(value.live2dSourceCount),
+    live2dSourceCount,
     live2dPosePayloadCount: normalizeNonNegativeInteger(value.live2dPosePayloadCount),
     live2dActivePoseCount: normalizeNonNegativeInteger(value.live2dActivePoseCount),
-    live2dMissingPoseCount: normalizeNonNegativeInteger(value.live2dMissingPoseCount),
+    live2dMissingPoseCount: normalizeLive2DZeroProofCount(value.live2dMissingPoseCount, live2dSourceCount),
     live2dRuntimeStatuses: normalizeStringArray(value.live2dRuntimeStatuses),
     live2dRendererStatus: normalizeLive2DRendererStatus(
       value.live2dRendererStatus,
-      normalizeNonNegativeInteger(value.live2dSourceCount)
+      live2dSourceCount
     ),
     live2dRendererBackend: normalizeSafeSummaryString(value.live2dRendererBackend, "none"),
     live2dSdkAvailable: value.live2dSdkAvailable === true,
@@ -2287,7 +2294,7 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     live2dModelLoadedCount: normalizeNonNegativeInteger(value.live2dModelLoadedCount),
     live2dRenderedSourceCount: normalizeNonNegativeInteger(value.live2dRenderedSourceCount),
     live2dRenderMissingCount: normalizeNonNegativeInteger(value.live2dRenderMissingCount),
-    live2dRenderFailureCount: normalizeNonNegativeInteger(value.live2dRenderFailureCount),
+    live2dRenderFailureCount: normalizeLive2DZeroProofCount(value.live2dRenderFailureCount, live2dSourceCount),
     live2dRenderAttemptCount: normalizeNonNegativeInteger(value.live2dRenderAttemptCount),
     live2dRenderSuccessCount: normalizeNonNegativeInteger(value.live2dRenderSuccessCount),
     live2dRenderedPixelCount: normalizeNonNegativeInteger(value.live2dRenderedPixelCount),
@@ -2606,6 +2613,9 @@ const normalizeNonNegativeInteger = (value: unknown): number =>
 
 const isNonNegativeEvidenceInteger = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const normalizeLive2DZeroProofCount = (value: unknown, sourceCount: number): number | undefined =>
+  isNonNegativeEvidenceInteger(value) ? value : sourceCount > 0 ? undefined : 0;
 
 const isUnitIntervalEvidenceNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;

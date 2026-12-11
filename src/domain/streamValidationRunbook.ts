@@ -1,5 +1,6 @@
 import type { FaceTrackingDiagnostics } from "./faceTrackingDiagnostics";
 import type { AudioMonitorSafetyStatus } from "./audioRoute";
+import { assessLive2DRendering, safeCompositionMessage, safeNativeRuntimeMessage } from "./live2dRendererEvidence";
 import type { NativeCompositionReport } from "./nativeComposition";
 import {
   isProductionNativeAudioEncoderBackend,
@@ -506,7 +507,7 @@ const createNativeRuntimeItem = ({ nativeRuntime }: StreamValidationRunbookInput
       phase: "monitor",
       status: "fail",
       title: "Confirm native runtime",
-      detail: nativeRuntime.publisher.lastError || nativeRuntime.message || "Native runtime reported a failure.",
+      detail: nativeRuntime.publisher.lastError || safeNativeRuntimeMessage(nativeRuntime) || "Native runtime reported a failure.",
       action: "Fix the native publisher or compositor failure before retaining validation evidence."
     };
   }
@@ -580,6 +581,8 @@ const createNativeRuntimeItem = ({ nativeRuntime }: StreamValidationRunbookInput
       missingVrmModelMetadata ||
       missingVrmRenderability ||
       missingVrmPoseMapping);
+  const live2d = assessLive2DRendering(nativeRuntime);
+  const live2dNeedsReview = live2d.incomplete || live2d.recoveredFailure || live2d.excessiveLatency;
   if (
     nativeRuntime.stale ||
     nativeRuntime.publisher.congested ||
@@ -590,6 +593,7 @@ const createNativeRuntimeItem = ({ nativeRuntime }: StreamValidationRunbookInput
     missingAndroidMediaCodecCompositorProof ||
     missingIosReplayKitCompositorProof ||
     invalidNativeEncoderBackends ||
+    live2dNeedsReview ||
     missingVrmPoses > 0 ||
     missingVrmRenders
   ) {
@@ -598,7 +602,7 @@ const createNativeRuntimeItem = ({ nativeRuntime }: StreamValidationRunbookInput
       phase: "monitor",
       status: "warn",
       title: "Confirm native runtime",
-      detail: nativeRuntime.composition.message || nativeRuntime.message || "Native runtime needs review.",
+      detail: safeCompositionMessage(nativeRuntime) || safeNativeRuntimeMessage(nativeRuntime) || "Native runtime needs review.",
       action:
         missingAssets > 0
           ? "Prepare App Group/native-readable still-image assets again, then repeat the iOS compositor validation."
@@ -624,7 +628,9 @@ const createNativeRuntimeItem = ({ nativeRuntime }: StreamValidationRunbookInput
                             ? "Use a production VRM renderer backend for this platform before recording a pass."
                           : missingVrmRenders
                             ? "Integrate or enable the native VRM renderer, then repeat validation until every visible VRM source is rendered."
-                            : "Review native runtime congestion, stale telemetry, or pending compositor state before recording a pass."
+                            : live2dNeedsReview
+                              ? "Repeat native Live2D validation until every source renders with its pose, zero failures, and attempts at or below 1000 ms."
+                              : "Review native runtime congestion, stale telemetry, or pending compositor state before recording a pass."
     };
   }
 
