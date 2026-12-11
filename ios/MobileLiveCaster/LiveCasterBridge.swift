@@ -11,6 +11,7 @@ private let liveCasterBroadcastExtensionId = "com.mobilelivecaster.app.Broadcast
 private let broadcastConfigurationKey = "MobileLiveCaster.broadcastConfiguration.v1"
 private let broadcastRuntimeStateKey = "MobileLiveCaster.broadcastRuntimeState.v1"
 private let broadcastRuntimeStateStaleMillis: Double = 10_000
+private let broadcastRuntimeStateFutureSkewMillis: Double = 5_000
 private let broadcastCredentialLifetimeMillis: Double = 10 * 60 * 1000
 private let broadcastStopAcknowledgementTimeoutMillis: Double = 12_000
 private let broadcastQualityUpdateTimeoutMillis: Double = 8_000
@@ -3175,20 +3176,22 @@ final class LiveCasterNative: RCTEventEmitter {
         }
 
         let sceneComposition = runtimeState.dictionaryValue("sceneComposition")
+        // Callers may apply stale telemetry (stop acknowledgement, relaunch adoption).
+        let runtimeStateFresh = Self.isRuntimeStateFresh(runtimeState)
         var qualityUpdateSettlement = qualityUpdateTransactions.acknowledge(
             requestID: runtimeState.stringValue("qualityUpdateRequestId"),
             handoffID: runtimeState.stringValue("handoffId"),
             status: runtimeState.stringValue("qualityUpdateStatus"),
             appliedTargetKbps: runtimeState.intValue("qualityUpdateAppliedTargetKbps"),
             failure: runtimeState.stringValue("qualityUpdateFailure"),
-            isFresh: Self.isRuntimeStateFresh(runtimeState)
+            isFresh: runtimeStateFresh
         )
         var sceneUpdateSettlement = sceneUpdateTransactions.acknowledge(
             activeRenderGraphUpdatedAt: sceneComposition.doubleValue("activeRenderGraphUpdatedAt"),
             rejectedRenderGraphUpdatedAt: sceneComposition.doubleValue("rejectedRenderGraphUpdatedAt"),
             handoffID: runtimeState.stringValue("handoffId"),
             failure: sceneComposition.stringValue("liveRenderGraphUpdateFailure"),
-            isFresh: Self.isRuntimeStateFresh(runtimeState)
+            isFresh: runtimeStateFresh
         )
 
         let runtimeStatus = runtimeState.stringValue("status", fallback: status.rawValue)
@@ -3248,7 +3251,7 @@ final class LiveCasterNative: RCTEventEmitter {
         nativeRuntime = Self.nativeRuntimeMap(
             runtimeState,
             status: status,
-            stale: false,
+            stale: !runtimeStateFresh,
             message: runtimeMessage,
             publishSessionID: publishSessionIDLocked(for: runtimeState),
             streamKey: preparedConfiguration?.streamKey ?? "",
@@ -4035,12 +4038,19 @@ final class LiveCasterNative: RCTEventEmitter {
         return redacted
     }
 
-    private static func isRuntimeStateFresh(_ runtimeState: [String: Any]) -> Bool {
+    private static func isRuntimeStateFresh(
+        _ runtimeState: [String: Any],
+        nowMillis: Double = Date().timeIntervalSince1970 * 1_000
+    ) -> Bool {
         let updatedAt = runtimeState.doubleValue("updatedAt")
-        guard updatedAt > 0 else {
+        guard
+            updatedAt.isFinite,
+            updatedAt > 0,
+            updatedAt <= nowMillis + broadcastRuntimeStateFutureSkewMillis
+        else {
             return false
         }
-        return Date().timeIntervalSince1970 * 1000 - updatedAt <= broadcastRuntimeStateStaleMillis
+        return nowMillis - updatedAt <= broadcastRuntimeStateStaleMillis
     }
 
     private func snapshotLocked() -> [String: Any] {
