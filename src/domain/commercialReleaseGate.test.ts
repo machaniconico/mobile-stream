@@ -1479,7 +1479,8 @@ describe("commercial release gate", () => {
     );
   });
 
-  it.each([
+  // [題, Android 行の上書き, iOS 行の上書き]
+  it.each<[string, Partial<Parameters<typeof manifestRun>[0]>, Partial<Parameters<typeof manifestRun>[0]>?]>([
     ["missing SDK verification", { nativeRuntimeLive2dSdkAvailable: false }],
     ["unverified SDK fingerprint", { nativeRuntimeLive2dSdkFingerprintVerified: false }],
     ["development SDK mode", { nativeRuntimeLive2dSdkMode: "development" as const }],
@@ -1489,15 +1490,30 @@ describe("commercial release gate", () => {
     ["non-production renderer backend", { nativeRuntimeLive2dRendererBackend: "canvas-preview" }],
     ["fake test backend", { nativeRuntimeLive2dRendererBackend: "fake-test-pattern" }],
     ["binding-only backend", { nativeRuntimeLive2dRendererBackend: "cubism-native-opengles-binding" }],
-    ["clamped renderer status", { nativeRuntimeLive2dRendererStatus: "unavailable" as const }]
-  ])("blocks Live2D native runtime claims with %s", (_label, override) => {
+    ["clamped renderer status", { nativeRuntimeLive2dRendererStatus: "unavailable" as const }],
+    ["an iOS row on the OpenGL ES backend", {}, { nativeRuntimeLive2dRendererBackend: "cubism-native-opengles" }],
+    ["an Android row on the Metal backend", { nativeRuntimeLive2dRendererBackend: "cubism-native-metal" }],
+    ["an iOS binding-only backend", {}, { nativeRuntimeLive2dRendererBackend: "cubism-native-metal-binding" }],
+    [
+      "a steady loading row",
+      {
+        nativeRuntimeLive2dRendererStatus: "loading" as const,
+        nativeRuntimeLive2dRenderedSourceCount: 0,
+        nativeRuntimeLive2dRenderMissingCount: 1,
+        nativeRuntimeLive2dRenderedPixelCount: 0
+      }
+    ],
+    ["an iOS development SDK", {}, { nativeRuntimeLive2dSdkMode: "development" as const }],
+    ["missing iOS release trust", {}, { nativeRuntimeLive2dSdkReleaseTrustVerified: false }]
+  ])("blocks Live2D native runtime claims with %s", (_label, override, iosOverride) => {
     const bundle = supportBundle({
       summary: {
         validationEvidenceRunManifest: [
           manifestRun({
             devicePlatform: "ios",
             fingerprint: "svr1-ios",
-            nativeRuntimeLive2dSourceCount: 1
+            nativeRuntimeLive2dSourceCount: 1,
+            ...iosOverride
           }),
           manifestRun({
             devicePlatform: "android",

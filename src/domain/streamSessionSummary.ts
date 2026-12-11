@@ -24,6 +24,7 @@ import {
   type NativeRuntimeTelemetry,
   type NativeVrmRenderFailureCode
 } from "./nativeRuntime";
+import { hasLive2DReleaseProof } from "./live2dRendererEvidence";
 import { redactSecretsFromText } from "./persistencePrivacy";
 import type { StreamSessionEvent } from "./streamSessionLog";
 import {
@@ -1150,22 +1151,14 @@ export const createNativeRuntimeSessionSummary = (
   const live2dRenderSuccessCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderSuccessCount);
   const live2dRenderedPixelCount = normalizeNonNegativeInteger(runtime.composition.live2dRenderedPixelCount);
   const live2dPoseAppliedSourceCount = normalizeNonNegativeInteger(runtime.composition.live2dPoseAppliedSourceCount);
-  const incompleteLive2DRendering =
-    live2dSourceCount > 0 &&
-    (live2dRendererStatus !== "ready" ||
-      runtime.composition.live2dSdkAvailable !== true ||
-      runtime.composition.live2dSdkFingerprintVerified !== true ||
-      runtime.composition.live2dSdkMode !== "release" ||
-      runtime.composition.live2dSdkReleaseTrustVerified !== true ||
-      normalizeNonNegativeInteger(runtime.composition.live2dSdkCoreVersion) <= 0 ||
-      live2dModelLoadedCount < live2dSourceCount ||
-      live2dRenderedSourceCount < live2dSourceCount ||
-      live2dRenderMissingCount > 0 ||
-      live2dRenderFailureCount > 0 ||
-      live2dRenderAttemptCount <= 0 ||
-      live2dRenderSuccessCount <= 0 ||
-      live2dRenderedPixelCount <= 0 ||
-      live2dPoseAppliedSourceCount < live2dSourceCount);
+  const incompleteLive2DRendering = !hasLive2DReleaseProof(runtime.composition, runtime.platform);
+  const { live2dEvidenceVerdict, live2dEvidenceReadySampleCount, live2dEvidenceSampleCount } = runtime.composition;
+  const live2dEvidenceSummary =
+    live2dEvidenceVerdict === "settled" &&
+    live2dEvidenceReadySampleCount !== undefined &&
+    live2dEvidenceSampleCount !== undefined
+      ? ` Live2D evidence: ${live2dEvidenceReadySampleCount} ready / ${live2dEvidenceSampleCount} samples.`
+      : "";
   const missingVrmPoseCount = normalizeNonNegativeInteger(runtime.composition.vrmMissingPoseCount);
   const vrmSourceCount = normalizeNonNegativeInteger(runtime.composition.vrmSourceCount);
   const missingVrmPoses = missingVrmPoseCount > 0 && vrmSourceCount > 0;
@@ -1698,12 +1691,13 @@ export const createNativeRuntimeSessionSummary = (
     avSyncCriticalThresholdMs: avSync.criticalThresholdMs,
     avSyncCritical: avSync.critical,
     issueCount,
-    summary:
+    summary: (
       status === "fail"
         ? `Native runtime ended with a failure on ${runtime.platform}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`
         : status === "warn"
           ? `Native runtime needs review on ${runtime.platform}: queue ${queue}, live bitrate ${bitrateAdaptation.status}, composition ${runtime.composition.status}, continuity ${continuity.status}, A/V sync ${avSync.status}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`
-          : `Native runtime ended clean on ${runtime.platform}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`,
+          : `Native runtime ended clean on ${runtime.platform}.${bitrateControllerSummary}${encoderProbeMeasuredSummary}${networkPathSummary}`
+    ) + live2dEvidenceSummary,
     recommendation:
       networkUnavailable
         ? failed

@@ -1,6 +1,7 @@
 import type { StreamDiagnostics } from "./streamDiagnostics";
 import type { AudioOutputRouteKind, AudioRouteMonitorStatus } from "./audioRoute";
 import { hasSufficientEffectiveEncoderFpsEvidence } from "./effectiveEncoderOutput";
+import { hasLive2DReleaseProof } from "./live2dRendererEvidence";
 import {
   assessPlatformPublishingFreshness,
   isPlatformPublishingFreshEnoughForRelease,
@@ -780,9 +781,9 @@ export const createStreamValidationNativeRuntimePreview = (
   diagnostics: StreamDiagnostics,
   expectedPlatform: StreamValidationDevicePlatform
 ): StreamValidationNativeRuntimePreview => {
+  const currentRuntime = createNativeRuntimeSessionSummary(diagnostics.nativeRuntime);
   const nativeRuntime =
-    createNativeRuntimeSessionSummary(diagnostics.nativeRuntime) ??
-    normalizeNativeRuntimeSessionSummary(diagnostics.session.lastSummary?.nativeRuntime);
+    currentRuntime ?? normalizeNativeRuntimeSessionSummary(diagnostics.session.lastSummary?.nativeRuntime);
   if (!nativeRuntime) {
     return {
       status: "pending",
@@ -826,7 +827,9 @@ export const createStreamValidationNativeRuntimePreview = (
   const stillImageOverlayReady = hasNativeRuntimeStillImageOverlayProof(nativeRuntime);
   const iosAppGroupStillImageReady = hasNativeRuntimeIosAppGroupStillImageProof(nativeRuntime, expectedPlatform);
   const live2dPoseReady = hasNativeRuntimeLive2DPoseProof(nativeRuntime);
-  const live2dRendererReady = hasNativeRuntimeLive2DRendererProof(nativeRuntime, expectedPlatform);
+  const live2dRendererReady = currentRuntime && diagnostics.nativeRuntime
+    ? hasLive2DReleaseProof(diagnostics.nativeRuntime.composition, expectedPlatform)
+    : hasNativeRuntimeLive2DRendererProof(nativeRuntime, expectedPlatform);
   const vrmRendererReady = hasNativeRuntimeVrmReleaseProof(nativeRuntime);
   const pass = isNativeRuntimeEvidencePass(nativeRuntime, expectedPlatform) && encoderOutputReady;
   const status: StreamValidationFeatureStatus = pass
@@ -1894,37 +1897,23 @@ const hasNativeRuntimeLive2DPoseProof = (
 const hasNativeRuntimeLive2DRendererProof = (
   nativeRuntime: StreamSessionNativeRuntimeSummary | null | undefined,
   expectedPlatform: StreamValidationDevicePlatform
-): boolean => {
-  if (!nativeRuntime || nativeRuntime.live2dSourceCount <= 0) {
-    return true;
-  }
-
-  const expectedBackend = expectedPlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles";
-  return (
-    nativeRuntime.live2dRendererStatus === "ready" &&
-    nativeRuntime.live2dRendererBackend === expectedBackend &&
-    nativeRuntime.live2dSdkAvailable &&
-    nativeRuntime.live2dSdkCoreVersion > 0 &&
-    nativeRuntime.live2dSdkFingerprintVerified &&
-    nativeRuntime.live2dSdkMode === "release" &&
-    nativeRuntime.live2dSdkReleaseTrustVerified === true &&
-    nativeRuntime.live2dModelLoadedCount >= nativeRuntime.live2dSourceCount &&
-    nativeRuntime.live2dRenderedSourceCount >= nativeRuntime.live2dSourceCount &&
-    nativeRuntime.live2dRenderMissingCount === 0 &&
-    nativeRuntime.live2dRenderFailureCount === 0 &&
-    nativeRuntime.live2dRenderAttemptCount > 0 &&
-    nativeRuntime.live2dRenderSuccessCount > 0 &&
-    nativeRuntime.live2dRenderedPixelCount > 0 &&
-    nativeRuntime.live2dPoseAppliedSourceCount >= nativeRuntime.live2dSourceCount
+): boolean =>
+  !nativeRuntime || hasLive2DReleaseProof(
+    {
+      ...nativeRuntime,
+      status: nativeRuntime.compositionStatus,
+      appliedCount: nativeRuntime.compositionAppliedCount,
+      skippedCount: nativeRuntime.compositionSkippedCount,
+      skippedKinds: nativeRuntime.compositionSkippedKinds,
+      message: nativeRuntime.summary
+    },
+    expectedPlatform
   );
-};
 
 const hasNativeRuntimeLive2DReleaseProof = (
   nativeRuntime: StreamSessionNativeRuntimeSummary | null | undefined,
   expectedPlatform: StreamValidationDevicePlatform
-): boolean =>
-  hasNativeRuntimeLive2DPoseProof(nativeRuntime) &&
-  hasNativeRuntimeLive2DRendererProof(nativeRuntime, expectedPlatform);
+): boolean => hasNativeRuntimeLive2DRendererProof(nativeRuntime, expectedPlatform);
 
 const hasNativeRuntimeVrmReleaseProof = (
   nativeRuntime: StreamSessionNativeRuntimeSummary | null | undefined
