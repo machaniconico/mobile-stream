@@ -239,3 +239,68 @@ describe("Android Live2D E2E evidence verifier", () => {
     }).sort()).toEqual(Object.keys({ ...poseCriteria, ...rendererCriteria }).sort());
   });
 });
+
+// D-PR5d 受け入れテスト I2(追補 S9)。--expected-backend= の許可値は cubism-native-opengles(既定)と cubism-native-metal。
+describe("Live2D E2E evidence verifier expected backend (D-PR5d)", () => {
+  function runWithArgs(log, ...args) {
+    const input = resolve(directory, "logcat-backend.txt");
+    const reportFile = resolve(directory, "report-backend.json");
+    rmSync(reportFile, { force: true });
+    writeFileSync(input, log);
+    const result = spawnSync(process.execPath, [
+      cli, `--evidence=${input}`, "--expected-sources=1", `--report-json=${reportFile}`, ...args,
+    ], { encoding: "utf8" });
+    expect(result.error).toBeUndefined();
+    expect(result.stdout, `no report on stdout for ${args.join(" ")}\n${result.stderr}`).not.toBe("");
+    const report = JSON.parse(result.stdout);
+    expect(JSON.parse(readFileSync(reportFile, "utf8"))).toEqual(report);
+    return { exit: result.status, report };
+  }
+
+  it("I2 verifierAcceptsExpectedBackendOption", () => {
+    const metalOption = "--expected-backend=cubism-native-metal";
+    // iOS の evidence 行は追加 4 キー入りの 23 キー
+    const iosKeys = {
+      renderCoalescedRequestCount: 0,
+      lastRenderDurationMs: 12,
+      maxRenderDurationMs: 20,
+      lastRenderFailureCode: "none",
+    };
+    const metalDevelopment = { ...development, ...iosKeys, rendererBackend: "cubism-native-metal" };
+    expect(Object.keys(metalDevelopment)).toHaveLength(23);
+
+    const accepted = runWithArgs(JSON.stringify(metalDevelopment), metalOption);
+    expect(accepted.exit).toBe(0);
+    expect(accepted.report).toMatchObject({
+      status: "pipeline-proof-release-blocked",
+      failedCriteria: ["sdkMode", "sdkReleaseTrustVerified"],
+    });
+
+    const byDefault = runWithArgs(JSON.stringify(metalDevelopment));
+    expect(byDefault.exit).toBe(1);
+    expect(byDefault.report.status).toBe("failed");
+    expect(byDefault.report.failedCriteria).toContain("rendererBackend");
+
+    const opengles = runWithArgs(JSON.stringify({ ...development, ...iosKeys }), metalOption);
+    expect(opengles.exit).toBe(1);
+    expect(opengles.report.status).toBe("failed");
+    expect(opengles.report.failedCriteria).toContain("rendererBackend");
+
+    const release = runWithArgs(
+      JSON.stringify({ ...fixture, ...iosKeys, rendererBackend: "cubism-native-metal" }), metalOption
+    );
+    expect(release.exit).toBe(0);
+    expect(release.report).toMatchObject({ status: "release-proof", failedCriteria: [] });
+
+    for (const option of ["--expected-backend=fake-puppet", "--expected-backend="]) {
+      const rejected = runWithArgs(JSON.stringify(metalDevelopment), option);
+      expect(rejected.exit, option).toBe(1);
+      expect(rejected.report, option).toMatchObject({ status: "failed", failedCriteria: ["input"] });
+    }
+
+    // 既定値を明示しても結果は指定なしと同じ
+    const explicitDefault = runWithArgs(JSON.stringify(fixture), "--expected-backend=cubism-native-opengles");
+    expect(explicitDefault.exit).toBe(0);
+    expect(explicitDefault.report).toMatchObject({ status: "release-proof", failedCriteria: [] });
+  });
+});

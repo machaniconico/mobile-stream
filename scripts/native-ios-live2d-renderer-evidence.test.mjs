@@ -51,47 +51,85 @@ const hostComposition = sliceBetween(
   '"composition": [',
   '"vrmSourceCount"'
 );
-const hostLive2DDerivation = sliceBetween(
-  hostRuntimeMap,
-  "let live2dSourceCount",
-  "let parseFailed"
-);
+const pbxproj = readFileSync("ios/MobileLiveCaster.xcodeproj/project.pbxproj", "utf8");
+const policyFile = "LiveCasterLive2DRendererEvidencePolicy.swift";
 
+// [Extension の辞書キー, BroadcastLive2DPoseSummary のプロパティ名](15 + 4 項目)
 const rendererFields = [
-  ["live2dRendererStatus", "rendererStatus", "live2dRendererStatus"],
-  ["live2dRendererBackend", "rendererBackend", '"none"'],
-  ["live2dSdkAvailable", "sdkAvailable", "false"],
-  ["live2dSdkCoreVersion", "sdkCoreVersion", "0"],
-  ["live2dSdkFingerprintVerified", "sdkFingerprintVerified", "false"],
-  ["live2dSdkMode", "sdkMode", '"none"'],
-  ["live2dSdkReleaseTrustVerified", "sdkReleaseTrustVerified", "false"],
-  ["live2dModelLoadedCount", "modelLoadedCount", "0"],
-  ["live2dRenderedSourceCount", "renderedSourceCount", "0"],
-  ["live2dRenderMissingCount", "renderMissingCount", "live2dSourceCount"],
-  ["live2dRenderFailureCount", "renderFailureCount", "0"],
-  ["live2dRenderAttemptCount", "renderAttemptCount", "0"],
-  ["live2dRenderSuccessCount", "renderSuccessCount", "0"],
-  ["live2dRenderedPixelCount", "renderedPixelCount", "0"],
-  ["live2dPoseAppliedSourceCount", "poseAppliedSourceCount", "0"]
+  ["live2dRendererStatus", "rendererStatus"],
+  ["live2dRendererBackend", "rendererBackend"],
+  ["live2dSdkAvailable", "sdkAvailable"],
+  ["live2dSdkCoreVersion", "sdkCoreVersion"],
+  ["live2dSdkFingerprintVerified", "sdkFingerprintVerified"],
+  ["live2dSdkMode", "sdkMode"],
+  ["live2dSdkReleaseTrustVerified", "sdkReleaseTrustVerified"],
+  ["live2dModelLoadedCount", "modelLoadedCount"],
+  ["live2dRenderedSourceCount", "renderedSourceCount"],
+  ["live2dRenderMissingCount", "renderMissingCount"],
+  ["live2dRenderFailureCount", "renderFailureCount"],
+  ["live2dRenderAttemptCount", "renderAttemptCount"],
+  ["live2dRenderSuccessCount", "renderSuccessCount"],
+  ["live2dRenderedPixelCount", "renderedPixelCount"],
+  ["live2dPoseAppliedSourceCount", "poseAppliedSourceCount"],
+  ["live2dRenderCoalescedRequestCount", "renderCoalescedRequestCount"],
+  ["live2dLastRenderDurationMs", "lastRenderDurationMs"],
+  ["live2dMaxRenderDurationMs", "maxRenderDurationMs"],
+  ["live2dLastRenderFailureCode", "lastRenderFailureCode"]
 ];
 
 describe("iOS Live2D renderer evidence contract", () => {
-  it("exports every renderer field from native composition to the host bridge", () => {
-    for (const [externalName, summaryName, hostValue] of rendererFields) {
+  it("I1a hostPassesThroughLive2DRendererEvidence", () => {
+    expect(rendererFields).toHaveLength(19);
+    for (const [externalName, summaryName] of rendererFields) {
       expect(compositionDictionary).toContain(
         `"${externalName}": live2dPoseSummary.${summaryName}`
       );
-      expect(hostComposition).toContain(`"${externalName}": ${hostValue}`);
-      expect(hostComposition).not.toMatch(
-        new RegExp(`sceneComposition\\.(?:stringValue|boolValue|intValue)\\(\\s*"${externalName}"`)
-      );
     }
 
-    expect(hostLive2DDerivation).toContain(
-      'let live2dRendererStatus = live2dSourceCount > 0 ? "unavailable" : "not-required"'
+    // nativeRuntimeMap は新しい方針の関数を、自分の stale 引数を渡して呼ぶ
+    const call = hostRuntimeMap.match(
+      /LiveCasterLive2DRendererEvidencePolicy\s*\.\s*compositionFields\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/u
     );
-    expect(hostLive2DDerivation).not.toContain('sceneComposition.stringValue("live2dRendererStatus"');
-    expect(hostLive2DDerivation).not.toMatch(/"(?:ready|success)"/i);
+    expect(
+      call !== null,
+      "nativeRuntimeMap calls LiveCasterLive2DRendererEvidencePolicy.compositionFields("
+    ).toBe(true);
+    expect(call[1]).toMatch(/\bstale:\s*stale\s*(?:,|$)/u);
+
+    // composition 節に 19 キーへの固定値の代入が残っていない。型を変換する既存の読み出しも使わない
+    for (const [externalName] of rendererFields) {
+      expect(
+        hostComposition.match(
+          new RegExp(
+            `"${externalName}"\\s*:\\s*(?:"[^"]*"|true\\b|false\\b|-?\\d+|live2dSourceCount\\b|live2dRendererStatus\\b)`,
+            "u"
+          )
+        )?.[0],
+        `no literal assignment to ${externalName} in the host composition`
+      ).toBeUndefined();
+      expect(
+        hostRuntimeMap.match(
+          new RegExp(`sceneComposition\\.(?:stringValue|boolValue|intValue|doubleValue)\\(\\s*"${externalName}"`, "u")
+        )?.[0],
+        `${externalName} is not read through the coercing accessors`
+      ).toBeUndefined();
+    }
+
+    expect(
+      /let\s+live2dRendererStatus\s*=\s*live2dSourceCount\s*>\s*0\s*\?/u.test(bridge),
+      "the fixed live2dRendererStatus expression is gone from LiveCasterBridge.swift"
+    ).toBe(false);
+
+    const sourcesPhases = Array.from(
+      pbxproj.matchAll(/\/\* Sources \*\/ = \{\s*isa = PBXSourcesBuildPhase;[\s\S]*?files = \(([\s\S]*?)\);/gu),
+      (match) => match[1]
+    );
+    const host = sourcesPhases.find((files) => files.includes("LiveCasterSceneStore.swift in Sources"));
+    const extension = sourcesPhases.find((files) => files.includes("SampleHandler.swift in Sources"));
+    expect(host, "host Sources phase").toBeDefined();
+    expect(extension, "Extension Sources phase").toBeDefined();
+    expect(host.includes(`${policyFile} in Sources`), `${policyFile} is in the host Sources`).toBe(true);
+    expect(extension.includes(policyFile), `${policyFile} is not in the Extension Sources`).toBe(false);
   });
 
   it("reports not-required with zero evidence when there is no Live2D source", () => {

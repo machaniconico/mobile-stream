@@ -67,6 +67,7 @@
 		E10000000000000000000002 /* LiveCasterBroadcastControlStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000011 /* LiveCasterBroadcastControlStore.swift */; };
 		E20000000000000000000001 /* BroadcastEncoderFailurePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000003 /* BroadcastEncoderFailurePolicy.swift */; };
 		F61000000000000000000001 /* LiveCasterLive2DModelPackage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */; };
+		F68000000000000000000001 /* LiveCasterLive2DRendererEvidencePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */; };
 		F62000000000000000000001 /* LiveCasterSceneAssetFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */; };
 /* End PBXBuildFile section */
 
@@ -165,6 +166,7 @@
 		E20000000000000000000003 /* BroadcastEncoderFailurePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastEncoderFailurePolicy.swift; sourceTree = "<group>"; };
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
 		F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLive2DModelPackage.swift; path = MobileLiveCaster/LiveCasterLive2DModelPackage.swift; sourceTree = "<group>"; };
+		F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLive2DRendererEvidencePolicy.swift; path = MobileLiveCaster/LiveCasterLive2DRendererEvidencePolicy.swift; sourceTree = "<group>"; };
 		F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSceneAssetFile.swift; path = MobileLiveCaster/LiveCasterSceneAssetFile.swift; sourceTree = "<group>"; };
 		E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MobileLiveCasterBroadcastUpload.debug.xcconfig; sourceTree = "<group>"; };
 		E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MobileLiveCasterBroadcastUpload.release.xcconfig; sourceTree = "<group>"; };
@@ -214,6 +216,7 @@
 				A10000000000000000000020 /* LiveCasterSceneStore.swift */,
 				F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */,
 				F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */,
+				F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */,
 				A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
 				81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */,
@@ -564,6 +567,7 @@
 				A10000000000000000000009 /* LiveCasterSceneStore.swift in Sources */,
 				F62000000000000000000001 /* LiveCasterSceneAssetFile.swift in Sources */,
 				F61000000000000000000001 /* LiveCasterLive2DModelPackage.swift in Sources */,
+				F68000000000000000000001 /* LiveCasterLive2DRendererEvidencePolicy.swift in Sources */,
 				A10000000000000000000010 /* LiveCasterSceneStoreBridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

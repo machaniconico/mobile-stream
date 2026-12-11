@@ -531,3 +531,39 @@ describe("iOS Live2D extension wiring (D-PR5c)", () => {
     expect(appexCheck > build, "the appex check runs after verify:ios-native").toBe(true);
   });
 });
+
+// D-PR5d の G12 / G7d(追補 S9 の §1 の G9 と §3 の G7c。既存の G9 / G7c と ID が重ならないよう番号を変えた。上の期待値は変えない)。
+//
+// 仮定したこと:
+//  - 「Extension 全体で normalized( の呼び出しは 1 箇所」は、Extension のディレクトリの .swift にある
+//    `BroadcastLive2DSdkStatus.normalized(` の件数で数える。
+describe("iOS Live2D extension wiring (D-PR5d)", () => {
+  it("G12 summaryUsesCompiledSdkStatus", () => {
+    const sampleHandler = read(`${iosDir}/SampleHandler.swift`);
+    const adapter = read(`${iosDir}/BroadcastLive2DCubismBridgeAdapter.swift`);
+
+    const body = functionBody(sampleHandler, "func live2dRendererFields()");
+    expect(body, "live2dRendererFields() definition").not.toBeNull();
+    expect(
+      /\bsdk:\s*BroadcastLive2DCubismBackendResolver\s*\.\s*liveSdkStatus\b/u.test(body),
+      "live2dRendererFields() passes sdk: BroadcastLive2DCubismBackendResolver.liveSdkStatus"
+    ).toBe(true);
+    expect(/\bsdk:\s*\.none\b/u.test(sampleHandler), "SampleHandler.swift has no sdk: .none").toBe(false);
+
+    expect(/\bstatic\s+let\s+liveSdkStatus\b/u.test(adapter), "the adapter declares static let liveSdkStatus").toBe(true);
+    expect(adapter.split("normalized(").length - 1, "normalized( occurrences in the adapter").toBe(1);
+    const extensionCalls = readdirSync(iosDir)
+      .filter((name) => name.endsWith(".swift"))
+      .reduce((count, name) => count + [...read(`${iosDir}/${name}`).matchAll(/BroadcastLive2DSdkStatus\s*\.\s*normalized\(/gu)].length, 0);
+    expect(extensionCalls, "BroadcastLive2DSdkStatus.normalized( call sites in the Extension").toBe(1);
+  });
+
+  it("G7d ciRunsLive2DHostEvidencePolicyTest", () => {
+    const workflow = read(".github/workflows/ios-native.yml");
+    const npmTestSteps = workflow
+      .split("\n")
+      .filter((line) => line.includes("npm test"))
+      .join("\n");
+    includes(npmTestSteps, "native-ios-live2d-host-evidence-policy", "native-ios-live2d-host-evidence-policy in the npm test step");
+  });
+});

@@ -10013,7 +10013,7 @@ final class BroadcastSceneCompositor {
         BroadcastLive2DEvidenceMerge.merge(
             sourceCount: live2dPoseSummary.sourceCount,
             evidence: live2dRenderer?.evidence(for: live2dSources) ?? BroadcastLive2DRendererEvidence(),
-            sdk: .none
+            sdk: BroadcastLive2DCubismBackendResolver.liveSdkStatus
         )
     }
 

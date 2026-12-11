@@ -24,6 +24,11 @@
 //    "invalid-input" と "memory-pressure" 以外(stub の "live2d-sdk-unavailable" を含む)はすべて rendererState にする。
 //  - S6 の写像表は、同じ ObjC ヘッダを実装した偽の bridge(渡した入力の文字列をそのまま NSError の説明にする)で確かめ、
 //    stub の init だけは実物の stub .mm で確かめる。偽の bridge は ARC / 非 ARC のどちらでもコンパイルできる。
+//
+// D-PR5d の追加(S7 / S8、追補 S9)で仮定したこと:
+//  - S7 は SDK ありを返す偽の bridge と Extension Sources 全部を別の実行ファイルにする。時計は 0 に固定する。
+//  - S8 は S5 と同じ実行ファイルで動かす。liveSdkStatus が未実装の間に S5 / S6 までビルドで落ちないよう、
+//    アダプタに `static let liveSdkStatus` があるときだけ S8 のケースを含め、無ければ S8 は前提条件で失敗する。
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +44,8 @@ const hasSwiftToolchain = swiftSdk?.status === 0
 const baselineCommit = "d281986";
 const pbxprojPath = "ios/MobileLiveCaster.xcodeproj/project.pbxproj";
 const live2dBridgeSource = "ios/MobileLiveCasterBroadcastUpload/BroadcastLive2DCubismBridge.mm";
+const live2dBridgeAdapter = "ios/MobileLiveCasterBroadcastUpload/BroadcastLive2DCubismBridgeAdapter.swift";
+const declaresLiveSdkStatus = () => /\bstatic\s+let\s+liveSdkStatus\b/u.test(readFileSync(live2dBridgeAdapter, "utf8"));
 const arch = process.arch === "arm64" ? "arm64" : "x86_64";
 const expectedAddedKeys = {
   live2dRenderCoalescedRequestCount: 0,
@@ -257,7 +264,8 @@ describe.skipIf(!hasSwiftToolchain)("iOS Live2D SDK-less composition (Mac Cataly
     directory,
     name: "live",
     ...candidateInputs(),
-    main: commonHarness + candidateHarness + liveResolverHarness + dispatcher,
+    main: commonHarness + candidateHarness + liveResolverHarness
+      + (declaresLiveSdkStatus() ? stubSdkStatusHarness : "") + dispatcher,
     live2dBridge: resolve(live2dBridgeSource)
   }));
 
@@ -292,6 +300,31 @@ describe.skipIf(!hasSwiftToolchain)("iOS Live2D SDK-less composition (Mac Cataly
   it("S6 bridgeErrorsMapToFailureCodes", () => {
     expect(runHarness(fakeBridgeBuild(), "S6").trim()).toBe("OK S6");
     expect(runHarness(stubBuild(), "S6-stub").trim()).toBe("OK S6-stub");
+  }, 600_000);
+
+  // 実物の合成器と、SDK ありを返す偽の bridge
+  const sdkPresentBuild = () => build("sdk-present", () => {
+    const fakeBridge = join(directory, "sdk-present-live2d-bridge.mm");
+    writeFileSync(fakeBridge, sdkPresentLive2DBridge);
+    return buildCatalyst({
+      directory,
+      name: "sdk-present",
+      ...candidateInputs(),
+      main: commonHarness + candidateHarness + sdkPresentHarness + dispatcher,
+      live2dBridge: fakeBridge
+    });
+  });
+
+  it("S7 sdkPresentCompositionReportsMergedStatus", () => {
+    expect(runHarness(sdkPresentBuild(), "S7").trim()).toBe("OK S7");
+  }, 600_000);
+
+  it("S8 stubBuildReportsNoSdkStatus", () => {
+    expect(
+      declaresLiveSdkStatus(),
+      "precondition: BroadcastLive2DCubismBridgeAdapter.swift declares static let liveSdkStatus"
+    ).toBe(true);
+    expect(runHarness(stubBuild(), "S8").trim()).toBe("OK S8");
   }, 600_000);
 });
 
@@ -762,4 +795,159 @@ do {
     fail("the fake bridge adapter must initialize: \(error)")
 }
 print("OK S6")
+`;
+
+// D-PR5d S8: 実物の stub では SDK 状態が「なし」になる(S5 と同じ実行ファイル)
+const stubSdkStatusHarness = String.raw`
+cases["S8"] = {
+    // 非 Optional に .none と書くと Optional.none と解釈されうるので型名を付ける
+    eq(BroadcastLive2DCubismBackendResolver.liveSdkStatus, BroadcastLive2DSdkStatus.none, "liveSdkStatus with the stub bridge")
+}
+`;
+
+// D-PR5d S7: SDK ありを返す偽の bridge。描画は fake resolver 側で行うので、モデル操作は呼ばれない想定
+const sdkPresentLive2DBridge = String.raw`#import "BroadcastLive2DCubismBridge.h"
+
+static void Unexpected(NSError **error) {
+    if (error != nullptr) {
+        *error = [NSError errorWithDomain:@"MobileLiveCaster.Live2D" code:1
+                                 userInfo:@{NSLocalizedDescriptionKey: @"renderer-state"}];
+    }
+}
+
+@implementation BroadcastLive2DCubismFrame
+@synthesize image = _image;
+@synthesize visiblePixelCount = _visiblePixelCount;
+@end
+
+@implementation BroadcastLive2DCubismBridge
++ (NSInteger)rendererAbiVersion { return 1; }
++ (BOOL)compiledWithSdk { return YES; }
++ (NSInteger)sdkCoreVersion { return 100663297; }
++ (NSString *)sdkFingerprint { return @"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; }
++ (NSString *)sdkMode { return @"development"; }
++ (BOOL)sdkReleaseTrustVerified { return NO; }
++ (NSInteger)outstandingAllocationCount { return 0; }
+- (nullable instancetype)initWithError:(NSError **)error { return [super init]; }
+- (nullable NSArray<NSString *> *)loadModelWithMoc3:(NSData *)moc3 pose3JSON:(nullable NSData *)pose3
+                                      textureCount:(NSInteger)count error:(NSError **)error {
+    Unexpected(error);
+    return nil;
+}
+- (BOOL)bindTextureAtIndex:(NSInteger)index premultipliedRGBA:(NSData *)rgba
+                     width:(NSInteger)width height:(NSInteger)height error:(NSError **)error {
+    Unexpected(error);
+    return NO;
+}
+- (nullable BroadcastLive2DCubismFrame *)renderWithWidth:(NSInteger)width height:(NSInteger)height
+        parameterIds:(NSArray<NSString *> *)ids values:(NSData *)float32Values error:(NSError **)error {
+    Unexpected(error);
+    return nil;
+}
+- (void)unloadModel {}
+- (void)releaseResources {}
+@end
+`;
+
+// D-PR5d S7(candidateHarness の ManualExecutor と solidImage を再利用する)
+const sdkPresentHarness = String.raw`
+final class S7Factory: BroadcastLive2DRenderBackendFactory {
+    let backendName: String
+    init(name: String) { backendName = name }
+    func create() throws -> BroadcastLive2DRenderBackend { S7Backend() }
+}
+final class S7Backend: BroadcastLive2DRenderBackend {
+    func render(_ request: BroadcastLive2DRenderRequest) throws -> BroadcastLive2DRenderOutcome {
+        BroadcastLive2DRenderOutcome(
+            image: solidImage(request.width, request.height, red: 0, green: 1, blue: 0),
+            visiblePixelCount: 100,
+            appliedParameterCount: 3
+        )
+    }
+    func destroy() {}
+}
+struct S7Resolver: BroadcastLive2DBackendResolving {
+    let backend: S7Factory
+    func factory(forModelURI modelURI: String) -> BroadcastLive2DRenderBackendFactory? { backend }
+}
+
+// 合成 → executor 消化 → 合成
+func renderedCompositor(graph: String, backendName: String) -> BroadcastSceneCompositor {
+    let executor = ManualExecutor()
+    let environment = BroadcastLive2DRendererEnvironment(
+        now: { 0 },
+        executeAfter: { _, work in executor.schedule(work) },
+        availableMemoryBytes: { 0 }
+    )
+    let renderer = BroadcastLive2DRenderer(resolver: S7Resolver(backend: S7Factory(name: backendName)), environment: environment)
+    let compositor = BroadcastSceneCompositor(width: side, height: side, renderGraphJSON: graph, live2dRenderer: renderer)
+    _ = compositor.compose(inputs[0])
+    executor.drain()
+    _ = compositor.compose(inputs[0])
+    return compositor
+}
+
+func field<T: Equatable>(_ dictionary: [String: Any], _ key: String, _ expected: T, _ label: String) {
+    guard let actual = dictionary[key] as? T else {
+        fail("\(label) \(key)\nExpected \(expected)\nActual \(String(describing: dictionary[key]))")
+    }
+    eq(actual, expected, "\(label) \(key)")
+}
+
+cases["S7"] = {
+    // (a) 本番名の backend
+    do {
+        let compositor = renderedCompositor(graph: graphP, backendName: "cubism-native-metal")
+        let dictionary = compositor.summary.asDictionary()
+        let line = compositor.live2dEvidenceJSONLine
+        guard let json = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else {
+            fail("(a) live2dEvidenceJSONLine is not a JSON object: \(line)")
+        }
+        // [asDictionary() のキー, live2dEvidenceJSONLine のキー]
+        func both<T: Equatable>(_ key: String, _ jsonKey: String, _ expected: T) {
+            field(dictionary, key, expected, "(a) asDictionary")
+            field(json, jsonKey, expected, "(a) live2dEvidenceJSONLine")
+        }
+        both("live2dRendererStatus", "rendererStatus", "ready")
+        both("live2dRendererBackend", "rendererBackend", "cubism-native-metal")
+        both("live2dSdkAvailable", "sdkAvailable", true)
+        both("live2dSdkCoreVersion", "sdkCoreVersion", 100663297)
+        both("live2dSdkFingerprintVerified", "sdkFingerprintVerified", true)
+        both("live2dSdkMode", "sdkMode", "development")
+        both("live2dSdkReleaseTrustVerified", "sdkReleaseTrustVerified", false)
+        both("live2dRenderSuccessCount", "renderSuccessCount", 1)
+        both("live2dRenderedSourceCount", "renderedSourceCount", 1)
+        both("live2dRenderMissingCount", "renderMissingCount", 0)
+        both("live2dPoseAppliedSourceCount", "poseAppliedSourceCount", 1)
+    }
+    // (b) 本番名ではない backend は ready にならない
+    do {
+        let dictionary = renderedCompositor(graph: graphP, backendName: "fake-puppet").summary.asDictionary()
+        field(dictionary, "live2dRendererStatus", "sdk-bound-renderer-missing", "(b)")
+        field(dictionary, "live2dRendererBackend", "fake-puppet", "(b)")
+    }
+    // (c) SDK はあるが renderer が無い
+    do {
+        let compositor = BroadcastSceneCompositor(width: side, height: side, renderGraphJSON: graphP, live2dRenderer: nil)
+        let without = BroadcastSceneCompositor(width: side, height: side, renderGraphJSON: graphP0, live2dRenderer: nil)
+        for (index, input) in inputs.enumerated() {
+            eq(pixelHash(compositor.compose(input)), pixelHash(without.compose(input)), "(c) frame \(index): output bytes equal the scene without live2d")
+        }
+        let dictionary = compositor.summary.asDictionary()
+        field(dictionary, "live2dRendererStatus", "sdk-bound-renderer-missing", "(c)")
+        field(dictionary, "live2dRendererBackend", "cubism-native-metal-binding", "(c)")
+        field(dictionary, "live2dSdkAvailable", true, "(c)")
+        field(dictionary, "live2dRenderMissingCount", 1, "(c)")
+        field(dictionary, "live2dRenderAttemptCount", 0, "(c)")
+    }
+    // (d) live2d ノードが無いシーンは SDK があっても not-required
+    do {
+        let dictionary = renderedCompositor(graph: graphP0, backendName: "cubism-native-metal").summary.asDictionary()
+        field(dictionary, "live2dRendererStatus", "not-required", "(d)")
+        field(dictionary, "live2dRendererBackend", "none", "(d)")
+        field(dictionary, "live2dSdkAvailable", false, "(d)")
+        field(dictionary, "live2dSdkCoreVersion", 0, "(d)")
+        field(dictionary, "live2dSdkMode", "none", "(d)")
+    }
+}
 `;

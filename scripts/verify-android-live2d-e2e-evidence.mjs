@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 const positive = (value) => Number.isFinite(value) && value > 0;
 const atLeast = (value, minimum) => Number.isFinite(value) && value >= minimum;
 const zero = (value) => value === 0;
+const defaultBackend = "cubism-native-opengles";
 
 // Mirrors hasManifestLive2DPoseProof and hasManifestLive2DRendererProof for Android.
 export const poseCriteria = {
@@ -17,7 +18,7 @@ export const poseCriteria = {
 
 export const rendererCriteria = {
   rendererStatus: (value) => value === "ready",
-  rendererBackend: (value) => value === "cubism-native-opengles",
+  rendererBackend: (value) => value === defaultBackend,
   sdkAvailable: (value) => value === true,
   sdkCoreVersion: positive,
   sdkFingerprintVerified: (value) => value === true,
@@ -48,7 +49,7 @@ const sdkFields = [
   "sdkReleaseTrustVerified", "rendererBackend",
 ];
 
-function verify(log, expected) {
+function verify(log, expected, expectedBackend) {
   const lines = evidenceLines(log);
   const selection = { index: null, count: lines.length };
   const rules = {};
@@ -86,7 +87,11 @@ function verify(log, expected) {
 
   const criteria = expected === 0
     ? { sourceCount: poseCriteria.sourceCount }
-    : { ...poseCriteria, ...rendererCriteria };
+    : {
+        ...poseCriteria,
+        ...rendererCriteria,
+        rendererBackend: (value) => value === expectedBackend,
+      };
   const gateFailures = evidence
     ? Object.entries(criteria).filter(([field, passes]) => !passes(evidence[field], expected)).map(([field]) => field)
     : [];
@@ -152,6 +157,7 @@ function main() {
     options: {
       evidence: { type: "string" },
       "expected-sources": { type: "string" },
+      "expected-backend": { type: "string", default: defaultBackend },
       "report-json": { type: "string" },
     },
   });
@@ -162,7 +168,11 @@ function main() {
     if (!/^\d+$/u.test(values["expected-sources"] ?? "") || !Number.isSafeInteger(expected)) {
       throw new Error("--expected-sources must be a nonnegative safe integer");
     }
-    report = verify(readFileSync(values.evidence, "utf8"), expected);
+    const expectedBackend = values["expected-backend"];
+    if (expectedBackend !== defaultBackend && expectedBackend !== "cubism-native-metal") {
+      throw new Error("--expected-backend must be cubism-native-opengles or cubism-native-metal");
+    }
+    report = verify(readFileSync(values.evidence, "utf8"), expected, expectedBackend);
   } catch (error) {
     report = { status: "failed", failedCriteria: ["input"], error: error.message };
   }
