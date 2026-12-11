@@ -1055,7 +1055,15 @@ print("ok")
     expect(updateQuality).toContain("self.qualityUpdateTransactions.begin(");
     expect(updateQuality).toContain("self.scheduleQualityUpdateTimeoutLocked(requestID: requestID)");
     expect(applyRuntime).toContain('requestID: runtimeState.stringValue("qualityUpdateRequestId")');
-    expect(applyRuntime).toContain("isFresh: Self.isRuntimeStateFresh(runtimeState)");
+    expect(applyRuntime).toContain(
+      "let runtimeStateFresh = Self.isRuntimeStateFresh(runtimeState)"
+    );
+    expect(
+      applyRuntime.slice(
+        applyRuntime.indexOf("qualityUpdateTransactions.acknowledge("),
+        applyRuntime.indexOf("sceneUpdateTransactions.acknowledge(")
+      )
+    ).toContain("isFresh: runtimeStateFresh");
     expect(complete).toContain("replaceQualityUpdateMetadataIfCurrent(");
     expect(complete).toContain("switch settlement.outcome.persistedMetadataAction");
     expect(complete).toContain("case .preservePending:");
@@ -1648,6 +1656,182 @@ print("ok")
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
   });
+
+  it("propagates one freshness evaluation to ACK gating and the native runtime map", () => {
+    const applyRuntime = swiftFunctionBlock(bridge, "private func applyRuntimeStateLocked(");
+    const runtimeMapCall = applyRuntime.slice(
+      applyRuntime.indexOf("nativeRuntime = Self.nativeRuntimeMap("),
+      applyRuntime.indexOf("publishSessionID: publishSessionIDLocked(for: runtimeState)")
+    );
+
+    expect(runtimeMapCall).toContain("stale: !runtimeStateFresh,");
+    expect(applyRuntime).not.toMatch(/\bstale:\s*(?:false|true)\b/u);
+    // ACK と stale 表示が境界時刻で食い違わないよう、判定は 1 回だけ行う
+    expect(applyRuntime.match(/Self\.isRuntimeStateFresh\(/gu)).toHaveLength(1);
+    expect(applyRuntime.match(/isFresh: runtimeStateFresh\b/gu)).toHaveLength(2);
+    expect(bridge).not.toMatch(/\bstale:\s*false\b/u);
+  });
+
+  it.skipIf(!swiftSdk)("fails closed on stale, non-finite, and future runtime telemetry", () => {
+    const temporaryDirectory = mkdtempSync(join(tmpdir(), "mlc-runtime-freshness-"));
+    const mainSource = join(temporaryDirectory, "main.swift");
+    const executable = join(temporaryDirectory, "runtime-freshness-test");
+    const constants = [
+      "broadcastRuntimeStateStaleMillis",
+      "broadcastRuntimeStateFutureSkewMillis"
+    ].map((name) => {
+      const declaration = bridge.match(new RegExp(`^private let ${name}: Double = [\\d_]+$`, "mu"));
+      expect(declaration, `missing constant: ${name}`).not.toBeNull();
+      return declaration[0];
+    });
+    const accessors = [
+      "func dictionaryValue(_ key: String)",
+      "func stringValue(_ key: String",
+      "func intValue(_ key: String",
+      "func boolValue(_ key: String",
+      "func doubleValue(_ key: String"
+    ].map((signature) => swiftFunctionBlock(bridge, signature));
+    const hostFunctions = [
+      "private static func isRuntimeStateFresh(",
+      "private static func nativeEncoderProbeMap("
+    ].map((signature) => swiftFunctionBlock(bridge, signature).replace("private static", "static"));
+
+    try {
+      writeFileSync(
+        mainSource,
+        `import Foundation
+
+${constants.join("\n")}
+
+${swiftFunctionBlock(bridge, "enum LiveCasterStatus: String")}
+
+extension Dictionary where Key == String, Value == Any {
+${accessors.join("\n\n")}
+}
+
+enum Host {
+${hostFunctions.join("\n\n")}
+}
+
+let now: Double = 1_800_000_000_000
+
+func fresh(_ updatedAt: Any?) -> Bool {
+    var runtimeState: [String: Any] = [:]
+    if let updatedAt {
+        runtimeState["updatedAt"] = updatedAt
+    }
+    return Host.isRuntimeStateFresh(runtimeState, nowMillis: now)
+}
+
+precondition(fresh(now), "current sample")
+precondition(fresh(now - 10_000), "stale boundary is inclusive")
+precondition(!fresh(now - 10_001), "older than the stale window")
+precondition(fresh(now + 5_000), "future skew boundary is inclusive")
+precondition(!fresh(now + 5_001), "beyond the future skew")
+precondition(!fresh(now + 86_400_000), "far future")
+precondition(!fresh(nil), "missing updatedAt")
+precondition(!fresh(0), "zero updatedAt")
+precondition(!fresh(-1), "negative updatedAt")
+precondition(!fresh(Double.nan), "NaN")
+precondition(!fresh(Double.infinity), "+Infinity")
+precondition(!fresh(-Double.infinity), "-Infinity")
+precondition(!fresh("nan"), "NaN string")
+precondition(!fresh("inf"), "Infinity string")
+precondition(!fresh("not-a-number"), "unparseable string")
+precondition(fresh(String(Int(now))), "numeric string")
+
+// 既定の nowMillis は壁時計を使う
+precondition(Host.isRuntimeStateFresh(["updatedAt": Date().timeIntervalSince1970 * 1_000]))
+precondition(!Host.isRuntimeStateFresh(["updatedAt": Date().timeIntervalSince1970 * 1_000 - 60_000]))
+
+let videoEncoder: [String: Any] = [
+    "backend": "videotoolbox-h264",
+    "activeEncoderInstanceVerified": true,
+    "hardwareVideoEncoderRequired": true,
+    "hardwareVideoEncoderVerified": true,
+    "outputFormatIsH264": true,
+    "outputNominalFrameRate": 30,
+    "sessionExpectedFrameRate": 30,
+    "consecutiveOutputCadenceMatchCount": 2,
+    "encodedFrames": 90,
+    "outputWidth": 1280,
+    "outputHeight": 720
+]
+let audioEncoder: [String: Any] = [
+    "backend": "audiotoolbox-aac",
+    "activeEncoderInstanceVerified": true,
+    "encodedFrames": 140,
+    "sampleRate": 48_000,
+    "channelCount": 2
+]
+let sceneComposition: [String: Any] = [
+    "live2dRendererStatus": "ready",
+    "live2dSdkAvailable": true,
+    "live2dRenderedSourceCount": 1,
+    "live2dRenderMissingCount": 0
+]
+
+func downstream(updatedAt: Double) -> (probe: [String: Any], live2d: [String: Any]) {
+    let runtimeState: [String: Any] = ["status": "live", "updatedAt": updatedAt]
+    let stale = !Host.isRuntimeStateFresh(runtimeState, nowMillis: now)
+    return (
+        Host.nativeEncoderProbeMap(
+            runtimeState,
+            videoEncoder: videoEncoder,
+            audioEncoder: audioEncoder,
+            stale: stale
+        ),
+        LiveCasterLive2DRendererEvidencePolicy.compositionFields(
+            sceneComposition: sceneComposition,
+            sourceCount: 1,
+            stale: stale
+        )
+    )
+}
+
+let current = downstream(updatedAt: now - 1_000)
+precondition(current.probe["status"] as? String == "pass")
+precondition(current.probe["activeEncoderInstancesVerified"] as? Bool == true)
+precondition(current.live2d["live2dRendererStatus"] as? String == "ready")
+precondition(current.live2d["live2dRenderedSourceCount"] as? Int == 1)
+
+for updatedAt in [now - 60_000, now + 60_000, Double.infinity] {
+    let rejected = downstream(updatedAt: updatedAt)
+    precondition(rejected.probe["status"] as? String == "unknown")
+    precondition(rejected.probe["activeEncoderInstancesVerified"] as? Bool == false)
+    precondition(rejected.probe["message"] as? String == "The iOS encoder output-format evidence is stale.")
+    precondition(rejected.live2d["live2dRendererStatus"] as? String == "unavailable")
+    precondition(rejected.live2d["live2dSdkAvailable"] as? Bool == false)
+    precondition(rejected.live2d["live2dRenderedSourceCount"] as? Int == 0)
+    precondition(rejected.live2d["live2dRenderMissingCount"] as? Int == 1)
+}
+print("ok")
+`,
+        "utf8"
+      );
+      const compile = spawnSync(
+        "xcrun",
+        [
+          "--sdk",
+          "macosx",
+          "swiftc",
+          "-sdk",
+          swiftSdk,
+          "ios/MobileLiveCaster/LiveCasterLive2DRendererEvidencePolicy.swift",
+          mainSource,
+          "-o",
+          executable
+        ],
+        { encoding: "utf8" }
+      );
+      expect(compile.status, compile.stderr || compile.stdout).toBe(0);
+      const execute = spawnSync(executable, [], { encoding: "utf8" });
+      expect(execute.status, execute.stderr || execute.stdout).toBe(0);
+      expect(execute.stdout.trim()).toBe("ok");
+    } finally {
+      rmSync(temporaryDirectory, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 function swiftFunctionBlock(swiftText, signature) {
