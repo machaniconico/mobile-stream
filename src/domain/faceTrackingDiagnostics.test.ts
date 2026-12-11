@@ -51,7 +51,150 @@ const readyVrmComposition = (): NativeRuntimeComposition => ({
   message: "Native VRM renderer applied"
 });
 
+const readyLive2DComposition = (update: Partial<NativeRuntimeComposition> = {}): NativeRuntimeComposition => ({
+  status: "applied",
+  appliedCount: 1,
+  skippedCount: 0,
+  skippedKinds: [],
+  live2dSourceCount: 1,
+  live2dPosePayloadCount: 1,
+  live2dActivePoseCount: 1,
+  live2dMissingPoseCount: 0,
+  live2dRuntimeStatuses: ["active"],
+  live2dRendererStatus: "ready",
+  live2dRendererBackend: "cubism-native-metal",
+  live2dSdkAvailable: true,
+  live2dSdkCoreVersion: 0x05030000,
+  live2dSdkFingerprintVerified: true,
+  live2dSdkMode: "release",
+  live2dSdkReleaseTrustVerified: true,
+  live2dModelLoadedCount: 1,
+  live2dRenderedSourceCount: 1,
+  live2dRenderMissingCount: 0,
+  live2dRenderFailureCount: 0,
+  live2dRenderAttemptCount: 120,
+  live2dRenderSuccessCount: 120,
+  live2dRenderedPixelCount: 921_600,
+  live2dPoseAppliedSourceCount: 1,
+  message: "Native Live2D renderer applied",
+  ...update
+});
+
+const nativeCameraProfile = () => ({
+  ...createDefaultStudioProfile(),
+  faceTracking: {
+    ...createDefaultStudioProfile().faceTracking,
+    enabled: true,
+    inputMode: "native-camera" as const
+  }
+});
+
+const readyTrackingRuntime = () => ({
+  status: "tracking" as const,
+  yaw: 0.2,
+  pitch: 0.1,
+  roll: 0,
+  mouthOpen: 0.4,
+  blink: 0,
+  smile: 0.4,
+  browRaise: 0.2,
+  confidence: 0.92,
+  faceLandmarkConfidence: 0.81,
+  expression: "neutral" as const,
+  lastFrameAt: 1_000
+});
+
+const live2dOnlyScene = () =>
+  updateSource(createDefaultScene(), "source-avatar", (source) => {
+    const live2d = createSource("live2d");
+    if (source.kind !== "pngtuber" || live2d.kind !== "live2d") {
+      return source;
+    }
+    return {
+      ...live2d,
+      id: source.id,
+      transform: source.transform,
+      modelJsonUri: "file:///shared/hiyori/hiyori.model3.json",
+      motion: { ...source.motion, headYaw: 0.22, mouthDeform: 0.31, confidence: 0.91 }
+    };
+  });
+
 describe("face tracking diagnostics", () => {
+  it("passes live2d-only tracking when the native cubism renderer proves release-trusted output", () => {
+    const diagnostics = createFaceTrackingDiagnostics(live2dOnlyScene(), nativeCameraProfile(), readyTrackingRuntime(), {
+      nativeRuntimeComposition: readyLive2DComposition(),
+      platform: "ios"
+    });
+
+    expect(diagnostics.status).toBe("pass");
+    expect(diagnostics.nativeLive2DRendererReady).toBe(true);
+    expect(diagnostics.visiblePngTuberCount).toBe(0);
+    expect(diagnostics.visibleVrmCount).toBe(0);
+    expect(diagnostics.visibleLive2DCount).toBe(1);
+  });
+
+  it.each<[string, NativeRuntimeComposition | null, "ios" | "android" | null]>([
+    ["no native composition", null, "ios"],
+    ["a development SDK", readyLive2DComposition({ live2dSdkMode: "development" }), "ios"],
+    ["missing release trust", readyLive2DComposition({ live2dSdkReleaseTrustVerified: false }), "ios"],
+    ["a loading renderer", readyLive2DComposition({ live2dRendererStatus: "loading" }), "ios"],
+    ["unsettled evidence", readyLive2DComposition({ live2dEvidenceVerdict: "unsettled" }), "ios"],
+    ["a binding-only backend", readyLive2DComposition({ live2dRendererBackend: "cubism-native-metal-binding" }), "ios"],
+    ["the other OS backend", readyLive2DComposition({ live2dRendererBackend: "cubism-native-opengles" }), "ios"],
+    ["an unknown platform", readyLive2DComposition(), null]
+  ])("warns for live2d-only tracking without release-trusted renderer proof (%s)", (_label, composition, platform) => {
+    const scene = live2dOnlyScene();
+    const baseline = createFaceTrackingDiagnostics(scene, nativeCameraProfile(), readyTrackingRuntime(), {
+      nativeRuntimeComposition: readyLive2DComposition(),
+      platform: "ios"
+    });
+    expect(baseline.nativeLive2DRendererReady).toBe(true);
+
+    const diagnostics = createFaceTrackingDiagnostics(scene, nativeCameraProfile(), readyTrackingRuntime(), {
+      nativeRuntimeComposition: composition,
+      platform
+    });
+
+    expect(diagnostics.status).toBe("warn");
+    expect(diagnostics.nativeLive2DRendererReady).toBe(false);
+    expect(diagnostics.summary).toContain("release-trusted native Cubism renderer proof");
+  });
+
+  it("warns when vrm is ready but a visible live2d source is not", () => {
+    const vrm = createSource("vrm");
+    if (vrm.kind !== "vrm") {
+      throw new Error("Expected VRM source.");
+    }
+    const live2dScene = live2dOnlyScene();
+    const scene = {
+      ...live2dScene,
+      sources: [
+        ...live2dScene.sources,
+        { ...vrm, id: "source-avatar-vrm", visible: true, modelUri: "file:///shared/avatar.vrm" }
+      ]
+    };
+    const diagnosticsFor = (live2dTrust: boolean) =>
+      createFaceTrackingDiagnostics(scene, nativeCameraProfile(), readyTrackingRuntime(), {
+        nativeRuntimeComposition: {
+          ...readyVrmComposition(),
+          ...readyLive2DComposition({ live2dSdkReleaseTrustVerified: live2dTrust }),
+          appliedCount: 2
+        },
+        platform: "ios"
+      });
+
+    const live2dNotReady = diagnosticsFor(false);
+    const bothReady = diagnosticsFor(true);
+
+    expect(live2dNotReady.nativeVrmRendererReady).toBe(true);
+    expect(live2dNotReady.nativeLive2DRendererReady).toBe(false);
+    expect(live2dNotReady.status).toBe("warn");
+    expect(bothReady.nativeVrmRendererReady).toBe(true);
+    expect(bothReady.nativeLive2DRendererReady).toBe(true);
+    expect(bothReady.status).toBe("pass");
+  });
+
+
   it("stays informational when face tracking is disabled", () => {
     const diagnostics = createFaceTrackingDiagnostics(createDefaultScene(), createDefaultStudioProfile());
 

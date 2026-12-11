@@ -1152,7 +1152,9 @@ export const summarizeStreamValidationEvidence = (
   const faceTrackingRuns = scopedRuns.filter((run) => run.faceTracking && run.faceTracking.status !== "info");
   const faceTrackingRunCount = faceTrackingRuns.length;
   const faceTrackingWarningCount = faceTrackingRuns.filter((run) => run.faceTracking?.status === "warn").length;
-  const faceTrackingReadyCount = faceTrackingRuns.filter((run) => isAvatarMotionEvidencePass(run.faceTracking)).length;
+  const faceTrackingReadyCount = faceTrackingRuns.filter((run) =>
+    isAvatarMotionEvidencePass(run.faceTracking, run.nativeRuntime, run.devicePlatform)
+  ).length;
   const audioRuns = scopedRuns.filter((run) => run.audio);
   const audioRunCount = audioRuns.length;
   const audioReadyCount = audioRuns.filter((run) => isAudioEvidencePass(run.audio)).length;
@@ -1235,8 +1237,10 @@ export const summarizeStreamValidationEvidence = (
   const nativeRuntimeAndroidPass = androidPass && isNativeRuntimeEvidencePass(androidLatestRun?.nativeRuntime, "android");
   const monitorHoldIosPass = iosPass && isMonitorHoldEvidencePass(iosLatestRun?.monitorHold);
   const monitorHoldAndroidPass = androidPass && isMonitorHoldEvidencePass(androidLatestRun?.monitorHold);
-  const faceTrackingIosPass = iosPass && isAvatarMotionEvidencePass(iosLatestRun?.faceTracking);
-  const faceTrackingAndroidPass = androidPass && isAvatarMotionEvidencePass(androidLatestRun?.faceTracking);
+  const faceTrackingIosPass = iosPass &&
+    isAvatarMotionEvidencePass(iosLatestRun.faceTracking, iosLatestRun.nativeRuntime, "ios");
+  const faceTrackingAndroidPass = androidPass &&
+    isAvatarMotionEvidencePass(androidLatestRun.faceTracking, androidLatestRun.nativeRuntime, "android");
   const audioIosPass = iosPass && isAudioEvidencePass(iosLatestRun?.audio);
   const audioAndroidPass = androidPass && isAudioEvidencePass(androidLatestRun?.audio);
   const chatReadoutIosPass = iosPass && isChatReadoutEvidencePass(iosLatestRun?.chatReadout);
@@ -1708,14 +1712,21 @@ const latestRunsByTargetPlatform = (runs: StreamValidationRun[]): StreamValidati
 const isPhysicalDeviceEvidencePass = (run: StreamValidationRun | null | undefined): boolean =>
   run?.physicalDeviceStatus === "pass" && run.physicalDevice;
 
-const isAvatarMotionEvidencePass = (faceTracking: StreamValidationFaceTrackingSummary | null | undefined): boolean =>
+const isAvatarMotionEvidencePass = (
+  faceTracking: StreamValidationFaceTrackingSummary | null | undefined,
+  nativeRuntime: StreamSessionNativeRuntimeSummary | null | undefined,
+  expectedPlatform: StreamValidationDevicePlatform
+): boolean =>
   Boolean(
     faceTracking?.status === "pass" &&
       faceTracking.runtimeFresh &&
       faceTracking.faceLandmarkReady &&
       faceTracking.faceLandmarkConfidence >= 0.55 &&
       faceTracking.activeMotionCount > 0 &&
-      (hasReadyPngTuberMotionEvidence(faceTracking) || hasReadyVrmMotionEvidence(faceTracking))
+      (hasReadyPngTuberMotionEvidence(faceTracking) ||
+        hasReadyVrmMotionEvidence(faceTracking) ||
+        (nativeRuntime && nativeRuntime.live2dSourceCount > 0 &&
+          hasNativeRuntimeLive2DReleaseProof(nativeRuntime, expectedPlatform)))
   );
 
 const hasReadyPngTuberMotionEvidence = (faceTracking: StreamValidationFaceTrackingSummary): boolean =>
@@ -1734,8 +1745,13 @@ const hasReadyPngTuberMotionEvidence = (faceTracking: StreamValidationFaceTracki
 const hasReadyVrmMotionEvidence = (faceTracking: StreamValidationFaceTrackingSummary): boolean =>
   faceTracking.visibleVrmCount > 0 && faceTracking.nativeVrmRendererReady;
 
-const isAvatarMotionEvidenceIncomplete = (faceTracking: StreamValidationFaceTrackingSummary | null | undefined): boolean =>
-  Boolean(faceTracking && faceTracking.status !== "info" && !isAvatarMotionEvidencePass(faceTracking));
+const isAvatarMotionEvidenceIncomplete = (
+  faceTracking: StreamValidationFaceTrackingSummary | null | undefined,
+  nativeRuntime: StreamSessionNativeRuntimeSummary | null | undefined,
+  expectedPlatform: StreamValidationDevicePlatform
+): boolean =>
+  Boolean(faceTracking && faceTracking.status !== "info" &&
+    !isAvatarMotionEvidencePass(faceTracking, nativeRuntime, expectedPlatform));
 
 export const isNativeRuntimeContinuityEvidencePass = (
   nativeRuntime:
@@ -2562,7 +2578,7 @@ const createEvidenceRecommendation = (
     return `Record fresh iOS and Android validation runs with at least ${minimumValidationMonitorDurationSeconds}s / ${minimumValidationMonitorSampleCount} samples of stable bitrate/FPS telemetry and no drops or reconnects.`;
   }
   if (context.iosPass && context.androidPass && (!context.faceTrackingIosPass || !context.faceTrackingAndroidPass)) {
-    return "Record fresh iOS and Android validation runs with native camera tracking active and visible PNGTuber motion applied.";
+    return "Record fresh iOS and Android validation runs with native camera tracking active and visible avatar motion applied.";
   }
   if (context.iosPass && context.androidPass && (!context.audioIosPass || !context.audioAndroidPass)) {
     return "Record fresh iOS and Android validation runs with current native PCM mic activity (or an intentionally muted mic), mic effects applied, native monitor write/drop proof retained, and measured monitor latency within budget.";
@@ -2619,7 +2635,7 @@ const createEffectiveValidationResult = (
     monitorHold?.status === "warn" ||
     monitorHold?.status === "pending" ||
     faceTracking?.status === "warn" ||
-    isAvatarMotionEvidenceIncomplete(faceTracking) ||
+    isAvatarMotionEvidenceIncomplete(faceTracking, nativeRuntime, devicePlatform) ||
     !isAudioEvidencePass(audio) ||
     !isFeatureEvidencePass(chatReadout) ||
     platformPublishing?.status === "warn" ||
@@ -2700,8 +2716,8 @@ const createRunRecommendation = (
   if (faceTracking?.status === "warn") {
     return faceTracking.recommendation;
   }
-  if (faceTracking && faceTracking.status !== "info" && !isAvatarMotionEvidencePass(faceTracking)) {
-    return "Record fresh iOS and Android validation runs with native camera tracking, ready native face-landmark confidence, visible PNGTuber motion, and ready still-image rig quality.";
+  if (isAvatarMotionEvidenceIncomplete(faceTracking, nativeRuntime, devicePlatform)) {
+    return "Record fresh iOS and Android validation runs with native camera tracking, ready native face-landmark confidence, and visible avatar motion backed by a ready PNGTuber rig or native VRM or Live2D renderer proof.";
   }
   if (audio && audio.status !== "pass" && !isAudioLatencyOnlyWarning(audio)) {
     return audio.recommendation;

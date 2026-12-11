@@ -159,6 +159,45 @@ const vrmRendererValidationEvidence = () => ({
   runManifest: [vrmRendererManifestRun("ios"), vrmRendererManifestRun("android")]
 });
 
+const live2dRendererManifestRun = (
+  devicePlatform: "ios" | "android",
+  override: Partial<StreamValidationEvidenceRunManifestItem> = {}
+): StreamValidationEvidenceRunManifestItem =>
+  ({
+    ...vrmRendererManifestRun(devicePlatform),
+    nativeRuntimeCompositionAppliedCount: 4,
+    nativeRuntimeVrmSourceCount: 0,
+    nativeRuntimeVrmRendererStatus: "not-required",
+    nativeRuntimeVrmRendererBackend: "none",
+    nativeRuntimeLive2dSourceCount: 1,
+    nativeRuntimeLive2dPosePayloadCount: 1,
+    nativeRuntimeLive2dActivePoseCount: 1,
+    nativeRuntimeLive2dMissingPoseCount: 0,
+    nativeRuntimeLive2dRuntimeStatuses: ["active"],
+    nativeRuntimeLive2dRendererStatus: "ready",
+    nativeRuntimeLive2dRendererBackend: devicePlatform === "ios" ? "cubism-native-metal" : "cubism-native-opengles",
+    nativeRuntimeLive2dSdkAvailable: true,
+    nativeRuntimeLive2dSdkCoreVersion: 0x05030000,
+    nativeRuntimeLive2dSdkFingerprintVerified: true,
+    nativeRuntimeLive2dSdkMode: "release",
+    nativeRuntimeLive2dSdkReleaseTrustVerified: true,
+    nativeRuntimeLive2dModelLoadedCount: 1,
+    nativeRuntimeLive2dRenderedSourceCount: 1,
+    nativeRuntimeLive2dRenderMissingCount: 0,
+    nativeRuntimeLive2dRenderFailureCount: 0,
+    nativeRuntimeLive2dRenderAttemptCount: 120,
+    nativeRuntimeLive2dRenderSuccessCount: 120,
+    nativeRuntimeLive2dRenderedPixelCount: 921_600,
+    nativeRuntimeLive2dPoseAppliedSourceCount: 1,
+    ...override
+  }) as unknown as StreamValidationEvidenceRunManifestItem;
+
+const live2dRendererValidationEvidence = () => ({
+  nativeRuntimeIosPass: true,
+  nativeRuntimeAndroidPass: true,
+  runManifest: [live2dRendererManifestRun("ios"), live2dRendererManifestRun("android")]
+});
+
 const createScreenOnlyScene = (): SceneDocument =>
   createDefaultScene().sources
     .filter((source) => source.kind !== "screen")
@@ -179,6 +218,97 @@ const createLive2DScene = (): SceneDocument =>
           }
         : source
   );
+
+const createRenderableLive2DScene = (): SceneDocument =>
+  updateSource(createLive2DScene(), "source-avatar", (source) =>
+    source.kind === "live2d"
+      ? {
+          ...source,
+          modelJsonUri: "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/hiyori/hiyori.model3.json"
+        }
+      : source
+  );
+
+const publicYouTubeProfile = (): StudioProfile => ({
+  ...validProfile(),
+  platformPublishing: {
+    ...validProfile().platformPublishing,
+    privacyStatus: "public",
+    youtubeBroadcastId: "broadcast-id",
+    youtubeStreamId: "stream-id",
+    youtubeBroadcastStatus: "testing",
+    youtubeStatusCheckedAt: "2026-06-23T00:00:00.000Z"
+  }
+});
+
+const offlineTwitchProfile = (): StudioProfile => {
+  const baseProfile = twitchPresetProfile();
+  return {
+    ...baseProfile,
+    platformPublishing: {
+      ...baseProfile.platformPublishing,
+      twitchChannelTitle: baseProfile.platformPublishing.title,
+      twitchChannelCategory: baseProfile.platformPublishing.twitchCategory,
+      twitchChannelCategoryId: baseProfile.platformPublishing.twitchCategoryId,
+      twitchChannelLanguage: baseProfile.platformPublishing.twitchLanguage,
+      twitchLiveStatus: "offline",
+      twitchStatusCheckedAt: "2026-06-23T00:00:00.000Z"
+    }
+  };
+};
+
+const readyLive2DFaceTracking = (): NonNullable<
+  Parameters<typeof createStreamStartPreflightReport>[0]["faceTracking"]
+> => ({
+  status: "pass",
+  enabled: true,
+  inputMode: "native-camera",
+  rigMode: "still-image-2d",
+  runtimeStatus: "tracking",
+  runtimeAgeMs: 120,
+  runtimeFresh: true,
+  faceLandmarkConfidence: 0.82,
+  faceLandmarkReady: true,
+  landmarkMotionScale: 0.892,
+  faceControlScale: 0.892,
+  visibleAvatarCount: 1,
+  visiblePngTuberCount: 0,
+  visibleLive2DCount: 1,
+  visibleVrmCount: 0,
+  nativeVrmRendererReady: false,
+  nativeLive2DRendererReady: true,
+  preparedPngTuberCount: 0,
+  activeMotionCount: 1,
+  rigIssueCount: 0,
+  rigIssueSummary: "No still-image rig issues.",
+  rigQualityScore: 100,
+  rigQualityGrade: "ready",
+  summary: "Face tracking is ready with 1 native-rendered Live2D source.",
+  recommendation: "Keep this tracker state with the next private iOS/Android validation run."
+});
+
+const live2dLaunchReport = (
+  update: Partial<Parameters<typeof createStreamStartPreflightReport>[0]> = {},
+  { profile = publicYouTubeProfile(), scene = createRenderableLive2DScene() } = {}
+) =>
+  createStreamStartPreflightReport({
+    readiness: createReadinessReport(scene, profile),
+    streamStatus: "idle",
+    profile,
+    validation: {
+      status: "ready",
+      recommendedNextStep: "Keep validation evidence fresh."
+    },
+    validationEvidence: live2dRendererValidationEvidence(),
+    evidencePersistence: readyEvidencePersistence(),
+    faceTracking: readyLive2DFaceTracking(),
+    platformChatOAuthCredential:
+      profile.destination.platform === "twitch"
+        ? twitchCredential([TWITCH_CHANNEL_MANAGE_SCOPE])
+        : youtubeCredential([YOUTUBE_LIVE_MANAGE_SCOPE]),
+    now: new Date("2026-06-23T00:05:00.000Z"),
+    ...update
+  });
 
 const createVrmScene = (): SceneDocument =>
   updateSource(
@@ -2549,5 +2679,118 @@ describe("stream start preflight", () => {
 
     expect(report.issues.map((issue) => issue.code)).not.toContain("quality-device-encoder-unsupported");
     expect(report.issues.map((issue) => issue.code)).not.toContain("quality-device-encoder-check-failed");
+  });
+});
+
+describe("stream start preflight with retained Live2D renderer proof", () => {
+  const live2dCode = "readiness-scene-live2d-preview";
+  type Evidence = ReturnType<typeof live2dRendererValidationEvidence>;
+  type Platform = "ios" | "android";
+
+  const expectSuppressed = (report: ReturnType<typeof createStreamStartPreflightReport>) => {
+    expect(report.issues.map((issue) => issue.code)).not.toContain(live2dCode);
+    expect(report.blocks).toEqual([]);
+    expect(report.canStart).toBe(true);
+  };
+
+  const expectBlocked = (report: ReturnType<typeof createStreamStartPreflightReport>) => {
+    expect(report.blocks.map((issue) => issue.code)).toContain(live2dCode);
+    expect(report.canStart).toBe(false);
+  };
+
+  it.each([
+    ["public YouTube", publicYouTubeProfile],
+    ["Twitch", offlineTwitchProfile]
+  ])(
+    "allows platform-visible Live2D launches once both platforms retain release-trusted renderer proof (%s)",
+    (_label, createProfile) => {
+      expectSuppressed(live2dLaunchReport({}, { profile: createProfile() }));
+    }
+  );
+
+  const withoutRow = (platform: Platform) => (evidence: Evidence): Evidence => ({
+    ...evidence,
+    runManifest: evidence.runManifest.filter((run) => run.devicePlatform !== platform)
+  });
+  const withRow =
+    (platform: Platform, override: Partial<StreamValidationEvidenceRunManifestItem>) =>
+    (evidence: Evidence): Evidence => ({
+      ...evidence,
+      runManifest: evidence.runManifest.map((run) =>
+        run.devicePlatform === platform ? live2dRendererManifestRun(platform, override) : run
+      )
+    });
+  // 片方の OS の行だけを崩しても止まることを、両 OS それぞれで確認する
+  const onEachRow = (override: Partial<StreamValidationEvidenceRunManifestItem>) => [
+    withRow("ios", override),
+    withRow("android", override)
+  ];
+
+  it.each<[string, Array<(evidence: Evidence) => Evidence>]>([
+    ["no iOS row", [withoutRow("ios")]],
+    ["no Android row", [withoutRow("android")]],
+    ["a false iOS native runtime pass flag", [(evidence) => ({ ...evidence, nativeRuntimeIosPass: false })]],
+    ["an iOS row on OpenGL ES", [withRow("ios", { nativeRuntimeLive2dRendererBackend: "cubism-native-opengles" })]],
+    ["an Android row on Metal", [withRow("android", { nativeRuntimeLive2dRendererBackend: "cubism-native-metal" })]],
+    ["an iOS binding-only backend", [withRow("ios", { nativeRuntimeLive2dRendererBackend: "cubism-native-metal-binding" })]],
+    [
+      "an Android binding-only backend",
+      [withRow("android", { nativeRuntimeLive2dRendererBackend: "cubism-native-opengles-binding" })]
+    ],
+    ["a development SDK", onEachRow({ nativeRuntimeLive2dSdkMode: "development" })],
+    ["missing release trust", onEachRow({ nativeRuntimeLive2dSdkReleaseTrustVerified: false })],
+    ["a loading renderer", onEachRow({ nativeRuntimeLive2dRendererStatus: "loading" })],
+    ["zero rendered pixels", onEachRow({ nativeRuntimeLive2dRenderedPixelCount: 0 })],
+    ["no applied pose", onEachRow({ nativeRuntimeLive2dPoseAppliedSourceCount: 0 })],
+    ["a render failure", onEachRow({ nativeRuntimeLive2dRenderFailureCount: 1 })],
+    ["a missing render", onEachRow({ nativeRuntimeLive2dRenderMissingCount: 1 })],
+    ["no loaded model", onEachRow({ nativeRuntimeLive2dModelLoadedCount: 0 })],
+    ["zero Live2D sources", onEachRow({ nativeRuntimeLive2dSourceCount: 0 })],
+    ["an ineligible row", onEachRow({ eligible: false })],
+    ["a warn result", onEachRow({ result: "warn" })],
+    ["a warn native runtime status", onEachRow({ nativeRuntimeStatus: "warn" })],
+    ["screen-only composition", onEachRow({ nativeRuntimeCompositionStatus: "screen-only" })]
+  ])("keeps blocking platform-visible Live2D launches when retained proof is incomplete: %s", (_label, breakers) => {
+    expectSuppressed(live2dLaunchReport());
+
+    for (const apply of breakers) {
+      expectBlocked(live2dLaunchReport({ validationEvidence: apply(live2dRendererValidationEvidence()) }));
+    }
+  });
+
+  it("keeps blocking when the Live2D model package is not local even with retained proof", () => {
+    expectSuppressed(live2dLaunchReport());
+
+    const report = live2dLaunchReport({}, { scene: createLive2DScene() });
+
+    expect(report.blocks.map((issue) => issue.code)).toEqual(
+      expect.arrayContaining([live2dCode, "readiness-scene-live2d-model-json-missing"])
+    );
+    expect(report.canStart).toBe(false);
+  });
+
+  it("does not let VRM renderer proof suppress the Live2D block or the reverse", () => {
+    expectSuppressed(live2dLaunchReport());
+
+    expectBlocked(live2dLaunchReport({ validationEvidence: vrmRendererValidationEvidence() }));
+
+    const vrmReport = live2dLaunchReport({ faceTracking: null }, { scene: createRenderableVrmScene() });
+    expect(vrmReport.blocks.map((issue) => issue.code)).toContain("readiness-scene-vrm-preview");
+    expect(vrmReport.canStart).toBe(false);
+  });
+
+  it("keeps private Live2D validation startable without retained proof", () => {
+    const publicProfile = publicYouTubeProfile();
+    const profile: StudioProfile = {
+      ...publicProfile,
+      platformPublishing: { ...publicProfile.platformPublishing, privacyStatus: "private" }
+    };
+
+    const withProof = live2dLaunchReport({}, { profile });
+    const withoutProof = live2dLaunchReport({ validationEvidence: null, faceTracking: null }, { profile });
+
+    expect(withProof.issues.map((issue) => issue.code)).not.toContain(live2dCode);
+    expect(withoutProof.canStart).toBe(true);
+    expect(withoutProof.warnings.map((issue) => issue.code)).toContain(live2dCode);
   });
 });

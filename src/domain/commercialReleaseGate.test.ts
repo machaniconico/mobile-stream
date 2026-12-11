@@ -1545,6 +1545,69 @@ describe("commercial release gate", () => {
     );
   });
 
+  it("passes a visible Live2D scene with release-trusted iOS Metal and Android OpenGL ES proof", () => {
+    const bundle = live2dSceneBundle();
+
+    expect(bundle.summary.validationEvidenceRunManifest.map((run) => run.nativeRuntimeLive2dRendererBackend)).toEqual([
+      "cubism-native-metal",
+      "cubism-native-opengles"
+    ]);
+
+    const gate = createCommercialReleaseGate(bundle, { now });
+
+    expect(gate.issues.filter((issue) => issue.severity === "fail")).toEqual([]);
+    expect(gate.status).toBe("ready");
+  });
+
+  it("passes avatar-motion proof for a Live2D-only scene with release proof", () => {
+    const bundle = live2dSceneBundle(live2dOnlyAvatarMotionRow);
+
+    expect(bundle.summary.validationEvidenceFaceTrackingIosPass).toBe(true);
+    expect(bundle.summary.validationEvidenceFaceTrackingAndroidPass).toBe(true);
+
+    const gate = createCommercialReleaseGate(bundle, { now });
+    const codes = gate.issues.map((issue) => issue.code);
+
+    expect(codes).not.toContain("validation-evidence-manifest-integrity");
+    expect(codes).not.toContain("validation-evidence-feature-gap");
+    expect(gate.status).toBe("ready");
+  });
+
+  it.each<[string, (platform: "ios" | "android") => Partial<Parameters<typeof manifestRun>[0]>]>([
+    ["a development SDK", () => ({ nativeRuntimeLive2dSdkMode: "development" as const })],
+    ["missing release trust", () => ({ nativeRuntimeLive2dSdkReleaseTrustVerified: false })],
+    [
+      "a loading renderer",
+      () => ({
+        nativeRuntimeLive2dRendererStatus: "loading" as const,
+        nativeRuntimeLive2dRenderedSourceCount: 0,
+        nativeRuntimeLive2dRenderMissingCount: 1,
+        nativeRuntimeLive2dRenderedPixelCount: 0,
+        nativeRuntimeLive2dPoseAppliedSourceCount: 0
+      })
+    ],
+    [
+      "the other OS backend",
+      (platform) => ({
+        nativeRuntimeLive2dRendererBackend: platform === "ios" ? "cubism-native-opengles" : "cubism-native-metal"
+      })
+    ],
+    ["zero Live2D sources", () => ({ nativeRuntimeLive2dSourceCount: 0 })]
+  ])("blocks Live2D-only avatar-motion claims without release proof: %s", (_label, override) => {
+    const baseline = createCommercialReleaseGate(live2dSceneBundle(live2dOnlyAvatarMotionRow), { now });
+    expect(baseline.issues.map((issue) => issue.code)).not.toContain("validation-evidence-manifest-integrity");
+
+    const gate = createCommercialReleaseGate(
+      live2dSceneBundle((platform) => ({ ...live2dOnlyAvatarMotionRow(), ...override(platform) })),
+      { now }
+    );
+    const integrity = gate.issues.find((issue) => issue.code === "validation-evidence-manifest-integrity");
+
+    expect(gate.status).toBe("blocked");
+    expect(integrity?.detail).toContain("iOS avatar-motion proof");
+    expect(integrity?.detail).toContain("Android avatar-motion proof");
+  });
+
   it("blocks stale bundles and incomplete physical validation proof", () => {
     const gate = createCommercialReleaseGate(
       supportBundle({
@@ -5466,6 +5529,50 @@ const addVisibleLive2DSource = (bundle: SupportBundle): void => {
       payload: {}
     }
   ];
+};
+
+const live2dOnlyAvatarMotionRow = (): Partial<Parameters<typeof manifestRun>[0]> => ({
+  faceTrackingPreparedPngTuberCount: 0,
+  faceTrackingVisibleVrmCount: 0,
+  faceTrackingNativeVrmRendererReady: false
+});
+
+// 可視 Live2D 1 件 + text 2 (うち caption 1) + chat 1 を native overlay にする bundle。still image は無い
+const live2dSceneBundle = (
+  rowOverride: (platform: "ios" | "android") => Partial<Parameters<typeof manifestRun>[0]> = () => ({})
+): SupportBundle => {
+  const row = (devicePlatform: "ios" | "android") =>
+    manifestRun({
+      devicePlatform,
+      fingerprint: `svr1-${devicePlatform}`,
+      nativeRuntimeCompositionAppliedKinds: ["caption", "chat", "live2d", "text"],
+      nativeRuntimeStillImageAssetCount: 0,
+      nativeRuntimeStillImageAssetLoadedCount: 0,
+      nativeRuntimeStillImageAssetDecodedCount: 0,
+      nativeRuntimeStillImageAssetDecodedPixelCount: 0,
+      nativeRuntimeStillImageAssetCompositedCount: 0,
+      nativeRuntimeStillImageAssetCompositedPixelCount: 0,
+      nativeRuntimeStillImageAssetAppGroupCount: 0,
+      nativeRuntimeStillImageAssetAppGroupLoadedCount: 0,
+      nativeRuntimeStillImageAssetAppGroupDecodedCount: 0,
+      nativeRuntimeStillImageAssetAppGroupDecodedPixelCount: 0,
+      nativeRuntimeStillImageAssetAppGroupCompositedCount: 0,
+      nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: 0,
+      nativeRuntimeLive2dSourceCount: 1,
+      nativeRuntimeLive2dPosePayloadCount: 1,
+      nativeRuntimeLive2dActivePoseCount: 1,
+      nativeRuntimeLive2dRuntimeStatuses: ["active"],
+      ...rowOverride(devicePlatform)
+    });
+  const bundle = supportBundle({
+    summary: {
+      nativeCompositionNativeOverlayCount: 4,
+      nativeCompositionStillImageOverlayCount: 0,
+      validationEvidenceRunManifest: [row("ios"), row("android")]
+    }
+  });
+  addVisibleLive2DSource(bundle);
+  return bundle;
 };
 
 const sessionDiagnostics = ({

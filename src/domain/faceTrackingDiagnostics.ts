@@ -1,6 +1,7 @@
 import type { FaceTrackingRuntimeState } from "./faceTracking";
 import { createAvatarIllustrationRigTuningSummary } from "./avatarIllustrationRigQuality";
-import { isProductionVrmRendererBackend, type NativeRuntimeComposition } from "./nativeRuntime";
+import { hasLive2DReleaseProof } from "./live2dRendererEvidence";
+import { isProductionVrmRendererBackend, type NativeRuntimeComposition, type NativeRuntimePlatform } from "./nativeRuntime";
 import type { StudioProfile } from "./profiles";
 import type { SceneDocument, SceneSource } from "./scene";
 
@@ -24,6 +25,7 @@ export interface FaceTrackingDiagnostics {
   visibleLive2DCount: number;
   visibleVrmCount: number;
   nativeVrmRendererReady: boolean;
+  nativeLive2DRendererReady?: boolean;
   preparedPngTuberCount: number;
   activeMotionCount: number;
   rigIssueCount: number;
@@ -45,6 +47,7 @@ export interface FaceTrackingDiagnosticsOptions {
   now?: number | Date;
   maxRuntimeAgeMs?: number;
   nativeRuntimeComposition?: NativeRuntimeComposition | null;
+  platform?: NativeRuntimePlatform | null;
 }
 
 export const faceTrackingRuntimeMaxAgeMs = 1500;
@@ -63,6 +66,12 @@ export const createFaceTrackingDiagnostics = (
   const visibleVrms = visibleAvatars.filter((source) => source.kind === "vrm");
   const preparedPngTubers = visiblePngTubers.filter((source) => source.imageUri.trim());
   const nativeVrmRendererReady = hasReadyNativeVrmRenderer(options.nativeRuntimeComposition, visibleVrms.length);
+  const composition = options.nativeRuntimeComposition;
+  const nativeLive2DRendererReady =
+    visibleLive2D.length > 0 &&
+    !!composition &&
+    (composition.live2dSourceCount ?? 0) >= visibleLive2D.length &&
+    hasLive2DReleaseProof(composition, options.platform);
   const activeMotionCount = visibleAvatars.filter(hasActiveMotion).length;
   const rigAnalyses = visiblePngTubers.map(createPngTuberRigAnalysis);
   const rigIssues = rigAnalyses.flatMap((analysis) => analysis.issues);
@@ -118,6 +127,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2DCount: visibleLive2D.length,
       visibleVrmCount: visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTuberCount: preparedPngTubers.length,
       activeMotionCount,
       rigIssueCount: rigIssues.length,
@@ -139,6 +149,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -155,7 +166,8 @@ export const createFaceTrackingDiagnostics = (
     );
   }
 
-  if (visiblePngTubers.length === 0 && visibleAvatars.length > 0 && (visibleLive2D.length > 0 || !nativeVrmRendererReady)) {
+  const live2dRendererProofMissing = visibleLive2D.length > 0 && !nativeLive2DRendererReady;
+  if (live2dRendererProofMissing || (visiblePngTubers.length === 0 && visibleVrms.length > 0 && !nativeVrmRendererReady)) {
     return createWarning(
       faceTracking,
       runtimeStatus,
@@ -164,6 +176,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -175,11 +188,11 @@ export const createFaceTrackingDiagnostics = (
       runtimeFresh,
       faceLandmarkConfidence,
       faceLandmarkReady,
-      visibleLive2D.length > 0
-        ? "Face tracking is targeting Live2D, but native Cubism rendering is not production-ready yet."
+      live2dRendererProofMissing
+        ? "Face tracking is targeting Live2D and needs release-trusted native Cubism renderer proof."
         : "Face tracking is targeting VRM/VRoid, but native VRM renderer proof is not ready yet.",
-      visibleLive2D.length > 0
-        ? "Use a prepared PNGTuber still image for production validation until native Cubism rendering lands."
+      live2dRendererProofMissing
+        ? "Run a private physical-device validation with the release-trusted Cubism SDK, a loaded model, rendered pixels, and applied pose data."
         : "Run a physical iOS/Android validation with the VRM renderer loaded, model rendered, and pose payload applied."
     );
   }
@@ -193,6 +206,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -218,6 +232,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -243,6 +258,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -268,6 +284,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -293,6 +310,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -318,6 +336,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -343,6 +362,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -368,6 +388,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -393,6 +414,7 @@ export const createFaceTrackingDiagnostics = (
       visibleLive2D.length,
       visibleVrms.length,
       nativeVrmRendererReady,
+      nativeLive2DRendererReady,
       preparedPngTubers.length,
       activeMotionCount,
       rigIssues.length,
@@ -426,6 +448,7 @@ export const createFaceTrackingDiagnostics = (
     visibleLive2DCount: visibleLive2D.length,
     visibleVrmCount: visibleVrms.length,
     nativeVrmRendererReady,
+    nativeLive2DRendererReady,
     preparedPngTuberCount: preparedPngTubers.length,
     activeMotionCount,
     rigIssueCount: rigIssues.length,
@@ -433,7 +456,12 @@ export const createFaceTrackingDiagnostics = (
     rigQualityScore,
     rigQualityGrade,
     ...rigScoreSummary,
-    summary: createReadySummary(preparedPngTubers.length, visibleVrms.length, nativeVrmRendererReady),
+    summary: createReadySummary(
+      preparedPngTubers.length,
+      visibleVrms.length,
+      nativeVrmRendererReady,
+      visibleLive2D.length
+    ),
     recommendation: "Keep this tracker state with the next private iOS/Android validation run."
   };
 };
@@ -446,6 +474,7 @@ const createWarning = (
   visibleLive2DCount: number,
   visibleVrmCount: number,
   nativeVrmRendererReady: boolean,
+  nativeLive2DRendererReady: boolean,
   preparedPngTuberCount: number,
   activeMotionCount: number,
   rigIssueCount: number,
@@ -485,6 +514,7 @@ const createWarning = (
   visibleLive2DCount,
   visibleVrmCount,
   nativeVrmRendererReady,
+  nativeLive2DRendererReady,
   preparedPngTuberCount,
   activeMotionCount,
   rigIssueCount,
@@ -535,13 +565,17 @@ const hasReadyNativeVrmRenderer = (
 const createReadySummary = (
   preparedPngTuberCount: number,
   visibleVrmCount: number,
-  nativeVrmRendererReady: boolean
+  nativeVrmRendererReady: boolean,
+  visibleLive2DCount: number
 ): string => {
   if (preparedPngTuberCount > 0) {
     return `Face tracking is ready with ${preparedPngTuberCount} prepared PNGTuber source${preparedPngTuberCount === 1 ? "" : "s"}.`;
   }
   if (visibleVrmCount > 0 && nativeVrmRendererReady) {
     return `Face tracking is ready with ${visibleVrmCount} native-rendered VRM/VRoid source${visibleVrmCount === 1 ? "" : "s"}.`;
+  }
+  if (visibleLive2DCount > 0) {
+    return `Face tracking is ready with ${visibleLive2DCount} native-rendered Live2D source${visibleLive2DCount === 1 ? "" : "s"}.`;
   }
   return "Face tracking is ready.";
 };

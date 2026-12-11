@@ -5,6 +5,20 @@ import { createDefaultScene, createSource, setVisibility, updateSource } from ".
 const appGroupAvatarUri = "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar.png";
 const appGroupVrmUri = "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/avatar.vrm";
 const androidAppVrmUri = "file:///data/user/0/com.mobilelivecaster/files/scene-assets/avatar.glb";
+const appGroupLive2DUri = "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/hiyori/hiyori.model3.json";
+
+const screenSource = () => ({ ...createSource("screen"), id: "source-screen", visible: true });
+const live2dSource = (id: string) => ({
+  ...createSource("live2d"),
+  id,
+  visible: true,
+  modelJsonUri: appGroupLive2DUri
+});
+// 配列の順がそのまま重なり順 (後ろほど上)
+const sceneWithSources = (...sources: ReturnType<typeof createDefaultScene>["sources"]) => ({
+  ...createDefaultScene(),
+  sources
+});
 
 describe("native composition report", () => {
   it("warns when a visible source is below the native screen capture layer", () => {
@@ -103,27 +117,37 @@ describe("native composition report", () => {
     expect(report.issues).toHaveLength(0);
   });
 
-  it("keeps Live2D preview-only until the native Cubism renderer lands", () => {
-    const scene = updateSource(
-      setVisibility(createDefaultScene(), "source-background", false),
-      "source-avatar",
-      (source) =>
-        source.kind === "pngtuber"
-          ? {
-              ...createSource("live2d"),
-              id: source.id,
-              visible: true,
-              transform: source.transform
-            }
-          : source
+  it("treats a visible live2d overlay above the screen as a native overlay", () => {
+    const report = createNativeCompositionReport(sceneWithSources(screenSource(), live2dSource("source-live2d")));
+
+    expect(report.coverage).toBe("native-overlays");
+    expect(report.status).toBe("pass");
+    expect(report.avatarSourceCount).toBe(1);
+    expect(report.nativeOverlayCount).toBe(1);
+    expect(report.previewOnlySourceCount).toBe(0);
+    expect(report.unsupportedSourceKinds).toEqual([]);
+    expect(report.issues).toEqual([]);
+  });
+
+  it("keeps a live2d source below the screen preview-only", () => {
+    const report = createNativeCompositionReport(sceneWithSources(live2dSource("source-live2d"), screenSource()));
+
+    expect(report.coverage).toBe("preview-only-overlays");
+    expect(report.status).toBe("warn");
+    expect(report.unsupportedSourceKinds).toEqual(["live2d"]);
+    expect(report.recommendedNextStep).not.toContain("renderer lands");
+  });
+
+  it("warns when more than one visible live2d overlay is configured", () => {
+    const report = createNativeCompositionReport(
+      sceneWithSources(screenSource(), live2dSource("source-live2d"), live2dSource("source-live2d-second"))
     );
 
-    const report = createNativeCompositionReport(scene);
-
+    expect(report.coverage).toBe("native-overlays");
     expect(report.status).toBe("warn");
-    expect(report.avatarSourceCount).toBe(1);
-    expect(report.unsupportedSourceKinds).toEqual(["live2d"]);
-    expect(report.issues.map((issue) => issue.code)).toContain("native-compositor-live2d");
+    const limitIssues = report.issues.filter((issue) => issue.code === "native-compositor-live2d-source-limit");
+    expect(limitIssues).toHaveLength(1);
+    expect(limitIssues[0]?.sourceId).toBe("source-live2d-second");
   });
 
   it.each([

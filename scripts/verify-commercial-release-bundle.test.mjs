@@ -64,6 +64,48 @@ describe("commercial release bundle verifier CLI", () => {
     expect(result.stdout).toContain("Validation evidence manifest");
   });
 
+  it("accepts a Live2D-only avatar-motion claim backed by release proof on both platforms", () => {
+    writeBundle(live2dOnlyAvatarMotionPatch());
+
+    const result = runVerifier();
+
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("Can release: yes");
+    expect(result.status).toBe(0);
+  });
+
+  it.each([
+    ["a development SDK", () => ({ nativeRuntimeLive2dSdkMode: "development" })],
+    ["missing release trust", () => ({ nativeRuntimeLive2dSdkReleaseTrustVerified: false })],
+    [
+      "a loading renderer",
+      () => ({
+        nativeRuntimeLive2dRendererStatus: "loading",
+        nativeRuntimeLive2dRenderedSourceCount: 0,
+        nativeRuntimeLive2dRenderMissingCount: 1,
+        nativeRuntimeLive2dRenderedPixelCount: 0,
+        nativeRuntimeLive2dPoseAppliedSourceCount: 0
+      })
+    ],
+    [
+      "the other OS backend",
+      (platform) => ({
+        nativeRuntimeLive2dRendererBackend: platform === "ios" ? "cubism-native-opengles" : "cubism-native-metal"
+      })
+    ],
+    ["zero Live2D sources", () => ({ nativeRuntimeLive2dSourceCount: 0 })]
+  ])("rejects Live2D-only avatar-motion claims without release proof: %s", (_label, override) => {
+    writeBundle(live2dOnlyAvatarMotionPatch());
+    expect(runVerifier().status).toBe(0);
+
+    writeBundle(live2dOnlyAvatarMotionPatch(override));
+    const result = runVerifier();
+
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toContain("iOS avatar-motion proof is claimed by summary");
+    expect(result.stdout).toContain("Android avatar-motion proof is claimed by summary");
+  });
+
   it("keeps domain and CLI gate issues, summary, and primary action in exact parity", () => {
     const generatedAt = "2026-06-23T12:00:00.000Z";
     const options = { now: new Date(generatedAt), maxBundleAgeHours: 24 };
@@ -4155,6 +4197,42 @@ const live2DManifestProof = (devicePlatform) => ({
   nativeRuntimeLive2dRenderedPixelCount: 921_600,
   nativeRuntimeLive2dPoseAppliedSourceCount: 1
 });
+
+// 可視 Live2D 1 件 + text 2 (うち caption 1) + chat 1 が native overlay。PNGTuber も VRM も無い
+const live2dOnlyAvatarMotionPatch = (rowOverride = () => ({})) => {
+  const row = (devicePlatform) =>
+    manifestRun(devicePlatform, `svr1-${devicePlatform}`, {
+      sceneFingerprint: visibleLive2DSceneFingerprint,
+      nativeRuntimeCompositionAppliedKinds: ["caption", "chat", "live2d", "text"],
+      nativeRuntimeStillImageAssetCount: 0,
+      nativeRuntimeStillImageAssetLoadedCount: 0,
+      nativeRuntimeStillImageAssetDecodedCount: 0,
+      nativeRuntimeStillImageAssetDecodedPixelCount: 0,
+      nativeRuntimeStillImageAssetCompositedCount: 0,
+      nativeRuntimeStillImageAssetCompositedPixelCount: 0,
+      nativeRuntimeStillImageAssetAppGroupCount: 0,
+      nativeRuntimeStillImageAssetAppGroupLoadedCount: 0,
+      nativeRuntimeStillImageAssetAppGroupDecodedCount: 0,
+      nativeRuntimeStillImageAssetAppGroupDecodedPixelCount: 0,
+      nativeRuntimeStillImageAssetAppGroupCompositedCount: 0,
+      nativeRuntimeStillImageAssetAppGroupCompositedPixelCount: 0,
+      faceTrackingPreparedPngTuberCount: 0,
+      faceTrackingVisibleVrmCount: 0,
+      faceTrackingNativeVrmRendererReady: false,
+      ...live2DManifestProof(devicePlatform),
+      ...rowOverride(devicePlatform)
+    });
+
+  return {
+    scene: visibleLive2DScene(),
+    summary: {
+      sceneFingerprint: visibleLive2DSceneFingerprint,
+      nativeCompositionNativeOverlayCount: 4,
+      nativeCompositionStillImageOverlayCount: 0,
+      validationEvidenceRunManifest: [row("ios"), row("android")]
+    }
+  };
+};
 
 const twitchManifestRun = (devicePlatform, fingerprint, patch = {}) =>
   manifestRun(devicePlatform, fingerprint, {

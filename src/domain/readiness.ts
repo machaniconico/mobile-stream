@@ -378,7 +378,7 @@ const validateScene = (scene: SceneDocument, profile: StudioProfile): ReadinessI
       code: "scene-live2d-preview",
       severity: "warning",
       field: "scene",
-      message: "Live2D is still using the preview renderer until Cubism SDK integration lands."
+      message: "Live2D requires release-trusted native Cubism renderer proof on iOS and Android for platform-visible streams."
     });
   }
 

@@ -2423,7 +2423,10 @@ const isManifestAvatarMotionPass = (
   hasReadyManifestMotionAttenuationProof(run) &&
   isPositiveFiniteNumber(run?.faceTrackingActiveMotionCount) &&
   (hasReadyManifestPngTuberMotionProof(run) ||
-    hasReadyManifestVrmMotionProof(run, expectedLive2DSourceCount));
+    hasReadyManifestVrmMotionProof(run, expectedLive2DSourceCount) ||
+    (expectedLive2DSourceCount !== null &&
+      expectedLive2DSourceCount > 0 &&
+      hasManifestLive2DReleaseProof(run, expectedLive2DSourceCount)));
 
 const hasReadyManifestFaceLandmarks = (run: ValidationEvidenceManifestRun | undefined): boolean =>
   run?.faceTrackingFaceLandmarkReady === true &&

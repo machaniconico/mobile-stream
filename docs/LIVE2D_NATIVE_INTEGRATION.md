@@ -320,6 +320,32 @@ store start. The TypeScript workflow also performs best-effort cleanup for stale
 or invalid prepared results and for a superseded imported package once no other
 Live2D source references it.
 
+## Runtime evidence and Go Live
+
+The iOS and Android adapters track Live2D evidence in a session window.
+They exclude snapshots marked stale, repeated or older timestamps,
+non-finite or non-positive timestamps, samples more than 10 seconds old,
+and samples more than 60 seconds in the future. The window resets on session
+end, platform changes, or Live2D source-count changes.
+
+The window can settle on its latest `ready` sample even when the final sample
+is `loading`. It requires at least one `ready` sample, only `ready` or
+`loading` statuses, zero render failures across accepted samples, and exactly
+zero or one pending render on the final sample. SDK mode, availability, Core
+version, fingerprint verification, release trust, and renderer backend must
+match between the selected and final samples. A render failure or invalid
+status keeps the window unsettled until it resets. An empty or unsettled
+window cannot establish release proof. Retained release evidence requires
+`ready` output, verified release trust, and the exact production backend
+(`cubism-native-metal` on iOS or `cubism-native-opengles` on Android).
+
+Place one visible Live2D source above the screen capture layer. Go Live
+preflight clears the Live2D readiness warning only when both iOS and Android
+have retained eligible passing runs with passing native runtime, applied
+composition, and release-trusted model, render, pixel, and pose proof. A
+model-package readiness issue keeps the warning active. Private validation
+can start with the warning so the operator can collect that evidence.
+
 ## Renderer completion criteria
 
 Native Live2D is complete only when all of the following are true:
@@ -332,14 +358,13 @@ Native Live2D is complete only when all of the following are true:
    package texture loading affect the encoded output.
 4. Runtime evidence reports model loaded, pose applied, pixel output produced,
    composited source count, failures, render latency, and backend identity.
-5. Release preflight requires that evidence rather than pose delivery alone.
+5. Platform-visible launch preflight, retained avatar-motion validation,
+   the commercial release gate, and its CLI verifier require the release
+   evidence described above. Both platforms must supply qualifying proof.
 6. Physical iOS and Android private streams prove stable output, memory,
    thermals, reconnect behavior, and visual fidelity on YouTube Live and Twitch.
 
-Until those conditions are met, platform-visible Live2D scenes remain blocked
-from public Go Live and PNGTuber is the production fallback. The immediate SDK
-and release-authorization blocker is external to this repository: the licensed
-Cubism Core binaries and Live2D publication approval/reference must be supplied
-through Live2D's licensing and publication process. Repository verification can
-validate their structure after they are supplied, but cannot create or approve
-them.
+Physical-device validation and publication approval remain pending. The
+licensed Cubism Core binaries and publication approval reference come from
+Live2D's licensing and publication process. Repository verification checks the
+supplied SDK and release-trust records.

@@ -855,6 +855,33 @@ describe("stream readiness", () => {
     );
   });
 
+  it("keeps the live2d release-evidence warning for every visible live2d source", () => {
+    const live2d = createSource("live2d");
+    if (live2d.kind !== "live2d") {
+      throw new Error("Expected Live2D source.");
+    }
+    const base = createDefaultScene();
+    const scene = {
+      ...base,
+      sources: [
+        ...base.sources.filter((source) => source.kind === "screen"),
+        {
+          ...live2d,
+          visible: true,
+          modelJsonUri: "file:///private/var/mobile/Containers/Shared/AppGroup/ABCDEF/hiyori/hiyori.model3.json"
+        }
+      ]
+    };
+
+    const report = createReadinessReport(scene, createDefaultStudioProfile());
+
+    const live2dIssues = report.issues.filter((issue) => issue.code === "scene-live2d-preview");
+    expect(live2dIssues).toHaveLength(1);
+    expect(live2dIssues[0]?.severity).toBe("warning");
+    expect(live2dIssues[0]?.message).not.toContain("preview renderer");
+    expect(report.issues.map((issue) => issue.code)).not.toContain("scene-native-composition-preview-only-overlays");
+  });
+
   it("warns when a visible VRM source has no local VRM model package", () => {
     const vrm = createSource("vrm");
     if (vrm.kind !== "vrm") {

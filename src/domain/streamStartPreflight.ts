@@ -1,5 +1,6 @@
 import type { ChatReaderSettings } from "./chatReader";
 import type { FaceTrackingDiagnostics } from "./faceTrackingDiagnostics";
+import { hasLive2DReleaseProof } from "./live2dRendererEvidence";
 import {
   createAudioMonitorSafetyStatus,
   createDefaultAudioRouteState,
@@ -129,6 +130,7 @@ export const createStreamStartPreflightReport = ({
     ...readiness.issues
       .filter((issue) => !shouldReplaceReadinessFaceTrackingIssue(issue, faceTracking))
       .filter((issue) => !shouldSuppressValidatedVrmPreviewIssue(issue, readiness.issues, validationEvidence, faceTracking))
+      .filter((issue) => !shouldSuppressValidatedLive2DPreviewIssue(issue, readiness.issues, validationEvidence))
       .map((issue) => toPreflightIssue(issue, profile)),
     ...createFaceTrackingIssues(faceTracking),
     ...createBroadcastMixerIssues(profile),
@@ -232,6 +234,61 @@ const shouldReplaceReadinessFaceTrackingIssue = (
   issue: ReadinessIssue,
   faceTracking: FaceTrackingDiagnostics | null
 ): boolean => issue.field === "faceTracking" && faceTracking !== null;
+
+export const shouldSuppressValidatedLive2DPreviewIssue = (
+  issue: ReadinessIssue,
+  readinessIssues: ReadinessIssue[],
+  validationEvidence: StreamStartPreflightInput["validationEvidence"]
+): boolean =>
+  issue.code === "scene-live2d-preview" &&
+  !readinessIssues.some((candidate) => candidate.code.startsWith("scene-live2d-model-json-")) &&
+  validationEvidence?.nativeRuntimeIosPass === true &&
+  validationEvidence.nativeRuntimeAndroidPass === true &&
+  hasPlatformLive2DRendererProof(validationEvidence.runManifest, "ios") &&
+  hasPlatformLive2DRendererProof(validationEvidence.runManifest, "android");
+
+const hasPlatformLive2DRendererProof = (
+  runManifest: StreamValidationEvidenceRunManifestItem[],
+  platform: StreamValidationEvidenceRunManifestItem["devicePlatform"]
+): boolean =>
+  runManifest.some(
+    (run) =>
+      run.eligible === true &&
+      run.devicePlatform === platform &&
+      run.result === "pass" &&
+      run.nativeRuntimeStatus === "pass" &&
+      run.nativeRuntimeCompositionStatus === "applied" &&
+      run.nativeRuntimeLive2dSourceCount > 0 &&
+      hasLive2DReleaseProof(
+        {
+          status: run.nativeRuntimeCompositionStatus,
+          appliedCount: run.nativeRuntimeCompositionAppliedCount,
+          skippedCount: run.nativeRuntimeCompositionSkippedCount,
+          skippedKinds: run.nativeRuntimeCompositionSkippedKinds,
+          message: "",
+          live2dSourceCount: run.nativeRuntimeLive2dSourceCount,
+          live2dPosePayloadCount: run.nativeRuntimeLive2dPosePayloadCount,
+          live2dActivePoseCount: run.nativeRuntimeLive2dActivePoseCount,
+          live2dMissingPoseCount: run.nativeRuntimeLive2dMissingPoseCount,
+          live2dRendererStatus: run.nativeRuntimeLive2dRendererStatus ?? undefined,
+          live2dRendererBackend: run.nativeRuntimeLive2dRendererBackend ?? undefined,
+          live2dSdkAvailable: run.nativeRuntimeLive2dSdkAvailable,
+          live2dSdkCoreVersion: run.nativeRuntimeLive2dSdkCoreVersion,
+          live2dSdkFingerprintVerified: run.nativeRuntimeLive2dSdkFingerprintVerified,
+          live2dSdkMode: run.nativeRuntimeLive2dSdkMode,
+          live2dSdkReleaseTrustVerified: run.nativeRuntimeLive2dSdkReleaseTrustVerified,
+          live2dModelLoadedCount: run.nativeRuntimeLive2dModelLoadedCount,
+          live2dRenderedSourceCount: run.nativeRuntimeLive2dRenderedSourceCount,
+          live2dRenderMissingCount: run.nativeRuntimeLive2dRenderMissingCount,
+          live2dRenderFailureCount: run.nativeRuntimeLive2dRenderFailureCount,
+          live2dRenderAttemptCount: run.nativeRuntimeLive2dRenderAttemptCount,
+          live2dRenderSuccessCount: run.nativeRuntimeLive2dRenderSuccessCount,
+          live2dRenderedPixelCount: run.nativeRuntimeLive2dRenderedPixelCount,
+          live2dPoseAppliedSourceCount: run.nativeRuntimeLive2dPoseAppliedSourceCount
+        },
+        platform
+      )
+  );
 
 const shouldSuppressValidatedVrmPreviewIssue = (
   issue: ReadinessIssue,
@@ -422,7 +479,7 @@ const readinessLabel = (issue: ReadinessIssue): string => {
 
 const readinessRecommendation = (issue: ReadinessIssue): string => {
   if (issue.code === "scene-live2d-preview") {
-    return "Use a prepared PNGTuber source for platform-visible production streams until native Live2D Cubism rendering is integrated and validated.";
+    return "Retain passing iOS Metal and Android OpenGL ES validation runs with release-trusted Cubism model, render, pixel, and pose proof. Use a prepared PNGTuber source for public streams while collecting that proof.";
   }
   if (issue.code.startsWith("scene-live2d-model-json-")) {
     return "Import a local Cubism model3.json package before validating Live2D for native production output.";
