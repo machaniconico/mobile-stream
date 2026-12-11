@@ -30,6 +30,12 @@ Unknown or malformed native values are never normalized to a healthy reading. A 
 
 Android classifies `ActivityManager.MemoryInfo.lowMemory` or available memory at/below the system threshold as critical, and available memory within twice that threshold as warning. iOS combines `DispatchSourceMemoryPressure` events with `os_proc_available_memory()` sampling, using 128 MiB as the warning threshold and 64 MiB as the critical threshold; the more severe signal wins.
 
+The iOS Live2D renderer retains its resources on warning alone. It purges on
+critical memory pressure or when reported available memory is below 6 MiB.
+Live2D textures are limited to a 1024-pixel long edge and 16 MiB total decoded
+data, and moc data is limited to 8 MiB. Failed renders may retry after three
+seconds. The publisher's 128 MiB warning and 64 MiB critical thresholds still apply.
+
 ## Official Sources
 
 - Apple ProcessInfo thermal state: https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.property

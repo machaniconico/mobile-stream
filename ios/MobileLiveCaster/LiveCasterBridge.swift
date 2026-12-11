@@ -3534,7 +3534,9 @@ final class LiveCasterNative: RCTEventEmitter {
         let appliedCount = sceneComposition.intValue("appliedCount")
         let stillImageAssetMissingCount = sceneComposition.intValue("stillImageAssetMissingCount")
         let live2dSourceCount = max(0, sceneComposition.intValue("live2dSourceCount"))
-        let live2dRendererStatus = live2dSourceCount > 0 ? "unavailable" : "not-required"
+        let live2dRendererEvidence = LiveCasterLive2DRendererEvidencePolicy.compositionFields(
+            sceneComposition: sceneComposition, sourceCount: live2dSourceCount, stale: stale
+        )
         let parseFailed = sceneComposition.boolValue("parseFailed")
         let compositionStatus: String
         if parseFailed {
@@ -3725,21 +3727,6 @@ final class LiveCasterNative: RCTEventEmitter {
                 "live2dRuntimeStatuses": sceneComposition.stringArrayValue("live2dRuntimeStatuses").map {
                     redactSensitiveText($0, streamKey: streamKey, publishURL: publishURL)
                 },
-                "live2dRendererStatus": live2dRendererStatus,
-                "live2dRendererBackend": "none",
-                "live2dSdkAvailable": false,
-                "live2dSdkCoreVersion": 0,
-                "live2dSdkFingerprintVerified": false,
-                "live2dSdkMode": "none",
-                "live2dSdkReleaseTrustVerified": false,
-                "live2dModelLoadedCount": 0,
-                "live2dRenderedSourceCount": 0,
-                "live2dRenderMissingCount": live2dSourceCount,
-                "live2dRenderFailureCount": 0,
-                "live2dRenderAttemptCount": 0,
-                "live2dRenderSuccessCount": 0,
-                "live2dRenderedPixelCount": 0,
-                "live2dPoseAppliedSourceCount": 0,
                 "vrmSourceCount": sceneComposition.intValue("vrmSourceCount"),
                 "vrmPosePayloadCount": sceneComposition.intValue("vrmPosePayloadCount"),
                 "vrmActivePoseCount": sceneComposition.intValue("vrmActivePoseCount"),
@@ -3784,7 +3771,7 @@ final class LiveCasterNative: RCTEventEmitter {
                 "vrmRenderMissingCount": sceneComposition.intValue("vrmRenderMissingCount"),
                 "vrmRenderFailureCount": sceneComposition.intValue("vrmRenderFailureCount"),
                 "message": redactSensitiveText(sceneComposition.stringValue("message"), streamKey: streamKey, publishURL: publishURL)
-            ],
+            ].merging(live2dRendererEvidence) { _, evidence in evidence },
             "audioProcessing": [
                 "micEffectsSettingsReported": micEffects.hasCompleteMicEffectsSettingsPayload(),
                 "micEffectsEnabled": micEffects.boolValue("enabled"),

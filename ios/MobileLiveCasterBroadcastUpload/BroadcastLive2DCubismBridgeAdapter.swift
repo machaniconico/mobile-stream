@@ -50,16 +50,17 @@ final class BroadcastLive2DCubismBridgeAdapter: BroadcastLive2DCubismBridging {
 }
 
 extension BroadcastLive2DCubismBackendResolver {
+    static let liveSdkStatus: BroadcastLive2DSdkStatus = BroadcastLive2DSdkStatus.normalized(
+        compiledWithSdk: BroadcastLive2DCubismBridge.compiledWithSdk(),
+        coreVersion: BroadcastLive2DCubismBridge.sdkCoreVersion(),
+        fingerprint: BroadcastLive2DCubismBridge.sdkFingerprint(),
+        mode: BroadcastLive2DCubismBridge.sdkMode(),
+        releaseTrustVerified: BroadcastLive2DCubismBridge.sdkReleaseTrustVerified()
+    )
+
     static func live(assetsRoot: URL) -> Self {
-        let sdk = BroadcastLive2DSdkStatus.normalized(
-            compiledWithSdk: BroadcastLive2DCubismBridge.compiledWithSdk(),
-            coreVersion: BroadcastLive2DCubismBridge.sdkCoreVersion(),
-            fingerprint: BroadcastLive2DCubismBridge.sdkFingerprint(),
-            mode: BroadcastLive2DCubismBridge.sdkMode(),
-            releaseTrustVerified: BroadcastLive2DCubismBridge.sdkReleaseTrustVerified()
-        )
         return Self(
-            sdk: sdk, abiVersion: BroadcastLive2DCubismBridge.rendererAbiVersion(), assetsRoot: assetsRoot,
+            sdk: liveSdkStatus, abiVersion: BroadcastLive2DCubismBridge.rendererAbiVersion(), assetsRoot: assetsRoot,
             decoder: BroadcastLive2DTextureDecoder(), makeBridge: { try BroadcastLive2DCubismBridgeAdapter() }
         )
     }

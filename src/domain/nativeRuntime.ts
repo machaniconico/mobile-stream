@@ -289,6 +289,10 @@ export interface NativeRuntimeComposition {
   live2dRenderSuccessCount?: number;
   live2dRenderedPixelCount?: number;
   live2dPoseAppliedSourceCount?: number;
+  live2dRenderCoalescedRequestCount?: number;
+  live2dLastRenderDurationMs?: number;
+  live2dMaxRenderDurationMs?: number;
+  live2dLastRenderFailureCode?: string;
   vrmSourceCount?: number;
   vrmPosePayloadCount?: number;
   vrmActivePoseCount?: number;

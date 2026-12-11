@@ -7,11 +7,10 @@ face-tracking pose through the render graph. Android and iOS can import an entir
 model folder into private native storage so that `.moc3`, textures, expressions,
 motions, physics, and pose files retain their package-relative paths.
 
-Native Cubism pixel rendering is still release-blocked until a licensed official
-Cubism Core distribution and Live2D publication approval are supplied, Core and
-Framework are linked, the renderer reports decoded and composited frame evidence,
-and physical iOS and Android streams pass validation. Pose-payload presence alone
-is not renderer proof.
+Development builds configured with a verified Cubism Native SDK can render
+Live2D pixels on Android and iOS. Public release requires Live2D publication
+approval, a release-trusted SDK, native model/render/pixel evidence, and physical
+stream validation on both platforms.
 
 ## Android OpenGL ES backend
 
@@ -68,6 +67,82 @@ licensed sample. Keep it private and delete it after review.
 `PASS: live2d e2e pipeline-proof-release-blocked` confirms the Android Live2D
 pipeline and every Live2D gate criterion except the release SDK mode and release
 trust checks. Physical-device validation and release-mode SDK proof remain pending.
+
+## iOS Metal backend
+
+The ReplayKit Broadcast Upload Extension uses `cubism-native-metal` in builds
+configured with the verified SDK. The resolver and compositor evidence share
+the same compiled SDK status. The host publishes 19 renderer evidence fields
+under `composition`.
+
+| Fields | Meaning |
+| --- | --- |
+| `live2dRendererStatus`, `live2dRendererBackend` | Renderer readiness and backend identity |
+| `live2dSdkAvailable`, `live2dSdkCoreVersion`, `live2dSdkFingerprintVerified`, `live2dSdkMode`, `live2dSdkReleaseTrustVerified` | Compiled SDK presence, Core version, fingerprint verification, build mode, and release trust |
+| `live2dModelLoadedCount`, `live2dRenderedSourceCount`, `live2dRenderMissingCount`, `live2dPoseAppliedSourceCount` | Sources with loaded models, rendered pixels, missing renders, and applied poses |
+| `live2dRenderFailureCount`, `live2dRenderAttemptCount`, `live2dRenderSuccessCount`, `live2dRenderedPixelCount` | Render outcomes, attempts, and produced pixels |
+| `live2dRenderCoalescedRequestCount`, `live2dLastRenderDurationMs`, `live2dMaxRenderDurationMs`, `live2dLastRenderFailureCode` | Coalesced requests, last and maximum draw duration, and the last bounded failure code |
+
+The host checks each field against its allowed values and accepts only actual
+booleans and integer numbers from 0 through 9,007,199,254,740,991. Invalid
+fields use their fallback, except a present invalid failure code becomes
+`render-failure`. When the runtime snapshot has `stale: true`, all 19 fields
+use fallback F. Renderer status is `unavailable` when there are Live2D sources
+and `not-required` otherwise. The missing-render count equals the Live2D
+source count. Backend, SDK mode, and failure code are `none`. Other numbers are
+zero and all booleans are false. The existing source count, pose payload counts,
+and runtime statuses keep their usual values.
+
+### Local SDK-enabled simulator build (J4)
+
+On a Mac with Xcode and the iOS dependencies installed, point to the licensed
+SDK outside the repository and run:
+
+```sh
+export MLC_LIVE2D_SDK_ROOT=/absolute/path/to/CubismSdkForNative
+export MLC_LIVE2D_SDK_LICENSE_ACCEPTED=1
+MLC_LIVE2D_NATIVE_REQUIRED=1 npm run verify:ios-native
+node scripts/verify-ios-live2d-appex.mjs --expect=sdk
+```
+
+The Extension verifier checks for the `csmGetVersion` symbol and
+`FrameworkMetallibs/MetalShaders.metallib` in the build output.
+
+### Physical iOS device evidence (L1–L7)
+
+Use an SDK-enabled Debug build on a physical iPhone. Import Haru, add one
+visible Live2D source, and activate that scene before starting a private stream.
+The verifier fails if records for scenes with no Live2D nodes (`not-required`)
+are included.
+
+1. **L1, pipeline.** Stream for at least 30 seconds, then collect evidence
+   from the Extension category `LiveCasterLive2DEvidence`. It emits via
+   `Logger.info` in Debug builds only. Recovery of those info-level entries
+   from a physical device is unverified. Extract the JSON message from each
+   entry in capture order so the file contains one JSON object per line.
+   The verifier expects the iOS log prefixes to be removed. Run the command
+   below and expect `pipeline-proof-release-blocked` with exit 0. Release
+   proof remains pending Live2D publication approval and release trust.
+2. **L2, memory.** Record the minimum host-reported `availableMemoryBytes`
+   during the same stream. Confirm the Extension stays alive and the final
+   `lastRenderFailureCode` is `none`.
+3. **L3, latency.** Read the final evidence. Check the steady-state
+   `lastRenderDurationMs` against the provisional 50 ms limit and record
+   `maxRenderDurationMs`.
+4. **L4, host independence.** Terminate the host during the private stream and
+   confirm the stream continues with the avatar still visible at the receiver.
+5. **L5, visual output.** Capture the received image and check that the avatar
+   is upright, has no black or white fringe, and aligns with the scene node bounds.
+6. **L6, dropped frames.** Run 60-second streams with and without Live2D.
+   Confirm the dropped-frame rate rises by at most one percentage point.
+7. **L7, pose.** Open and close your mouth while streaming. Confirm the mouth
+   moves in the received video and `poseAppliedSourceCount` equals 1.
+
+```sh
+node scripts/verify-android-live2d-e2e-evidence.mjs \
+  --evidence=/path/to/live2d-ios-evidence.jsonl \
+  --expected-sources=1 --expected-backend=cubism-native-metal
+```
 
 ## Official SDK boundary
 
@@ -143,9 +218,9 @@ unattested Core binary. Gradle detects release work from the resolved task graph
 including abbreviated task selectors, runs the release verifier, and requires a
 release-mode, release-trusted configuration. Runtime evidence separately retains
 the SDK mode and release-trust result.
-Without the flag, ignored configuration files are not consumed. The generated iOS
-xcconfig is not yet attached to the Broadcast Upload Extension target because
-the Metal renderer bridge is still pending.
+Without the flag, Android ignores the generated configuration. The iOS Broadcast
+Upload Extension consumes the generated xcconfig through its build configuration
+wrappers. An SDK-disabled build uses the stub bridge.
 
 The current official Native Core redistribution list does not include an
 Android `armeabi-v7a` artifact. The app therefore excludes that ABI instead of
