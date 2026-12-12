@@ -98,7 +98,7 @@ internal class AndroidLayeredRigModel private constructor(
 
         private fun JSONObject.eye() = RigEye(getJSONArray("lashLine").point(), getDouble("lashDrop").toFloat())
 
-        private fun decodePng(bytes: ByteArray): DecodedRigPng? {
+        internal fun decodePng(bytes: ByteArray): DecodedRigPng? {
             val options = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
                 inPremultiplied = false

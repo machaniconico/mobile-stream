@@ -120,6 +120,21 @@ data class AndroidStillImageAssetEvidence(
     val compositedPixelCount: Long = 0
 )
 
+data class AndroidLayeredRigSummary(
+    val sourceCount: Int = 0,
+    val ignoredSourceCount: Int = 0,
+    val status: String = "not-required",
+    val renderedSourceCount: Int = 0,
+    val failureCode: String = "none",
+    val path: String = "none",
+    val invalidPoseFieldCount: Int = 0,
+    val renderAttemptCount: Long = 0,
+    val renderSuccessCount: Long = 0,
+    val coalescedPoseCount: Long = 0,
+    val staleDiscardCount: Long = 0,
+    val eglGeneration: Long = 0
+)
+
 data class AndroidCompositionResult(
     val appliedCount: Int,
     val appliedKinds: List<String> = emptyList(),
@@ -135,7 +150,8 @@ data class AndroidCompositionResult(
     val stillImageAssetCompositedCount: Int = 0,
     val stillImageAssetCompositedPixelCount: Long = 0,
     val live2dPoseSummary: AndroidLive2DPoseSummary = AndroidLive2DPoseSummary(),
-    val vrmPoseSummary: AndroidVrmPoseSummary = AndroidVrmPoseSummary()
+    val vrmPoseSummary: AndroidVrmPoseSummary = AndroidVrmPoseSummary(),
+    val layeredRigSummary: AndroidLayeredRigSummary = AndroidLayeredRigSummary()
 ) {
     val summary: String
         get() {
@@ -166,6 +182,9 @@ data class AndroidCompositionResult(
             if (vrmPoseSummary.sourceCount > 0) {
                 evidenceMessages.add("VRM poses ${vrmPoseSummary.activePoseCount}/${vrmPoseSummary.sourceCount} active, payloads ${vrmPoseSummary.posePayloadCount}, missing ${vrmPoseSummary.missingPoseCount}; VRM renderer ${vrmPoseSummary.rendererStatus} ${vrmPoseSummary.rendererBackend}, rendered ${vrmPoseSummary.renderedSourceCount}/${vrmPoseSummary.sourceCount}, models ${vrmPoseSummary.modelLoadedCount}/${vrmPoseSummary.modelUriCount}, bones ${vrmPoseSummary.humanoidBoneCount}, expressions ${vrmPoseSummary.expressionCount}, primitives ${vrmPoseSummary.meshPrimitiveCount}, triangles ${vrmPoseSummary.trianglePrimitiveCount}, unsupported modes ${vrmPoseSummary.unsupportedPrimitiveModeCount}, skinned ${vrmPoseSummary.skinnedMeshPrimitiveCount}, joints ${vrmPoseSummary.skinJointCount}, position accessors ${vrmPoseSummary.positionAccessorCount}, normals ${vrmPoseSummary.normalAccessorCount}, uvs ${vrmPoseSummary.texcoordAccessorCount}, vertices ${vrmPoseSummary.vertexCount}, indices ${vrmPoseSummary.indexCount}, bounds ${vrmPoseSummary.boundsAccessorCount}, skin attrs ${vrmPoseSummary.skinningAttributePrimitiveCount}, morphs ${vrmPoseSummary.morphTargetCount}, materials ${vrmPoseSummary.materialCount}, transparent materials ${vrmPoseSummary.transparentMaterialCount}, textures ${vrmPoseSummary.textureCount}, images ${vrmPoseSummary.imageCount}, unsupported image mimes ${vrmPoseSummary.unsupportedImageMimeCount}, pose bones ${vrmPoseSummary.poseBoneAppliedCount}/${vrmPoseSummary.poseBoneCount}, pose expressions ${vrmPoseSummary.poseExpressionAppliedCount}/${vrmPoseSummary.poseExpressionCount}, failed ${vrmPoseSummary.renderFailureCount}, render attempts ${vrmPoseSummary.renderAttemptCount}, successes ${vrmPoseSummary.renderSuccessCount}, failed attempts ${vrmPoseSummary.renderFailureAttemptCount}, coalesced ${vrmPoseSummary.renderCoalescedRequestCount}, last/max ${vrmPoseSummary.lastRenderDurationMs}/${vrmPoseSummary.maxRenderDurationMs}ms, last failure ${vrmPoseSummary.lastRenderFailureCode}")
             }
+            if (layeredRigSummary.sourceCount > 0) {
+                evidenceMessages.add("Layered rig ${layeredRigSummary.status} ${layeredRigSummary.renderedSourceCount}/${layeredRigSummary.sourceCount}, failure ${layeredRigSummary.failureCode}")
+            }
             return if (evidenceMessages.isEmpty()) base else "$base; ${evidenceMessages.joinToString("; ")}"
         }
 }
@@ -189,10 +208,13 @@ object AndroidSceneCompositor {
         maxBytes = STILL_IMAGE_CACHE_MAX_BYTES,
         sizeOfBytes = ::bitmapByteSize
     )
+    private val layeredRigFilterLock = Any()
+    private var layeredRigFilterState: LayeredRigFilterState? = null
 
     fun setVrmFrameReadyListener(listener: (() -> Unit)?) {
         AndroidVrmRenderer.setFrameReadyListener(listener)
         AndroidLive2DRenderer.setFrameReadyListener(listener)
+        AndroidLayeredRigRuntime.setFrameReadyListener(listener)
     }
 
     fun release() {
@@ -201,6 +223,13 @@ object AndroidSceneCompositor {
         vrmMetadataCache.clear()
         AndroidVrmRenderer.release()
         AndroidLive2DRenderer.release()
+        val attached = synchronized(layeredRigFilterLock) {
+            val previous = layeredRigFilterState
+            layeredRigFilterState = null
+            previous
+        }
+        attached?.filter?.core?.retire()
+        AndroidLayeredRigRuntime.release()
     }
 
     fun prepareCanvas(context: Context, renderGraphJson: String): CanvasComposition {
@@ -225,9 +254,17 @@ object AndroidSceneCompositor {
         val stillImageNodes = overlays.filter(::requiresStillImageAsset)
         val stillImageEvidence = linkedMapOf<String, AndroidStillImageAssetEvidence>()
         val canvasOverlays = mutableListOf<CanvasOverlayItem>()
+        val rigNodeCount = overlays.count { node -> node.kind == LayeredRigSourcePayload.KIND }
+        val rigTarget = overlays.firstOrNull { node -> node.kind == LayeredRigSourcePayload.KIND }
+        var rigAttempt: LayeredRigCanvasAttempt? = null
 
         overlays.forEach { node ->
-            val overlay = createCanvasOverlay(context, node, stillImageEvidence)
+            val overlay = if (node.kind == LayeredRigSourcePayload.KIND) {
+                // Only the first rig by order is live; later ones are skipped with E_RIG_SOURCE_LIMIT.
+                if (node === rigTarget) createLayeredRigCanvasOverlay(context, node).also { rigAttempt = it }.overlay else null
+            } else {
+                createCanvasOverlay(context, node, stillImageEvidence)
+            }
             if (overlay == null) {
                 skippedCount += 1
                 skippedKinds.add(node.kind)
@@ -264,7 +301,8 @@ object AndroidSceneCompositor {
                 stillImageAssetCompositedCount = stillImageEvidence.values.count { evidence -> evidence.loaded && evidence.compositedPixelCount > 0 },
                 stillImageAssetCompositedPixelCount = stillImageEvidence.values.sumOf { evidence -> evidence.compositedPixelCount },
                 live2dPoseSummary = live2dPoseSummary,
-                vrmPoseSummary = vrmPoseSummary
+                vrmPoseSummary = vrmPoseSummary,
+                layeredRigSummary = canvasLayeredRigSummary(rigNodeCount, rigAttempt)
             ),
             overlays = canvasOverlays
         )
@@ -297,6 +335,14 @@ object AndroidSceneCompositor {
         val overlays = renderNodes
             .filter { node -> node.kind != "screen" && (primaryScreenOrder == null || node.order > primaryScreenOrder) }
             .sortedBy { node -> node.order }
+        val rigNodeCount = overlays.count { node -> node.kind == LayeredRigSourcePayload.KIND }
+        val rigTarget = overlays.firstOrNull { node -> node.kind == LayeredRigSourcePayload.KIND }
+        val rigParse = rigTarget?.let { node -> parseLayeredRig(context, node) }
+        val rigStructureKey = rigTarget?.let { node -> layeredRigStructureKey(renderNodes, node, outputWidth, outputHeight) }
+        if (rigTarget != null && rigParse != null && rigStructureKey != null) {
+            applyLayeredRigFastPath(glInterface, renderNodes, rigTarget, rigParse, rigStructureKey, rigNodeCount, outputWidth, outputHeight)
+                ?.let { result -> return result }
+        }
 
         glInterface.clearFilters()
 
@@ -306,13 +352,35 @@ object AndroidSceneCompositor {
         val skippedKinds = underlays.mapTo(linkedSetOf()) { node -> node.kind }
         val stillImageNodes = overlays.filter(::requiresStillImageAsset)
         val stillImageEvidence = linkedMapOf<String, AndroidStillImageAssetEvidence>()
+        var rigAttempt: LayeredRigFilterAttempt? = null
+        var nonRigOverlaySkipped = false
 
         overlays.forEach { node ->
+            if (node.kind == LayeredRigSourcePayload.KIND) {
+                // Only the first rig by order is live; later ones are skipped with E_RIG_SOURCE_LIMIT.
+                val filter = if (node === rigTarget && rigParse != null) {
+                    createLayeredRigFilter(context, node, rigParse, outputWidth, outputHeight)
+                        .also { rigAttempt = it }
+                        .filter
+                } else {
+                    null
+                }
+                if (filter == null) {
+                    skippedCount += 1
+                    skippedKinds.add(node.kind)
+                } else {
+                    glInterface.addFilter(filter)
+                    appliedCount += 1
+                    appliedKinds.add(node.kind)
+                }
+                return@forEach
+            }
             val pngTuberMotion = if (node.kind == "pngtuber") parsePngTuberMotion(node) else null
             val filterItem = createFilter(context, node, stillImageEvidence, pngTuberMotion)
             if (filterItem == null) {
                 skippedCount += 1
                 skippedKinds.add(node.kind)
+                nonRigOverlaySkipped = true
                 return@forEach
             }
 
@@ -332,7 +400,7 @@ object AndroidSceneCompositor {
         )
         val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
 
-        return AndroidCompositionResult(
+        val result = AndroidCompositionResult(
             appliedCount = appliedCount,
             appliedKinds = appliedKinds.sorted(),
             skippedCount = skippedCount,
@@ -346,8 +414,220 @@ object AndroidSceneCompositor {
             stillImageAssetCompositedCount = stillImageEvidence.values.count { evidence -> evidence.loaded && evidence.compositedPixelCount > 0 },
             stillImageAssetCompositedPixelCount = stillImageEvidence.values.sumOf { evidence -> evidence.compositedPixelCount },
             live2dPoseSummary = live2dPoseSummary,
-            vrmPoseSummary = vrmPoseSummary
+            vrmPoseSummary = vrmPoseSummary,
+            layeredRigSummary = rootEncoderLayeredRigSummary(rigNodeCount, rigAttempt)
         )
+        val nextRigState = if (rigStructureKey != null) {
+            LayeredRigFilterState(
+                glInterface = glInterface,
+                structureKey = rigStructureKey,
+                filter = rigAttempt?.filter,
+                fastPathEligible = !nonRigOverlaySkipped && !hasLive2DOrVrm(renderNodes),
+                result = result
+            )
+        } else {
+            null
+        }
+        synchronized(layeredRigFilterLock) { layeredRigFilterState = nextRigState }
+        return result
+    }
+
+    private fun parseLayeredRig(context: Context, node: RenderGraphNode): LayeredRigSourceParse =
+        LayeredRigSourcePayload.parse(node.payload, LayeredRigPackageReferencePolicy.packagesRoot(context.filesDir))
+
+    private fun hasLive2DOrVrm(renderNodes: List<RenderGraphNode>): Boolean =
+        renderNodes.any { node -> node.kind == "live2d" || node.kind == "vrm" }
+
+    /**
+     * Pose/transform-only updates of an attached rig touch no GlInterface method. Any change in structure, in the
+     * GlInterface instance, a Live2D/VRM node (which re-reads frames through a full re-apply), a skipped non-rig
+     * overlay or an unusable core forces the full clearFilters/addFilter path.
+     */
+    private fun applyLayeredRigFastPath(
+        glInterface: GlInterface,
+        renderNodes: List<RenderGraphNode>,
+        rigTarget: RenderGraphNode,
+        rigParse: LayeredRigSourceParse,
+        structureKey: String,
+        rigNodeCount: Int,
+        outputWidth: Int,
+        outputHeight: Int
+    ): AndroidCompositionResult? {
+        val previous = synchronized(layeredRigFilterLock) { layeredRigFilterState } ?: return null
+        if (previous.glInterface !== glInterface || previous.structureKey != structureKey) return null
+        if (!previous.fastPathEligible || hasLive2DOrVrm(renderNodes)) return null
+        val filter = previous.filter ?: return null
+        val core = filter.core
+        if (core.isReleased || core.state.status == "failed") return null
+        val valid = rigParse as? LayeredRigSourceParse.Valid ?: return null
+        core.update(LayeredRigFrameInput(valid.pose, resolveLayeredRigTransform(rigTarget), outputWidth, outputHeight))
+        return previous.result.copy(
+            layeredRigSummary = rootEncoderLayeredRigSummary(rigNodeCount, LayeredRigFilterAttempt(valid, filter, null))
+        )
+    }
+
+    private fun createLayeredRigFilter(
+        context: Context,
+        node: RenderGraphNode,
+        parse: LayeredRigSourceParse,
+        outputWidth: Int,
+        outputHeight: Int
+    ): LayeredRigFilterAttempt {
+        val valid = when (parse) {
+            is LayeredRigSourceParse.Invalid -> return LayeredRigFilterAttempt(parse, null, parse.code)
+            is LayeredRigSourceParse.Valid -> parse
+        }
+        val binding = valid.binding
+        val gpuSession = AndroidLayeredRigRuntime.rootEncoderGpuSession()
+        AndroidLayeredRigRuntime.rootEncoderGpuFailure(binding, AndroidLayeredRigRuntime.nowMs())?.let { code ->
+            return LayeredRigFilterAttempt(valid, null, code)
+        }
+        val model = AndroidLayeredRigRuntime.modelFor(context, binding)
+            ?: return LayeredRigFilterAttempt(valid, null, null)
+        val core = AndroidLayeredRigGlFilterCore(
+            gl = AndroidLayeredRigRuntime.filterGl(),
+            model = model,
+            initialInput = LayeredRigFrameInput(valid.pose, resolveLayeredRigTransform(node), outputWidth, outputHeight),
+            nowSeconds = { SystemClock.elapsedRealtime() / 1000.0 },
+            onStateChanged = { state -> AndroidLayeredRigRuntime.reportRootEncoderGpuState(gpuSession, binding, state) }
+        )
+        return LayeredRigFilterAttempt(valid, AndroidLayeredRigFilterRender(core), null)
+    }
+
+    private fun rootEncoderLayeredRigSummary(rigNodeCount: Int, attempt: LayeredRigFilterAttempt?): AndroidLayeredRigSummary {
+        if (rigNodeCount == 0 || attempt == null) return AndroidLayeredRigSummary()
+        val valid = attempt.parse as? LayeredRigSourceParse.Valid
+        val evidence = if (valid != null) AndroidLayeredRigRuntime.workerEvidence() else AndroidLayeredRigWorkerEvidence()
+        val core = attempt.filter?.core
+        val coreState = core?.state
+        val (status, code) = when {
+            attempt.failureCode != null -> "failed" to attempt.failureCode
+            coreState != null -> when (coreState.status) {
+                "ready" -> "ready" to "none"
+                "failed" -> "failed" to coreState.code
+                else -> "loading" to "none"
+            }
+            evidence.status == "failed" -> "failed" to evidence.failureCode
+            else -> "loading" to "none"
+        }
+        return AndroidLayeredRigSummary(
+            sourceCount = rigNodeCount,
+            ignoredSourceCount = rigNodeCount - 1,
+            status = status,
+            renderedSourceCount = if (status == "ready") 1 else 0,
+            failureCode = code,
+            path = "root-encoder",
+            invalidPoseFieldCount = valid?.invalidPoseFields?.size ?: 0,
+            renderAttemptCount = evidence.renderAttemptCount,
+            renderSuccessCount = evidence.renderSuccessCount,
+            coalescedPoseCount = evidence.coalescedPoseCount,
+            staleDiscardCount = evidence.staleDiscardCount,
+            eglGeneration = core?.eglGeneration ?: 0L
+        )
+    }
+
+    /** Parse, then submit the pose and take whatever frame is already published. Never waits for the worker. */
+    private fun createLayeredRigCanvasOverlay(context: Context, node: RenderGraphNode): LayeredRigCanvasAttempt {
+        val parse = parseLayeredRig(context, node)
+        val valid = parse as? LayeredRigSourceParse.Valid ?: return LayeredRigCanvasAttempt(parse, null)
+        val source = AndroidLayeredRigRuntime.canvasFrameSource(context, valid.binding, valid.pose)
+        val frame = source.latestFrame() ?: return LayeredRigCanvasAttempt(parse, null)
+        val overlay = CanvasOverlayItem(
+            bitmap = frame,
+            transform = resolveLayeredRigTransform(node),
+            fitBitmapToDestination = true,
+            rigFrameSource = source
+        )
+        return LayeredRigCanvasAttempt(parse, overlay)
+    }
+
+    private fun resolveLayeredRigTransform(node: RenderGraphNode): ResolvedOverlayTransform {
+        val transform = node.transform
+        return ResolvedOverlayTransform(
+            x = transform.x.finiteOr(0f).coerceIn(0f, 1f),
+            y = transform.y.finiteOr(0f).coerceIn(0f, 1f),
+            width = transform.width.finiteOr(1f).coerceIn(0.01f, 1f),
+            height = transform.height.finiteOr(1f).coerceIn(0.01f, 1f),
+            rotation = transform.rotation.finiteOr(0f).coerceIn(-180f, 180f),
+            opacity = transform.opacity.finiteOr(0f).coerceIn(0f, 1f)
+        )
+    }
+
+    private fun Float.finiteOr(fallback: Float): Float = if (isFinite()) this else fallback
+
+    private fun canvasLayeredRigSummary(rigNodeCount: Int, attempt: LayeredRigCanvasAttempt?): AndroidLayeredRigSummary {
+        if (rigNodeCount == 0 || attempt == null) return AndroidLayeredRigSummary()
+        val parse = attempt.parse
+        val valid = parse as? LayeredRigSourceParse.Valid
+        val evidence = if (valid != null) AndroidLayeredRigRuntime.workerEvidence() else AndroidLayeredRigWorkerEvidence()
+        val (status, code) = when {
+            parse is LayeredRigSourceParse.Invalid -> "failed" to parse.code
+            attempt.overlay != null -> "ready" to "none"
+            evidence.status == "failed" -> "failed" to evidence.failureCode
+            else -> "loading" to "none"
+        }
+        return AndroidLayeredRigSummary(
+            sourceCount = rigNodeCount,
+            ignoredSourceCount = rigNodeCount - 1,
+            status = status,
+            renderedSourceCount = if (status == "ready") 1 else 0,
+            failureCode = code,
+            path = "canvas",
+            invalidPoseFieldCount = valid?.invalidPoseFields?.size ?: 0,
+            renderAttemptCount = evidence.renderAttemptCount,
+            renderSuccessCount = evidence.renderSuccessCount,
+            coalescedPoseCount = evidence.coalescedPoseCount,
+            staleDiscardCount = evidence.staleDiscardCount,
+            eglGeneration = evidence.eglGeneration
+        )
+    }
+
+    /**
+     * Every node's id/kind/order/transform/payload with JSON keys sorted. The live rig contributes neither its
+     * transform nor its pose keys, so pose/transform-only changes keep the key stable.
+     */
+    private fun layeredRigStructureKey(
+        renderNodes: List<RenderGraphNode>,
+        rigTarget: RenderGraphNode,
+        outputWidth: Int,
+        outputHeight: Int
+    ): String = buildString {
+        append(outputWidth).append('x').append(outputHeight)
+        renderNodes.forEach { node ->
+            val isRig = node === rigTarget
+            append('|').append(JSONObject.quote(node.id))
+            append(',').append(JSONObject.quote(node.kind))
+            append(',').append(node.order)
+            if (!isRig) append(',').append(node.transform)
+            append(',')
+            appendCanonicalJson(node.payload, if (isRig) LayeredRigSourcePayload.POSE_KEYS else emptySet())
+        }
+    }
+
+    private fun StringBuilder.appendCanonicalJson(value: Any?, excludedKeys: Set<String> = emptySet()) {
+        when (value) {
+            null, JSONObject.NULL -> append("null")
+            is JSONObject -> {
+                append('{')
+                val keys = value.keys().asSequence().filter { key -> key !in excludedKeys }.sorted().toList()
+                keys.forEachIndexed { index, key ->
+                    if (index > 0) append(',')
+                    append(JSONObject.quote(key)).append(':')
+                    appendCanonicalJson(value.opt(key))
+                }
+                append('}')
+            }
+            is JSONArray -> {
+                append('[')
+                for (index in 0 until value.length()) {
+                    if (index > 0) append(',')
+                    appendCanonicalJson(value.opt(index))
+                }
+                append(']')
+            }
+            is String -> append(JSONObject.quote(value))
+            else -> append(value.toString())
+        }
     }
 
     private fun createFilter(
@@ -787,6 +1067,11 @@ object AndroidSceneCompositor {
 
                 val frameTime = SystemClock.elapsedRealtime()
                 overlays.forEach { overlay ->
+                    val rigSource = overlay.rigFrameSource
+                    if (rigSource != null) {
+                        drawOverlay(canvas, overlay, rigSource, targetWidth, targetHeight)
+                        return@forEach
+                    }
                     val playback = overlay.captionPlayback
                     val bitmap = if (playback == null) overlay.bitmap else playback.frameAt(frameTime) ?: return@forEach
                     val transform = overlay.transform
@@ -823,6 +1108,53 @@ object AndroidSceneCompositor {
             } finally {
                 overlayPaint.alpha = 255
                 alphaLayer?.let(canvas::restoreToCount)
+            }
+        }
+
+        private fun drawOverlay(
+            canvas: Canvas,
+            overlay: CanvasOverlayItem,
+            rigSource: LayeredRigFrameSource<Bitmap>,
+            targetWidth: Int,
+            targetHeight: Int
+        ) {
+            val transform = overlay.transform
+            val opacity = transform.opacity
+            if (!opacity.isFinite() || opacity <= 0f) return
+            try {
+                // Read the latest published frame at draw time.
+                val bitmap = rigSource.latestFrame() ?: return
+                val left = transform.x * targetWidth
+                val top = transform.y * targetHeight
+                val right = left + transform.width * targetWidth
+                val bottom = top + transform.height * targetHeight
+                val destination = overlay.destinationRect
+                destination.set(left, top, right, bottom)
+                val contentDestination = if (overlay.fitBitmapToDestination) {
+                    val fitted = AvatarIllustrationCanvasGeometry.aspectFitContentRect(
+                        sourceWidth = bitmap.width,
+                        sourceHeight = bitmap.height,
+                        destinationLeft = destination.left,
+                        destinationTop = destination.top,
+                        destinationRight = destination.right,
+                        destinationBottom = destination.bottom
+                    ) ?: return
+                    overlay.contentDestinationRect.apply {
+                        set(fitted.left, fitted.top, fitted.right, fitted.bottom)
+                    }
+                } else {
+                    destination
+                }
+                overlayPaint.alpha = (opacity.coerceIn(0f, 1f) * 255f).roundToInt()
+                val saveCount = canvas.save()
+                try {
+                    canvas.rotate(transform.rotation, destination.centerX(), destination.centerY())
+                    drawCanvasOverlay(canvas, overlay, bitmap, contentDestination)
+                } finally {
+                    canvas.restoreToCount(saveCount)
+                }
+            } catch (_: Exception) {
+                // Skip this rig frame; the next frame tries again.
             }
         }
 
@@ -2259,6 +2591,26 @@ private data class RenderTransform(
     val opacity: Float = 1f
 )
 
+private class LayeredRigCanvasAttempt(
+    val parse: LayeredRigSourceParse,
+    val overlay: CanvasOverlayItem?
+)
+
+private class LayeredRigFilterAttempt(
+    val parse: LayeredRigSourceParse,
+    val filter: AndroidLayeredRigFilterRender?,
+    val failureCode: String?
+)
+
+/** The last full RootEncoder application; the fast path only reuses it for the same GlInterface instance. */
+private class LayeredRigFilterState(
+    val glInterface: GlInterface,
+    val structureKey: String,
+    val filter: AndroidLayeredRigFilterRender?,
+    val fastPathEligible: Boolean,
+    val result: AndroidCompositionResult
+)
+
 private data class RootEncoderFilterItem(
     val filter: BaseObjectFilterRender,
     val aspectFitSourceWidth: Int = 0,
@@ -2270,7 +2622,8 @@ internal class CanvasOverlayItem(
     val transform: ResolvedOverlayTransform,
     val pngTuberDeformation: CanvasPngTuberDeformation? = null,
     val fitBitmapToDestination: Boolean = false,
-    val captionPlayback: AndroidCaptionPlayback<Bitmap>? = null
+    val captionPlayback: AndroidCaptionPlayback<Bitmap>? = null,
+    val rigFrameSource: LayeredRigFrameSource<Bitmap>? = null
 ) {
     val destinationRect = RectF()
     val contentDestinationRect = RectF()
