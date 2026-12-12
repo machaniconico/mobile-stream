@@ -28,6 +28,8 @@ internal data class AndroidLive2DRendererEvidence(
     val renderedPixelCount: Long = 0L,
     val poseAppliedSourceCount: Int = 0,
     val coalescedRequestCount: Long = 0L,
+    val lastRenderDurationMs: Long = 0L,
+    val maxRenderDurationMs: Long = 0L,
     val lastFailureCode: String = "none"
 )
 
@@ -138,6 +140,8 @@ internal class AndroidLive2DRenderCoordinator<F : Any>(
                 renderedPixelCount = rendered.sumOf { it.visiblePixelCount },
                 poseAppliedSourceCount = rendered.count { it.appliedParameterCount > 0 },
                 coalescedRequestCount = counters.coalescedRequestCount,
+                lastRenderDurationMs = counters.lastRenderDurationMs,
+                maxRenderDurationMs = counters.maxRenderDurationMs,
                 lastFailureCode = counters.lastFailureCode
             )
         }
@@ -267,6 +271,10 @@ internal fun mergeLive2DRendererEvidence(
         renderAttemptCount = activeEvidence.renderAttemptCount,
         renderSuccessCount = activeEvidence.renderSuccessCount,
         renderedPixelCount = activeEvidence.renderedPixelCount,
-        poseAppliedSourceCount = activeEvidence.poseAppliedSourceCount
+        poseAppliedSourceCount = activeEvidence.poseAppliedSourceCount,
+        renderCoalescedRequestCount = activeEvidence.coalescedRequestCount,
+        lastRenderDurationMs = activeEvidence.lastRenderDurationMs,
+        maxRenderDurationMs = activeEvidence.maxRenderDurationMs,
+        lastRenderFailureCode = activeEvidence.lastFailureCode
     )
 }

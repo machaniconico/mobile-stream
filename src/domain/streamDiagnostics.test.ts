@@ -1917,27 +1917,28 @@ describe("stream diagnostics", () => {
     });
   });
 
-  it("warns only when Live2D rendering exceeds the 1000 ms latency budget", () => {
+  it.each(["ios", "android"] as const)("warns on %s only when Live2D rendering exceeds the 1000 ms latency budget", (platform) => {
     expect(
-      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dMaxRenderDurationMs: 1_240 }))
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D(platform, { live2dMaxRenderDurationMs: 1_240 }))
     ).toMatchObject({
       code: "native-runtime-live2d-render-latency",
       status: "warn",
       message: expect.stringContaining("1240 ms")
     });
     expect(
-      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D("ios", { live2dMaxRenderDurationMs: 1_000 }))?.status
+      nativeRuntimeCheckFor(nativeRuntimeWithHealthyLive2D(platform, { live2dMaxRenderDurationMs: 1_000 }))?.status
     ).toBe("pass");
   });
 
   it.each([
-    ["with a later success", 5, 4],
-    ["with matching attempt and success counts", 4, 4],
-    ["followed by cancelled renders", 6, 4]
-  ] as const)("warns on a recovered Live2D failure reported by code %s", (_name, attempts, successes) => {
+    ["ios", 5, 4],
+    ["ios", 4, 4],
+    ["ios", 6, 4],
+    ["android", 5, 4]
+  ] as const)("warns on a recovered %s Live2D failure with %i attempts and %i successes", (platform, attempts, successes) => {
     expect(
       nativeRuntimeCheckFor(
-        nativeRuntimeWithHealthyLive2D("ios", {
+        nativeRuntimeWithHealthyLive2D(platform, {
           live2dRenderAttemptCount: attempts,
           live2dRenderSuccessCount: successes,
           live2dLastRenderFailureCode: "model-io"

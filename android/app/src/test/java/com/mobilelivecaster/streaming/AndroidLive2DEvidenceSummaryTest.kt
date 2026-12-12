@@ -58,6 +58,44 @@ class AndroidLive2DEvidenceSummaryTest {
     ) = mergeLive2DRendererEvidence(poseSummary(sourceCount), evidence, sdk)
 
     @Test
+    fun activeRendererMetricsReachTheNativeCompositionSnapshot() {
+        val measured = evidence(status = "ready", backend = Live2DRenderBackendNames.CUBISM_OPENGLES).copy(
+            lastRenderDurationMs = 180L,
+            maxRenderDurationMs = 1_240L,
+            lastFailureCode = "memory-pressure"
+        )
+        val composition = AndroidCompositionResult(
+            appliedCount = 1,
+            skippedCount = 0,
+            skippedKinds = emptySet(),
+            live2dPoseSummary = merge(1, measured, releaseSdk)
+        ).toNativeRuntimeComposition()
+
+        assertEquals(2L, composition.live2dRenderCoalescedRequestCount)
+        assertEquals(180L, composition.live2dLastRenderDurationMs)
+        assertEquals(1_240L, composition.live2dMaxRenderDurationMs)
+        assertEquals("memory-pressure", composition.live2dLastRenderFailureCode)
+    }
+
+    @Test
+    fun inactiveOrUnavailableRendererDoesNotReuseOldMetrics() {
+        val measured = evidence(status = "failed", backend = Live2DRenderBackendNames.CUBISM_OPENGLES).copy(
+            lastRenderDurationMs = 180L,
+            maxRenderDurationMs = 1_240L,
+            lastFailureCode = "model-io"
+        )
+        listOf(
+            merge(0, measured, releaseSdk),
+            merge(1, measured.copy(backendAvailable = false), releaseSdk)
+        ).forEach { summary ->
+            assertEquals(0L, summary.renderCoalescedRequestCount)
+            assertEquals(0L, summary.lastRenderDurationMs)
+            assertEquals(0L, summary.maxRenderDurationMs)
+            assertEquals("none", summary.lastRenderFailureCode)
+        }
+    }
+
+    @Test
     fun zeroSourcesIsNotRequired() {
         val merged = merge(0, AndroidLive2DRendererEvidence(), noSdk)
         assertEquals("not-required", merged.rendererStatus)
