@@ -102,3 +102,14 @@ describe("live2d evidence tracker wiring", () => {
     expect(referencing).toEqual(["domain/live2dRendererEvidence.ts", ...adapters]);
   });
 });
+
+describe("live2d adapter fail-closed counts", () => {
+  it.each(adapters)("%s preserves omitted Live2D failure and missing-pose counts instead of defaulting to 0", (path) => {
+    const source = read(path);
+    for (const field of ["live2dRenderFailureCount", "live2dMissingPoseCount"]) {
+      expect(source).toContain(`${field}: runtime.composition?.${field},`);
+      expect(source).not.toMatch(new RegExp(`${field}: runtime\\.composition\\?\\.${field} \\?\\?`, "u"));
+    }
+  });
+});
+

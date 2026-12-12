@@ -18,6 +18,16 @@ import {
   createFaceTrackingDiagnostics,
   type FaceTrackingDiagnostics
 } from "./faceTrackingDiagnostics";
+import {
+  assessLive2DRendering,
+  describeLive2DRendererTelemetry,
+  omitUnmanagedLive2DFields,
+  safeCompositionMessage,
+  safeNativeRuntimeMessage,
+  sanitizeLive2DCompositionForExport,
+  sanitizeLive2DExportTree,
+  withheldLive2DCompositionMessage
+} from "./live2dRendererEvidence";
 import type { LiveCaptionState } from "./liveCaption";
 import {
   createLiveCaptionDiagnostics,
@@ -652,10 +662,12 @@ export const serializeStreamDiagnosticReport = (
   options: StreamDiagnosticReportExportOptions = {}
 ): string =>
   JSON.stringify(
-    restoreDiagnosticReportExportFields(
-      redactSecretsFromPersistedValue(report, options.secrets ?? []),
-      report,
-      options.secrets ?? []
+    sanitizeDiagnosticReportLive2DFields(
+      restoreDiagnosticReportExportFields(
+        redactSecretsFromPersistedValue(report, options.secrets ?? []),
+        report,
+        options.secrets ?? []
+      )
     ),
     null,
     2
@@ -665,7 +677,11 @@ export const formatStreamDiagnosticReport = (
   report: StreamDiagnosticReport,
   options: StreamDiagnosticReportExportOptions = {}
 ): string => {
-  const diagnostics = report.diagnostics;
+  // Session summaries, validation runs and the manifest carry Live2D telemetry; the live composition is bounded per line.
+  const diagnostics = {
+    ...sanitizeLive2DExportTree(report.diagnostics),
+    nativeRuntime: report.diagnostics.nativeRuntime
+  };
   const generatedAt = new Date(report.generatedAt);
   const platformPublishingFreshness = assessPlatformPublishingFreshness(diagnostics.platformPublishing, generatedAt);
   const playbackCapture = assessAndroidPlaybackCapture(diagnostics.nativeRuntime?.audioProcessing);
@@ -730,19 +746,20 @@ export const formatStreamDiagnosticReport = (
     `- Adaptive bitrate last decision: ${formatNativeBitrateLastDecision(diagnostics.nativeRuntime)}`,
     `- Media continuity: ${diagnostics.nativeRuntime?.continuity?.status ?? "unknown"} / current ${diagnostics.nativeRuntime?.continuity?.videoStallDurationMs ?? 0}ms video ${diagnostics.nativeRuntime?.continuity?.audioStallDurationMs ?? 0}ms audio / incidents ${diagnostics.nativeRuntime?.continuity?.videoStallCount ?? 0} video ${diagnostics.nativeRuntime?.continuity?.audioStallCount ?? 0} audio / max ${diagnostics.nativeRuntime?.continuity?.maxVideoStallDurationMs ?? 0}ms video ${diagnostics.nativeRuntime?.continuity?.maxAudioStallDurationMs ?? 0}ms audio`,
     `- A/V sync: ${diagnostics.nativeRuntime?.avSync?.status ?? "unknown"} / skew ${diagnostics.nativeRuntime?.avSync?.skewMs ?? 0}ms / max ${diagnostics.nativeRuntime?.avSync?.maxAbsSkewMs ?? 0}ms / samples ${diagnostics.nativeRuntime?.avSync?.sampleCount ?? 0} / incidents ${diagnostics.nativeRuntime?.avSync?.outOfSyncIncidentCount ?? 0} / critical ${diagnostics.nativeRuntime?.avSync?.criticalIncidentCount ?? 0}`,
-    `- Composition: ${diagnostics.nativeRuntime?.composition.status ?? "-"} / ${diagnostics.nativeRuntime?.composition.message || "-"}`,
+    `- Composition: ${diagnostics.nativeRuntime?.composition.status ?? "-"} / ${(diagnostics.nativeRuntime && safeCompositionMessage(diagnostics.nativeRuntime)) || "-"}`,
     `- Scene transition: ${formatNativeSceneTransitionMetric(diagnostics.nativeRuntime?.composition)}`,
     `- Device resources: ${formatNativeDeviceResources(diagnostics.nativeRuntime)}`,
     `- Composition overlays: applied ${diagnostics.nativeRuntime?.composition.appliedCount ?? 0}${formatKinds(diagnostics.nativeRuntime?.composition.appliedKinds)} / skipped ${diagnostics.nativeRuntime?.composition.skippedCount ?? 0}${formatKinds(diagnostics.nativeRuntime?.composition.skippedKinds)}`,
     `- Composition assets: ${diagnostics.nativeRuntime?.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.stillImageAssetCount ?? 0} loaded / ${diagnostics.nativeRuntime?.composition.stillImageAssetDecodedCount ?? 0} decoded / decoded pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetDecodedPixelCount ?? 0} / ${diagnostics.nativeRuntime?.composition.stillImageAssetCompositedCount ?? 0} composited / composited pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetCompositedPixelCount ?? 0} / runtime ${diagnostics.nativeRuntime?.composition.runtimeCompositorBackend ?? "none"} ${diagnostics.nativeRuntime?.composition.runtimeCompositedFrameCount ?? 0} frames ${diagnostics.nativeRuntime?.composition.runtimeDroppedFrameCount ?? 0} dropped ${diagnostics.nativeRuntime?.composition.runtimeCompositionFailureCount ?? 0} failures live reloads ${diagnostics.nativeRuntime?.composition.liveRenderGraphReloadCount ?? 0} rejected ${diagnostics.nativeRuntime?.composition.liveRenderGraphRejectedUpdateCount ?? 0} / ${diagnostics.nativeRuntime?.composition.stillImageAssetMissingCount ?? 0} missing / app-group ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupCount ?? 0} loaded / ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded / decoded pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} / ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited / composited pixels ${diagnostics.nativeRuntime?.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0}`,
-    `- Composition Live2D: ${diagnostics.nativeRuntime?.composition.live2dActivePoseCount ?? 0}/${diagnostics.nativeRuntime?.composition.live2dSourceCount ?? 0} active / payloads ${diagnostics.nativeRuntime?.composition.live2dPosePayloadCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.live2dMissingPoseCount ?? 0}`,
+    `- Composition Live2D: ${formatLive2DPoseReport(diagnostics.nativeRuntime)}`,
+    `- Composition Live2D renderer: ${formatLive2DRendererReport(diagnostics.nativeRuntime)}`,
     `- Composition VRM: ${diagnostics.nativeRuntime?.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0} active / payloads ${diagnostics.nativeRuntime?.composition.vrmPosePayloadCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.vrmMissingPoseCount ?? 0}`,
     `- Composition VRM renderer: ${diagnostics.nativeRuntime?.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "-")} / ${diagnostics.nativeRuntime?.composition.vrmRendererBackend ?? "-"} / rendered ${diagnostics.nativeRuntime?.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0} / models ${diagnostics.nativeRuntime?.composition.vrmModelLoadedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmModelUriCount ?? 0} / versions ${(diagnostics.nativeRuntime?.composition.vrmModelVersions ?? []).join("/") || "-"} / bones ${diagnostics.nativeRuntime?.composition.vrmHumanoidBoneCount ?? 0} / expressions ${diagnostics.nativeRuntime?.composition.vrmExpressionCount ?? 0} / primitives ${diagnostics.nativeRuntime?.composition.vrmMeshPrimitiveCount ?? 0} / triangles ${diagnostics.nativeRuntime?.composition.vrmTrianglePrimitiveCount ?? 0} / unsupported modes ${diagnostics.nativeRuntime?.composition.vrmUnsupportedPrimitiveModeCount ?? 0} / skinned ${diagnostics.nativeRuntime?.composition.vrmSkinnedMeshPrimitiveCount ?? 0} / joints ${diagnostics.nativeRuntime?.composition.vrmSkinJointCount ?? 0} / position accessors ${diagnostics.nativeRuntime?.composition.vrmPositionAccessorCount ?? 0} / normals ${diagnostics.nativeRuntime?.composition.vrmNormalAccessorCount ?? 0} / uvs ${diagnostics.nativeRuntime?.composition.vrmTexcoordAccessorCount ?? 0} / vertices ${diagnostics.nativeRuntime?.composition.vrmVertexCount ?? 0} / indices ${diagnostics.nativeRuntime?.composition.vrmIndexCount ?? 0} / bounds ${diagnostics.nativeRuntime?.composition.vrmBoundsAccessorCount ?? 0} / skin attrs ${diagnostics.nativeRuntime?.composition.vrmSkinningAttributePrimitiveCount ?? 0} / morphs ${diagnostics.nativeRuntime?.composition.vrmMorphTargetCount ?? 0} / materials ${diagnostics.nativeRuntime?.composition.vrmMaterialCount ?? 0} / transparent materials ${diagnostics.nativeRuntime?.composition.vrmTransparentMaterialCount ?? 0} / textures ${diagnostics.nativeRuntime?.composition.vrmTextureCount ?? 0} / images ${diagnostics.nativeRuntime?.composition.vrmImageCount ?? 0} / unsupported image mimes ${diagnostics.nativeRuntime?.composition.vrmUnsupportedImageMimeCount ?? 0} / pose bones ${diagnostics.nativeRuntime?.composition.vrmPoseBoneAppliedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmPoseBoneCount ?? 0} / pose expressions ${diagnostics.nativeRuntime?.composition.vrmPoseExpressionAppliedCount ?? 0}/${diagnostics.nativeRuntime?.composition.vrmPoseExpressionCount ?? 0} / missing ${diagnostics.nativeRuntime?.composition.vrmRenderMissingCount ?? Math.max(0, (diagnostics.nativeRuntime?.composition.vrmSourceCount ?? 0) - (diagnostics.nativeRuntime?.composition.vrmRenderedSourceCount ?? 0))} / failed ${diagnostics.nativeRuntime?.composition.vrmRenderFailureCount ?? 0} / attempts ${diagnostics.nativeRuntime?.composition.vrmRenderAttemptCount ?? 0} success ${diagnostics.nativeRuntime?.composition.vrmRenderSuccessCount ?? 0} failed ${diagnostics.nativeRuntime?.composition.vrmRenderFailureAttemptCount ?? 0} coalesced ${diagnostics.nativeRuntime?.composition.vrmRenderCoalescedRequestCount ?? 0} / last-max ${diagnostics.nativeRuntime?.composition.vrmLastRenderDurationMs ?? 0}-${diagnostics.nativeRuntime?.composition.vrmMaxRenderDurationMs ?? 0}ms / last failure ${normalizeNativeVrmRenderFailureCode(diagnostics.nativeRuntime?.composition.vrmLastRenderFailureCode)}`,
     `- Native frames: ${diagnostics.nativeRuntime?.videoFrames ?? 0} video / ${diagnostics.nativeRuntime?.publisher.sentAudioFrames ?? 0} audio sent`,
     `- Native encoded bytes: ${diagnostics.nativeRuntime?.encodedBytes ?? 0}`,
     `- Native drops: ${diagnostics.nativeRuntime?.droppedFrames ?? 0} video / ${diagnostics.nativeRuntime?.publisher.droppedAudioFrames ?? 0} audio`,
     `- Stale: ${diagnostics.nativeRuntime?.stale ? "yes" : "no"}`,
-    `- Message: ${diagnostics.nativeRuntime?.message || "-"}`,
+    `- Message: ${(diagnostics.nativeRuntime && safeNativeRuntimeMessage(diagnostics.nativeRuntime)) || "-"}`,
     "",
     "Recovery",
     `- Mode: ${diagnostics.recovery.mode}`,
@@ -1024,6 +1041,106 @@ const restoreDiagnosticReportExportFields = (
   };
 };
 
+// NativeRuntimeComposition holds only primitives and primitive lists. A nested object (for example a reference back to
+// an earlier, unsanitized copy of the composition made before export) would carry the raw native message past the
+// withholding below, so it is dropped rather than copied.
+const keepPrimitiveCompositionFields = <T extends object>(composition: T): T =>
+  Object.fromEntries(
+    Object.entries(composition).flatMap(([key, item]) =>
+      Array.isArray(item)
+        ? [[key, item.filter((entry) => entry === null || typeof entry !== "object")]]
+        : item !== null && typeof item === "object"
+          ? []
+          : [[key, item]]
+    )
+  ) as T;
+
+/** Native runtime copy that is safe to export: Live2D fields bounded and failing Live2D composition messages withheld. */
+export const sanitizeNativeRuntimeLive2DForExport = <T extends NativeRuntimeTelemetry | null | undefined>(
+  nativeRuntime: T
+): T => {
+  if (!nativeRuntime) {
+    return nativeRuntime;
+  }
+  // Deep-copy first so cyclic references back to the original runtime or composition (which still carry the
+  // unsanitized native message) are dropped instead of surviving inside the shallow copy below.
+  const { nativeRuntime: tree } = sanitizeLive2DExportTree({ nativeRuntime });
+  const withheld =
+    nativeRuntime.composition && tree.composition
+      ? withholdAliasedCompositionMessages(omitUnmanagedLive2DFields(tree), nativeRuntime)
+      : omitUnmanagedLive2DFields(tree);
+  return (
+    nativeRuntime.composition && tree.composition
+      ? {
+          ...withheld,
+          composition: {
+            ...sanitizeLive2DCompositionForExport(keepPrimitiveCompositionFields(tree.composition)),
+            // Assessed on the original telemetry so the withholding decision matches the health check.
+            message: safeCompositionMessage(nativeRuntime)
+          }
+        }
+      : withheld
+  ) as T;
+};
+
+/**
+ * Copies of the composition can survive elsewhere in the runtime (for example `runtime.extra = runtime.composition`,
+ * which the secret redaction pass turns into an independent copy). Withhold the runtime message and nested messages
+ * that repeat the native text or accompany failing or incomplete Live2D telemetry.
+ */
+const withholdAliasedCompositionMessages = <T extends object>(tree: T, nativeRuntime: NativeRuntimeTelemetry): T => {
+  if (!assessLive2DRendering(nativeRuntime).withholdMessage) {
+    return tree;
+  }
+  const rawMessage: unknown = nativeRuntime.composition.message;
+  const ancestors = new WeakSet<object>();
+  const maxDepth = 64;
+  const scrub = (node: unknown, depth: number): unknown => {
+    if (node === null || typeof node !== "object") {
+      return node;
+    }
+    if (ancestors.has(node) || depth >= maxDepth) {
+      return undefined;
+    }
+    ancestors.add(node);
+    try {
+      if (Array.isArray(node)) {
+        return node.map((item) => scrub(item, depth + 1));
+      }
+      const record = node as Record<string, unknown>;
+      const scrubbed = Object.fromEntries(Object.entries(record).map(([key, item]) => [key, scrub(item, depth + 1)]));
+      if (depth === 0) {
+        return { ...scrubbed, message: withheldLive2DCompositionMessage };
+      }
+      const message = record.message;
+      if (typeof message !== "string" || message === withheldLive2DCompositionMessage) {
+        return scrubbed;
+      }
+      const repeatsRawMessage = typeof rawMessage === "string" && rawMessage !== "" && message === rawMessage;
+      const failingLive2D =
+        Object.keys(record).some((key) => /live2d/i.test(key)) &&
+        assessLive2DRendering({
+          ...nativeRuntime,
+          composition: record as unknown as NativeRuntimeTelemetry["composition"]
+        }).withholdMessage;
+      return repeatsRawMessage || failingLive2D ? { ...scrubbed, message: withheldLive2DCompositionMessage } : scrubbed;
+    } finally {
+      ancestors.delete(node);
+    }
+  };
+  return scrub(tree, 0) as T;
+};
+
+// Live2D telemetry also reaches the report through session summaries, validation runs and the run manifest.
+const sanitizeDiagnosticReportLive2DFields = (report: StreamDiagnosticReport): StreamDiagnosticReport =>
+  sanitizeLive2DExportTree({
+    ...report,
+    diagnostics: {
+      ...report.diagnostics,
+      nativeRuntime: sanitizeNativeRuntimeLive2DForExport(report.diagnostics.nativeRuntime)
+    }
+  });
+
 const restoreDiagnosticValidationManifestFingerprints = (
   redactedManifest: StreamDiagnostics["validationEvidence"]["runManifest"],
   originalManifest: StreamDiagnostics["validationEvidence"]["runManifest"],
@@ -1175,9 +1292,39 @@ const formatVrmRuntimeRenderabilityEvidence = (runtime: VrmRuntimeRenderabilityE
 
 const formatKinds = (kinds: string[] | undefined): string => (kinds && kinds.length > 0 ? ` kinds ${kinds.join("/")}` : "");
 
+// With active Live2D sources an omitted count is not evidence of zero; without sources the line stays a plain 0.
+const formatLive2DReportedCount = (
+  value: unknown,
+  reported: boolean,
+  count: number,
+  sourceCount: number
+): string => (reported || sourceCount <= 0 ? `${count}` : value === undefined || value === null ? "unreported" : "invalid");
+
+const formatLive2DPoseReport = (runtime: NativeRuntimeTelemetry | null | undefined): string => {
+  const renderer = describeLive2DRendererTelemetry(runtime?.composition ?? {});
+  const missing = formatLive2DReportedCount(
+    runtime?.composition.live2dMissingPoseCount,
+    renderer.missingPoseCountReported,
+    renderer.missingPoseCount,
+    renderer.sourceCount
+  );
+  return `${renderer.activePoseCount}/${renderer.sourceCount} active / payloads ${renderer.posePayloadCount} / missing ${missing}`;
+};
+
+const formatLive2DRendererReport = (runtime: NativeRuntimeTelemetry | null | undefined): string => {
+  const renderer = describeLive2DRendererTelemetry(runtime?.composition ?? {});
+  const failed = formatLive2DReportedCount(
+    runtime?.composition.live2dRenderFailureCount,
+    renderer.failureCountReported,
+    renderer.failureCount,
+    renderer.sourceCount
+  );
+  return `${renderer.status} / ${renderer.backend} / sdk ${renderer.sdkAvailable ? "available" : "unavailable"} version ${renderer.sdkCoreVersion} trust ${renderer.sdkTrustLevel} / rendered ${renderer.renderedSourceCount}/${renderer.sourceCount} / models ${renderer.modelLoadedCount}/${renderer.sourceCount} / rendered pixels ${renderer.renderedPixelCount} / missing ${renderer.missingCount} / failed ${failed} / attempts ${renderer.attemptCount} success ${renderer.successCount} coalesced ${renderer.coalescedRequestCount} / last-max ${renderer.lastRenderDurationMs}-${renderer.maxRenderDurationMs}ms / last failure ${renderer.lastFailureCode}`;
+};
+
 const formatSessionNativeRuntime = (summary: StreamSessionSummary): string =>
   summary.nativeRuntime
-    ? `${summary.nativeRuntime.status} / ${summary.nativeRuntime.platform} / ${summary.nativeRuntime.publisherState || "-"} / queue ${summary.nativeRuntime.queuedItems}/${summary.nativeRuntime.cacheSize} / overlays applied ${summary.nativeRuntime.compositionAppliedCount}${formatKinds(summary.nativeRuntime.compositionAppliedKinds)} skipped ${summary.nativeRuntime.compositionSkippedCount}${formatKinds(summary.nativeRuntime.compositionSkippedKinds)} / assets ${summary.nativeRuntime.stillImageAssetLoadedCount}/${summary.nativeRuntime.stillImageAssetCount} loaded / ${summary.nativeRuntime.stillImageAssetDecodedCount} decoded / decoded pixels ${summary.nativeRuntime.stillImageAssetDecodedPixelCount} / ${summary.nativeRuntime.stillImageAssetCompositedCount} composited / composited pixels ${summary.nativeRuntime.stillImageAssetCompositedPixelCount} / runtime ${summary.nativeRuntime.runtimeCompositorBackend} ${summary.nativeRuntime.runtimeCompositedFrameCount} frames ${summary.nativeRuntime.runtimeDroppedFrameCount} dropped ${summary.nativeRuntime.runtimeCompositionFailureCount} failures live reloads ${summary.nativeRuntime.liveRenderGraphReloadCount} rejected ${summary.nativeRuntime.liveRenderGraphRejectedUpdateCount} / ${summary.nativeRuntime.stillImageAssetMissingCount} missing / app-group ${summary.nativeRuntime.stillImageAssetAppGroupLoadedCount}/${summary.nativeRuntime.stillImageAssetAppGroupCount} loaded / ${summary.nativeRuntime.stillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${summary.nativeRuntime.stillImageAssetAppGroupDecodedPixelCount} / ${summary.nativeRuntime.stillImageAssetAppGroupCompositedCount} composited / composited pixels ${summary.nativeRuntime.stillImageAssetAppGroupCompositedPixelCount} / live2d ${summary.nativeRuntime.live2dActivePoseCount}/${summary.nativeRuntime.live2dSourceCount} active payloads ${summary.nativeRuntime.live2dPosePayloadCount} missing ${summary.nativeRuntime.live2dMissingPoseCount} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} missing ${summary.nativeRuntime.vrmMissingPoseCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} versions ${summary.nativeRuntime.vrmModelVersions.join("/") || "-"} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${summary.nativeRuntime.vrmExpressionCount} ${formatVrmRuntimeRenderabilityEvidence(summary.nativeRuntime)} pose bones ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} pose expressions ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio`
+    ? `${summary.nativeRuntime.status} / ${summary.nativeRuntime.platform} / ${summary.nativeRuntime.publisherState || "-"} / queue ${summary.nativeRuntime.queuedItems}/${summary.nativeRuntime.cacheSize} / overlays applied ${summary.nativeRuntime.compositionAppliedCount}${formatKinds(summary.nativeRuntime.compositionAppliedKinds)} skipped ${summary.nativeRuntime.compositionSkippedCount}${formatKinds(summary.nativeRuntime.compositionSkippedKinds)} / assets ${summary.nativeRuntime.stillImageAssetLoadedCount}/${summary.nativeRuntime.stillImageAssetCount} loaded / ${summary.nativeRuntime.stillImageAssetDecodedCount} decoded / decoded pixels ${summary.nativeRuntime.stillImageAssetDecodedPixelCount} / ${summary.nativeRuntime.stillImageAssetCompositedCount} composited / composited pixels ${summary.nativeRuntime.stillImageAssetCompositedPixelCount} / runtime ${summary.nativeRuntime.runtimeCompositorBackend} ${summary.nativeRuntime.runtimeCompositedFrameCount} frames ${summary.nativeRuntime.runtimeDroppedFrameCount} dropped ${summary.nativeRuntime.runtimeCompositionFailureCount} failures live reloads ${summary.nativeRuntime.liveRenderGraphReloadCount} rejected ${summary.nativeRuntime.liveRenderGraphRejectedUpdateCount} / ${summary.nativeRuntime.stillImageAssetMissingCount} missing / app-group ${summary.nativeRuntime.stillImageAssetAppGroupLoadedCount}/${summary.nativeRuntime.stillImageAssetAppGroupCount} loaded / ${summary.nativeRuntime.stillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${summary.nativeRuntime.stillImageAssetAppGroupDecodedPixelCount} / ${summary.nativeRuntime.stillImageAssetAppGroupCompositedCount} composited / composited pixels ${summary.nativeRuntime.stillImageAssetAppGroupCompositedPixelCount} / live2d ${summary.nativeRuntime.live2dActivePoseCount}/${summary.nativeRuntime.live2dSourceCount} active payloads ${summary.nativeRuntime.live2dPosePayloadCount} missing ${summary.nativeRuntime.live2dMissingPoseCount ?? (summary.nativeRuntime.live2dSourceCount > 0 ? "unreported" : 0)} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} missing ${summary.nativeRuntime.vrmMissingPoseCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} versions ${summary.nativeRuntime.vrmModelVersions.join("/") || "-"} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${summary.nativeRuntime.vrmExpressionCount} ${formatVrmRuntimeRenderabilityEvidence(summary.nativeRuntime)} pose bones ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} pose expressions ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio`
     : "-";
 
 const formatValidationEvidenceRunManifest = (
@@ -1214,7 +1361,7 @@ const formatValidationEvidenceRunManifest = (
 
 const formatValidationNativeRuntime = (diagnostics: StreamDiagnostics): string =>
   diagnostics.validationEvidence.latestNativeRuntime
-    ? `${diagnostics.validationEvidence.nativeRuntimeRunCount} retained / ${diagnostics.validationEvidence.nativeRuntimeReadyCount} ready / ${diagnostics.validationEvidence.nativeRuntimeWarningCount} warn / ${diagnostics.validationEvidence.nativeRuntimeFailureCount} fail / iOS ${diagnostics.validationEvidence.nativeRuntimeIosPass ? "pass" : "missing"} / Android ${diagnostics.validationEvidence.nativeRuntimeAndroidPass ? "pass" : "missing"} / latest ${diagnostics.validationEvidence.latestNativeRuntime.status} ${diagnostics.validationEvidence.latestNativeRuntime.platform} / sent ${diagnostics.validationEvidence.latestNativeRuntime.sentVideoFrames} video ${diagnostics.validationEvidence.latestNativeRuntime.sentAudioFrames} audio / bytes ${diagnostics.validationEvidence.latestNativeRuntime.bytesWritten} / frame interval ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalSampleCount} samples avg ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalAverageMs}ms max ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalMaxMs}ms jitter ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalJitterMs}ms / queue ${diagnostics.validationEvidence.latestNativeRuntime.queuedItems}/${diagnostics.validationEvidence.latestNativeRuntime.cacheSize} / overlays applied ${diagnostics.validationEvidence.latestNativeRuntime.compositionAppliedCount}${formatKinds(diagnostics.validationEvidence.latestNativeRuntime.compositionAppliedKinds)} skipped ${diagnostics.validationEvidence.latestNativeRuntime.compositionSkippedCount}${formatKinds(diagnostics.validationEvidence.latestNativeRuntime.compositionSkippedKinds)} / assets ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetLoadedCount}/${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetCount} loaded / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetDecodedCount} decoded / decoded pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetDecodedPixelCount} / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetCompositedCount} composited / composited pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetCompositedPixelCount} / runtime ${diagnostics.validationEvidence.latestNativeRuntime.runtimeCompositorBackend} ${diagnostics.validationEvidence.latestNativeRuntime.runtimeCompositedFrameCount} frames ${diagnostics.validationEvidence.latestNativeRuntime.runtimeDroppedFrameCount} dropped ${diagnostics.validationEvidence.latestNativeRuntime.runtimeCompositionFailureCount} failures live reloads ${diagnostics.validationEvidence.latestNativeRuntime.liveRenderGraphReloadCount} rejected ${diagnostics.validationEvidence.latestNativeRuntime.liveRenderGraphRejectedUpdateCount} / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetMissingCount} missing / app-group ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupLoadedCount}/${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupCount} loaded / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupDecodedPixelCount} / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupCompositedCount} composited / composited pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupCompositedPixelCount} / live2d ${diagnostics.validationEvidence.latestNativeRuntime.live2dActivePoseCount}/${diagnostics.validationEvidence.latestNativeRuntime.live2dSourceCount} active payloads ${diagnostics.validationEvidence.latestNativeRuntime.live2dPosePayloadCount} missing ${diagnostics.validationEvidence.latestNativeRuntime.live2dMissingPoseCount} / vrm ${diagnostics.validationEvidence.latestNativeRuntime.vrmActivePoseCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmSourceCount} active payloads ${diagnostics.validationEvidence.latestNativeRuntime.vrmPosePayloadCount} missing ${diagnostics.validationEvidence.latestNativeRuntime.vrmMissingPoseCount} renderer ${diagnostics.validationEvidence.latestNativeRuntime.vrmRendererStatus} ${diagnostics.validationEvidence.latestNativeRuntime.vrmRenderedSourceCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmSourceCount} models ${diagnostics.validationEvidence.latestNativeRuntime.vrmModelLoadedCount} versions ${diagnostics.validationEvidence.latestNativeRuntime.vrmModelVersions.join("/") || "-"} bones ${diagnostics.validationEvidence.latestNativeRuntime.vrmHumanoidBoneCount} expressions ${diagnostics.validationEvidence.latestNativeRuntime.vrmExpressionCount} ${formatVrmRuntimeRenderabilityEvidence(diagnostics.validationEvidence.latestNativeRuntime)} pose bones ${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseBoneAppliedCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseBoneCount} pose expressions ${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseExpressionAppliedCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseExpressionCount}`
+    ? `${diagnostics.validationEvidence.nativeRuntimeRunCount} retained / ${diagnostics.validationEvidence.nativeRuntimeReadyCount} ready / ${diagnostics.validationEvidence.nativeRuntimeWarningCount} warn / ${diagnostics.validationEvidence.nativeRuntimeFailureCount} fail / iOS ${diagnostics.validationEvidence.nativeRuntimeIosPass ? "pass" : "missing"} / Android ${diagnostics.validationEvidence.nativeRuntimeAndroidPass ? "pass" : "missing"} / latest ${diagnostics.validationEvidence.latestNativeRuntime.status} ${diagnostics.validationEvidence.latestNativeRuntime.platform} / sent ${diagnostics.validationEvidence.latestNativeRuntime.sentVideoFrames} video ${diagnostics.validationEvidence.latestNativeRuntime.sentAudioFrames} audio / bytes ${diagnostics.validationEvidence.latestNativeRuntime.bytesWritten} / frame interval ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalSampleCount} samples avg ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalAverageMs}ms max ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalMaxMs}ms jitter ${diagnostics.validationEvidence.latestNativeRuntime.videoFrameIntervalJitterMs}ms / queue ${diagnostics.validationEvidence.latestNativeRuntime.queuedItems}/${diagnostics.validationEvidence.latestNativeRuntime.cacheSize} / overlays applied ${diagnostics.validationEvidence.latestNativeRuntime.compositionAppliedCount}${formatKinds(diagnostics.validationEvidence.latestNativeRuntime.compositionAppliedKinds)} skipped ${diagnostics.validationEvidence.latestNativeRuntime.compositionSkippedCount}${formatKinds(diagnostics.validationEvidence.latestNativeRuntime.compositionSkippedKinds)} / assets ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetLoadedCount}/${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetCount} loaded / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetDecodedCount} decoded / decoded pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetDecodedPixelCount} / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetCompositedCount} composited / composited pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetCompositedPixelCount} / runtime ${diagnostics.validationEvidence.latestNativeRuntime.runtimeCompositorBackend} ${diagnostics.validationEvidence.latestNativeRuntime.runtimeCompositedFrameCount} frames ${diagnostics.validationEvidence.latestNativeRuntime.runtimeDroppedFrameCount} dropped ${diagnostics.validationEvidence.latestNativeRuntime.runtimeCompositionFailureCount} failures live reloads ${diagnostics.validationEvidence.latestNativeRuntime.liveRenderGraphReloadCount} rejected ${diagnostics.validationEvidence.latestNativeRuntime.liveRenderGraphRejectedUpdateCount} / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetMissingCount} missing / app-group ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupLoadedCount}/${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupCount} loaded / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupDecodedCount} decoded / decoded pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupDecodedPixelCount} / ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupCompositedCount} composited / composited pixels ${diagnostics.validationEvidence.latestNativeRuntime.stillImageAssetAppGroupCompositedPixelCount} / live2d ${diagnostics.validationEvidence.latestNativeRuntime.live2dActivePoseCount}/${diagnostics.validationEvidence.latestNativeRuntime.live2dSourceCount} active payloads ${diagnostics.validationEvidence.latestNativeRuntime.live2dPosePayloadCount} missing ${diagnostics.validationEvidence.latestNativeRuntime.live2dMissingPoseCount ?? (diagnostics.validationEvidence.latestNativeRuntime.live2dSourceCount > 0 ? "unreported" : 0)} / vrm ${diagnostics.validationEvidence.latestNativeRuntime.vrmActivePoseCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmSourceCount} active payloads ${diagnostics.validationEvidence.latestNativeRuntime.vrmPosePayloadCount} missing ${diagnostics.validationEvidence.latestNativeRuntime.vrmMissingPoseCount} renderer ${diagnostics.validationEvidence.latestNativeRuntime.vrmRendererStatus} ${diagnostics.validationEvidence.latestNativeRuntime.vrmRenderedSourceCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmSourceCount} models ${diagnostics.validationEvidence.latestNativeRuntime.vrmModelLoadedCount} versions ${diagnostics.validationEvidence.latestNativeRuntime.vrmModelVersions.join("/") || "-"} bones ${diagnostics.validationEvidence.latestNativeRuntime.vrmHumanoidBoneCount} expressions ${diagnostics.validationEvidence.latestNativeRuntime.vrmExpressionCount} ${formatVrmRuntimeRenderabilityEvidence(diagnostics.validationEvidence.latestNativeRuntime)} pose bones ${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseBoneAppliedCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseBoneCount} pose expressions ${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseExpressionAppliedCount}/${diagnostics.validationEvidence.latestNativeRuntime.vrmPoseExpressionCount}`
     : "-";
 
 const formatValidationMonitorHold = (diagnostics: StreamDiagnostics): string =>
@@ -2276,7 +2423,7 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
       code: "native-runtime-failed",
       status: "fail",
       label: "Native runtime",
-      message: runtime.publisher.lastError || runtime.message || "Native runtime reported a failure."
+      message: runtime.publisher.lastError || safeNativeRuntimeMessage(runtime) || "Native runtime reported a failure."
     };
   }
   if (runtime.stale) {
@@ -2362,8 +2509,20 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
     ((runtime.composition.runtimeCompositorBackend ?? "none") !== "ios-replaykit-coregraphics" ||
       (runtime.composition.runtimeCompositedFrameCount ?? 0) <= 0 ||
       (runtime.composition.runtimeCompositionFailureCount ?? 0) > 0);
-  const live2dSourceCount = runtime.composition.live2dSourceCount ?? 0;
-  const missingLive2DPoseCount = runtime.composition.live2dMissingPoseCount ?? 0;
+  const {
+    renderer: live2dRenderer,
+    invalidProductionBackend: invalidProductionLive2DRendererBackend,
+    incomplete: incompleteLive2DRendering,
+    malformedTelemetry: malformedLive2DTelemetry,
+    untrustedSdk: untrustedLive2DSdk,
+    inactivePoses: inactiveLive2DPoses,
+    missingPoseCountReported: live2dMissingPoseCountReported,
+    withholdMessage: withholdLive2DCompositionMessage,
+    recoveredFailure: recoveredLive2DFailure,
+    excessiveLatency: excessiveLive2DLatency
+  } = assessLive2DRendering(runtime);
+  const live2dSourceCount = live2dRenderer.sourceCount;
+  const missingLive2DPoseCount = live2dRenderer.missingPoseCount;
   const missingVrmPoseCount = runtime.composition.vrmMissingPoseCount ?? 0;
   const vrmSourceCount = runtime.composition.vrmSourceCount ?? 0;
   const vrmRendererStatus = runtime.composition.vrmRendererStatus ?? (vrmSourceCount > 0 ? "unavailable" : "not-required");
@@ -2415,6 +2574,7 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
     missingAndroidMediaCodecCompositorProof ||
     missingIosReplayKitCompositorProof ||
     (live2dSourceCount > 0 && missingLive2DPoseCount > 0) ||
+    incompleteLive2DRendering ||
     missingVrmPoseCount > 0 ||
     incompleteVrmRendering
   ) {
@@ -2423,7 +2583,8 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
       status: "warn",
       label: "Native runtime",
       message:
-        runtime.composition.message ||
+        // The free-form native message must not replace the bounded Live2D renderer warning.
+        (withholdLive2DCompositionMessage ? "" : runtime.composition.message) ||
         (missingAssetCount > 0
           ? `Native compositor could not load ${missingAssetCount} still-image asset${missingAssetCount === 1 ? "" : "s"}.`
           : missingDecodedStillImageAssets
@@ -2436,6 +2597,16 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
                   ? `iOS ReplayKit compositor proof is incomplete: backend ${runtime.composition.runtimeCompositorBackend || "none"}, frames ${runtime.composition.runtimeCompositedFrameCount ?? 0}, failures ${runtime.composition.runtimeCompositionFailureCount ?? 0}.`
                   : live2dSourceCount > 0 && missingLive2DPoseCount > 0
                     ? `Native compositor is missing ${missingLive2DPoseCount} Live2D pose payload${missingLive2DPoseCount === 1 ? "" : "s"}.`
+                  : invalidProductionLive2DRendererBackend
+                    ? `Native Live2D renderer backend ${live2dRenderer.backend} is not accepted as production evidence for ${runtime.platform}.`
+                  : malformedLive2DTelemetry
+                    ? "Native Live2D renderer telemetry has non-numeric or negative values and cannot be accepted as evidence."
+                  : untrustedLive2DSdk
+                    ? `Native Live2D SDK is ${live2dRenderer.sdkTrustLevel}; release evidence requires a release-trusted SDK.`
+                  : inactiveLive2DPoses
+                    ? `Native Live2D has ${live2dRenderer.activePoseCount}/${live2dSourceCount} active poses; every source needs an active pose.`
+                  : incompleteLive2DRendering
+                    ? `Native Live2D renderer is ${live2dRenderer.status} (${live2dRenderer.renderedSourceCount}/${live2dSourceCount} rendered, pose payloads ${live2dRenderer.posePayloadCount}/${live2dSourceCount}, missing poses ${live2dMissingPoseCountReported ? live2dRenderer.missingPoseCount : "unreported"}, sdk core ${live2dRenderer.sdkCoreVersion}, models ${live2dRenderer.modelLoadedCount}/${live2dSourceCount}, pixels ${live2dRenderer.renderedPixelCount}, missing ${live2dRenderer.missingCount}, failed ${live2dRenderer.failureCountReported ? live2dRenderer.failureCount : "unreported"}, pose applied ${live2dRenderer.poseAppliedSourceCount}/${live2dSourceCount}, attempts ${live2dRenderer.attemptCount}, success ${live2dRenderer.successCount}${live2dRenderer.evidenceUnsettled ? ", evidence unsettled" : ""}, sdk ${live2dRenderer.sdkAvailable ? "available" : "unavailable"}).`
                   : missingVrmPoseCount > 0
               ? `Native compositor is missing ${missingVrmPoseCount} VRM pose payload${missingVrmPoseCount === 1 ? "" : "s"}.`
               : incompleteVrmModelMetadata
@@ -2449,6 +2620,23 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
                     : incompleteVrmRendering
                       ? `Native VRM renderer is ${vrmRendererStatus} (${vrmRenderedSourceCount}/${vrmSourceCount} rendered).`
                       : "Native compositor has pending or failed sources.")
+    };
+  }
+  if (excessiveLive2DLatency) {
+    return {
+      code: "native-runtime-live2d-render-latency",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native Live2D rendering reached ${live2dRenderer.maxRenderDurationMs} ms; keep render attempts at or below 1000 ms.`
+    };
+  }
+  // Active source failures are reported above; a remaining failure code means rendering has since recovered.
+  if (recoveredLive2DFailure) {
+    return {
+      code: "native-runtime-live2d-render-recovered-failures",
+      status: "warn",
+      label: "Native runtime",
+      message: `Native Live2D rendering recovered from a render failure; last failure ${live2dRenderer.lastFailureCode}.`
     };
   }
   const vrmMaxRenderDurationMs = runtime.composition.vrmMaxRenderDurationMs ?? 0;
@@ -2568,7 +2756,7 @@ const createNativeRuntimeCheck = (runtime: NativeRuntimeTelemetry | null): Diagn
     code: `native-runtime-${runtime.platform}`,
     status: "pass",
     label: "Native runtime",
-    message: runtime.message || "Native runtime telemetry is current."
+    message: safeNativeRuntimeMessage(runtime) || "Native runtime telemetry is current."
   };
 };
 
