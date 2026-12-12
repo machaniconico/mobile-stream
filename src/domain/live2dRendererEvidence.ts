@@ -215,13 +215,6 @@ type Live2DTelemetryFields = Partial<
   >
 >;
 
-export const normalizeLive2DRenderMetrics = (fields: Live2DTelemetryFields | undefined) => ({
-  live2dRenderCoalescedRequestCount: count(fields?.live2dRenderCoalescedRequestCount),
-  live2dLastRenderDurationMs: optionalDuration(fields?.live2dLastRenderDurationMs) ?? 0,
-  live2dMaxRenderDurationMs: optionalDuration(fields?.live2dMaxRenderDurationMs) ?? 0,
-  live2dLastRenderFailureCode: normalizeLive2DRenderFailureCode(fields?.live2dLastRenderFailureCode)
-});
-
 /** Operator-facing view of Live2D renderer telemetry with every value bounded to a known string or a safe number. */
 export const describeLive2DRendererTelemetry = (fields: Live2DTelemetryFields) => {
   const sourceCount = count(fields.live2dSourceCount);
