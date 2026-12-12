@@ -181,6 +181,9 @@ class AndroidLive2DRenderCoordinatorTest {
             val evidence = h.evidenceS1()
             assertEquals(0L, evidence.renderAttemptCount)
             assertEquals(0L, evidence.renderSuccessCount)
+            assertEquals(0L, evidence.lastRenderDurationMs)
+            assertEquals(0L, evidence.maxRenderDurationMs)
+            assertEquals("none", evidence.lastFailureCode)
             assertEquals(0, evidence.renderedSourceCount)
             assertNull("iteration $iteration", h.coordinator.frameFor("s1", "m1", "pA"))
             h.close()
@@ -293,16 +296,33 @@ class AndroidLive2DRenderCoordinatorTest {
     @Test
     fun backendFactoryFailureIsRecordedAsRenderFailure() {
         val h = harness()
-        h.factory.createFailure = IOException("no model")
+        h.factory.createFailure = IOException("file:///private/avatar.model3.json?token=private-marker")
         assertNull(h.frame("pA"))
         awaitTrue("failure notified") { h.listenerCalls.get() == 1 }
         h.settle()
         val evidence = h.evidenceS1()
         assertEquals("failed", evidence.status)
         assertEquals("model-io", evidence.lastFailureCode)
+        assertTrue(evidence.lastRenderDurationMs > 0L)
+        assertEquals(evidence.lastRenderDurationMs, evidence.maxRenderDurationMs)
         assertEquals(0, h.factory.destroyCount)
         assertNull(h.frame("pA"))
         assertEquals(1, h.listenerCalls.get())
+
+        h.factory.createFailure = null
+        h.clock.addAndGet(AndroidLive2DRenderLimits().failureRetryDelayMs)
+        h.publish("pB")
+        val recovered = h.evidenceS1()
+        assertEquals("ready", recovered.status)
+        assertEquals("model-io", recovered.lastFailureCode)
+        assertEquals(maxOf(evidence.maxRenderDurationMs, recovered.lastRenderDurationMs), recovered.maxRenderDurationMs)
+
+        h.coordinator.release()
+        val reset = h.evidenceS1()
+        assertEquals(0L, reset.coalescedRequestCount)
+        assertEquals(0L, reset.lastRenderDurationMs)
+        assertEquals(0L, reset.maxRenderDurationMs)
+        assertEquals("none", reset.lastFailureCode)
     }
 
     @Test

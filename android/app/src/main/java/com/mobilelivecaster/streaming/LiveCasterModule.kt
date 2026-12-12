@@ -85,6 +85,10 @@ data class NativeRuntimeComposition(
     val live2dRenderSuccessCount: Long = 0L,
     val live2dRenderedPixelCount: Long = 0L,
     val live2dPoseAppliedSourceCount: Int = 0,
+    val live2dRenderCoalescedRequestCount: Long = 0L,
+    val live2dLastRenderDurationMs: Long = 0L,
+    val live2dMaxRenderDurationMs: Long = 0L,
+    val live2dLastRenderFailureCode: String = "none",
     val vrmSourceCount: Int = 0,
     val vrmPosePayloadCount: Int = 0,
     val vrmActivePoseCount: Int = 0,
@@ -186,6 +190,10 @@ data class NativeRuntimeComposition(
         putDouble("live2dRenderSuccessCount", live2dRenderSuccessCount.toDouble())
         putDouble("live2dRenderedPixelCount", live2dRenderedPixelCount.toDouble())
         putInt("live2dPoseAppliedSourceCount", live2dPoseAppliedSourceCount)
+        putDouble("live2dRenderCoalescedRequestCount", live2dRenderCoalescedRequestCount.toDouble())
+        putDouble("live2dLastRenderDurationMs", live2dLastRenderDurationMs.toDouble())
+        putDouble("live2dMaxRenderDurationMs", live2dMaxRenderDurationMs.toDouble())
+        putString("live2dLastRenderFailureCode", live2dLastRenderFailureCode)
         putInt("vrmSourceCount", vrmSourceCount)
         putInt("vrmPosePayloadCount", vrmPosePayloadCount)
         putInt("vrmActivePoseCount", vrmActivePoseCount)
@@ -241,7 +249,7 @@ private fun List<String>.toWritableArray(): WritableArray =
         forEach { item -> array.pushString(item) }
     }
 
-private fun AndroidCompositionResult.toNativeRuntimeComposition(): NativeRuntimeComposition {
+internal fun AndroidCompositionResult.toNativeRuntimeComposition(): NativeRuntimeComposition {
     val status = when {
         parseFailed -> "failed"
         skippedCount > 0 -> "pending"
@@ -282,6 +290,10 @@ private fun AndroidCompositionResult.toNativeRuntimeComposition(): NativeRuntime
         live2dRenderSuccessCount = live2dPoseSummary.renderSuccessCount,
         live2dRenderedPixelCount = live2dPoseSummary.renderedPixelCount,
         live2dPoseAppliedSourceCount = live2dPoseSummary.poseAppliedSourceCount,
+        live2dRenderCoalescedRequestCount = live2dPoseSummary.renderCoalescedRequestCount,
+        live2dLastRenderDurationMs = live2dPoseSummary.lastRenderDurationMs,
+        live2dMaxRenderDurationMs = live2dPoseSummary.maxRenderDurationMs,
+        live2dLastRenderFailureCode = live2dPoseSummary.lastRenderFailureCode,
         vrmSourceCount = vrmPoseSummary.sourceCount,
         vrmPosePayloadCount = vrmPoseSummary.posePayloadCount,
         vrmActivePoseCount = vrmPoseSummary.activePoseCount,

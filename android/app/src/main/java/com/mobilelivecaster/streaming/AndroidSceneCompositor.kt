@@ -107,7 +107,11 @@ data class AndroidLive2DPoseSummary(
     val renderAttemptCount: Long = 0L,
     val renderSuccessCount: Long = 0L,
     val renderedPixelCount: Long = 0L,
-    val poseAppliedSourceCount: Int = 0
+    val poseAppliedSourceCount: Int = 0,
+    val renderCoalescedRequestCount: Long = 0L,
+    val lastRenderDurationMs: Long = 0L,
+    val maxRenderDurationMs: Long = 0L,
+    val lastRenderFailureCode: String = "none"
 )
 
 data class AndroidStillImageAssetEvidence(
