@@ -244,6 +244,7 @@ import { MobileStudioScreen } from "./MobileStudioScreen";
 import { NativeChatSpeechEngine } from "./NativeChatSpeechEngine";
 import { NativeFaceTrackingInput } from "./NativeFaceTrackingInput";
 import { NativeLiveCaptionEngine } from "./NativeLiveCaptionEngine";
+import { applyAvatarRuntimeToLayeredRigs } from "./layeredRigAvatarRuntime";
 import { loadMobileSceneCollection, saveMobileSceneCollection } from "./sceneStore";
 import {
   clearMobileStreamSessionSummaries,
@@ -2625,7 +2626,7 @@ const applyAvatarRuntime = (
     });
   }
 
-  return changed ? next : scene;
+  return applyAvatarRuntimeToLayeredRigs(changed ? next : scene, mouthOpen, blink);
 };
 
 const shouldPushSceneToEngine = (status: NativeEngineSnapshot["state"]["status"]) =>

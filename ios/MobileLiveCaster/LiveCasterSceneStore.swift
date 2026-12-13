@@ -397,6 +397,95 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         }
     }
 
+    @objc(pickLayeredRigPackage:resolver:rejecter:)
+    func pickLayeredRigPackage(
+        _ retainPackageIds: [Any],
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard LiveCasterLayeredRigFeature.isEnabled else {
+            reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build", nil)
+            return
+        }
+        let requestedRetainedPackageIDs = Set(
+            retainPackageIds
+                .compactMap { $0 as? String }
+                .filter { BroadcastLayeredRigSourcePayload.isValidPackageID($0) }
+        )
+        presentSceneAssetPicker(
+            filenameHint: "layered-rig",
+            fallbackFilename: "layered-rig",
+            assetKind: .layeredRigPackage(retainPackageIDs: requestedRetainedPackageIDs),
+            contentTypes: [.folder],
+            busyMessage: "A scene asset picker is already open",
+            unavailableMessage: "No view controller is available to present the layered rig package picker",
+            resolve: resolve,
+            reject: reject
+        )
+    }
+
+    /// Stages a folder returned by the system picker (PR 6 SPEC §4). Same path as
+    /// `prepareLayeredRigPackage`: security-scoped access, retain union with the broadcast ledger,
+    /// the shared retention lock and `layeredRigRejection`.
+    private func enqueuePickedLayeredRigPackageStaging(
+        sourceURL: URL,
+        requestedRetainedPackageIDs: Set<String>,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let sceneAssetsDirectory = sceneAssetsURL() else {
+            reject("layered_rig_storage_unavailable", "App Group scene asset storage is unavailable", nil)
+            return
+        }
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("layered_rig_import_failed", "Layered rig package import is unavailable", nil)
+            return
+        }
+
+        sceneAssetIOQueue.async { [self] in
+            let accessGranted = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessGranted {
+                    sourceURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
+                completeAssetOperation(operationID) {
+                    reject(
+                        "layered_rig_source_untrusted",
+                        "External layered rig folders must be selected through the system folder picker",
+                        nil
+                    )
+                }
+                return
+            }
+            if !FileManager.default.fileExists(atPath: sceneAssetsDirectory.path) {
+                try? FileManager.default.createDirectory(at: sceneAssetsDirectory, withIntermediateDirectories: true)
+            }
+            do {
+                let staged = try LiveCasterLayeredRigPackageStaging.stage(
+                    sourceDirectory: sourceURL,
+                    sceneAssetsDirectory: sceneAssetsDirectory,
+                    retainPackageIDs: {
+                        requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
+                    },
+                    retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
+                    shouldContinue: { [weak self] in
+                        self?.isAssetOperationActive(operationID) == true
+                    }
+                )
+                completeAssetOperation(operationID) {
+                    resolve(["packageId": staged.packageID, "packageHash": staged.packageHash])
+                }
+            } catch {
+                let failure = Self.layeredRigRejection(for: error)
+                completeAssetOperation(operationID) {
+                    reject(failure.code, failure.message, error)
+                }
+            }
+        }
+    }
+
     static func layeredRigRejection(for error: Error) -> (code: String, message: String) {
         guard let stagingError = error as? LiveCasterLayeredRigPackageStaging.StagingError else {
             return ("layered_rig_import_failed", "Layered rig package import failed")
@@ -445,6 +534,13 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                 enqueueLive2DModelPackageImport(
                     sourceURL: sourceURL,
                     filenameHint: pending.filenameHint,
+                    resolve: pending.resolve,
+                    reject: pending.reject
+                )
+            case .layeredRigPackage(let requestedRetainedPackageIDs):
+                enqueuePickedLayeredRigPackageStaging(
+                    sourceURL: sourceURL,
+                    requestedRetainedPackageIDs: requestedRetainedPackageIDs,
                     resolve: pending.resolve,
                     reject: pending.reject
                 )
@@ -1497,10 +1593,11 @@ private enum LiveCasterSceneStoreError: LocalizedError {
     }
 }
 
-private enum SceneAssetKind {
+private enum SceneAssetKind: Equatable {
     case stillImage
     case vrmModel
     case live2DModelPackage
+    case layeredRigPackage(retainPackageIDs: Set<String>)
 
     var label: String {
         switch self {
@@ -1510,6 +1607,8 @@ private enum SceneAssetKind {
             return "VRM model"
         case .live2DModelPackage:
             return "Live2D model package"
+        case .layeredRigPackage:
+            return "Layered rig package"
         }
     }
 
@@ -1521,6 +1620,8 @@ private enum SceneAssetKind {
             return "vrm"
         case .live2DModelPackage:
             return "model3.json"
+        case .layeredRigPackage:
+            return "json"
         }
     }
 
@@ -1532,6 +1633,8 @@ private enum SceneAssetKind {
             return "avatar"
         case .live2DModelPackage:
             return "live2d-model"
+        case .layeredRigPackage:
+            return "layered-rig"
         }
     }
 
@@ -1543,6 +1646,8 @@ private enum SceneAssetKind {
             return 80 * 1024 * 1024
         case .live2DModelPackage:
             return 256 * 1024 * 1024
+        case .layeredRigPackage:
+            return 3 * 1024 * 1024
         }
     }
 }

@@ -1051,6 +1051,7 @@ object LiveCasterSession {
             advancePreparationGenerationLocked()
             currentPreparationId = preparationId
             this.renderGraphJson = renderGraphJson
+            LayeredRigBroadcastRetention.resetTo(renderGraphJson)
             pendingTransitionJson = ""
             profile = parsedProfile
             captureResultCode = null
@@ -1075,6 +1076,7 @@ object LiveCasterSession {
         captureData = null
         startedAtMillis = null
         nativeRuntime = null
+        LayeredRigBroadcastRetention.clear()
         status = LiveCasterStatus.Idle
         health = LiveCasterHealth(message = "Ready")
         emit()
@@ -1111,6 +1113,7 @@ object LiveCasterSession {
             transitionJson = transitionJson,
             preparationGeneration = preparationGeneration
         )
+        LayeredRigBroadcastRetention.add(renderGraphJson, transitionJson)
         if (!liveUpdate) {
             this.renderGraphJson = renderGraphJson
             if (transitionJson.isNotEmpty()) {
@@ -1311,6 +1314,7 @@ object LiveCasterSession {
         currentPreparationId = null
         pendingTransitionJson = ""
         streamStartCommitted = false
+        LayeredRigBroadcastRetention.clear()
         nativeRuntime = nativeRuntime?.copy(
             runtimeStatus = status.jsValue,
             updatedAt = System.currentTimeMillis(),
