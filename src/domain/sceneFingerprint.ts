@@ -83,6 +83,12 @@ export const createSceneCompositionSourcePayloadSummary = (
         trackingConfidence: pose.confidence
       };
     }
+    case "layered-rig":
+      return {
+        hasPackageId: source.packageId !== "",
+        packageHashPrefix: source.packageHash.slice(0, 12),
+        breathingAmplitude: source.breathingAmplitude
+      };
     case "image":
       return { hasUri: Boolean(source.uri.trim()) };
     case "solid":

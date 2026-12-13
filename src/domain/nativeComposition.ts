@@ -40,13 +40,23 @@ export interface NativeCompositionReport {
   issues: NativeCompositionIssue[];
 }
 
-const avatarKinds = new Set<SourceKind>(["pngtuber", "live2d", "vrm"]);
+export interface NativeCompositionOptions {
+  layeredRigEnabled?: boolean;
+}
+
+const avatarKinds = new Set<SourceKind>(["pngtuber", "live2d", "vrm", "layered-rig"]);
 const nativeOverlayKinds = new Set<SourceKind>(["pngtuber", "live2d", "vrm", "image", "solid", "text", "chat"]);
 const nativeStillImageKinds = new Set<SourceKind>(["pngtuber", "image"]);
 const iosBroadcastAppGroup = "group.com.mobilelivecaster.app";
 const androidSceneAssetPath = /^\/data\/(?:user(?:_de)?\/\d+|data)\/com\.mobilelivecaster\/files\/scene-assets(?:\/|$)/;
 
-export const createNativeCompositionReport = (scene: SceneDocument): NativeCompositionReport => {
+export const createNativeCompositionReport = (
+  scene: SceneDocument,
+  options: NativeCompositionOptions = {}
+): NativeCompositionReport => {
+  const layeredRigEnabled = options.layeredRigEnabled === true;
+  const isNativeOverlayKind = (kind: SourceKind): boolean =>
+    nativeOverlayKinds.has(kind) || (layeredRigEnabled && kind === "layered-rig");
   const visibleSources = scene.sources.filter((source) => source.visible);
   const screenSources = visibleSources.filter((source) => source.kind === "screen");
   const firstScreenIndex = visibleSources.findIndex((source) => source.kind === "screen");
@@ -55,13 +65,13 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
     firstScreenIndex >= 0 ? visibleSources.slice(0, firstScreenIndex).filter((source) => source.kind !== "screen") : [];
   const overlaySources =
     firstScreenIndex >= 0 ? visibleSources.slice(firstScreenIndex + 1).filter((source) => source.kind !== "screen") : visibleNonScreenSources;
-  const nativeOverlaySources = overlaySources.filter((source) => nativeOverlayKinds.has(source.kind));
+  const nativeOverlaySources = overlaySources.filter((source) => isNativeOverlayKind(source.kind));
   const nativeOverlayCount = nativeOverlaySources.length;
   const stillImageOverlayCount = nativeOverlaySources.filter((source) => nativeStillImageKinds.has(source.kind)).length;
   const textOverlayCount = nativeOverlaySources.filter((source) => source.kind === "text").length;
   const captionOverlayCount = nativeOverlaySources.filter((source) => isCaptionLikeTextSource(source)).length;
   const chatOverlayCount = nativeOverlaySources.filter((source) => source.kind === "chat").length;
-  const unsupportedOverlaySources = overlaySources.filter((source) => !nativeOverlayKinds.has(source.kind));
+  const unsupportedOverlaySources = overlaySources.filter((source) => !isNativeOverlayKind(source.kind));
   const previewOnlySources = [...underlaySources, ...unsupportedOverlaySources];
   const previewIssues = [
     ...underlaySources.map((source) => createPreviewOnlyIssue(source, "underlay")),
@@ -76,7 +86,8 @@ export const createNativeCompositionReport = (scene: SceneDocument): NativeCompo
   const assetIssues = [
     ...nativeOverlaySources.flatMap((source) => createNativeOverlayAssetIssues(source)),
     ...vrmSourceLimitIssues,
-    ...live2dSourceLimitIssues
+    ...live2dSourceLimitIssues,
+    ...createNativeLayeredRigIssues(nativeOverlaySources)
   ];
   const issues = [...previewIssues, ...assetIssues];
   const fileBackedAssetIssueCount = assetIssues.filter(
@@ -392,6 +403,52 @@ const createNativeVrmModelAssetIssue = (source: SceneSource): NativeCompositionI
   ];
 };
 
+const createNativeLayeredRigIssues = (nativeOverlaySources: SceneSource[]): NativeCompositionIssue[] => {
+  const rigs = nativeOverlaySources.filter((source) => source.kind === "layered-rig");
+  if (rigs.length === 0) {
+    return [];
+  }
+  const issue = (source: SceneSource, code: string, message: string, action: string): NativeCompositionIssue => ({
+    code,
+    sourceId: source.id,
+    sourceName: source.name,
+    sourceKind: source.kind,
+    status: "warn",
+    message,
+    action
+  });
+  const missing = rigs
+    .filter((source) => source.kind === "layered-rig" && source.packageId === "")
+    .map((source) =>
+      issue(
+        source,
+        "native-compositor-layered-rig-package-missing",
+        `${source.name} has no prepared layered-rig package, so native output will skip it.`,
+        "Prepare a layered-rig package for this source before physical ingest validation."
+      )
+    );
+  const limit = rigs.slice(1).map((source) =>
+    issue(
+      source,
+      "native-compositor-layered-rig-source-limit",
+      `${source.name} exceeds the native compositor limit of one visible layered-rig overlay.`,
+      "Keep one visible layered-rig overlay above the screen source; only the lowest-order rig is rendered natively."
+    )
+  );
+  const coexists = nativeOverlaySources.some((source) => source.kind === "live2d" || source.kind === "vrm");
+  const coexistence = coexists
+    ? [
+        issue(
+          rigs[0],
+          "native-compositor-layered-rig-avatar-coexistence",
+          `${rigs[0].name} shares the native overlay with a Live2D or VRM avatar, which increases broadcast memory pressure.`,
+          "Keep a single animated avatar (layered-rig, Live2D, or VRM) in the release scene before physical ingest validation."
+        )
+      ]
+    : [];
+  return [...missing, ...limit, ...coexistence];
+};
+
 const createNativeVrmSourceLimitIssue = (source: SceneSource): NativeCompositionIssue => ({
   code: "native-compositor-vrm-source-limit",
   sourceId: source.id,
@@ -515,5 +572,7 @@ const nativeCompositionAction = (kind: SourceKind): string => {
       return "iOS and Android can render transparent-background chat comments through native overlay filters when it is above the screen source.";
     case "screen":
       return "Screen capture is already handled by the native capture source.";
+    case "layered-rig":
+      return "Layered-rig overlays render natively only when the native layered-rig feature is enabled, a package is prepared, and the source is above the screen source.";
   }
 };

@@ -13,7 +13,8 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
     private let reservedSceneAssetPrefixes = [
         "live2d-package-",
         "live2d-staging-",
-        "scene-asset-staging-"
+        "scene-asset-staging-",
+        "layered-rig-"
     ]
     private let sessionSummariesStore = LiveCasterDiagnosticHistoryStore(
         encryptedFileName: "mobile-live-caster-session-summaries.encrypted-v1",
@@ -289,6 +290,134 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                     reject("scene_asset_cleanup_failed", "Live2D model package cleanup failed", error)
                 }
             }
+        }
+    }
+
+    @objc(prepareLayeredRigPackage:retainPackageIds:resolver:rejecter:)
+    func prepareLayeredRigPackage(
+        _ sourceURI: String,
+        retainPackageIds: [Any],
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard LiveCasterLayeredRigFeature.isEnabled else {
+            reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build", nil)
+            return
+        }
+        let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURI.isEmpty, let sourceURL = localSourceURL(trimmedURI) else {
+            reject("layered_rig_source_untrusted", "Layered rig package must be a local folder", nil)
+            return
+        }
+        guard let sceneAssetsDirectory = sceneAssetsURL() else {
+            reject("layered_rig_storage_unavailable", "App Group scene asset storage is unavailable", nil)
+            return
+        }
+        let requestedRetainedPackageIDs = Set(
+            retainPackageIds
+                .compactMap { $0 as? String }
+                .filter { BroadcastLayeredRigSourcePayload.isValidPackageID($0) }
+        )
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("layered_rig_import_failed", "Layered rig package import is unavailable", nil)
+            return
+        }
+
+        sceneAssetIOQueue.async { [self] in
+            let accessGranted = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessGranted {
+                    sourceURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
+                completeAssetOperation(operationID) {
+                    reject(
+                        "layered_rig_source_untrusted",
+                        "External layered rig folders must be selected through the system folder picker",
+                        nil
+                    )
+                }
+                return
+            }
+            if !FileManager.default.fileExists(atPath: sceneAssetsDirectory.path) {
+                try? FileManager.default.createDirectory(at: sceneAssetsDirectory, withIntermediateDirectories: true)
+            }
+            do {
+                let staged = try LiveCasterLayeredRigPackageStaging.stage(
+                    sourceDirectory: sourceURL,
+                    sceneAssetsDirectory: sceneAssetsDirectory,
+                    retainPackageIDs: {
+                        requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
+                    },
+                    retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
+                    shouldContinue: { [weak self] in
+                        self?.isAssetOperationActive(operationID) == true
+                    }
+                )
+                completeAssetOperation(operationID) {
+                    resolve(["packageId": staged.packageID, "packageHash": staged.packageHash])
+                }
+            } catch {
+                let failure = Self.layeredRigRejection(for: error)
+                completeAssetOperation(operationID) {
+                    reject(failure.code, failure.message, error)
+                }
+            }
+        }
+    }
+
+    @objc(discardLayeredRigPackage:resolver:rejecter:)
+    func discardLayeredRigPackage(
+        _ packageId: String,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let sceneAssetsDirectory = sceneAssetsURL() else {
+            reject("layered_rig_storage_unavailable", "App Group scene asset storage is unavailable", nil)
+            return
+        }
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("layered_rig_import_failed", "Layered rig package cleanup is unavailable", nil)
+            return
+        }
+        sceneAssetIOQueue.async { [self] in
+            do {
+                let removed = try LiveCasterLayeredRigPackageStaging.discard(
+                    packageID: packageId,
+                    sceneAssetsDirectory: sceneAssetsDirectory
+                )
+                completeAssetOperation(operationID) { resolve(removed) }
+            } catch {
+                let failure = Self.layeredRigRejection(for: error)
+                completeAssetOperation(operationID) {
+                    reject(failure.code, failure.message, error)
+                }
+            }
+        }
+    }
+
+    static func layeredRigRejection(for error: Error) -> (code: String, message: String) {
+        guard let stagingError = error as? LiveCasterLayeredRigPackageStaging.StagingError else {
+            return ("layered_rig_import_failed", "Layered rig package import failed")
+        }
+        let code = stagingError.code
+        switch code {
+        case "E_RIG_STAGE_SOURCE_CHANGED", "E_RIG_STAGE_SOURCE_INVALID", "E_RIG_STAGE_PACKAGE_ID":
+            return ("layered_rig_package_invalid", code)
+        case "E_RIG_STAGE_ROOT_INVALID":
+            return ("layered_rig_storage_unavailable", code)
+        case "E_RIG_STAGE_QUOTA":
+            return ("layered_rig_storage_quota", code)
+        case "E_RIG_STAGE_CANCELLED":
+            return ("layered_rig_import_cancelled", code)
+        case "E_RIG_STAGE_IO":
+            return ("layered_rig_import_failed", code)
+        default:
+            if code.hasPrefix("E_RIG_STAGE_") {
+                return ("layered_rig_import_failed", code)
+            }
+            return ("layered_rig_package_invalid", code)
         }
     }
 
@@ -1245,6 +1374,89 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         stillImagePickerFilenameHint = "still-image"
         stillImagePickerAssetKind = .stillImage
         return pending
+    }
+}
+
+/// Build-time layered-rig feature flag (`LiveCasterLayeredRigEnabled` = `$(LIVECASTER_LAYERED_RIG_ENABLED)`).
+enum LiveCasterLayeredRigFeature {
+    static let infoPlistKey = "LiveCasterLayeredRigEnabled"
+
+    static let isEnabled: Bool =
+        (Bundle.main.object(forInfoDictionaryKey: infoPlistKey) as? String) == "YES"
+}
+
+/// Packages referenced by the published handoff and by scenes the extension may still be using.
+enum LiveCasterLayeredRigBroadcastRetention {
+    fileprivate static let lock = NSRecursiveLock()
+    static let pendingAckKey = "layeredRigPendingAckPackageIDs"
+
+    static func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    static func packageIDs() -> Set<String> {
+        withLock {
+            guard let defaults = UserDefaults(suiteName: liveCasterSceneAppGroup),
+                  let configuration = defaults.dictionary(forKey: broadcastConfigurationKey) else { return [] }
+            return packageIDs(for: configuration, runtimeState: defaults.dictionary(forKey: broadcastRuntimeStateKey))
+        }
+    }
+
+    static func packageIDs(for configuration: [String: Any], runtimeState: [String: Any]?) -> Set<String> {
+        var ids = packageIDs(in: configuration["renderGraph"] as? String ?? "")
+        if let transitionJSON = configuration["transitionJson"] as? String,
+           LiveCasterLayeredRigSceneHandoff.mayContainLayeredRig(transitionJSON),
+           let transition = (try? JSONSerialization.jsonObject(with: Data(transitionJSON.utf8))) as? [String: Any],
+           let outgoingNodes = transition["outgoingRenderGraph"] as? [Any] {
+            ids.formUnion(packageIDs(in: outgoingNodes))
+        }
+
+        if let handoffID = configuration["handoffId"] as? String, !handoffID.isEmpty,
+           let runtimeState, runtimeState["handoffId"] as? String == handoffID {
+            let composition = runtimeState["sceneComposition"] as? [String: Any]
+            let publishedAt = (configuration["renderGraphUpdatedAt"] as? NSNumber)?.doubleValue ?? 0
+            let activeAt = (composition?["activeRenderGraphUpdatedAt"] as? NSNumber)?.doubleValue
+            let status = runtimeState["status"] as? String
+            let finishedAt = (runtimeState["extensionFinishedAt"] as? NSNumber)?.doubleValue ?? 0
+            let stopped = (status == "idle" || status == "failed") &&
+                (finishedAt > 0 || runtimeState["publisherShutdownConfirmed"] as? Bool == true)
+            if stopped || (publishedAt.isFinite && publishedAt > 0 && publishedAt == activeAt) {
+                return ids
+            }
+        }
+
+        let pendingAck = configuration[pendingAckKey] as? [String] ?? []
+        ids.formUnion(pendingAck.filter { BroadcastLayeredRigSourcePayload.isValidPackageID($0) })
+        return ids
+    }
+
+    private static func packageIDs(in renderGraphJSON: String) -> Set<String> {
+        guard
+            LiveCasterLayeredRigSceneHandoff.mayContainLayeredRig(renderGraphJSON),
+            let data = renderGraphJSON.data(using: .utf8),
+            let nodes = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+        else {
+            return []
+        }
+        return packageIDs(in: nodes)
+    }
+
+    private static func packageIDs(in nodes: [Any]) -> Set<String> {
+        var ids = Set<String>()
+        for case let node as [String: Any] in nodes {
+            guard
+                node["kind"] as? String == BroadcastLayeredRigSourcePayload.kind,
+                let payload = node["payload"] as? [String: Any],
+                let packageID = payload["packageDirectory"] as? String,
+                BroadcastLayeredRigSourcePayload.isValidPackageID(packageID)
+            else {
+                continue
+            }
+            ids.insert(packageID)
+        }
+        return ids
     }
 }
 

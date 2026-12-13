@@ -1,4 +1,5 @@
 import { redactSensitiveText } from "./sensitiveText";
+import type { NativeLayeredRigComposition } from "./layeredRigRuntime";
 
 export type NativeRuntimeCompositionStatus = "unknown" | "screen-only" | "applied" | "pending" | "failed";
 export type NativeRuntimePlatform = "ios" | "android";
@@ -239,6 +240,7 @@ export const isProductionNativeAudioEncoderBackend = (
 };
 
 export interface NativeRuntimeComposition {
+  layeredRig?: NativeLayeredRigComposition;
   status: NativeRuntimeCompositionStatus;
   appliedCount: number;
   appliedKinds?: string[];

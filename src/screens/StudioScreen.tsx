@@ -258,7 +258,8 @@ const sourceLabels: Record<SourceKind, string> = {
   image: "Image",
   solid: "Solid",
   text: "Text",
-  chat: "Chat"
+  chat: "Chat",
+  "layered-rig": "Layered Rig"
 };
 
 const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "chat", "text", "image", "solid"];

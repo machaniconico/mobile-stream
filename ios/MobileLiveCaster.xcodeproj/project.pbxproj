@@ -63,6 +63,18 @@
 		C20100000000000000000003 /* BroadcastLayeredRigPose.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000004 /* BroadcastLayeredRigPose.swift */; };
 		C20100000000000000000005 /* BroadcastLayeredRigModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000006 /* BroadcastLayeredRigModel.swift */; };
 		C20100000000000000000007 /* BroadcastLayeredRigMetalRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000008 /* BroadcastLayeredRigMetalRenderer.swift */; };
+		C20100000000000000000009 /* BroadcastLayeredRigPackageContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000002 /* BroadcastLayeredRigPackageContract.swift */; };
+		C20100000000000000000011 /* BroadcastLayeredRigPackageDigest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000012 /* BroadcastLayeredRigPackageDigest.swift */; };
+		C20100000000000000000013 /* BroadcastLayeredRigPackageDigest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000012 /* BroadcastLayeredRigPackageDigest.swift */; };
+		C20100000000000000000014 /* BroadcastLayeredRigSourcePayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000015 /* BroadcastLayeredRigSourcePayload.swift */; };
+		C20100000000000000000016 /* BroadcastLayeredRigSourcePayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000015 /* BroadcastLayeredRigSourcePayload.swift */; };
+		C20100000000000000000017 /* BroadcastLayeredRigPoseChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000018 /* BroadcastLayeredRigPoseChannel.swift */; };
+		C20100000000000000000019 /* BroadcastLayeredRigPoseChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000018 /* BroadcastLayeredRigPoseChannel.swift */; };
+		C20100000000000000000020 /* BroadcastLayeredRigMemoryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000021 /* BroadcastLayeredRigMemoryPolicy.swift */; };
+		C20100000000000000000022 /* BroadcastLayeredRigFrameCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000023 /* BroadcastLayeredRigFrameCoordinator.swift */; };
+		C20100000000000000000024 /* BroadcastLayeredRigMetalBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */; };
+		C20100000000000000000026 /* LiveCasterLayeredRigPackageStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */; };
+		C20100000000000000000028 /* LiveCasterLayeredRigBroadcastHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */; };
 		C30000000000000000000001 /* BroadcastSampleIngressBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */; };
 		C40000000000000000000001 /* BroadcastPCMQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = C40000000000000000000003 /* BroadcastPCMQueue.swift */; };
 		C50000000000000000000001 /* BroadcastRTMPReconnectPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */; };
@@ -165,6 +177,14 @@
 		C20100000000000000000004 /* BroadcastLayeredRigPose.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPose.swift; sourceTree = "<group>"; };
 		C20100000000000000000006 /* BroadcastLayeredRigModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigModel.swift; sourceTree = "<group>"; };
 		C20100000000000000000008 /* BroadcastLayeredRigMetalRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigMetalRenderer.swift; sourceTree = "<group>"; };
+		C20100000000000000000012 /* BroadcastLayeredRigPackageDigest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPackageDigest.swift; sourceTree = "<group>"; };
+		C20100000000000000000015 /* BroadcastLayeredRigSourcePayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigSourcePayload.swift; sourceTree = "<group>"; };
+		C20100000000000000000018 /* BroadcastLayeredRigPoseChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPoseChannel.swift; sourceTree = "<group>"; };
+		C20100000000000000000021 /* BroadcastLayeredRigMemoryPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigMemoryPolicy.swift; sourceTree = "<group>"; };
+		C20100000000000000000023 /* BroadcastLayeredRigFrameCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigFrameCoordinator.swift; sourceTree = "<group>"; };
+		C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigMetalBackend.swift; sourceTree = "<group>"; };
+		C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigPackageStaging.swift; path = MobileLiveCaster/LiveCasterLayeredRigPackageStaging.swift; sourceTree = "<group>"; };
+		C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigBroadcastHandoff.swift; path = MobileLiveCaster/LiveCasterLayeredRigBroadcastHandoff.swift; sourceTree = "<group>"; };
 		C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastSampleIngressBuffer.swift; sourceTree = "<group>"; };
 		C40000000000000000000003 /* BroadcastPCMQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPCMQueue.swift; sourceTree = "<group>"; };
 		C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastRTMPReconnectPolicy.swift; sourceTree = "<group>"; };
@@ -225,6 +245,8 @@
 				F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */,
 				F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */,
 				F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */,
+				C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */,
+				C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */,
 				A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
 				81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */,
@@ -290,6 +312,12 @@
 				C20100000000000000000004 /* BroadcastLayeredRigPose.swift */,
 				C20100000000000000000006 /* BroadcastLayeredRigModel.swift */,
 				C20100000000000000000008 /* BroadcastLayeredRigMetalRenderer.swift */,
+				C20100000000000000000012 /* BroadcastLayeredRigPackageDigest.swift */,
+				C20100000000000000000015 /* BroadcastLayeredRigSourcePayload.swift */,
+				C20100000000000000000018 /* BroadcastLayeredRigPoseChannel.swift */,
+				C20100000000000000000021 /* BroadcastLayeredRigMemoryPolicy.swift */,
+				C20100000000000000000023 /* BroadcastLayeredRigFrameCoordinator.swift */,
+				C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */,
 				B20000000000000000000003 /* MediaContinuityTracker.swift */,
 				B30000000000000000000003 /* MediaTimestampTracker.swift */,
 				B40000000000000000000003 /* LiveVideoBitrateTracker.swift */,
@@ -580,6 +608,12 @@
 				F62000000000000000000001 /* LiveCasterSceneAssetFile.swift in Sources */,
 				F61000000000000000000001 /* LiveCasterLive2DModelPackage.swift in Sources */,
 				F68000000000000000000001 /* LiveCasterLive2DRendererEvidencePolicy.swift in Sources */,
+				C20100000000000000000009 /* BroadcastLayeredRigPackageContract.swift in Sources */,
+				C20100000000000000000013 /* BroadcastLayeredRigPackageDigest.swift in Sources */,
+				C20100000000000000000016 /* BroadcastLayeredRigSourcePayload.swift in Sources */,
+				C20100000000000000000019 /* BroadcastLayeredRigPoseChannel.swift in Sources */,
+				C20100000000000000000026 /* LiveCasterLayeredRigPackageStaging.swift in Sources */,
+				C20100000000000000000028 /* LiveCasterLayeredRigBroadcastHandoff.swift in Sources */,
 				A10000000000000000000010 /* LiveCasterSceneStoreBridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -598,6 +632,12 @@
 				C20100000000000000000003 /* BroadcastLayeredRigPose.swift in Sources */,
 				C20100000000000000000005 /* BroadcastLayeredRigModel.swift in Sources */,
 				C20100000000000000000007 /* BroadcastLayeredRigMetalRenderer.swift in Sources */,
+				C20100000000000000000011 /* BroadcastLayeredRigPackageDigest.swift in Sources */,
+				C20100000000000000000014 /* BroadcastLayeredRigSourcePayload.swift in Sources */,
+				C20100000000000000000017 /* BroadcastLayeredRigPoseChannel.swift in Sources */,
+				C20100000000000000000020 /* BroadcastLayeredRigMemoryPolicy.swift in Sources */,
+				C20100000000000000000022 /* BroadcastLayeredRigFrameCoordinator.swift in Sources */,
+				C20100000000000000000024 /* BroadcastLayeredRigMetalBackend.swift in Sources */,
 				A40000000000000000000002 /* LiveCasterFrameRatePolicy.swift in Sources */,
 				B20000000000000000000001 /* MediaContinuityTracker.swift in Sources */,
 				B30000000000000000000001 /* MediaTimestampTracker.swift in Sources */,
@@ -650,6 +690,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = MobileLiveCaster/Info.plist;
+				LIVECASTER_LAYERED_RIG_ENABLED = NO;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -683,6 +724,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "$(MLC_IOS_TEAM_ID)";
 				INFOPLIST_FILE = MobileLiveCaster/Info.plist;
+				LIVECASTER_LAYERED_RIG_ENABLED = NO;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

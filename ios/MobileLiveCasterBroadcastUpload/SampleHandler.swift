@@ -7,6 +7,7 @@ import CoreVideo
 import Darwin
 import Foundation
 import Network
+import Metal
 import os
 import ReplayKit
 import UIKit
@@ -191,6 +192,7 @@ final class BroadcastDeviceResourceMonitor {
     private var availableMemoryState = MemoryPressureState.unknown
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var live2dMemoryPressureHandler: ((BroadcastLive2DMemoryPressureLevel) -> Void)?
+    private var layeredRigMemoryPressureHandler: ((BroadcastLayeredRigMemoryPressureLevel) -> Void)?
     private let networkPathMonitor = BroadcastNetworkPathMonitor()
     private var started = false
 
@@ -345,6 +347,27 @@ final class BroadcastDeviceResourceMonitor {
         }
     }
 
+    func setLayeredRigMemoryPressureHandler(_ handler: ((BroadcastLayeredRigMemoryPressureLevel) -> Void)?) {
+        performOnMemoryPressureQueue {
+            let level = memoryPressureLock.performLocked {
+                layeredRigMemoryPressureHandler = handler
+                return Self.layeredRigMemoryPressureLevel(for: memoryPressureEventState)
+            }
+            handler?(level)
+        }
+    }
+
+    private static func layeredRigMemoryPressureLevel(for state: MemoryPressureState) -> BroadcastLayeredRigMemoryPressureLevel {
+        switch state {
+        case .critical:
+            return .critical
+        case .warning:
+            return .warning
+        case .normal, .unknown:
+            return .normal
+        }
+    }
+
     private func performOnMemoryPressureQueue(_ action: () -> Void) {
         // Keep registration replay ordered with new events and allow callbacks to reenter the monitor.
         if DispatchQueue.getSpecific(key: memoryPressureQueueKey) != nil {
@@ -368,8 +391,13 @@ final class BroadcastDeviceResourceMonitor {
     // `injectedEvent` stands in for the dispatch source's data (used by the Swift behavioral tests); nil reads the source.
     func recordMemoryPressureEvent(_ injectedEvent: DispatchSource.MemoryPressureEvent? = nil) {
         performOnMemoryPressureQueue {
-            let (state, eventState, live2dHandler) = memoryPressureLock.performLocked {
-                () -> (MemoryPressureState, MemoryPressureState, ((BroadcastLive2DMemoryPressureLevel) -> Void)?) in
+            let (state, eventState, live2dHandler, layeredRigHandler) = memoryPressureLock.performLocked {
+                () -> (
+                    MemoryPressureState,
+                    MemoryPressureState,
+                    ((BroadcastLive2DMemoryPressureLevel) -> Void)?,
+                    ((BroadcastLayeredRigMemoryPressureLevel) -> Void)?
+                ) in
                 if let event = injectedEvent ?? memoryPressureSource?.data {
                     if event.contains(.critical) {
                         memoryPressureEventState = .critical
@@ -382,12 +410,15 @@ final class BroadcastDeviceResourceMonitor {
                 return (
                     MemoryPressureState.worse(memoryPressureEventState, availableMemoryState),
                     memoryPressureEventState,
-                    live2dMemoryPressureHandler
+                    live2dMemoryPressureHandler,
+                    layeredRigMemoryPressureHandler
                 )
             }
             BroadcastStillImageCache.shared.setStorageEnabled(Self.allowsStillImageCaching(for: state))
             // Live2D follows the OS pressure event only; its own floor check uses os_proc_available_memory.
             live2dHandler?(Self.live2dMemoryPressureLevel(for: eventState))
+            // The layered rig follows the same OS event mapping; its floors come from its own available-memory probe.
+            layeredRigHandler?(Self.layeredRigMemoryPressureLevel(for: eventState))
         }
     }
 
@@ -9297,6 +9328,9 @@ struct BroadcastSceneCompositionSummary: Equatable {
     let stillImageAssetAppGroupCompositedPixelCount: Int
     let live2dPoseSummary: BroadcastLive2DPoseSummary
     let vrmPoseSummary: BroadcastVrmPoseSummary
+    /// Absent only from compositors built without a rig slot and without rig nodes, so those keep their exact keys.
+    /// The broadcast pipeline always fills it (SPEC §5.6), using `notRequired` when the scene has no rig.
+    var layeredRig: BroadcastLayeredRigSceneEvidence? = nil
 
     static let screenOnly = BroadcastSceneCompositionSummary(
         runtimeCompositorBackend: "none",
@@ -9480,7 +9514,87 @@ struct BroadcastSceneCompositionSummary: Equatable {
             "message": message
         ]
         dictionary.merge(transitionTelemetry.asDictionary()) { _, transitionValue in transitionValue }
+        if let layeredRig {
+            dictionary.merge(layeredRig.asDictionary()) { _, layeredRigValue in layeredRigValue }
+        }
         return dictionary
+    }
+}
+
+/// The sixteen `sceneComposition` keys reported for the layered-rig source (PR 5 SPEC section 5.6).
+/// Package IDs, hashes, and paths are never part of this evidence.
+struct BroadcastLayeredRigSceneEvidence: Equatable {
+    var sourceCount = 0
+    var ignoredSourceCount = 0
+    var status = "not-required"
+    var failureCode = "none"
+    var renderedSourceCount = 0
+    var memoryTier = "normal"
+    var outputEdge = 0
+    var renderAttemptCount = 0
+    var renderSuccessCount = 0
+    var coalescedPoseCount = 0
+    var staleDiscardCount = 0
+    var poseAcceptedCount = 0
+    var poseRejectedCount = 0
+    var poseStale = false
+    var invalidPoseFieldCount = 0
+    var generation = 0
+
+    static let notRequired = BroadcastLayeredRigSceneEvidence()
+
+    init() {}
+
+    /// Reads the coordinator's evidence dictionary (same sixteen keys) without trusting its value types.
+    init(coordinatorEvidence evidence: [String: Any]) {
+        func int(_ key: String) -> Int {
+            guard let number = evidence[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                return 0
+            }
+            let value = number.doubleValue
+            guard value.isFinite, value >= 0, value <= Double(Int.max) else {
+                return 0
+            }
+            return Int(value)
+        }
+        func string(_ key: String, fallback: String) -> String {
+            evidence[key] as? String ?? fallback
+        }
+        status = string("layeredRigStatus", fallback: "not-required")
+        failureCode = string("layeredRigFailureCode", fallback: "none")
+        renderedSourceCount = int("layeredRigRenderedSourceCount")
+        memoryTier = string("layeredRigMemoryTier", fallback: "normal")
+        outputEdge = int("layeredRigOutputEdge")
+        renderAttemptCount = int("layeredRigRenderAttemptCount")
+        renderSuccessCount = int("layeredRigRenderSuccessCount")
+        coalescedPoseCount = int("layeredRigCoalescedPoseCount")
+        staleDiscardCount = int("layeredRigStaleDiscardCount")
+        poseAcceptedCount = int("layeredRigPoseAcceptedCount")
+        poseRejectedCount = int("layeredRigPoseRejectedCount")
+        poseStale = evidence["layeredRigPoseStale"] as? Bool ?? false
+        invalidPoseFieldCount = int("layeredRigInvalidPoseFieldCount")
+        generation = int("layeredRigGeneration")
+    }
+
+    func asDictionary() -> [String: Any] {
+        [
+            "layeredRigSourceCount": sourceCount,
+            "layeredRigIgnoredSourceCount": ignoredSourceCount,
+            "layeredRigStatus": status,
+            "layeredRigFailureCode": failureCode,
+            "layeredRigRenderedSourceCount": renderedSourceCount,
+            "layeredRigMemoryTier": memoryTier,
+            "layeredRigOutputEdge": outputEdge,
+            "layeredRigRenderAttemptCount": renderAttemptCount,
+            "layeredRigRenderSuccessCount": renderSuccessCount,
+            "layeredRigCoalescedPoseCount": coalescedPoseCount,
+            "layeredRigStaleDiscardCount": staleDiscardCount,
+            "layeredRigPoseAcceptedCount": poseAcceptedCount,
+            "layeredRigPoseRejectedCount": poseRejectedCount,
+            "layeredRigPoseStale": poseStale,
+            "layeredRigInvalidPoseFieldCount": invalidPoseFieldCount,
+            "layeredRigGeneration": generation
+        ]
     }
 }
 
@@ -9807,6 +9921,7 @@ private struct BroadcastRenderTransform {
 
 private struct BroadcastRenderNode {
     let id: String
+    let rawID: String?
     let kind: String
     let order: Int
     let transform: BroadcastRenderTransform
@@ -9942,6 +10057,19 @@ final class BroadcastSceneCompositor {
     private let parseFailed: Bool
     private let live2dPoseSummary: BroadcastLive2DPoseSummary
     private let vrmPoseSummary: BroadcastVrmPoseSummary
+    private let layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator?
+    private var layeredRigSelection = BroadcastLayeredRigSelection(
+        activeIndex: nil,
+        activeID: nil,
+        sourceCount: 0,
+        ignoredSourceCount: 0
+    )
+    private var containsLayeredRigNode = false
+    private var layeredRigPayloadFailureCode: String?
+    private var layeredRigFallbackPose = BroadcastLayeredRigPoseValues.neutral
+    /// Binding of the active (first overlay) layered rig when its payload is valid.
+    private(set) var layeredRigBinding: BroadcastLayeredRigBinding?
+    private(set) var layeredRigActiveSourceID: String?
     private var stillImageAssetResults: [String: BroadcastStillImageAssetResult] = [:]
     private var runtimeCompositedFrameCount = 0
     private var runtimeDroppedFrameCount = 0
@@ -9995,8 +10123,37 @@ final class BroadcastSceneCompositor {
             stillImageAssetAppGroupCompositedCount: appGroupCompositedCount,
             stillImageAssetAppGroupCompositedPixelCount: appGroupCompositedPixelCount,
             live2dPoseSummary: live2dPoseSummary.applying(live2dRendererFields()),
-            vrmPoseSummary: effectiveVrmPoseSummary
+            vrmPoseSummary: effectiveVrmPoseSummary,
+            layeredRig: layeredRigEvidence()
         )
+    }
+
+    /// `nil` only for a compositor built without a rig slot and without rig nodes (the pre-PR-5 key set);
+    /// any compositor wired to a coordinator reports the sixteen keys, as `not-required` when no rig is selected.
+    private func layeredRigEvidence() -> BroadcastLayeredRigSceneEvidence? {
+        guard containsLayeredRigNode || layeredRigCoordinator != nil else {
+            return nil
+        }
+        guard layeredRigSelection.sourceCount > 0 else {
+            return .notRequired
+        }
+        var evidence = BroadcastLayeredRigSceneEvidence(
+            coordinatorEvidence: layeredRigCoordinator?.evidence().asDictionary() ?? [:]
+        )
+        evidence.sourceCount = layeredRigSelection.sourceCount
+        evidence.ignoredSourceCount = layeredRigSelection.ignoredSourceCount
+        if let code = layeredRigPayloadFailureCode {
+            evidence.status = "failed"
+            evidence.failureCode = code
+            evidence.renderedSourceCount = 0
+        } else if layeredRigCoordinator == nil {
+            evidence.status = "failed"
+            evidence.failureCode = "E_RIG_GPU_UNSUPPORTED"
+            evidence.renderedSourceCount = 0
+        } else if evidence.status == "not-required" {
+            evidence.status = "loading"
+        }
+        return evidence
     }
 
     var live2dEvidenceJSONLine: String {
@@ -10021,7 +10178,8 @@ final class BroadcastSceneCompositor {
         configuration: BroadcastUploadConfiguration,
         pixelBufferPool: BroadcastPixelBufferPool? = nil,
         vrmRenderer: BroadcastVrmRenderer? = nil,
-        live2dRenderer: BroadcastLive2DRenderer? = nil
+        live2dRenderer: BroadcastLive2DRenderer? = nil,
+        layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator? = nil
     ) {
         self.init(
             width: configuration.width,
@@ -10029,7 +10187,8 @@ final class BroadcastSceneCompositor {
             renderGraphJSON: configuration.renderGraphJSON,
             pixelBufferPool: pixelBufferPool,
             vrmRenderer: vrmRenderer,
-            live2dRenderer: live2dRenderer
+            live2dRenderer: live2dRenderer,
+            layeredRigCoordinator: layeredRigCoordinator
         )
     }
 
@@ -10039,9 +10198,11 @@ final class BroadcastSceneCompositor {
         renderGraphJSON: String?,
         pixelBufferPool: BroadcastPixelBufferPool? = nil,
         vrmRenderer: BroadcastVrmRenderer? = nil,
-        live2dRenderer: BroadcastLive2DRenderer? = nil
+        live2dRenderer: BroadcastLive2DRenderer? = nil,
+        layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator? = nil
     ) {
         self.live2dRenderer = live2dRenderer
+        self.layeredRigCoordinator = layeredRigCoordinator
         targetWidth = width
         targetHeight = height
         self.pixelBufferPool = pixelBufferPool ?? BroadcastPixelBufferPool(width: width, height: height)
@@ -10111,9 +10272,47 @@ final class BroadcastSceneCompositor {
                     live2dRenderer?.canRender(modelURI: BroadcastLive2DScenePayload.parse(node.payload)?.modelURI ?? "") == true
             )
         }
+        // Only the first overlay layered rig (shared selection rule) with a valid payload is drawn.
+        var activeLayeredRigNode: BroadcastRenderNode?
+        if renderNodes.contains(where: { $0.kind == BroadcastLayeredRigSourcePayload.kind }) {
+            let selection = BroadcastLayeredRigSceneSelection.select(
+                renderNodes.enumerated().map { index, node in
+                    BroadcastLayeredRigNodeRef(index: index, id: node.id, kind: node.kind, order: node.order)
+                }
+            )
+            containsLayeredRigNode = true
+            layeredRigSelection = selection
+            if let activeIndex = selection.activeIndex, renderNodes.indices.contains(activeIndex) {
+                let activeNode = renderNodes[activeIndex]
+                switch BroadcastLayeredRigSourcePayload.parse(activeNode.payload) {
+                case let .valid(binding, pose, _):
+                    activeLayeredRigNode = activeNode
+                    layeredRigBinding = binding
+                    layeredRigActiveSourceID = BroadcastLayeredRigSceneSelection.poseSourceID(rawID: activeNode.rawID, index: activeIndex)
+                    layeredRigFallbackPose = pose
+                case let .invalid(code):
+                    layeredRigPayloadFailureCode = code
+                }
+            }
+        }
+        var activeLayeredRigClaimed = false
         var supportedOverlays: [BroadcastRenderNode] = []
         var skippedNodes = underlays
         for node in overlays {
+            if node.kind == BroadcastLayeredRigSourcePayload.kind {
+                if
+                    !activeLayeredRigClaimed,
+                    let activeLayeredRigNode,
+                    node.id == activeLayeredRigNode.id,
+                    node.order == activeLayeredRigNode.order
+                {
+                    activeLayeredRigClaimed = true
+                    supportedOverlays.append(node)
+                } else {
+                    skippedNodes.append(node)
+                }
+                continue
+            }
             if isSupported(node) {
                 supportedOverlays.append(node)
             } else {
@@ -10250,11 +10449,33 @@ final class BroadcastSceneCompositor {
             drawSolid(node, in: context, rect: localRect)
         case "image":
             drawImage(node, in: context, rect: localRect)
+        case "layered-rig":
+            drawLayeredRig(in: context, rect: localRect)
         default:
             break
         }
 
         context.restoreGState()
+    }
+
+    /// Draws the last published rig frame only. Loading, decoding, and GPU work stay on the rig worker queue;
+    /// rotation and opacity are applied by `draw(_:in:canvasSize:)`.
+    private func drawLayeredRig(in context: CGContext, rect: CGRect) {
+        guard
+            let layeredRigCoordinator,
+            let layeredRigBinding,
+            let frame = layeredRigCoordinator.frame(for: layeredRigBinding, fallbackPose: layeredRigFallbackPose),
+            let targetRect = BroadcastLayeredRigPlacement.containRect(
+                sourceWidth: frame.image.width,
+                sourceHeight: frame.image.height,
+                in: rect
+            )
+        else {
+            return
+        }
+        UIGraphicsPushContext(context)
+        UIImage(cgImage: frame.image).draw(in: targetRect)
+        UIGraphicsPopContext()
     }
 
     private func drawVrm(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
@@ -11559,9 +11780,10 @@ final class BroadcastSceneCompositor {
             }
             return root.enumerated().map { index, rawNode in
                 BroadcastRenderNode(
-                    id: (rawNode["id"] as? String) ?? "node-\(index)",
+                    id: BroadcastLayeredRigSceneSelection.renderNodeID(rawNode["id"], index: index),
+                    rawID: rawNode["id"] as? String,
                     kind: (rawNode["kind"] as? String) ?? "unknown",
-                    order: (rawNode["order"] as? NSNumber)?.intValue ?? index,
+                    order: BroadcastLayeredRigSceneSelection.renderNodeOrder(rawNode["order"], fallback: index),
                     transform: BroadcastRenderTransform(dictionary: rawNode["transform"] as? [String: Any]),
                     payload: rawNode["payload"] as? [String: Any] ?? [:]
                 )
@@ -11709,6 +11931,8 @@ final class BroadcastUploadPipeline {
     private var outgoingSceneCompositor: BroadcastSceneCompositor?
     private var vrmRenderer: BroadcastVrmRenderer?
     private var live2dRenderer: BroadcastLive2DRenderer?
+    private var layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator?
+    private var layeredRigSlotActive = false
     #if DEBUG
     private var live2dEvidenceLogger: BroadcastLive2DEvidenceLogger?
     #endif
@@ -11829,11 +12053,16 @@ final class BroadcastUploadPipeline {
             let nextLive2DRenderer = BroadcastLive2DRenderer(resolver: live2DAssetsRoot.map {
                 BroadcastLive2DCubismBackendResolver.live(assetsRoot: $0)
             })
+            let nextLayeredRigCoordinator = Self.makeLayeredRigCoordinator(
+                handoffID: nextConfiguration.handoffID ?? "",
+                sceneAssetsRoot: live2DAssetsRoot
+            )
             let nextSceneCompositor = BroadcastSceneCompositor(
                 configuration: nextConfiguration,
                 pixelBufferPool: nextScenePixelBufferPool,
                 vrmRenderer: nextVrmRenderer,
-                live2dRenderer: nextLive2DRenderer
+                live2dRenderer: nextLive2DRenderer,
+                layeredRigCoordinator: nextLayeredRigCoordinator
             )
             let nextSceneTransitionBlender = BroadcastSceneTransitionFrameBlender(
                 width: nextConfiguration.width,
@@ -11851,6 +12080,14 @@ final class BroadcastUploadPipeline {
             BroadcastDeviceResourceMonitor.shared.setLive2DMemoryPressureHandler { [weak nextLive2DRenderer] level in
                 nextLive2DRenderer?.handleMemoryPressure(level)
             }
+            layeredRigCoordinator = nextLayeredRigCoordinator
+            layeredRigSlotActive = false
+            if let nextLayeredRigCoordinator {
+                BroadcastDeviceResourceMonitor.shared.setLayeredRigMemoryPressureHandler { [weak nextLayeredRigCoordinator] level in
+                    nextLayeredRigCoordinator?.handleMemoryPressure(level)
+                }
+            }
+            activateLayeredRig(for: nextSceneCompositor)
             #if DEBUG
             live2dEvidenceLogger = BroadcastLive2DEvidenceLogger()
             #endif
@@ -11907,6 +12144,10 @@ final class BroadcastUploadPipeline {
             BroadcastDeviceResourceMonitor.shared.setLive2DMemoryPressureHandler(nil)
             live2dRenderer?.releaseResources()
             live2dRenderer = nil
+            BroadcastDeviceResourceMonitor.shared.setLayeredRigMemoryPressureHandler(nil)
+            layeredRigCoordinator?.releaseResources()
+            layeredRigCoordinator = nil
+            layeredRigSlotActive = false
             #if DEBUG
             live2dEvidenceLogger?.flush()
             live2dEvidenceLogger = nil
@@ -12034,6 +12275,10 @@ final class BroadcastUploadPipeline {
         BroadcastDeviceResourceMonitor.shared.setLive2DMemoryPressureHandler(nil)
         live2dRenderer?.releaseResources()
         live2dRenderer = nil
+        BroadcastDeviceResourceMonitor.shared.setLayeredRigMemoryPressureHandler(nil)
+        layeredRigCoordinator?.releaseResources()
+        layeredRigCoordinator = nil
+        layeredRigSlotActive = false
         #if DEBUG
         live2dEvidenceLogger?.flush()
         live2dEvidenceLogger = nil
@@ -12631,7 +12876,53 @@ final class BroadcastUploadPipeline {
             stillImageAssetAppGroupCompositedCount: summary.stillImageAssetAppGroupCompositedCount,
             stillImageAssetAppGroupCompositedPixelCount: summary.stillImageAssetAppGroupCompositedPixelCount,
             live2dPoseSummary: summary.live2dPoseSummary,
-            vrmPoseSummary: summary.vrmPoseSummary
+            vrmPoseSummary: summary.vrmPoseSummary,
+            // SPEC §5.6: the extension always publishes the sixteen keys, even when the GPU slot is unavailable
+            // and the graph has no rig, so a rig-free scene is distinguishable from a pre-PR-5 extension.
+            layeredRig: summary.layeredRig ?? .notRequired
+        )
+    }
+
+    /// Binds the rig coordinator to the adopted compositor's active rig. Scenes without a rig never create a slot.
+    private func activateLayeredRig(for compositor: BroadcastSceneCompositor) {
+        guard let layeredRigCoordinator else {
+            return
+        }
+        let binding = compositor.layeredRigBinding
+        guard binding != nil || layeredRigSlotActive else {
+            return
+        }
+        layeredRigCoordinator.activate(binding: binding, sourceID: compositor.layeredRigActiveSourceID)
+        layeredRigSlotActive = binding != nil
+    }
+
+    private static func makeLayeredRigCoordinator(
+        handoffID: String,
+        sceneAssetsRoot: URL?
+    ) -> BroadcastLayeredRigFrameCoordinator? {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            return nil
+        }
+        let packagesRoot = sceneAssetsRoot.map {
+            BroadcastLayeredRigPackageReferencePolicy.packagesRoot(sceneAssetsDirectory: $0)
+        }
+        let workerQueue = DispatchQueue(label: "MobileLiveCaster.broadcast.layered-rig-render", qos: .utility)
+        let poseDefaults = UserDefaults(suiteName: broadcastAppGroup)
+        let environment = BroadcastLayeredRigEnvironment(
+            nowMs: { DispatchTime.now().uptimeNanoseconds / 1_000_000 },
+            schedule: { delayMs, work in
+                let boundedDelayMs = Int(min(delayMs, UInt64(Int32.max)))
+                workerQueue.asyncAfter(deadline: .now() + .milliseconds(boundedDelayMs), execute: work)
+            },
+            availableMemoryBytes: { UInt64(os_proc_available_memory()) },
+            readPoseSample: { poseDefaults?.object(forKey: BroadcastLayeredRigPoseChannel.defaultsKey) },
+            inspectPackage: { directory in try BroadcastLayeredRigMetalBackend.inspect(directory: directory) },
+            makeBackend: { try BroadcastLayeredRigMetalBackend(device: device) }
+        )
+        return BroadcastLayeredRigFrameCoordinator(
+            handoffID: handoffID,
+            packagesRoot: packagesRoot,
+            environment: environment
         )
     }
 
@@ -12696,7 +12987,8 @@ final class BroadcastUploadPipeline {
                 configuration: nextConfiguration,
                 pixelBufferPool: scenePixelBufferPool,
                 vrmRenderer: vrmRenderer,
-                live2dRenderer: live2dRenderer
+                live2dRenderer: live2dRenderer,
+                layeredRigCoordinator: layeredRigCoordinator
             )
             guard !candidate.summary.parseFailed else {
                 recordRejectedLiveConfigurationUpdate(
@@ -12778,6 +13070,7 @@ final class BroadcastUploadPipeline {
         activeRenderGraphUpdatedAt = nextConfiguration.renderGraphUpdatedAt
         if let nextSceneCompositor = preparedSceneCompositor {
             sceneCompositor = nextSceneCompositor
+            activateLayeredRig(for: nextSceneCompositor)
             activeRenderGraphJSON = nextRenderGraphJSON
             liveRenderGraphReloadCount += 1
             logger.info("Reloaded live scene compositor composition=\(nextSceneCompositor.summary.message, privacy: .public)")
@@ -12885,7 +13178,8 @@ final class BroadcastUploadPipeline {
                 renderGraphJSON: transition.outgoingRenderGraphJSON,
                 pixelBufferPool: scenePixelBufferPool,
                 vrmRenderer: vrmRenderer,
-                live2dRenderer: live2dRenderer
+                live2dRenderer: live2dRenderer,
+                layeredRigCoordinator: layeredRigCoordinator
             )
             sceneTransitionLock.performLocked {
                 lastTransitionTelemetryProgressBucket = -1

@@ -26,7 +26,11 @@ describe("native iOS layered-rig renderer", () => {
       expect(project).toContain(`${refID} /* ${name} */ = {isa = PBXFileReference;`);
       expect(group).toContain(`${refID} /* ${name} */,`);
       expect(extensionSources).toContain(`${buildID} /* ${name} in Sources */,`);
-      expect(hostSources).not.toContain(name);
+      if (name === "BroadcastLayeredRigPackageContract.swift") {
+        expect(hostSources).toContain(`/* ${name} in Sources */,`);
+      } else {
+        expect(hostSources).not.toContain(name);
+      }
       expect(readFileSync(join(upload, name), "utf8")).not.toMatch(/^\s*import UIKit\b/m);
     }
 

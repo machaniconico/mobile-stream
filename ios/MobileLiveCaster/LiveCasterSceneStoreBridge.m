@@ -47,6 +47,15 @@ RCT_EXTERN_METHOD(discardLive2DModelAsset:(NSString *)modelJsonURI
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(prepareLayeredRigPackage:(NSString *)sourceURI
+                  retainPackageIds:(NSArray *)retainPackageIds
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(discardLayeredRigPackage:(NSString *)packageId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(saveSessionSummaries:(NSString *)summariesJson
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
