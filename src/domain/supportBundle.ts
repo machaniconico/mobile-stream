@@ -2487,7 +2487,8 @@ const countSources = (sources: SceneSource[]): Record<SourceKind, number> => {
     image: 0,
     solid: 0,
     text: 0,
-    chat: 0
+    chat: 0,
+    "layered-rig": 0
   };
 
   for (const source of sources) {

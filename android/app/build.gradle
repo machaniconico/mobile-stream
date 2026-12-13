@@ -121,6 +121,7 @@ android {
         versionName "1.0"
         testApplicationId "com.mobilelivecaster.test"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField "boolean", "LAYERED_RIG_ENABLED", (project.findProperty("liveCasterLayeredRigEnabled")?.toString()?.trim() == "true").toString()
         externalNativeBuild {
             cmake {
                 arguments "-DMLC_LIVE2D_NATIVE_REQUIRED=${live2dNativeRequired ? 'ON' : 'OFF'}"

@@ -10,7 +10,7 @@ import { redactSensitiveText } from "./sensitiveText";
 import { createPlatformQualitySafetyIssues } from "./platformQualityRecommendation";
 
 type SceneSource = SceneDocument["sources"][number];
-type AvatarSceneSource = Extract<SceneSource, { kind: "pngtuber" | "live2d" | "vrm" }>;
+type AvatarSceneSource = Extract<SceneSource, { kind: "pngtuber" | "live2d" | "vrm" | "layered-rig" }>;
 type ProgramOverlaySource = TextSource | ChatOverlaySource;
 
 export type ReadinessSeverity = "error" | "warning";
@@ -382,6 +382,25 @@ const validateScene = (scene: SceneDocument, profile: StudioProfile): ReadinessI
     });
   }
 
+  const visibleLayeredRigSources = visibleSources.filter((source) => source.kind === "layered-rig");
+  if (visibleLayeredRigSources.some((source) => source.kind === "layered-rig" && source.packageId === "")) {
+    issues.push({
+      code: "scene-layered-rig-package-missing",
+      severity: "warning",
+      field: "scene",
+      message: "A visible layered-rig source has no prepared package and will not render in native output."
+    });
+  }
+
+  if (visibleLayeredRigSources.length > 1) {
+    issues.push({
+      code: "scene-layered-rig-source-limit",
+      severity: "warning",
+      field: "scene",
+      message: `${visibleLayeredRigSources.length} visible layered-rig sources are enabled. Native output renders only one layered-rig source at a time.`
+    });
+  }
+
   if (visibleSources.some((source) => source.kind === "vrm")) {
     issues.push({
       code: "scene-vrm-preview",
@@ -631,7 +650,7 @@ const isTextOverlaySafeAreaRisk = (source: TextSource): boolean => {
 };
 
 const isAvatarSource = (source: SceneSource): source is AvatarSceneSource =>
-  source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm";
+  source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm" || source.kind === "layered-rig";
 
 const hasOverlayAvatarOverlapRisk = (
   scene: SceneDocument,

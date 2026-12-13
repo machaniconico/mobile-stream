@@ -23,13 +23,17 @@ export const createAvatarRuntimeState = (now = 0): AvatarRuntimeState => ({
 
 export const createAvatarRuntimeStateFromScene = (scene: SceneDocument, now = 0): AvatarRuntimeState => {
   const fallback = createAvatarRuntimeState(now);
-  const avatar = scene.sources.find((source) => source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm");
+  const avatar = scene.sources.find(
+    (source) =>
+      source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm" || source.kind === "layered-rig"
+  );
   if (!avatar) {
     return fallback;
   }
+  const expression = avatar.kind === "layered-rig" ? undefined : avatar.expression;
   return {
     ...fallback,
-    expression: isAvatarExpression(avatar.expression) ? avatar.expression : fallback.expression,
+    expression: isAvatarExpression(expression) ? expression : fallback.expression,
     mouthOpen: clamp01(avatar.mouthOpen),
     blink: clamp01(avatar.blink)
   };

@@ -7,6 +7,7 @@ import {
   updateSource,
   type AvatarIllustrationRig,
   type AvatarMotion,
+  type LayeredRigSource,
   type SceneDocument,
   type SceneSource
 } from "./scene";
@@ -264,6 +265,13 @@ export const applyFaceTrackingRuntime = (
   let next = scene;
 
   for (const source of scene.sources) {
+    if (source.kind === "layered-rig") {
+      changed = true;
+      next = updateSource(next, source.id, (current) =>
+        current.kind === "layered-rig" ? applyFaceTrackingToLayeredRig(current, runtime, profile) : current
+      );
+      continue;
+    }
     if (!isAvatarSource(source)) {
       continue;
     }
@@ -286,6 +294,35 @@ export const applyFaceTrackingRuntime = (
   }
 
   return changed ? next : scene;
+};
+
+const finitePerEyeValue = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+// Screen-side eye values cross onto the character-side blink keys: the screen-left eye
+// (leftEyeSquint) is the character's right eye (blinkR), and vice versa.
+const applyFaceTrackingToLayeredRig = (
+  source: LayeredRigSource,
+  runtime: FaceTrackingRuntimeState,
+  profile: FaceTrackingProfile
+): LayeredRigSource => {
+  const { blinkL: _blinkL, blinkR: _blinkR, ...rest } = source;
+  if (!profile.enabled) {
+    return { ...rest, motion: defaultAvatarMotion() };
+  }
+  const controlScale = runtimeFaceControlScale(runtime, profile);
+  const next: LayeredRigSource = {
+    ...rest,
+    mouthOpen: clamp01(runtime.mouthOpen * controlScale),
+    blink: clamp01(runtime.blink * controlScale),
+    motion: runtimeToMotion(runtime, profile, defaultAvatarIllustrationRig())
+  };
+  if (finitePerEyeValue(runtime.leftEyeSquint)) {
+    next.blinkR = clamp01(runtime.leftEyeSquint * controlScale);
+  }
+  if (finitePerEyeValue(runtime.rightEyeSquint)) {
+    next.blinkL = clamp01(runtime.rightEyeSquint * controlScale);
+  }
+  return next;
 };
 
 export const clearFaceTrackingMotion = (scene: SceneDocument): SceneDocument =>

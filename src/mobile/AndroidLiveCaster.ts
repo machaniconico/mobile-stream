@@ -1,6 +1,8 @@
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
 import { Live2DRendererEvidenceTracker } from "../domain/live2dRendererEvidence";
+import { withLayeredRigRuntime } from "../domain/layeredRigSource";
+import { normalizeNativeLayeredRigComposition } from "../domain/layeredRigRuntime";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import { toAndroidRenderGraph } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
@@ -89,9 +91,10 @@ export class AndroidLiveCaster implements LiveCasterNative {
     scene: SceneDocument,
     profile: StudioProfile,
     preparationId: string,
-    runtime?: RenderGraphRuntime
+    sceneRuntime?: RenderGraphRuntime
   ): Promise<void> {
     const module = requireNativeModule();
+    const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
     this.acceptSnapshot(
       await module.prepare(JSON.stringify(toAndroidRenderGraph(scene, runtime)), JSON.stringify(profile), preparationId)
     );
@@ -123,10 +126,11 @@ export class AndroidLiveCaster implements LiveCasterNative {
 
   async updateScene(
     scene: SceneDocument,
-    runtime: RenderGraphRuntime = {},
+    sceneRuntime: RenderGraphRuntime = {},
     transition?: NativeSceneTransitionRequest | null
   ): Promise<void> {
     const module = requireNativeModule();
+    const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
     this.acceptSnapshot(
       await module.updateScene(
         JSON.stringify(toAndroidRenderGraph(scene, runtime)),
@@ -206,6 +210,11 @@ const normalizeHealth = (health: Partial<StreamHealth> | undefined): StreamHealt
   reconnectAttempts: health?.reconnectAttempts ?? 0
 });
 
+const layeredRigCompositionOf = (composition: unknown) => {
+  const layeredRig = normalizeNativeLayeredRigComposition(composition);
+  return layeredRig ? { layeredRig } : {};
+};
+
 const normalizeTransitionProgress = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
 
@@ -254,6 +263,7 @@ const normalizeNativeRuntime = (
         encoderProbe: normalizeNativeRuntimeEncoderProbe(runtime.encoderProbe),
         lastActiveEncoderProbe: normalizeNativeRuntimeEncoderProbe(runtime.lastActiveEncoderProbe),
         composition: {
+          ...layeredRigCompositionOf(runtime.composition),
           status: runtime.composition?.status ?? "unknown",
           appliedCount: runtime.composition?.appliedCount ?? 0,
           appliedKinds: runtime.composition?.appliedKinds ?? [],

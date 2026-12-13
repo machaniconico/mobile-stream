@@ -8,8 +8,8 @@ import os
 
 private let liveCasterAppGroup = "group.com.mobilelivecaster.app"
 private let liveCasterBroadcastExtensionId = "com.mobilelivecaster.app.BroadcastUpload"
-private let broadcastConfigurationKey = "MobileLiveCaster.broadcastConfiguration.v1"
-private let broadcastRuntimeStateKey = "MobileLiveCaster.broadcastRuntimeState.v1"
+let broadcastConfigurationKey = "MobileLiveCaster.broadcastConfiguration.v1"
+let broadcastRuntimeStateKey = "MobileLiveCaster.broadcastRuntimeState.v1"
 private let broadcastRuntimeStateStaleMillis: Double = 10_000
 private let broadcastRuntimeStateFutureSkewMillis: Double = 5_000
 private let broadcastCredentialLifetimeMillis: Double = 10 * 60 * 1000
@@ -1285,16 +1285,18 @@ final class LiveCasterSharedStore {
             configuration.publishURL,
             handoffID: handoffID
         )
-        defaults.set(
-            configuration.payload(
-                renderGraphJSON: renderGraphJSON,
-                transitionJSON: transitionJSON,
-                handoffID: handoffID,
-                expiresAt: expiresAt
-            ),
-            forKey: broadcastConfigurationKey
-        )
-        defaults.synchronize()
+        LiveCasterLayeredRigBroadcastRetention.withLock {
+            defaults.set(
+                configuration.payload(
+                    renderGraphJSON: renderGraphJSON,
+                    transitionJSON: transitionJSON,
+                    handoffID: handoffID,
+                    expiresAt: expiresAt
+                ),
+                forKey: broadcastConfigurationKey
+            )
+            defaults.synchronize()
+        }
     }
 
     func saveConfigurationMetadata(
@@ -1323,18 +1325,20 @@ final class LiveCasterSharedStore {
             }
             return value
         }()
-        defaults.set(
-            configuration.payload(
-                renderGraphJSON: renderGraphJSON,
-                transitionJSON: transitionJSON,
-                handoffID: handoffID,
-                expiresAt: expiresAt,
-                qualityUpdateRequestID: qualityUpdateRequestID,
-                qualityUpdateBaseline: qualityUpdateBaseline,
-                renderGraphUpdatedAt: preservedRenderGraphUpdatedAt
-            ),
-            forKey: broadcastConfigurationKey
+        var payload = configuration.payload(
+            renderGraphJSON: renderGraphJSON,
+            transitionJSON: transitionJSON,
+            handoffID: handoffID,
+            expiresAt: expiresAt,
+            qualityUpdateRequestID: qualityUpdateRequestID,
+            qualityUpdateBaseline: qualityUpdateBaseline,
+            renderGraphUpdatedAt: preservedRenderGraphUpdatedAt
         )
+        if storedPayload?["handoffId"] as? String == handoffID {
+            let key = LiveCasterLayeredRigBroadcastRetention.pendingAckKey
+            payload[key] = storedPayload?[key]
+        }
+        defaults.set(payload, forKey: broadcastConfigurationKey)
         defaults.synchronize()
     }
 
@@ -1348,15 +1352,14 @@ final class LiveCasterSharedStore {
         guard let defaults else {
             throw LiveCasterNativeError.sharedStoreUnavailable
         }
-        let previousUpdatedAt = (
-            defaults.dictionary(forKey: broadcastConfigurationKey)?["renderGraphUpdatedAt"] as? NSNumber
-        )?.doubleValue ?? 0
+        let storedPayload = defaults.dictionary(forKey: broadcastConfigurationKey)
+        let previousUpdatedAt = (storedPayload?["renderGraphUpdatedAt"] as? NSNumber)?.doubleValue ?? 0
         let wallClockNow = Date().timeIntervalSince1970 * 1_000
         let updatedAt = max(
             wallClockNow,
             previousUpdatedAt.isFinite && previousUpdatedAt > 0 ? previousUpdatedAt + 1 : wallClockNow
         )
-        let payload = defaults.dictionary(forKey: broadcastConfigurationKey).flatMap {
+        var payload = storedPayload.flatMap {
             LiveCasterPendingQualityMetadataPolicy.sceneUpdatedPayload(
                 persistedPayload: $0,
                 handoffID: handoffID,
@@ -1371,6 +1374,16 @@ final class LiveCasterSharedStore {
             expiresAt: expiresAt,
             renderGraphUpdatedAt: updatedAt
         )
+        let pendingAckPackageIDs = storedPayload.flatMap { previous -> [String]? in
+            guard previous["handoffId"] as? String == handoffID else { return nil }
+            // Publish the previous IDs atomically with the new graph so they survive a Host restart.
+            return LiveCasterLayeredRigBroadcastRetention.packageIDs(
+                for: previous,
+                runtimeState: loadRuntimeState()
+            ).sorted()
+        } ?? []
+        payload[LiveCasterLayeredRigBroadcastRetention.pendingAckKey] =
+            pendingAckPackageIDs.isEmpty ? nil : pendingAckPackageIDs
         defaults.set(payload, forKey: broadcastConfigurationKey)
         defaults.synchronize()
         return updatedAt
@@ -1395,16 +1408,16 @@ final class LiveCasterSharedStore {
         else {
             return false
         }
-        defaults.set(
-            configuration.payload(
-                renderGraphJSON: renderGraphJSON,
-                transitionJSON: transitionJSON,
-                handoffID: handoffID,
-                expiresAt: expiresAt,
-                renderGraphUpdatedAt: (storedPayload["renderGraphUpdatedAt"] as? NSNumber)?.doubleValue
-            ),
-            forKey: broadcastConfigurationKey
+        var payload = configuration.payload(
+            renderGraphJSON: renderGraphJSON,
+            transitionJSON: transitionJSON,
+            handoffID: handoffID,
+            expiresAt: expiresAt,
+            renderGraphUpdatedAt: (storedPayload["renderGraphUpdatedAt"] as? NSNumber)?.doubleValue
         )
+        let key = LiveCasterLayeredRigBroadcastRetention.pendingAckKey
+        payload[key] = storedPayload[key]
+        defaults.set(payload, forKey: broadcastConfigurationKey)
         defaults.synchronize()
         return true
     }
@@ -1601,6 +1614,24 @@ final class LiveCasterNative: RCTEventEmitter {
     private var qualityUpdateTimeoutWorkItem: DispatchWorkItem?
     private var sceneUpdateTransactions = LiveCasterSceneUpdateTransactionCoordinator<LiveCasterSceneUpdateContext>()
     private var sceneUpdateTimeoutWorkItem: DispatchWorkItem?
+    private var layeredRigActivePose: (sourceID: String, pose: BroadcastLayeredRigPoseValues)?
+    private var layeredRigPoseSessionHandoffID: String?
+    private lazy var layeredRigPosePublisher: LiveCasterLayeredRigPosePublisher = {
+        let queue = stateQueue
+        return LiveCasterLayeredRigPosePublisher(
+            write: { sample in
+                UserDefaults(suiteName: liveCasterAppGroup)?.set(
+                    sample,
+                    forKey: BroadcastLayeredRigPoseChannel.defaultsKey
+                )
+            },
+            nowMs: { Int64((Date().timeIntervalSince1970 * 1_000).rounded(.down)) },
+            schedule: { delayMs, work in
+                queue.asyncAfter(deadline: .now() + .milliseconds(Int(Swift.max(0, delayMs))), execute: work)
+            },
+            makeSessionID: { UUID().uuidString.lowercased() }
+        )
+    }()
 
     deinit {
         runtimePoller?.cancel()
@@ -1640,6 +1671,10 @@ final class LiveCasterNative: RCTEventEmitter {
         ["LiveCasterSnapshot"]
     }
 
+    override func constantsToExport() -> [AnyHashable: Any]! {
+        ["layeredRigEnabled": LiveCasterLayeredRigFeature.isEnabled]
+    }
+
     override func startObserving() {
         hasListeners = true
     }
@@ -1663,6 +1698,7 @@ final class LiveCasterNative: RCTEventEmitter {
                 message: "The iOS native bridge was invalidated before the scene update completed.",
                 emitSnapshot: false
             )
+            self.endLayeredRigPoseSessionLocked()
         }
         super.invalidate()
     }
@@ -1782,7 +1818,12 @@ final class LiveCasterNative: RCTEventEmitter {
                     throw LiveCasterNativeError.preparationCancelled
                 }
                 self.preparedConfiguration = configuration
-                self.renderGraphJSON = nextRenderGraphJSON
+                let layeredRigSplit = LiveCasterLayeredRigSceneHandoff.split(
+                    renderGraphJSON: nextRenderGraphJSON,
+                    featureEnabled: LiveCasterLayeredRigFeature.isEnabled
+                )
+                self.renderGraphJSON = layeredRigSplit.structuralRenderGraphJSON
+                self.recordLayeredRigActivePoseLocked(layeredRigSplit)
                 self.transitionJSON = ""
                 self.startedAt = nil
                 self.lastRuntimeUpdatedAt = 0
@@ -1962,6 +2003,7 @@ final class LiveCasterNative: RCTEventEmitter {
             do {
                 let command = try self.sharedStore.saveControlAction(.stop, handoffID: handoffID)
                 self.pendingStopRequestID = command.requestID
+                self.endLayeredRigPoseSessionLocked()
             } catch {
                 let message = self.redactSensitiveTextLocked(error.localizedDescription)
                 reject("broadcast_stop_request_failed", message, error)
@@ -2096,6 +2138,33 @@ final class LiveCasterNative: RCTEventEmitter {
             let resolvedTransitionJSON = nextTransitionJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? self.transitionJSON
                 : nextTransitionJSON
+            let structuralTransitionJSON = LiveCasterLayeredRigSceneHandoff.structuralTransitionJSON(
+                resolvedTransitionJSON,
+                featureEnabled: LiveCasterLayeredRigFeature.isEnabled
+            )
+            let transitionJSONIsEmpty = nextTransitionJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let layeredRigSplit = LiveCasterLayeredRigSceneHandoff.split(
+                renderGraphJSON: nextRenderGraphJSON,
+                featureEnabled: LiveCasterLayeredRigFeature.isEnabled
+            )
+            let structuralRenderGraphJSON = layeredRigSplit.structuralRenderGraphJSON
+            let hasActiveHandoff = self.preparedConfiguration != nil &&
+                self.broadcastHandoffID != nil &&
+                self.broadcastHandoffExpiresAt != nil &&
+                self.status != .idle &&
+                self.status != .failed
+            let layeredRigDecision = LiveCasterLayeredRigSceneHandoff.decideUpdate(
+                previousStructuralJSON: self.renderGraphJSON,
+                next: layeredRigSplit,
+                transitionJSONIsEmpty: transitionJSONIsEmpty,
+                hasActiveHandoff: hasActiveHandoff
+            )
+            if layeredRigDecision == .poseOnly {
+                // Pose-only update: no persistence, no scene transaction, no ACK wait.
+                self.publishLayeredRigPoseLocked(layeredRigSplit)
+                resolve(self.snapshotLocked())
+                return
+            }
             let requiresRuntimeAcknowledgement = self.status == .live || self.status == .reconnecting
             if
                 let preparedConfiguration = self.preparedConfiguration,
@@ -2105,15 +2174,19 @@ final class LiveCasterNative: RCTEventEmitter {
                 self.status != .failed
             {
                 do {
-                    let renderGraphUpdatedAt = try self.sharedStore.saveSceneMetadataPreservingPendingQualityUpdate(
-                        preparedConfiguration,
-                        renderGraphJSON: nextRenderGraphJSON,
-                        transitionJSON: resolvedTransitionJSON,
-                        handoffID: handoffID,
-                        expiresAt: expiresAt
-                    )
-                    self.renderGraphJSON = nextRenderGraphJSON
-                    self.transitionJSON = resolvedTransitionJSON
+                    // Keep the incoming graph and its package retention atomic with staging's prune.
+                    let renderGraphUpdatedAt = try LiveCasterLayeredRigBroadcastRetention.withLock {
+                        try self.sharedStore.saveSceneMetadataPreservingPendingQualityUpdate(
+                            preparedConfiguration,
+                            renderGraphJSON: structuralRenderGraphJSON,
+                            transitionJSON: structuralTransitionJSON,
+                            handoffID: handoffID,
+                            expiresAt: expiresAt
+                        )
+                    }
+                    self.renderGraphJSON = structuralRenderGraphJSON
+                    self.transitionJSON = structuralTransitionJSON
+                    self.publishLayeredRigPoseLocked(layeredRigSplit)
                     if requiresRuntimeAcknowledgement {
                         let context = LiveCasterSceneUpdateContext(resolve: resolve, reject: reject)
                         let superseded = self.sceneUpdateTransactions.begin(
@@ -2143,13 +2216,30 @@ final class LiveCasterNative: RCTEventEmitter {
                 )
                 return
             } else {
-                self.renderGraphJSON = nextRenderGraphJSON
-                self.transitionJSON = resolvedTransitionJSON
+                self.renderGraphJSON = structuralRenderGraphJSON
+                self.transitionJSON = structuralTransitionJSON
+                self.publishLayeredRigPoseLocked(layeredRigSplit)
             }
             let snapshot = self.snapshotLocked()
             self.emitSnapshot(snapshot)
             resolve(snapshot)
         }
+    }
+
+    private func recordLayeredRigActivePoseLocked(_ split: LiveCasterLayeredRigSceneHandoff.Split) {
+        if let sourceID = split.activeSourceID, let pose = split.activePose {
+            layeredRigActivePose = (sourceID, pose)
+        } else {
+            layeredRigActivePose = nil
+        }
+    }
+
+    private func publishLayeredRigPoseLocked(_ split: LiveCasterLayeredRigSceneHandoff.Split) {
+        recordLayeredRigActivePoseLocked(split)
+        guard let active = layeredRigActivePose else {
+            return
+        }
+        layeredRigPosePublisher.publish(sourceID: active.sourceID, pose: active.pose)
     }
 
     private func scheduleSceneUpdateTimeoutLocked(renderGraphUpdatedAt: Double) {
@@ -2488,6 +2578,7 @@ final class LiveCasterNative: RCTEventEmitter {
             try? sharedStore.clearConfiguration(handoffID: persistedHandoff.handoffID)
             broadcastHandoffID = nil
             broadcastHandoffExpiresAt = nil
+            endLayeredRigPoseSessionLocked()
             preparedConfiguration = nil
             renderGraphJSON = "[]"
             transitionJSON = ""
@@ -2505,6 +2596,9 @@ final class LiveCasterNative: RCTEventEmitter {
 
         broadcastHandoffID = persistedHandoff.handoffID
         broadcastHandoffExpiresAt = persistedHandoff.expiresAt
+        if layeredRigPoseSessionHandoffID != persistedHandoff.handoffID {
+            beginLayeredRigPoseSessionLocked(handoffID: persistedHandoff.handoffID)
+        }
         if recoveryDecision == .adoptActiveRuntime, let matchingRuntimeState {
             _ = restorePreparedConfigurationLocked(
                 persistedHandoff: persistedHandoff,
@@ -2659,6 +2753,23 @@ final class LiveCasterNative: RCTEventEmitter {
         broadcastHandoffID = handoffID
         broadcastHandoffExpiresAt = expiresAt
         scheduleCredentialCleanupLocked(handoffID: handoffID, deadlineMillis: expiresAt, retryAttempt: 0)
+        beginLayeredRigPoseSessionLocked(handoffID: handoffID)
+    }
+
+    private func beginLayeredRigPoseSessionLocked(handoffID: String) {
+        layeredRigPosePublisher.beginSession(handoffID: handoffID)
+        layeredRigPoseSessionHandoffID = handoffID
+        if let active = layeredRigActivePose {
+            layeredRigPosePublisher.publish(sourceID: active.sourceID, pose: active.pose)
+        }
+    }
+
+    private func endLayeredRigPoseSessionLocked() {
+        guard layeredRigPoseSessionHandoffID != nil else {
+            return
+        }
+        layeredRigPosePublisher.endSession()
+        layeredRigPoseSessionHandoffID = nil
     }
 
     private func clearBroadcastHandoffLocked() throws {
@@ -2672,6 +2783,7 @@ final class LiveCasterNative: RCTEventEmitter {
             credentialCleanupWorkItem = nil
             broadcastHandoffID = nil
             broadcastHandoffExpiresAt = nil
+            endLayeredRigPoseSessionLocked()
         } catch {
             scheduleCredentialCleanupLocked(
                 handoffID: handoffID,
@@ -3540,6 +3652,10 @@ final class LiveCasterNative: RCTEventEmitter {
         let live2dRendererEvidence = LiveCasterLive2DRendererEvidencePolicy.compositionFields(
             sceneComposition: sceneComposition, sourceCount: live2dSourceCount, stale: stale
         )
+        let layeredRigEvidence = LiveCasterLayeredRigEvidencePolicy.sanitize(
+            sceneComposition: sceneComposition,
+            isFresh: !stale
+        )
         let parseFailed = sceneComposition.boolValue("parseFailed")
         let compositionStatus: String
         if parseFailed {
@@ -3774,7 +3890,8 @@ final class LiveCasterNative: RCTEventEmitter {
                 "vrmRenderMissingCount": sceneComposition.intValue("vrmRenderMissingCount"),
                 "vrmRenderFailureCount": sceneComposition.intValue("vrmRenderFailureCount"),
                 "message": redactSensitiveText(sceneComposition.stringValue("message"), streamKey: streamKey, publishURL: publishURL)
-            ].merging(live2dRendererEvidence) { _, evidence in evidence },
+            ].merging(live2dRendererEvidence) { _, evidence in evidence }
+                .merging(layeredRigEvidence) { _, evidence in evidence },
             "audioProcessing": [
                 "micEffectsSettingsReported": micEffects.hasCompleteMicEffectsSettingsPayload(),
                 "micEffectsEnabled": micEffects.boolValue("enabled"),

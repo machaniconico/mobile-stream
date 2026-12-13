@@ -1,0 +1,835 @@
+{
+ "fixtureVersion": 1,
+ "poseKeys": [
+  "headYaw",
+  "headPitch",
+  "headRoll",
+  "mouthOpen",
+  "blink",
+  "blinkL",
+  "blinkR",
+  "breathing"
+ ],
+ "packageIdPattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$",
+ "packageHashPattern": "^[0-9a-f]{64}$",
+ "payloadCases": [
+  {
+   "id": "ok-minimal",
+   "payload": {
+    "packageDirectory": "rig-a"
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "ok-full",
+   "payload": {
+    "packageDirectory": "rig-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "packageHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "headYaw": 0.5,
+    "headPitch": -0.25,
+    "headRoll": 0.125,
+    "mouthOpen": 0.75,
+    "blink": 0.5,
+    "blinkL": 0.25,
+    "blinkR": 0.875,
+    "breathing": 0.5
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "packageHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "pose": {
+     "headYaw": 0.5,
+     "headPitch": -0.25,
+     "headRoll": 0.125,
+     "mouthOpen": 0.75,
+     "blinkL": 0.25,
+     "blinkR": 0.875,
+     "breathing": 0.5
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "ok-hash-absent",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headYaw": 0.5
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0.5,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "ok-id-96-chars",
+   "payload": {
+    "packageDirectory": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "ok-integer-pose",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headYaw": 1,
+    "headPitch": -1,
+    "headRoll": 0,
+    "mouthOpen": 1,
+    "blink": 0,
+    "breathing": 1
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 1,
+     "headPitch": -1,
+     "headRoll": 0,
+     "mouthOpen": 1,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 1
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "dir-missing",
+   "payload": {
+    "headYaw": 0.5
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-empty",
+   "payload": {
+    "packageDirectory": ""
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-number",
+   "payload": {
+    "packageDirectory": 5
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-absolute-path",
+   "payload": {
+    "packageDirectory": "/data/user/0/com.mobilelivecaster/files/layered-rig-packages/rig-a"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-file-url",
+   "payload": {
+    "packageDirectory": "file:///x/layered-rig-packages/rig-a"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-dotdot",
+   "payload": {
+    "packageDirectory": "../rig-a"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-nested",
+   "payload": {
+    "packageDirectory": "a/b"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-trailing-slash",
+   "payload": {
+    "packageDirectory": "rig-a/"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-leading-space",
+   "payload": {
+    "packageDirectory": " rig-a"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-97-chars",
+   "payload": {
+    "packageDirectory": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-dot-leading",
+   "payload": {
+    "packageDirectory": ".rig-a"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "dir-nul",
+   "payload": {
+    "packageDirectory": "rig\u0000a"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_DIR"
+   }
+  },
+  {
+   "id": "hash-explicit-null",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "packageHash": null
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_HASH"
+   }
+  },
+  {
+   "id": "hash-uppercase",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "packageHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_HASH"
+   }
+  },
+  {
+   "id": "hash-63",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "packageHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_HASH"
+   }
+  },
+  {
+   "id": "hash-65",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "packageHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_HASH"
+   }
+  },
+  {
+   "id": "hash-non-hex",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "packageHash": "gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_HASH"
+   }
+  },
+  {
+   "id": "hash-number",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "packageHash": 5
+   },
+   "expect": {
+    "valid": false,
+    "code": "E_RIG_PAYLOAD_PACKAGE_HASH"
+   }
+  },
+  {
+   "id": "pose-clamp-high",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headYaw": 5,
+    "headPitch": 9,
+    "headRoll": 2,
+    "mouthOpen": 3,
+    "blink": 4,
+    "breathing": 7
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 1,
+     "headPitch": 1,
+     "headRoll": 1,
+     "mouthOpen": 1,
+     "blinkL": 1,
+     "blinkR": 1,
+     "breathing": 1
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "pose-clamp-low",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headYaw": -5,
+    "headPitch": -2,
+    "headRoll": -9,
+    "mouthOpen": -1,
+    "blink": -1,
+    "breathing": -3
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": -1,
+     "headPitch": -1,
+     "headRoll": -1,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "pose-1e300",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headYaw": 1e+300,
+    "headPitch": -1e+300,
+    "mouthOpen": 1e+300
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 1,
+     "headPitch": -1,
+     "headRoll": 0,
+     "mouthOpen": 1,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "pose-string-number",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headYaw": "0.5",
+    "mouthOpen": "0.3"
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": [
+     "headYaw",
+     "mouthOpen"
+    ]
+   }
+  },
+  {
+   "id": "pose-bool",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "mouthOpen": true,
+    "blink": false
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": [
+     "mouthOpen",
+     "blink"
+    ]
+   }
+  },
+  {
+   "id": "pose-null",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "headPitch": null,
+    "breathing": null
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": [
+     "headPitch",
+     "breathing"
+    ]
+   }
+  },
+  {
+   "id": "blink-common",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "blink": 0.8
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0.8,
+     "blinkR": 0.8,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "blink-left-only",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "blink": 0.8,
+    "blinkL": 0.1
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0.1,
+     "blinkR": 0.8,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "blink-right-no-common",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "blinkR": 0.4
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0.4,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  },
+  {
+   "id": "blink-left-invalid",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "blinkL": null,
+    "blink": 0.6
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0.6,
+     "blinkR": 0.6,
+     "breathing": 0
+    },
+    "invalidPoseFields": [
+     "blinkL"
+    ]
+   }
+  },
+  {
+   "id": "blink-common-invalid",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "blink": "x",
+    "blinkL": 0.2
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0.2,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": [
+     "blink"
+    ]
+   }
+  },
+  {
+   "id": "alias-keys-ignored",
+   "payload": {
+    "packageDirectory": "rig-a",
+    "yaw": 0.5,
+    "mouth": 0.5,
+    "foo": 1
+   },
+   "expect": {
+    "valid": true,
+    "packageID": "rig-a",
+    "packageHash": null,
+    "pose": {
+     "headYaw": 0,
+     "headPitch": 0,
+     "headRoll": 0,
+     "mouthOpen": 0,
+     "blinkL": 0,
+     "blinkR": 0,
+     "breathing": 0
+    },
+    "invalidPoseFields": []
+   }
+  }
+ ],
+ "selectionCases": [
+  {
+   "id": "sel-none",
+   "nodes": [
+    {
+     "id": "s",
+     "kind": "screen",
+     "order": 0
+    },
+    {
+     "id": "img",
+     "kind": "image",
+     "order": 1
+    }
+   ],
+   "expect": {
+    "activeID": null,
+    "sourceCount": 0,
+    "ignoredSourceCount": 0
+   }
+  },
+  {
+   "id": "sel-single-overlay",
+   "nodes": [
+    {
+     "id": "s",
+     "kind": "screen",
+     "order": 0
+    },
+    {
+     "id": "r",
+     "kind": "layered-rig",
+     "order": 1
+    }
+   ],
+   "expect": {
+    "activeID": "r",
+    "sourceCount": 1,
+    "ignoredSourceCount": 0
+   }
+  },
+  {
+   "id": "sel-underlay",
+   "nodes": [
+    {
+     "id": "r",
+     "kind": "layered-rig",
+     "order": 0
+    },
+    {
+     "id": "s",
+     "kind": "screen",
+     "order": 1
+    }
+   ],
+   "expect": {
+    "activeID": null,
+    "sourceCount": 0,
+    "ignoredSourceCount": 0
+   }
+  },
+  {
+   "id": "sel-no-screen",
+   "nodes": [
+    {
+     "id": "img",
+     "kind": "image",
+     "order": 0
+    },
+    {
+     "id": "r",
+     "kind": "layered-rig",
+     "order": 3
+    }
+   ],
+   "expect": {
+    "activeID": "r",
+    "sourceCount": 1,
+    "ignoredSourceCount": 0
+   }
+  },
+  {
+   "id": "sel-two",
+   "nodes": [
+    {
+     "id": "s",
+     "kind": "screen",
+     "order": 0
+    },
+    {
+     "id": "a",
+     "kind": "layered-rig",
+     "order": 1
+    },
+    {
+     "id": "b",
+     "kind": "layered-rig",
+     "order": 2
+    }
+   ],
+   "expect": {
+    "activeID": "a",
+    "sourceCount": 2,
+    "ignoredSourceCount": 1
+   }
+  },
+  {
+   "id": "sel-order-tie",
+   "nodes": [
+    {
+     "id": "s",
+     "kind": "screen",
+     "order": 0
+    },
+    {
+     "id": "b",
+     "kind": "layered-rig",
+     "order": 2
+    },
+    {
+     "id": "a",
+     "kind": "layered-rig",
+     "order": 2
+    }
+   ],
+   "expect": {
+    "activeID": "b",
+    "sourceCount": 2,
+    "ignoredSourceCount": 1
+   }
+  },
+  {
+   "id": "sel-order-missing",
+   "nodes": [
+    {
+     "id": "s",
+     "kind": "screen"
+    },
+    {
+     "id": "a",
+     "kind": "layered-rig"
+    },
+    {
+     "id": "b",
+     "kind": "layered-rig"
+    }
+   ],
+   "expect": {
+    "activeID": "a",
+    "sourceCount": 2,
+    "ignoredSourceCount": 1
+   }
+  },
+  {
+   "id": "sel-two-screens",
+   "nodes": [
+    {
+     "id": "s1",
+     "kind": "screen",
+     "order": 0
+    },
+    {
+     "id": "r1",
+     "kind": "layered-rig",
+     "order": 3
+    },
+    {
+     "id": "s2",
+     "kind": "screen",
+     "order": 5
+    },
+    {
+     "id": "r2",
+     "kind": "layered-rig",
+     "order": 6
+    }
+   ],
+   "expect": {
+    "activeID": "r1",
+    "sourceCount": 2,
+    "ignoredSourceCount": 1
+   }
+  },
+  {
+   "id": "sel-rig-between-screens",
+   "nodes": [
+    {
+     "id": "rUnder",
+     "kind": "layered-rig",
+     "order": 0
+    },
+    {
+     "id": "s1",
+     "kind": "screen",
+     "order": 1
+    },
+    {
+     "id": "rMid",
+     "kind": "layered-rig",
+     "order": 2
+    },
+    {
+     "id": "s2",
+     "kind": "screen",
+     "order": 3
+    }
+   ],
+   "expect": {
+    "activeID": "rMid",
+    "sourceCount": 1,
+    "ignoredSourceCount": 0
+   }
+  }
+ ]
+}

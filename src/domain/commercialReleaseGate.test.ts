@@ -5596,7 +5596,7 @@ const supportBundle = ({
     scene: {
       fingerprint: "scene2-h11111111-n1-scene-topology1-h741638a5-n2",
       sourceTopologyFingerprint: "scene-topology1-h741638a5-n2",
-      sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0 },
+      sourceCounts: { screen: 0, pngtuber: 0, live2d: 0, vrm: 0, image: 0, solid: 0, text: 0, chat: 0, "layered-rig": 0 },
       visibleSourceCount: 0,
       lockedSourceCount: 0,
       live2dSourceCount: 0,

@@ -38,7 +38,7 @@ const productionAudioEncoderBackendsByPlatform = {
 };
 const redactedMarker = "[redacted]";
 const emptyNativeOverlayProofRequirements = { total: 0, text: 0, caption: 0, chat: 0 };
-const sceneSourceKinds = ["screen", "pngtuber", "live2d", "vrm", "image", "solid", "text", "chat"];
+const sceneSourceKinds = ["screen", "pngtuber", "live2d", "vrm", "image", "solid", "text", "chat", "layered-rig"];
 const sensitivePropertyNames = new Set([
   "accesstoken",
   "refreshtoken",
@@ -2204,11 +2204,15 @@ function inspectSceneSourceIntegrity(bundle) {
   }
 
   const retainedCountKeys = Object.keys(scene.sourceCounts);
+  const countsMatchKinds = (kinds) =>
+    kinds.every((kind) => Number.isSafeInteger(scene.sourceCounts[kind]) && scene.sourceCounts[kind] === observedCounts[kind]);
+  // bundleVersion 64 compatibility: legacy 8-key sourceCounts (no "layered-rig") is accepted only when no layered-rig source exists.
   const hasExactKindCounts =
-    retainedCountKeys.length === sceneSourceKinds.length &&
-    sceneSourceKinds.every(
-      (kind) => Number.isSafeInteger(scene.sourceCounts[kind]) && scene.sourceCounts[kind] === observedCounts[kind]
-    );
+    retainedCountKeys.every((key) => sceneSourceKinds.includes(key)) &&
+    (countsMatchKinds(sceneSourceKinds) ||
+      (observedCounts["layered-rig"] === 0 &&
+        !("layered-rig" in scene.sourceCounts) &&
+        countsMatchKinds(sceneSourceKinds.filter((kind) => kind !== "layered-rig"))));
   const topologyFingerprint = createSceneSourceTopologyFingerprint(topologySources);
   if (
     !hasExactKindCounts ||

@@ -84,6 +84,49 @@ final class BroadcastLayeredRigMetalRenderer {
         resources = nil
     }
 
+    /// Rebuilds only the offscreen target and readback buffer for a new output size; the loaded model is kept.
+    /// An invalid size, or a call before `load`, throws and leaves the previous output usable.
+    func resizeOutput(width: Int, height: Int) throws {
+        let model: BroadcastLayeredRigModel
+        let previousWidth: Int
+        let previousHeight: Int
+        do {
+            guard let current = resources else {
+                throw BroadcastLayeredRigError.gpuAllocation("output not loaded")
+            }
+            guard width >= 1, width <= current.model.width, height >= 1, height <= current.model.height else {
+                throw BroadcastLayeredRigError.gpuAllocation("output size")
+            }
+            model = current.model
+            previousWidth = current.target.width
+            previousHeight = current.target.height
+        }
+        // Give up the old target and readback before allocating the new ones.
+        resources = nil
+        if let output = makeOutput(width: width, height: height) {
+            resources = Resources(model: model, target: output.target, readback: output.readback, readbackRowBytes: output.rowBytes)
+            return
+        }
+        if let output = makeOutput(width: previousWidth, height: previousHeight) {
+            resources = Resources(model: model, target: output.target, readback: output.readback, readbackRowBytes: output.rowBytes)
+        }
+        throw BroadcastLayeredRigError.gpuAllocation("offscreen target")
+    }
+
+    private func makeOutput(width: Int, height: Int) -> (target: MTLTexture, readback: MTLBuffer, rowBytes: Int)? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        descriptor.storageMode = .private
+        descriptor.usage = .renderTarget
+        let rowBytes = (width * 4 + 255) & ~255
+        guard let target = device.makeTexture(descriptor: descriptor),
+              let readback = device.makeBuffer(length: rowBytes * height, options: .storageModeShared) else {
+            return nil
+        }
+        return (target, readback, rowBytes)
+    }
+
     func render(pose: BroadcastLayeredRigPose = .neutral, seconds: Double = 0) throws -> BroadcastLayeredRigFrame? {
         guard let resources else { return nil }
         let target = resources.target

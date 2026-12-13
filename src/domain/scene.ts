@@ -5,8 +5,14 @@ import { createLive2DRuntimePose, serializeLive2DRuntimePose } from "./live2dRun
 import { normalizeVrmModelUri } from "./vrmModel";
 import { createVrmRuntimePose, serializeVrmRuntimePose } from "./vrmRuntime";
 import { redactSensitiveText } from "./sensitiveText";
+import {
+  createLayeredRigNodePayload,
+  normalizeLayeredRigPackageHash,
+  normalizeLayeredRigPackageId,
+  type LayeredRigRuntimeOptions
+} from "./layeredRigSource";
 
-export type SourceKind = "screen" | "pngtuber" | "live2d" | "vrm" | "image" | "solid" | "text" | "chat";
+export type SourceKind = "screen" | "pngtuber" | "live2d" | "vrm" | "image" | "solid" | "text" | "chat" | "layered-rig";
 
 export type BlendMode = "normal" | "multiply" | "screen";
 
@@ -246,6 +252,18 @@ export interface ChatOverlaySource extends BaseSource {
   backgroundOpacity: number;
 }
 
+export interface LayeredRigSource extends BaseSource {
+  kind: "layered-rig";
+  packageId: string;
+  packageHash: string;
+  breathingAmplitude: number;
+  mouthOpen: number;
+  blink: number;
+  blinkL?: number;
+  blinkR?: number;
+  motion: AvatarMotion;
+}
+
 export type SceneSource =
   | ScreenSource
   | PNGTuberSource
@@ -254,7 +272,8 @@ export type SceneSource =
   | ImageSource
   | SolidSource
   | TextSource
-  | ChatOverlaySource;
+  | ChatOverlaySource
+  | LayeredRigSource;
 
 export interface ChatOverlayMessage {
   author: string;
@@ -279,6 +298,7 @@ export interface RenderGraphRuntime {
   captionHoldMillis?: number;
   nowMs?: number;
   streamStartedAtMs?: number;
+  layeredRig?: LayeredRigRuntimeOptions;
 }
 
 export interface TimedTextOverlayRequest {
@@ -430,7 +450,7 @@ export interface RenderNode {
 
 const clamp01 = (value: number) => Math.max(0, Math.min(1, value));
 const clampRange = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-const sourceKinds: readonly SourceKind[] = ["screen", "pngtuber", "live2d", "vrm", "image", "solid", "text", "chat"];
+const sourceKinds: readonly SourceKind[] = ["screen", "pngtuber", "live2d", "vrm", "image", "solid", "text", "chat", "layered-rig"];
 const blendModes: readonly BlendMode[] = ["normal", "multiply", "screen"];
 const sceneTransitionKinds: readonly SceneTransitionKind[] = ["cut", "fade"];
 const textSourceModes: readonly TextSourceMode[] = ["label", "subtitle", "ticker", "caption"];
@@ -1850,7 +1870,9 @@ export const createSource = (kind: SourceKind): SceneSource => {
             ? "VRM"
             : kind === "chat"
               ? "Chat Overlay"
-              : `${kind} source`,
+              : kind === "layered-rig"
+                ? "Layered Rig"
+                : `${kind} source`,
     visible: true,
     locked: false,
     blendMode: "normal",
@@ -1934,6 +1956,17 @@ export const createSource = (kind: SourceKind): SceneSource => {
         backgroundColor: "#000000",
         backgroundOpacity: 0,
         transform: defaultTransform({ x: 0.04, y: 0.64, width: 0.48, height: 0.28 })
+      };
+    case "layered-rig":
+      return {
+        ...base,
+        kind,
+        packageId: "",
+        packageHash: "",
+        breathingAmplitude: 1,
+        mouthOpen: 0,
+        blink: 0,
+        motion: defaultAvatarMotion()
       };
   }
 };
@@ -2635,6 +2668,15 @@ export const stripTransientSceneRuntime = (scene: SceneDocument): SceneDocument 
     if (source.kind === "text") {
       return source.activatedAtMs > 0 ? { ...source, activatedAtMs: 0 } : source;
     }
+    if (source.kind === "layered-rig") {
+      const { blinkL: _blinkL, blinkR: _blinkR, ...rest } = source;
+      return {
+        ...rest,
+        mouthOpen: 0,
+        blink: 0,
+        motion: defaultAvatarMotion()
+      };
+    }
     if (!isAvatarSource(source)) {
       return source;
     }
@@ -2814,16 +2856,30 @@ export const toRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime 
 export const toAndroidRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime = {}): RenderNode[] =>
   buildRenderGraph(scene, runtime, true);
 
-const buildRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime, nativeCaptionPlayback: boolean): RenderNode[] =>
-  scene.sources
-    .filter((source) => isRenderableSource(source, runtime))
-    .map((source, order) => ({
-      id: source.id,
-      kind: source.kind,
-      order,
-      transform: source.transform,
-      payload: sourcePayload(source, runtime, scene.canvas, nativeCaptionPlayback)
-    }));
+const buildRenderGraph = (scene: SceneDocument, runtime: RenderGraphRuntime, nativeCaptionPlayback: boolean): RenderNode[] => {
+  const layeredRigTarget = nativeCaptionPlayback ? "android" : "ios";
+  const entries: Array<{ source: SceneSource; payload: Record<string, string | number | boolean> }> = [];
+  for (const source of scene.sources) {
+    if (!isRenderableSource(source, runtime)) {
+      continue;
+    }
+    if (source.kind === "layered-rig") {
+      const payload = createLayeredRigNodePayload(source, layeredRigTarget, runtime.layeredRig);
+      if (payload) {
+        entries.push({ source, payload });
+      }
+      continue;
+    }
+    entries.push({ source, payload: sourcePayload(source, runtime, scene.canvas, nativeCaptionPlayback) });
+  }
+  return entries.map(({ source, payload }, order) => ({
+    id: source.id,
+    kind: source.kind,
+    order,
+    transform: source.transform,
+    payload
+  }));
+};
 
 const isRenderableSource = (source: SceneSource, runtime: RenderGraphRuntime): boolean => {
   if (!source.visible) {
@@ -3021,6 +3077,8 @@ const sourcePayload = (
         backgroundOpacity: source.backgroundOpacity
       };
     }
+    case "layered-rig":
+      return createLayeredRigNodePayload(source, nativeCaptionPlayback ? "android" : "ios", runtime.layeredRig) ?? {};
   }
 };
 
@@ -3292,6 +3350,26 @@ const normalizeSceneSource = (value: unknown, canvas: SceneDocument["canvas"] = 
         backgroundColor: typeof value.backgroundColor === "string" ? value.backgroundColor : sourceFallback.backgroundColor,
         backgroundOpacity: clampedNumber(value.backgroundOpacity, sourceFallback.backgroundOpacity, 0, 1)
       };
+    }
+    case "layered-rig": {
+      const packageId = normalizeLayeredRigPackageId(value.packageId);
+      const source: LayeredRigSource = {
+        ...base,
+        kind: "layered-rig",
+        packageId,
+        packageHash: packageId === "" ? "" : normalizeLayeredRigPackageHash(value.packageHash),
+        breathingAmplitude: clampedNumber(value.breathingAmplitude, 1, 0, 1),
+        mouthOpen: clampedNumber(value.mouthOpen, 0, 0, 1),
+        blink: clampedNumber(value.blink, 0, 0, 1),
+        motion: normalizeMotionValue(value.motion)
+      };
+      if (typeof value.blinkL === "number" && Number.isFinite(value.blinkL)) {
+        source.blinkL = clamp01(value.blinkL);
+      }
+      if (typeof value.blinkR === "number" && Number.isFinite(value.blinkR)) {
+        source.blinkR = clamp01(value.blinkR);
+      }
+      return source;
     }
   }
 };
