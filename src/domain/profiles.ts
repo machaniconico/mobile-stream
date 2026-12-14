@@ -1,3 +1,4 @@
+import { normalizeVoicePitchEngine, type VoicePitchEngine } from "./voicePitchEngine";
 import { defaultFaceTrackingProfile, normalizeFaceTrackingProfile, type FaceTrackingProfile } from "./faceTracking";
 import {
   createDefaultPlatformChatSettings,
@@ -99,6 +100,7 @@ export interface MicEffectsProfile {
   eqMidDb: number;
   eqHighDb: number;
   voicePitchSemitones: number;
+  voicePitchEngine: VoicePitchEngine;
   reverbMix: number;
   duckingEnabled: boolean;
   duckingThresholdDb: number;
@@ -796,6 +798,7 @@ export const defaultMicEffectsProfile: MicEffectsProfile = {
   eqMidDb: 0,
   eqHighDb: 0,
   voicePitchSemitones: 0,
+  voicePitchEngine: "legacy",
   reverbMix: 0,
   duckingEnabled: false,
   duckingThresholdDb: -32,
@@ -1079,6 +1082,7 @@ const normalizeMicEffectsProfile = (micEffects: Partial<MicEffectsProfile> | nul
       -12,
       12
     ),
+    voicePitchEngine: normalizeVoicePitchEngine(micEffects?.voicePitchEngine),
     reverbMix: normalizeMicEffectNumber(micEffects?.reverbMix, defaultMicEffectsProfile.reverbMix, 0, 0.5),
     duckingEnabled: micEffects?.duckingEnabled === true,
     duckingThresholdDb: normalizeMicEffectNumber(

@@ -1,5 +1,12 @@
 import { redactSensitiveText } from "./sensitiveText";
 import type { NativeLayeredRigComposition } from "./layeredRigRuntime";
+import {
+  normalizeNativeVoicePitchEngineTelemetry,
+  normalizeVoicePitchEngineFailureCount,
+  normalizeVoicePitchEngineFallbackReason,
+  type NativeVoicePitchEngineTelemetry,
+  type VoicePitchEngineFallbackReason
+} from "./voicePitchEngine";
 
 export type NativeRuntimeCompositionStatus = "unknown" | "screen-only" | "applied" | "pending" | "failed";
 export type NativeRuntimePlatform = "ios" | "android";
@@ -638,6 +645,10 @@ export interface NativeRuntimeAudioProcessing {
   micEffectsEqMidDb?: number;
   micEffectsEqHighDb?: number;
   micEffectsVoicePitchSemitones?: number;
+  micEffectsVoicePitchEngineRequested?: NativeVoicePitchEngineTelemetry;
+  micEffectsVoicePitchEngineActive?: NativeVoicePitchEngineTelemetry;
+  micEffectsVoicePitchEngineFallbackReason?: VoicePitchEngineFallbackReason;
+  micEffectsVoicePitchEngineFailureCount?: number;
   micEffectsReverbMix?: number;
   micEffectsDuckingEnabled?: boolean;
   micEffectsDuckingThresholdDb?: number;
@@ -1039,6 +1050,18 @@ export const normalizeNativeRuntimeAudioProcessing = (
     audioProcessing?.micEffectsVoicePitchSemitones,
     -12,
     12
+  ),
+  micEffectsVoicePitchEngineRequested: normalizeNativeVoicePitchEngineTelemetry(
+    audioProcessing?.micEffectsVoicePitchEngineRequested
+  ),
+  micEffectsVoicePitchEngineActive: normalizeNativeVoicePitchEngineTelemetry(
+    audioProcessing?.micEffectsVoicePitchEngineActive
+  ),
+  micEffectsVoicePitchEngineFallbackReason: normalizeVoicePitchEngineFallbackReason(
+    audioProcessing?.micEffectsVoicePitchEngineFallbackReason
+  ),
+  micEffectsVoicePitchEngineFailureCount: normalizeVoicePitchEngineFailureCount(
+    audioProcessing?.micEffectsVoicePitchEngineFailureCount
   ),
   micEffectsReverbMix: normalizeNativeAudioRange(audioProcessing?.micEffectsReverbMix, 0, 0.5),
   micEffectsDuckingEnabled: audioProcessing?.micEffectsDuckingEnabled === true,

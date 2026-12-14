@@ -1,3 +1,7 @@
+import {
+  normalizeNativeVoicePitchEngineTelemetry,
+  type NativeVoicePitchEngineTelemetry
+} from "./voicePitchEngine";
 import type { StreamDiagnostics } from "./streamDiagnostics";
 import type { AudioOutputRouteKind, AudioRouteMonitorStatus } from "./audioRoute";
 import { hasSufficientEffectiveEncoderFpsEvidence } from "./effectiveEncoderOutput";
@@ -298,6 +302,7 @@ export interface StreamValidationEvidenceRunManifestItem {
   result: StreamValidationRunResult;
   nativeRuntimePlatform: StreamSessionNativeRuntimeSummary["platform"] | null;
   nativeRuntimeSessionId: string | null;
+  nativeRuntimeVoicePitchEngineActive?: NativeVoicePitchEngineTelemetry;
   nativeRuntimeSessionStartedAt: string | null;
   nativeRuntimeSessionEndedAt: string | null;
   nativeRuntimeStatus: StreamSessionNativeRuntimeSummary["status"] | null;
@@ -4101,6 +4106,9 @@ const createEvidenceRunManifestItem = (
     nativeRuntimeLive2dRenderSuccessCount: run.nativeRuntime?.live2dRenderSuccessCount ?? 0,
     nativeRuntimeLive2dRenderedPixelCount: run.nativeRuntime?.live2dRenderedPixelCount ?? 0,
     nativeRuntimeLive2dPoseAppliedSourceCount: run.nativeRuntime?.live2dPoseAppliedSourceCount ?? 0,
+    nativeRuntimeVoicePitchEngineActive: run.nativeRuntime
+      ? normalizeNativeVoicePitchEngineTelemetry(run.nativeRuntime.micEffectsVoicePitchEngineActive)
+      : "legacy",
     nativeRuntimeVrmSourceCount: run.nativeRuntime?.vrmSourceCount ?? 0,
     nativeRuntimeVrmPosePayloadCount: run.nativeRuntime?.vrmPosePayloadCount ?? 0,
     nativeRuntimeVrmActivePoseCount: run.nativeRuntime?.vrmActivePoseCount ?? 0,
@@ -4275,16 +4283,7 @@ const toRunFingerprintPayload = ({
 
 const toRunFingerprintNativeRuntime = (
   nativeRuntime: StreamSessionNativeRuntimeSummary | null
-): StreamSessionNativeRuntimeSummary | Omit<
-  StreamSessionNativeRuntimeSummary,
-  | "vrmRenderAttemptCount"
-  | "vrmRenderSuccessCount"
-  | "vrmRenderFailureAttemptCount"
-  | "vrmRenderCoalescedRequestCount"
-  | "vrmLastRenderDurationMs"
-  | "vrmMaxRenderDurationMs"
-  | "vrmLastRenderFailureCode"
-> | null => {
+): Partial<StreamSessionNativeRuntimeSummary> | null => {
   if (!nativeRuntime) {
     return null;
   }
@@ -4297,9 +4296,13 @@ const toRunFingerprintNativeRuntime = (
     vrmLastRenderDurationMs,
     vrmMaxRenderDurationMs,
     vrmLastRenderFailureCode,
+    micEffectsVoicePitchEngineRequested,
+    micEffectsVoicePitchEngineActive,
+    micEffectsVoicePitchEngineFallbackReason,
+    micEffectsVoicePitchEngineFailureCount,
     ...legacyNativeRuntime
   } = nativeRuntime;
-  const usesLegacyDefaults =
+  const usesLegacyVrmDefaults =
     vrmRenderAttemptCount === 0 &&
     vrmRenderSuccessCount === 0 &&
     vrmRenderFailureAttemptCount === 0 &&
@@ -4307,8 +4310,34 @@ const toRunFingerprintNativeRuntime = (
     vrmLastRenderDurationMs === 0 &&
     vrmMaxRenderDurationMs === 0 &&
     vrmLastRenderFailureCode === "none";
+  const usesLegacyVoicePitchDefaults =
+    (micEffectsVoicePitchEngineRequested ?? "legacy") === "legacy" &&
+    (micEffectsVoicePitchEngineActive ?? "legacy") === "legacy" &&
+    (micEffectsVoicePitchEngineFallbackReason ?? "") === "" &&
+    (micEffectsVoicePitchEngineFailureCount ?? 0) === 0;
 
-  return usesLegacyDefaults ? legacyNativeRuntime : nativeRuntime;
+  return {
+    ...legacyNativeRuntime,
+    ...(usesLegacyVrmDefaults
+      ? {}
+      : {
+          vrmRenderAttemptCount,
+          vrmRenderSuccessCount,
+          vrmRenderFailureAttemptCount,
+          vrmRenderCoalescedRequestCount,
+          vrmLastRenderDurationMs,
+          vrmMaxRenderDurationMs,
+          vrmLastRenderFailureCode
+        }),
+    ...(usesLegacyVoicePitchDefaults
+      ? {}
+      : {
+          micEffectsVoicePitchEngineRequested,
+          micEffectsVoicePitchEngineActive,
+          micEffectsVoicePitchEngineFallbackReason,
+          micEffectsVoicePitchEngineFailureCount
+        })
+  };
 };
 
 const createStableFingerprint = (prefix: string, value: unknown): string => {

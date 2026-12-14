@@ -156,7 +156,7 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     override fun getName(): String = NAME
 
-    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir)
+    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values()
 
     override fun invalidate() {
         preparationWorks.values.forEach { work ->

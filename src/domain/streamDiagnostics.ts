@@ -1,4 +1,9 @@
 import {
+  normalizeNativeVoicePitchEngineTelemetry,
+  normalizeVoicePitchEngineFailureCount,
+  normalizeVoicePitchEngineFallbackReason
+} from "./voicePitchEngine";
+import {
   broadcastMixerChannels,
   buildPublishUrl,
   getDestinationPreset,
@@ -48,6 +53,7 @@ import {
   isProductionVrmRendererBackend,
   normalizeNativeRuntimeAvSync,
   normalizeNativeRuntimeAudioProcessing,
+  type NativeRuntimeAudioProcessing,
   normalizeNativeRuntimeBitrateAdaptation,
   normalizeNativeRuntimeContinuity,
   normalizeNativeVrmRenderFailureCode,
@@ -808,6 +814,7 @@ export const formatStreamDiagnosticReport = (
     `- Native auto duck: ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingSupported === true ? "supported" : "unavailable"} / ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingBackend ?? "none"} / active ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingActive === true ? "yes" : "no"} / frames ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckedFrames ?? 0} / gain ${Math.round((diagnostics.nativeRuntime?.audioProcessing?.micEffectsDuckingCurrentGain ?? 1) * 100)}% / max reduction ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsMaximumDuckingReductionDb ?? 0} dB`,
     `- Native mic compressor: ${diagnostics.audio.audioGuard.nativeCompressedSamples}/${diagnostics.audio.audioGuard.nativeProcessedSamples} samples (${diagnostics.audio.audioGuard.nativeCompressedSamplePercent}%) / max gain reduction ${diagnostics.audio.audioGuard.nativeMaximumCompressorGainReductionDb} dB`,
     `- Native mic DSP latency: ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsAlgorithmicLatencyMs ?? 0} ms / warm-up ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsAlignmentWarmupFrames ?? 0} frames / app audio aligned ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsAppAudioAligned === true ? "yes" : "no"} / timestamp adjusted ${diagnostics.nativeRuntime?.audioProcessing?.micEffectsTimestampAdjusted === true ? "yes" : "no"}`,
+    ...formatNativeVoicePitchEngineReportLines(diagnostics.nativeRuntime?.audioProcessing),
     `- Broadcast mix: ${diagnostics.audio.broadcastMixerSummary}`,
     `- Peak guard: ${diagnostics.audio.audioGuard.status} / ${diagnostics.audio.audioGuard.summary} Action: ${diagnostics.audio.audioGuard.recommendation}`,
     `- Silence guard: ${diagnostics.audio.audioSilenceGuard.status} / evidence ${diagnostics.audio.audioSilenceGuard.evidenceSource} / ${diagnostics.audio.audioSilenceGuard.summary} Action: ${diagnostics.audio.audioSilenceGuard.recommendation}`,
@@ -1812,6 +1819,23 @@ const sanitizeNativeCompositionReport = (
   }))
 });
 
+const formatNativeVoicePitchEngineReportLines = (
+  audioProcessing: NativeRuntimeAudioProcessing | null | undefined
+): string[] => {
+  const requested = normalizeNativeVoicePitchEngineTelemetry(audioProcessing?.micEffectsVoicePitchEngineRequested);
+  const active = normalizeNativeVoicePitchEngineTelemetry(audioProcessing?.micEffectsVoicePitchEngineActive);
+  const fallbackReason = normalizeVoicePitchEngineFallbackReason(
+    audioProcessing?.micEffectsVoicePitchEngineFallbackReason
+  );
+  const failures = normalizeVoicePitchEngineFailureCount(audioProcessing?.micEffectsVoicePitchEngineFailureCount);
+  if (requested === "legacy" && active === "legacy" && fallbackReason === "" && failures === 0) {
+    return [];
+  }
+  return [
+    `- Native voice pitch engine: requested ${requested} / active ${active} / fallback ${fallbackReason || "none"} / failures ${failures}`
+  ];
+};
+
 const sanitizeNativeRuntime = (
   runtime: NativeRuntimeTelemetry | null,
   streamKey: string
@@ -1898,10 +1922,49 @@ const sanitizeSessionSummaryRecoveryReasons = (
       playbackCaptureLastRecoveryReason: redactStreamKeyOccurrences(
         summary.nativeRuntime.playbackCaptureLastRecoveryReason ?? "",
         streamKey
-      )
+      ),
+      ...sanitizeSessionSummaryVoicePitchEngineFields(summary.nativeRuntime)
     }
   };
 };
+
+// Retained summaries may come from persisted storage, so re-normalize any reported voice pitch engine fields (I-14).
+const sanitizeSessionSummaryVoicePitchEngineFields = (
+  runtime: NonNullable<StreamSessionSummary["nativeRuntime"]>
+): Partial<NonNullable<StreamSessionSummary["nativeRuntime"]>> =>
+  // Persisted data may carry a non-object nativeRuntime; `in` would throw on primitives.
+  runtime === null || typeof runtime !== "object" || Array.isArray(runtime)
+    ? {}
+    : sanitizeVoicePitchEngineObjectFields(runtime);
+
+const sanitizeVoicePitchEngineObjectFields = (
+  runtime: NonNullable<StreamSessionSummary["nativeRuntime"]>
+): Partial<NonNullable<StreamSessionSummary["nativeRuntime"]>> => ({
+  ...("micEffectsVoicePitchEngineRequested" in runtime
+    ? {
+        micEffectsVoicePitchEngineRequested: normalizeNativeVoicePitchEngineTelemetry(
+          runtime.micEffectsVoicePitchEngineRequested
+        )
+      }
+    : {}),
+  ...("micEffectsVoicePitchEngineActive" in runtime
+    ? { micEffectsVoicePitchEngineActive: normalizeNativeVoicePitchEngineTelemetry(runtime.micEffectsVoicePitchEngineActive) }
+    : {}),
+  ...("micEffectsVoicePitchEngineFallbackReason" in runtime
+    ? {
+        micEffectsVoicePitchEngineFallbackReason: normalizeVoicePitchEngineFallbackReason(
+          runtime.micEffectsVoicePitchEngineFallbackReason
+        )
+      }
+    : {}),
+  ...("micEffectsVoicePitchEngineFailureCount" in runtime
+    ? {
+        micEffectsVoicePitchEngineFailureCount: normalizeVoicePitchEngineFailureCount(
+          runtime.micEffectsVoicePitchEngineFailureCount
+        )
+      }
+    : {})
+});
 
 const formatNativeBitrateController = (runtime: NativeRuntimeTelemetry | null): string => {
   if (!runtime?.publisher.bitrateAdaptation) {

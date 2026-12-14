@@ -6,6 +6,7 @@ import { normalizeNativeLayeredRigComposition } from "../domain/layeredRigRuntim
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import { toRenderGraph } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
+import { withNativeVoicePitchEngineGate } from "../domain/voicePitchEngine";
 import { serializeNativeSceneTransition, type NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
 import { initialStreamState, type StreamHealth } from "../domain/streamState";
 import {
@@ -40,6 +41,9 @@ interface IOSLiveCasterModule {
 }
 
 type Listener = (snapshot: NativeEngineSnapshot) => void;
+
+// iOS interprets no signalsmith engine yet (PR C), so the payload gate is always closed.
+const IOS_SIGNALSMITH_ENABLED = false;
 
 const nativeModule = NativeModules.LiveCasterNative as IOSLiveCasterModule | undefined;
 
@@ -89,7 +93,7 @@ export class IOSLiveCaster implements LiveCasterNative {
     const module = requireNativeModule();
     const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
     this.acceptSnapshot(
-      await module.prepare(JSON.stringify(toRenderGraph(scene, runtime)), JSON.stringify(profile), preparationId)
+      await module.prepare(JSON.stringify(toRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, IOS_SIGNALSMITH_ENABLED)), preparationId)
     );
   }
 
@@ -130,7 +134,7 @@ export class IOSLiveCaster implements LiveCasterNative {
 
   async updateQuality(profile: StudioProfile): Promise<void> {
     const module = requireNativeModule();
-    this.acceptSnapshot(await module.updateQuality(JSON.stringify(profile)));
+    this.acceptSnapshot(await module.updateQuality(JSON.stringify(withNativeVoicePitchEngineGate(profile, IOS_SIGNALSMITH_ENABLED))));
   }
 
   private async refreshSnapshot() {

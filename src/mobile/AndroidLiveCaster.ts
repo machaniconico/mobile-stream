@@ -6,6 +6,7 @@ import { normalizeNativeLayeredRigComposition } from "../domain/layeredRigRuntim
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import { toAndroidRenderGraph } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
+import { resolveVoicePitchSignalsmithEnabled, withNativeVoicePitchEngineGate } from "../domain/voicePitchEngine";
 import { serializeNativeSceneTransition, type NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
 import {
   normalizeNativeRuntimeAudioProcessing,
@@ -96,7 +97,7 @@ export class AndroidLiveCaster implements LiveCasterNative {
     const module = requireNativeModule();
     const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
     this.acceptSnapshot(
-      await module.prepare(JSON.stringify(toAndroidRenderGraph(scene, runtime)), JSON.stringify(profile), preparationId)
+      await module.prepare(JSON.stringify(toAndroidRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, resolveVoicePitchSignalsmithEnabled(nativeModule))), preparationId)
     );
   }
 
@@ -141,7 +142,7 @@ export class AndroidLiveCaster implements LiveCasterNative {
 
   async updateQuality(profile: StudioProfile): Promise<void> {
     const module = requireNativeModule();
-    this.acceptSnapshot(await module.updateQuality(JSON.stringify(profile)));
+    this.acceptSnapshot(await module.updateQuality(JSON.stringify(withNativeVoicePitchEngineGate(profile, resolveVoicePitchSignalsmithEnabled(nativeModule)))));
   }
 
   private async refreshSnapshot() {
