@@ -301,6 +301,7 @@ except ET.ParseError:
     sys.exit(0)
 entire = {"entire screen", "share entire screen", "record entire screen"}
 single = {"a single app", "single app", "share a single app", "record a single app", "share one app"}
+stop_labels = {"stop", "配信停止"}
 
 def label(node):
     return (node.get("text") or node.get("content-desc", "")).strip().casefold()
@@ -316,7 +317,7 @@ if sys.argv[2] == "stop":
         if (node.get("package") == "com.mobilelivecaster"
                 and node.get("enabled") == "true"
                 and node.get("clickable") == "true"
-                and label(node.attrib) == "stop"):
+                and label(node.attrib) in stop_labels):
             action("stop", node.attrib)
             break
     sys.exit(0)
