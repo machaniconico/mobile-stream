@@ -169,6 +169,7 @@ export function createCommercialReleaseGate(bundle, { now, maxBundleAgeHours = d
     streamOutputQualityIssue(bundle),
     supportBundleRedactionIssue(bundle),
     bundleAgeIssue(bundle, now, maxBundleAgeHours),
+    voicePitchEngineExperimentalIssue(bundle),
     missingSummaryIssue,
     ...(missingSummaryIssue
       ? []
@@ -1709,6 +1710,55 @@ function gateSummary(canRelease, warningCount, failureCount) {
     return `${failureCount} commercial release blocker${failureCount === 1 ? "" : "s"} remain.`;
   }
   return `${warningCount} commercial release warning${warningCount === 1 ? "" : "s"} require resolution.`;
+}
+
+function voicePitchEngineRecordOf(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
+}
+
+// Mirrors isExperimentalVoicePitchEngineEvidence in src/domain/voicePitchEngine.ts.
+function isExperimentalVoicePitchEngineEvidence(value) {
+  return value !== undefined && value !== "legacy";
+}
+
+function voicePitchEngineToken(value) {
+  return value === "signalsmith" ? "signalsmith" : "unrecognized";
+}
+
+// Mirrors createVoicePitchEngineExperimentalIssue in src/domain/commercialReleaseGate.ts.
+function voicePitchEngineExperimentalIssue(bundle) {
+  const root = voicePitchEngineRecordOf(bundle);
+  const diagnostics = voicePitchEngineRecordOf(root?.diagnostics);
+  const currentActive = voicePitchEngineRecordOf(
+    voicePitchEngineRecordOf(diagnostics?.nativeRuntime)?.audioProcessing
+  )?.micEffectsVoicePitchEngineActive;
+  const lastSessionActive = voicePitchEngineRecordOf(
+    voicePitchEngineRecordOf(voicePitchEngineRecordOf(diagnostics?.session)?.lastSummary)?.nativeRuntime
+  )?.micEffectsVoicePitchEngineActive;
+  const manifest = voicePitchEngineRecordOf(root?.summary)?.validationEvidenceRunManifest;
+  const experimentalRunCount = Array.isArray(manifest)
+    ? manifest.filter((row) =>
+        isExperimentalVoicePitchEngineEvidence(voicePitchEngineRecordOf(row)?.nativeRuntimeVoicePitchEngineActive)
+      ).length
+    : 0;
+  const parts = [
+    ...(isExperimentalVoicePitchEngineEvidence(currentActive)
+      ? [`current runtime: ${voicePitchEngineToken(currentActive)}`]
+      : []),
+    ...(isExperimentalVoicePitchEngineEvidence(lastSessionActive)
+      ? [`last session: ${voicePitchEngineToken(lastSessionActive)}`]
+      : []),
+    ...(experimentalRunCount > 0 ? [`validation runs: ${experimentalRunCount}`] : [])
+  ];
+  if (parts.length === 0) {
+    return null;
+  }
+  return fail(
+    "voice-pitch-engine-experimental",
+    "Experimental voice pitch engine",
+    `Non-legacy voice pitch engine evidence found (${parts.join(", ")}).`,
+    "Collect release evidence with the legacy voice pitch engine on a build without liveCasterVoicePitchSignalsmithEnabled, then export a new support bundle."
+  );
 }
 
 function fail(code, label, detail, action) {

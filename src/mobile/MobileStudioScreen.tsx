@@ -211,6 +211,9 @@ import {
   pickLayeredRigPackage
 } from "./layeredRigPackageStore";
 import { LayeredRigImportPanel } from "./LayeredRigImportPanel";
+import { isMobileVoicePitchSignalsmithEnabled } from "./voicePitchEngineNative";
+import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
+import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
 interface MobileStudioScreenProps {
   scene: SceneDocument;
@@ -662,6 +665,7 @@ export const MobileStudioScreen = ({
   const latestScenesRef = useRef(scenes);
   latestScenesRef.current = scenes;
   const [layeredRigEnabled] = useState(() => isMobileLayeredRigEnabled());
+  const [voicePitchSignalsmithEnabled] = useState(() => isMobileVoicePitchSignalsmithEnabled());
   const [layeredRigImportSupported] = useState(() => isLayeredRigImportSupported());
   const [layeredRigOperation, setLayeredRigOperation] = useState<LayeredRigImportOperation | null>(null);
   // Mirrors assetOperationActiveRef for rendering. Unlike assetPrepareStatus (cleared whenever the selected source
@@ -1637,6 +1641,15 @@ export const MobileStudioScreen = ({
       }
     }
   };
+
+  const voicePitchEnginePanelModel = createVoicePitchEnginePanelModel({
+    featureEnabled: voicePitchSignalsmithEnabled,
+    selectedEngine: profile.micEffects.voicePitchEngine,
+    setupLocked,
+    isLive,
+    androidPublisherMode: profile.androidPublisherMode,
+    runtime: snapshot.nativeRuntime?.audioProcessing ?? null
+  });
 
   const layeredRigPanelModel =
     selectedSource.kind === "layered-rig"
@@ -3087,6 +3100,12 @@ export const MobileStudioScreen = ({
             disabled={setupLocked}
             onChange={(voicePitchSemitones) => updateMicEffects({ voicePitchSemitones })}
           />
+          {voicePitchEnginePanelModel ? (
+            <VoicePitchEnginePanel
+              model={voicePitchEnginePanelModel}
+              onSelect={(voicePitchEngine) => updateMicEffects({ voicePitchEngine })}
+            />
+          ) : null}
           <NumberStepper
             label="Reverb"
             value={profile.micEffects.reverbMix}

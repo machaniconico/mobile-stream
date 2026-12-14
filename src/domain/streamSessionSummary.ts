@@ -1,4 +1,11 @@
 import {
+  normalizeNativeVoicePitchEngineTelemetry,
+  normalizeVoicePitchEngineFailureCount,
+  normalizeVoicePitchEngineFallbackReason,
+  type NativeVoicePitchEngineTelemetry,
+  type VoicePitchEngineFallbackReason
+} from "./voicePitchEngine";
+import {
   summarizeStreamHealthHistory,
   streamHealthHistoryStartedAt,
   type StreamHealthHistorySummary,
@@ -238,6 +245,10 @@ export interface StreamSessionNativeRuntimeSummary {
   encodedBytes: number;
   micEffectsEnabled: boolean;
   micEffectsPresetId: string;
+  micEffectsVoicePitchEngineRequested?: NativeVoicePitchEngineTelemetry;
+  micEffectsVoicePitchEngineActive?: NativeVoicePitchEngineTelemetry;
+  micEffectsVoicePitchEngineFallbackReason?: VoicePitchEngineFallbackReason;
+  micEffectsVoicePitchEngineFailureCount?: number;
   monitorEnabled: boolean;
   monitorRunning: boolean;
   monitorRoute: string;
@@ -1580,6 +1591,18 @@ export const createNativeRuntimeSessionSummary = (
     encodedBytes: normalizeNonNegativeInteger(runtime.encodedBytes),
     micEffectsEnabled: runtime.audioProcessing?.micEffectsEnabled ?? false,
     micEffectsPresetId: normalizeSafeSummaryString(runtime.audioProcessing?.micEffectsPresetId, "clean"),
+    micEffectsVoicePitchEngineRequested: normalizeNativeVoicePitchEngineTelemetry(
+      runtime.audioProcessing?.micEffectsVoicePitchEngineRequested
+    ),
+    micEffectsVoicePitchEngineActive: normalizeNativeVoicePitchEngineTelemetry(
+      runtime.audioProcessing?.micEffectsVoicePitchEngineActive
+    ),
+    micEffectsVoicePitchEngineFallbackReason: normalizeVoicePitchEngineFallbackReason(
+      runtime.audioProcessing?.micEffectsVoicePitchEngineFallbackReason
+    ),
+    micEffectsVoicePitchEngineFailureCount: normalizeVoicePitchEngineFailureCount(
+      runtime.audioProcessing?.micEffectsVoicePitchEngineFailureCount
+    ),
     monitorEnabled: runtime.audioProcessing?.monitorEnabled ?? false,
     monitorRunning: runtime.audioProcessing?.monitorRunning ?? false,
     monitorRoute: normalizeSafeSummaryString(runtime.audioProcessing?.monitorRoute, "unknown"),
@@ -2391,6 +2414,18 @@ export const normalizeNativeRuntimeSessionSummary = (value: unknown): StreamSess
     encodedBytes: normalizeNonNegativeInteger(value.encodedBytes),
     micEffectsEnabled: value.micEffectsEnabled === true,
     micEffectsPresetId: normalizeSafeSummaryString(value.micEffectsPresetId, "clean"),
+    micEffectsVoicePitchEngineRequested: normalizeNativeVoicePitchEngineTelemetry(
+      value.micEffectsVoicePitchEngineRequested
+    ),
+    micEffectsVoicePitchEngineActive: normalizeNativeVoicePitchEngineTelemetry(
+      value.micEffectsVoicePitchEngineActive
+    ),
+    micEffectsVoicePitchEngineFallbackReason: normalizeVoicePitchEngineFallbackReason(
+      value.micEffectsVoicePitchEngineFallbackReason
+    ),
+    micEffectsVoicePitchEngineFailureCount: normalizeVoicePitchEngineFailureCount(
+      value.micEffectsVoicePitchEngineFailureCount
+    ),
     monitorEnabled: value.monitorEnabled === true,
     monitorRunning: value.monitorRunning === true,
     monitorRoute: normalizeSafeSummaryString(value.monitorRoute, "unknown"),
