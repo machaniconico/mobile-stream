@@ -30,11 +30,11 @@ try {
     });
   });
   await page.goto(process.env.MLC_URL ?? "http://127.0.0.1:4372/");
-  const panel = page.locator("section.control-panel").filter({ has: page.getByText("Chat Reader", { exact: true }) });
-  await panel.getByRole("textbox", { name: "Comment", exact: true }).fill("test stop retry");
-  await panel.getByRole("button", { name: "Test Read", exact: true }).click();
+  const panel = page.locator("section.control-panel").filter({ has: page.getByText("コメント読み上げ", { exact: true }) });
+  await panel.getByRole("textbox", { name: "コメント", exact: true }).fill("test stop retry");
+  await panel.getByRole("button", { name: "テスト読み上げ", exact: true }).click();
   await page.waitForFunction(() => Boolean(window.speechStopRetryProbe.active), null, { timeout: 5000 });
-  const shield = page.getByRole("button", { name: "Shield", exact: true });
+  const shield = page.getByRole("button", { name: "プライバシー保護", exact: true });
   await shield.click();
   await page.waitForFunction(() => window.speechStopRetryProbe.stops === 1, null, { timeout: 5000 });
   await settleApp(page);
@@ -47,12 +47,12 @@ try {
     attempts: window.speechStopRetryProbe.stops,
     stillActive: Boolean(window.speechStopRetryProbe.active)
   }));
-  assert.deepEqual(result, { attempts: 2, stillActive: false }, "second Shield must retry the failed speech stop");
+  assert.deepEqual(result, { attempts: 2, stillActive: false }, "second プライバシー保護 must retry the failed speech stop");
   await page.evaluate(() => window.speechStopRetryProbe.late.onend());
   await settleApp(page);
   assert.equal(await page.getByText("Chat speech spoken", { exact: true }).count(), 0);
   assert.equal(warnings.length, 1);
-  console.log("PASS: second Shield retries failed speech stop without counting the cancelled utterance");
+  console.log("PASS: second プライバシー保護 retries failed speech stop without counting the cancelled utterance");
 } finally {
   await browser.close();
 }

@@ -8,10 +8,10 @@ describe("web stream announcement UI", () => {
   it("surfaces redaction and truncation warnings in live and setup previews", () => {
     expect(studioSource).toContain("streamAnnouncementPreview.sensitiveValueRemoved");
     expect(studioSource).toContain("streamAnnouncementPreview.truncated");
-    expect(studioSource).toContain("announcement shortened to Discord limit");
+    expect(studioSource).toContain("Discord文字数上限に合わせて短縮済み");
     expect(setupSource).toContain("streamAnnouncementPreview.sensitiveValueRemoved");
     expect(setupSource).toContain("streamAnnouncementPreview.truncated");
-    expect(setupSource).toContain("announcement shortened to Discord limit");
+    expect(setupSource).toContain("Discord文字数上限に合わせて短縮済み");
   });
 
   it("exposes professional custom stream quality controls in live setup", () => {
@@ -23,14 +23,14 @@ describe("web stream announcement UI", () => {
     expect(setupSource).toContain("selectQualityPresetPreservingOrientation(profile.quality, quality)");
     expect(setupSource).toContain("matchesQualityPreset(profile.quality, quality)");
     expect(setupSource).toContain("{quality.name} ({appliedQuality.width}x{appliedQuality.height})");
-    expect(setupSource).toContain("Upload target");
+    expect(setupSource).toContain("推奨上り帯域");
   });
 
   it("switches between landscape and portrait stream output", () => {
     expect(setupSource).toContain("getQualityOrientation(profile.quality)");
     expect(setupSource).toContain("getQualityResolutionOptions(qualityOrientation)");
     expect(setupSource).toContain("applyQualityOrientation(profile, orientation)");
-    expect(setupSource).toContain('role="radiogroup" aria-label="stream orientation"');
+    expect(setupSource).toContain('role="radiogroup" aria-label="配信画面の向き"');
     expect(setupSource).toContain("RectangleVertical");
     expect(studioSource).toContain("quality={profile.quality}");
     expect(studioSource).toContain('program-stage ${portrait ? "portrait" : "landscape"}');
@@ -38,18 +38,18 @@ describe("web stream announcement UI", () => {
   });
 
   it("exposes localized mesh controls with an explicit legacy fallback", () => {
-    expect(studioSource).toContain('aria-label="Avatar deformation mode"');
+    expect(studioSource).toContain('aria-label="アバター変形方式"');
     expect(studioSource).toContain('updateSelectedIllustrationRig("deformationMode", "mesh-v1")');
     expect(studioSource).toContain('updateSelectedIllustrationRig("deformationMode", "slices-v1")');
-    expect(studioSource).toContain('label="Mesh columns"');
-    expect(studioSource).toContain('label="Mesh rows"');
-    expect(studioSource).toContain('label="Rig slices"');
-    expect(studioSource).toContain('label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"}');
+    expect(studioSource).toContain('label="メッシュ列数"');
+    expect(studioSource).toContain('label="メッシュ行数"');
+    expect(studioSource).toContain('label="リグ分割数"');
+    expect(studioSource).toContain('label={rig.deformationMode === "mesh-v1" ? "メッシュ" : "分割"}');
   });
 
   it("shows native device resource telemetry in diagnostics", () => {
     expect(studioSource).toContain("deviceResourceMetricLabel");
-    expect(studioSource).toContain("Device resources");
+    expect(studioSource).toContain("端末リソース");
     expect(studioSource).toContain("batteryLevelPercent");
     expect(studioSource).toContain("lowPowerMode");
   });
@@ -85,6 +85,6 @@ describe("web stream announcement UI", () => {
     expect(setupSource).toContain("platform-quality-recommendation");
     expect(setupSource).toContain("applyPlatformQualityRecommendation(profile)");
     expect(setupSource).toContain("platformQualityRecommendation.changes.map");
-    expect(setupSource).toContain("Apply ${platformQualityRecommendation.platformLabel} target");
+    expect(setupSource).toContain("${platformQualityRecommendation.platformLabel}の推奨設定を適用");
   });
 });

@@ -55,15 +55,15 @@ const srcRow = (p, n) => p.locator('.source-row').filter({ has: p.locator('.sour
 const sceneRow = (p, n) => p.locator('.scene-row').filter({ has: p.getByText(n, { exact: true }) });
 const btn = (p, n) => p.getByRole('button', { name: n, exact: true });
 const rail = (p) => p.locator('.right-rail');
-const uriBox = (p) => p.getByRole('textbox', { name: 'Still image URI' });
-const nameBox = (p) => rail(p).getByRole('textbox', { name: 'Name', exact: true });
-const leftEyeX = (p) => p.getByRole('slider', { name: /^Left eye X/ }).first();
+const uriBox = (p) => p.getByRole('textbox', { name: '静止画URI' });
+const nameBox = (p) => rail(p).getByRole('textbox', { name: '名前', exact: true });
+const leftEyeX = (p) => p.getByRole('slider', { name: /^左目X/ }).first();
 const barrier = (p) => p.evaluate(() => window.__barrier());
 const act = async (p, fn) => { await fn(); await barrier(p); };
 const scene = (p, n) => act(p, () => sceneRow(p, n).getByText(n, { exact: true }).click());
 const select = (p, n) => act(p, () => srcRow(p, n).locator('.source-name').click());
 const fillBlur = (p, box, v) => act(p, async () => { await box.fill(v); await box.blur(); });
-const clickRig = (p) => rail(p).getByRole('button', { name: 'Auto rig', exact: true }).click();
+const clickRig = (p) => rail(p).getByRole('button', { name: '自動リグ', exact: true }).click();
 const start = async (p, n) => { await clickRig(p); await p.waitForFunction((n) => window.__fd.calls >= n, n); };
 const release = (p, i, cfg) => p.evaluate(async ([i, cfg]) => { window.__fd.release(i, cfg); await window.__barrier(); }, [i, cfg]);
 const ui = (p) => p.evaluate(() => {
@@ -125,7 +125,7 @@ it('C1 uninterrupted run applies rig', async (tc) => {
   const mid = await coll(p), slider = await leftEyeX(p).inputValue();
   await start(p, 1); await release(p, 0, { lx: 0.34 });
   outcome(mid, await coll(p), [t], true);
-  assert.notEqual(await leftEyeX(p).inputValue(), slider, 'Left eye X renders committed rig');
+  assert.notEqual(await leftEyeX(p).inputValue(), slider, '左目X renders committed rig');
 });
 
 it('C2 aspect-only evidence infers normal geometry', async (tc) => {
@@ -205,11 +205,11 @@ it('B2 hide, add and reorder during pending are kept and rig applied', async (tc
   const { p, t } = await open(tc);
   const base = await coll(p);
   await start(p, 1);
-  await act(p, () => btn(p, 'hide source').click());
-  await act(p, () => btn(p, 'Image').click());
+  await act(p, () => btn(p, 'ソースを非表示').click());
+  await act(p, () => btn(p, '画像').click());
   const added = await coll(p);
   assert.equal(ids(added, t).length, ids(base, t).length + 1, 'source added');
-  await act(p, () => btn(p, 'move source down').click());
+  await act(p, () => btn(p, 'ソースを背面へ').click());
   const mid = await coll(p);
   assert.notDeepStrictEqual(ids(mid, t), ids(added, t), 'reordered');
   assert.equal(find(mid, t).visible, false, 'hidden');
@@ -219,7 +219,7 @@ it('B2 hide, add and reorder during pending are kept and rig applied', async (tc
 
 it('B3 lock during pending keeps lock and leaves rig unchanged', async (tc) => {
   const { p, t } = await open(tc);
-  await start(p, 1); await act(p, () => btn(p, 'lock source').click());
+  await start(p, 1); await act(p, () => btn(p, 'ソースをロック').click());
   const mid = await coll(p);
   assert.equal(find(mid, t).locked, true);
   await release(p, 0, { lx: 0.34 });
@@ -267,7 +267,7 @@ it('B6 newer start fails, older resolves afterwards: unchanged and silent', asyn
 it('B7 duplicate scene during pending: copy keeps pre-rig state', async (tc) => {
   const { p, t } = await open(tc);
   const base = await coll(p);
-  await start(p, 1); await act(p, () => btn(p, 'Duplicate').click());
+  await start(p, 1); await act(p, () => btn(p, '複製').click());
   const mid = await coll(p);
   assert.equal(mid.scenes.length, base.scenes.length + 1, 'scene duplicated');
   await release(p, 0, { lx: 0.34 });
