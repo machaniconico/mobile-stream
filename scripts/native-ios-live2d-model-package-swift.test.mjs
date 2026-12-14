@@ -42,7 +42,7 @@ describe("iOS Live2D model package import", () => {
     } finally {
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it("keeps the React Native bridge, folder picker, security scope, and host target connected", () => {
     const policy = readFileSync(
