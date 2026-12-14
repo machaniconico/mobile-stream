@@ -184,6 +184,29 @@ class AndroidLayeredRigGlesRendererTest {
     }
 
     @Test
+    fun readBindsBothFramebufferTargetsToRigFramebufferAndRestoresCallerBindings() {
+        val gl = FakeGl()
+        val renderer = AndroidLayeredRigGlesRenderer(gl)
+        renderer.load(packageData().load())
+        renderer.draw(preset("neutral"))
+        val before = gl.state()
+                checkNotNull(renderer.readRgbaTopDown())
+        assertEquals(gl.framebufferName to gl.framebufferName, gl.readBindings)
+        assertEquals(901, gl.integersSnapshot(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+        assertEquals(902, gl.integersSnapshot(GL.GL_READ_FRAMEBUFFER_BINDING))
+        assertEquals(before, gl.state())
+
+        gl.readBindings = null
+        gl.failRead = true
+        assertThrows(IllegalStateException::class.java) { renderer.readRgbaTopDown() }
+        assertEquals(gl.framebufferName to gl.framebufferName, gl.readBindings)
+        assertEquals(901, gl.integersSnapshot(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+        assertEquals(902, gl.integersSnapshot(GL.GL_READ_FRAMEBUFFER_BINDING))
+        assertEquals(before, gl.state())
+        renderer.release()
+    }
+
+    @Test
     fun recoversCallerStateAfterDrawFailureAndDiscardsFailedReplacement() {
         val gl = FakeGl()
         val renderer = AndroidLayeredRigGlesRenderer(gl)
@@ -311,7 +334,10 @@ class AndroidLayeredRigGlesRendererTest {
         private var nextName = 1
         var failTexture = -1
         var failDraw = false
+        var failRead = false
         var framebufferComplete = true
+        var framebufferName = 0
+        var readBindings: Pair<Int, Int>? = null
         val live = mutableSetOf<Pair<RigGlObject, Int>>()
         val deleted = mutableListOf<Pair<RigGlObject, Int>>()
         val textures = mutableListOf<Int>()
@@ -354,6 +380,8 @@ class AndroidLayeredRigGlesRendererTest {
             GL.GL_UNPACK_SKIP_PIXELS to listOf(4),
         )
 
+        fun integersSnapshot(name: Int) = integer(name)
+
         fun state(): List<Any> = listOf(integers.toMap(), capabilities.toSet(), boundTextures.toMap(), elementBuffers[905]!!)
 
         override fun context() = currentContext
@@ -377,7 +405,10 @@ class AndroidLayeredRigGlesRendererTest {
             locations.clear()
             return create(RigGlObject.PROGRAM)
         }
-        override fun create(kind: RigGlObject) = nextName++.also { assertTrue(live.add(kind to it)) }
+        override fun create(kind: RigGlObject) = nextName++.also {
+            assertTrue(live.add(kind to it))
+            if (kind == RigGlObject.FRAMEBUFFER) framebufferName = it
+        }
         override fun delete(kind: RigGlObject, name: Int) {
             assertTrue(live.remove(kind to name))
             deleted.add(kind to name)
@@ -466,7 +497,10 @@ class AndroidLayeredRigGlesRendererTest {
             draws.add(Draw(integer(GL.GL_TEXTURE_BINDING_2D), count, type, uniforms.toMap()))
         }
         override fun readPixels(width: Int, height: Int, out: ByteBuffer) {
-            assertEquals(901, integer(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+            readBindings = integer(GL.GL_DRAW_FRAMEBUFFER_BINDING) to integer(GL.GL_READ_FRAMEBUFFER_BINDING)
+            assertEquals(framebufferName, integer(GL.GL_DRAW_FRAMEBUFFER_BINDING))
+            assertEquals(framebufferName, integer(GL.GL_READ_FRAMEBUFFER_BINDING))
+            check(!failRead) { "Read failed" }
             assertEquals(0, integer(GL.GL_PIXEL_PACK_BUFFER_BINDING))
             assertEquals(0, integer(GL.GL_PACK_ROW_LENGTH))
             assertEquals(0, integer(GL.GL_PACK_SKIP_ROWS))
