@@ -129,15 +129,19 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
         val (_, width, height) = current.frame
         val rowBytes = Math.multiplyExact(width, 4)
         val buffer = rigDirectBuffer(Math.multiplyExact(rowBytes, height))
-        val framebuffer = integer(GL.GL_READ_FRAMEBUFFER_BINDING)
+        val drawFramebuffer = integer(GL.GL_DRAW_FRAMEBUFFER_BINDING)
+        val readFramebuffer = integer(GL.GL_READ_FRAMEBUFFER_BINDING)
         try {
+            // Some GLES 3.0 drivers validate the draw binding too, so an incomplete caller FBO there raises 0x506.
+            gl.bind(GL.GL_DRAW_FRAMEBUFFER, current.framebuffer)
             gl.bind(GL.GL_READ_FRAMEBUFFER, current.framebuffer)
             withPixelTransfer(GL.GL_PIXEL_PACK_BUFFER, GL.GL_PIXEL_PACK_BUFFER_BINDING, packStore) {
                 gl.readPixels(width, height, buffer)
                 gl.checkError("Reading layered rig framebuffer")
             }
         } finally {
-            gl.bind(GL.GL_READ_FRAMEBUFFER, framebuffer)
+            gl.bind(GL.GL_READ_FRAMEBUFFER, readFramebuffer)
+            gl.bind(GL.GL_DRAW_FRAMEBUFFER, drawFramebuffer)
         }
         val pixels = ByteArray(buffer.capacity())
         for (y in 0 until height) {
