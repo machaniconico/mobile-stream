@@ -629,7 +629,11 @@ data class NativeRuntimeAudioProcessing(
     val broadcastAppAudioVolume: Float = 0.85f,
     val broadcastAppAudioMuted: Boolean = false,
     val broadcastChatReadoutVolume: Float = 0.85f,
-    val broadcastChatReadoutMuted: Boolean = false
+    val broadcastChatReadoutMuted: Boolean = false,
+    val micEffectsVoicePitchEngineRequested: String = "legacy",
+    val micEffectsVoicePitchEngineActive: String = "legacy",
+    val micEffectsVoicePitchEngineFallbackReason: String = "",
+    val micEffectsVoicePitchEngineFailureCount: Int = 0
 ) {
     fun asWritableMap(): WritableMap = Arguments.createMap().apply {
         putBoolean("micEffectsSettingsReported", micEffectsSettingsReported)
@@ -751,6 +755,10 @@ data class NativeRuntimeAudioProcessing(
         putBoolean("broadcastAppAudioMuted", broadcastAppAudioMuted)
         putDouble("broadcastChatReadoutVolume", broadcastChatReadoutVolume.toDouble())
         putBoolean("broadcastChatReadoutMuted", broadcastChatReadoutMuted)
+        putString("micEffectsVoicePitchEngineRequested", micEffectsVoicePitchEngineRequested)
+        putString("micEffectsVoicePitchEngineActive", micEffectsVoicePitchEngineActive)
+        putString("micEffectsVoicePitchEngineFallbackReason", micEffectsVoicePitchEngineFallbackReason)
+        putInt("micEffectsVoicePitchEngineFailureCount", micEffectsVoicePitchEngineFailureCount)
     }
 }
 
@@ -962,7 +970,8 @@ data class MicEffectsProfile(
     val duckingReleaseMs: Float = 350f,
     val monitorEnabled: Boolean = false,
     val monitorVolume: Float = 0.45f,
-    val monitorHeadphonesOnly: Boolean = true
+    val monitorHeadphonesOnly: Boolean = true,
+    val voicePitchEngine: String = "legacy"
 )
 
 data class BroadcastMixerChannelProfile(
@@ -1666,7 +1675,9 @@ object LiveCasterSession {
             duckingReleaseMs = boundedFloat("duckingReleaseMs", 350f, 50f, 2_000f),
             monitorEnabled = micEffects.optBoolean("monitorEnabled", false),
             monitorVolume = boundedFloat("monitorVolume", 0.45f, 0f, 1f),
-            monitorHeadphonesOnly = micEffects.optBoolean("monitorHeadphonesOnly", true)
+            monitorHeadphonesOnly = micEffects.optBoolean("monitorHeadphonesOnly", true),
+            // Only the exact JSON string "signalsmith" opts in; anything else fails closed.
+            voicePitchEngine = if (micEffects.opt("voicePitchEngine") == "signalsmith") "signalsmith" else "legacy"
         )
     }
 

@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "note": "Unmodified upstream files fetched from raw.githubusercontent.com at the pinned commits. Portable FFT only; optional platform backends are not vendored.",
+  "libraries": [
+    {
+      "name": "signalsmith-stretch",
+      "url": "https://github.com/Signalsmith-Audio/signalsmith-stretch",
+      "tag": "1.4.0",
+      "commit": "a670068d9aeb64913331d5cc29337b19a457a7df",
+      "license": "MIT",
+      "licenseFile": "third_party/signalsmith/signalsmith-stretch/LICENSE.txt",
+      "files": [
+        {
+          "path": "third_party/signalsmith/signalsmith-stretch/LICENSE.txt",
+          "sha256": "ee2ef82481ffb445ecdd4b3a4c1f82c0cddb2da8fe39d8e8dc384fffb3e7f06f"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-stretch/include/signalsmith-stretch/signalsmith-stretch.h",
+          "sha256": "869facc1853189bec91fb54960da2f59333284963d6b52a242d55a399d305e4d"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-stretch/signalsmith-stretch.h",
+          "sha256": "1188667959ac19dd40c0a6abbce694e44705615ec4f0e8db8af0f1cfb4c5dea7"
+        }
+      ]
+    },
+    {
+      "name": "signalsmith-linear",
+      "url": "https://github.com/Signalsmith-Audio/linear",
+      "tag": "0.6.6",
+      "commit": "7bb1c8f36794d6980080ce817c91f8da8fe56a66",
+      "license": "MIT",
+      "licenseFile": "third_party/signalsmith/signalsmith-linear/LICENSE.txt",
+      "files": [
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/LICENSE.txt",
+          "sha256": "072b5e9eb5b22880bdf6256324654cf3ce53dba828edb911921121e1be09d9c3"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/approx.h",
+          "sha256": "bf6f703193253a241e7a80d44547bb73c383a9a1f1ebe1f7fefdcf3d234515bd"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/fft.h",
+          "sha256": "fb55f69ac14cdbac66b9c76053069ff63bc36d18af20d8c028b9acc0aad6516a"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/include/signalsmith-linear/approx.h",
+          "sha256": "55c090c621657ee1fbe23a8c582811e103acf8ba10263c4a6d9b66a62809fa1a"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/include/signalsmith-linear/fft.h",
+          "sha256": "98e7e64093b6fc8ccbba31f710370d5548243bad35beb489e8282de4dc25d76d"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/include/signalsmith-linear/linear.h",
+          "sha256": "5c5d55810af0b7f8c8fe27ef1a36a87a4529f95cbebbb5e49f39845f6a2a0d5e"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/include/signalsmith-linear/stft.h",
+          "sha256": "a323656e5ed80b271262106ea782d6150ef2f1c8b2f3c5896552b90b2ad6c17e"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/linear.h",
+          "sha256": "bf0d23a37efd4d89e5baf2b2969374748f23690697a5158774feb0d00cf9502b"
+        },
+        {
+          "path": "third_party/signalsmith/signalsmith-linear/stft.h",
+          "sha256": "20f3695bb8d162cf4b3f1aacdca477f0c8a301ffebd6fec53b437e9ce623462b"
+        }
+      ]
+    }
+  ]
+}

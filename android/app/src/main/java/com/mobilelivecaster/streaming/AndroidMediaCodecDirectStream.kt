@@ -19,6 +19,7 @@ import android.os.Bundle
 import android.graphics.Point
 import android.view.Surface
 import android.view.WindowManager
+import com.mobilelivecaster.BuildConfig
 import com.pedro.common.ConnectChecker
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
@@ -369,13 +370,25 @@ internal class AndroidMediaCodecDirectStream(
         lastError = ""
         lastNonFatalError = ""
         lastAudioCaptureError = ""
+        val voicePitchSignalsmithAvailable =
+            BuildConfig.VOICE_PITCH_SIGNALSMITH_ENABLED &&
+                nextProfile.micEffects.voicePitchEngine == "signalsmith" &&
+                SignalsmithVoicePitchNative.isAvailable()
+        val blockPitchEngineFactory: ((Int, Int, Int) -> BlockVoicePitchEngine?)? =
+            if (voicePitchSignalsmithAvailable) SignalsmithVoicePitchEngine.Companion::createOrNull else null
         micProcessingEffect = MicProcessingEffect(
             appContext,
             nextProfile.micEffects,
             nextProfile.broadcastMixer,
             AUDIO_SAMPLE_RATE,
             isStereo = true,
-            broadcastTimelineAlignmentEnabled = true
+            broadcastTimelineAlignmentEnabled = true,
+            blockPitchEngineFactory = blockPitchEngineFactory,
+            blockPitchEngineUnavailableReason = if (BuildConfig.VOICE_PITCH_SIGNALSMITH_ENABLED) {
+                "native-library-unavailable"
+            } else {
+                "build-flag-disabled"
+            }
         ).also { effect ->
             broadcastTimelineOffsetUs = effect.broadcastTimelineOffsetUs()
         }
