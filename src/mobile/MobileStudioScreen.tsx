@@ -1647,7 +1647,7 @@ export const MobileStudioScreen = ({
     selectedEngine: profile.micEffects.voicePitchEngine,
     setupLocked,
     isLive,
-    androidPublisherMode: profile.androidPublisherMode,
+    androidPublisherMode: isAndroidStudio ? profile.androidPublisherMode : "mediacodec",
     runtime: snapshot.nativeRuntime?.audioProcessing ?? null
   });
 

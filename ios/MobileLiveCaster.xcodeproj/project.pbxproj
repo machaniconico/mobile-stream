@@ -56,6 +56,8 @@
 		852F141EF3911369839B14B9 /* BroadcastLive2DCubismBridgeAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F48CC83A13E477AB71D22C33 /* BroadcastLive2DCubismBridgeAdapter.swift */; };
 		94A538520BB8CA1D0E9A54FC /* BroadcastLive2DCubismBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = 38E7A4F8C7FC44BFE39D846A /* BroadcastLive2DCubismBridge.mm */; };
 		BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */; };
+		D7A000000000000000000001 /* MlcVoicePitchBridge.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D7A000000000000000000002 /* MlcVoicePitchBridge.cpp */; };
+		D7A000000000000000000004 /* BroadcastVoicePitchEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A000000000000000000005 /* BroadcastVoicePitchEngine.swift */; };
 		C10000000000000000000001 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
 		C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */; };
 		C20000000000000000000001 /* BroadcastAvatarIllustrationMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */; };
@@ -75,6 +77,7 @@
 		C20100000000000000000024 /* BroadcastLayeredRigMetalBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */; };
 		C20100000000000000000026 /* LiveCasterLayeredRigPackageStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */; };
 		C20100000000000000000028 /* LiveCasterLayeredRigBroadcastHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */; };
+		D7A000000000000000000006 /* LiveCasterVoicePitchFeature.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A000000000000000000007 /* LiveCasterVoicePitchFeature.swift */; };
 		C30000000000000000000001 /* BroadcastSampleIngressBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */; };
 		C40000000000000000000001 /* BroadcastPCMQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = C40000000000000000000003 /* BroadcastPCMQueue.swift */; };
 		C50000000000000000000001 /* BroadcastRTMPReconnectPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */; };
@@ -171,6 +174,9 @@
 		407B4B0B4E677F67991F92FB /* MobileLiveCasterBroadcastUpload-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MobileLiveCasterBroadcastUpload-Bridging-Header.h; sourceTree = "<group>"; };
 		BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = BroadcastVrmRendererBridge.mm; sourceTree = "<group>"; };
 		BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BroadcastVrmRendererBridge.h; sourceTree = "<group>"; };
+		D7A000000000000000000002 /* MlcVoicePitchBridge.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = MlcVoicePitchBridge.cpp; sourceTree = "<group>"; };
+		D7A000000000000000000003 /* MlcVoicePitchBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MlcVoicePitchBridge.h; sourceTree = "<group>"; };
+		D7A000000000000000000005 /* BroadcastVoicePitchEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVoicePitchEngine.swift; sourceTree = "<group>"; };
 		C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterBroadcastCredentialStore.swift; path = MobileLiveCaster/LiveCasterBroadcastCredentialStore.swift; sourceTree = "<group>"; };
 		C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastAvatarIllustrationMesh.swift; sourceTree = "<group>"; };
 		C20100000000000000000002 /* BroadcastLayeredRigPackageContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPackageContract.swift; sourceTree = "<group>"; };
@@ -185,6 +191,7 @@
 		C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigMetalBackend.swift; sourceTree = "<group>"; };
 		C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigPackageStaging.swift; path = MobileLiveCaster/LiveCasterLayeredRigPackageStaging.swift; sourceTree = "<group>"; };
 		C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigBroadcastHandoff.swift; path = MobileLiveCaster/LiveCasterLayeredRigBroadcastHandoff.swift; sourceTree = "<group>"; };
+		D7A000000000000000000007 /* LiveCasterVoicePitchFeature.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterVoicePitchFeature.swift; path = MobileLiveCaster/LiveCasterVoicePitchFeature.swift; sourceTree = "<group>"; };
 		C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastSampleIngressBuffer.swift; sourceTree = "<group>"; };
 		C40000000000000000000003 /* BroadcastPCMQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPCMQueue.swift; sourceTree = "<group>"; };
 		C50000000000000000000003 /* BroadcastRTMPReconnectPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastRTMPReconnectPolicy.swift; sourceTree = "<group>"; };
@@ -247,6 +254,7 @@
 				F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */,
 				C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */,
 				C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */,
+				D7A000000000000000000007 /* LiveCasterVoicePitchFeature.swift */,
 				A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
 				81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */,
@@ -346,6 +354,9 @@
 				407B4B0B4E677F67991F92FB /* MobileLiveCasterBroadcastUpload-Bridging-Header.h */,
 				BF0000000000000000000003 /* BroadcastVrmRendererBridge.mm */,
 				BF0000000000000000000004 /* BroadcastVrmRendererBridge.h */,
+				D7A000000000000000000002 /* MlcVoicePitchBridge.cpp */,
+				D7A000000000000000000003 /* MlcVoicePitchBridge.h */,
+				D7A000000000000000000005 /* BroadcastVoicePitchEngine.swift */,
 				B10000000000000000000004 /* Info.plist */,
 				B10000000000000000000017 /* MobileLiveCasterBroadcastUpload.entitlements */,
 			);
@@ -614,6 +625,7 @@
 				C20100000000000000000019 /* BroadcastLayeredRigPoseChannel.swift in Sources */,
 				C20100000000000000000026 /* LiveCasterLayeredRigPackageStaging.swift in Sources */,
 				C20100000000000000000028 /* LiveCasterLayeredRigBroadcastHandoff.swift in Sources */,
+				D7A000000000000000000006 /* LiveCasterVoicePitchFeature.swift in Sources */,
 				A10000000000000000000010 /* LiveCasterSceneStoreBridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -664,6 +676,8 @@
 				852F141EF3911369839B14B9 /* BroadcastLive2DCubismBridgeAdapter.swift in Sources */,
 				94A538520BB8CA1D0E9A54FC /* BroadcastLive2DCubismBridge.mm in Sources */,
 				BF0000000000000000000001 /* BroadcastVrmRendererBridge.mm in Sources */,
+				D7A000000000000000000001 /* MlcVoicePitchBridge.cpp in Sources */,
+				D7A000000000000000000004 /* BroadcastVoicePitchEngine.swift in Sources */,
 				C10000000000000000000002 /* LiveCasterBroadcastCredentialStore.swift in Sources */,
 				E10000000000000000000002 /* LiveCasterBroadcastControlStore.swift in Sources */,
 			);
@@ -804,6 +818,7 @@
 					"\"$(TOOLCHAIN_DIR)/usr/lib/swift/$(PLATFORM_NAME)\"",
 					"\"$(inherited)\"",
 				);
+				LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED = NO;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				OTHER_CFLAGS = (
@@ -879,6 +894,7 @@
 					"\"$(TOOLCHAIN_DIR)/usr/lib/swift/$(PLATFORM_NAME)\"",
 					"\"$(inherited)\"",
 				);
+				LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED = NO;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				OTHER_CFLAGS = (
 					"$(inherited)",
