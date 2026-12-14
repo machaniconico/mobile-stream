@@ -4,7 +4,18 @@ See-through 2D メッシュリグを Android と iOS で取り込み、非公開
 
 ## v1 パッケージの準備
 
-リポジトリのルートで `npm ci` を済ませ、以下を実行する。`--force` で置き換えられる既存の出力先は、空か、パッケージで定義された名前の通常ファイルだけを含む実ディレクトリに限る。
+リポジトリのルートで `npm ci` を済ませる。`--force` で置き換えられる既存の出力先は、空か、パッケージで定義された名前の通常ファイルだけを含む実ディレクトリに限る。
+
+See-through の PSD（768×768、指定名のピクセルレイヤー 16 層）から直接作成する場合は、次のコマンドを実行する。最初のコマンドは v1 契約を検証して識別子を表示する。2 番目のコマンドは同じ検証を行い、成功したパッケージを出力先に配置する。既存のパッケージを置き換える場合は、2 番目のコマンドに `--force` を付ける。
+
+```sh
+npm run import:layered-rig-psd -- --input ../avatar-spike/seethrough/out/space/seethrough_output.psd \
+  --verify-only --json
+npm run import:layered-rig-psd -- --input ../avatar-spike/seethrough/out/space/seethrough_output.psd \
+  --output .artifacts/layered-rig-device-pkg --json
+```
+
+変換済みの rig-proto ディレクトリを使う場合は、次のコマンドを実行する。
 
 ```sh
 npm run export:layered-rig -- --input ../avatar-spike/rig-proto/public/rig \
@@ -12,7 +23,7 @@ npm run export:layered-rig -- --input ../avatar-spike/rig-proto/public/rig \
 npm run export:layered-rig -- --input .artifacts/layered-rig-device-pkg --verify-only --json
 ```
 
-両コマンドの `packageId` と `packageHash` が一致し、出力に `rig.json` と PNG 20 枚があることを確認する。完全な `packageId`（`rig-` と小文字 hex 64 桁）と `packageHash`（小文字 hex 64 桁）を記録する。転送後も 21 ファイルを同じフォルダに置く。
+いずれの方法でも、検証時と出力時の `packageId` と `packageHash` が一致し、出力に `rig.json` と PNG 20 枚があることを確認する。完全な `packageId`（`rig-` と小文字 hex 64 桁）と `packageHash`（小文字 hex 64 桁）を記録する。転送後も 21 ファイルを同じフォルダに置く。
 
 - **Android**。下記のコマンドで転送する。Files から Download 配下にフォルダがあることを確認し、アプリのフォルダ選択でそのフォルダを指定する。
 - **iOS**。フォルダを ZIP にまとめて AirDrop し、ファイル App で保存・展開する。端末内と iCloud Drive の両方に同じフォルダを用意し、iCloud 上のファイルはダウンロードを完了させる。アプリでは展開後のフォルダを指定する。
