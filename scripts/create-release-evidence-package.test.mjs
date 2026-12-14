@@ -1842,13 +1842,13 @@ describe("release evidence package creator", () => {
     const packagedUiEvidencePath = `${packageDir}/ui-evidence/ui-evidence.json`;
     const packagedUiEvidence = JSON.parse(readFileSync(packagedUiEvidencePath, "utf8"));
     const mobile = packagedUiEvidence.viewports.find((viewport) => viewport.name === "mobile");
-    mobile.requiredTextChecks = mobile.requiredTextChecks.filter((check) => check.text !== "Go Live");
+    mobile.requiredTextChecks = mobile.requiredTextChecks.filter((check) => check.text !== "配信開始");
     writeFileSync(packagedUiEvidencePath, JSON.stringify(packagedUiEvidence, null, 2));
     refreshPackagedUiEvidence(packagedUiEvidencePath);
 
     const failures = validateReleaseEvidencePackage({ packageDir });
 
-    expect(failures).toContain('Package browser UI evidence for mobile is missing text "Go Live".');
+    expect(failures).toContain('Package browser UI evidence for mobile is missing text "配信開始".');
   });
 
   it("rejects packaged browser UI evidence missing Quick Text interaction proof", () => {

@@ -250,53 +250,106 @@ interface StudioScreenProps {
   onClearStreamValidationRuns(): void;
 }
 
+const chatSpeechStopTextJa: Record<string, string> = {
+  "Stopping readout...": "読み上げを停止しています...",
+  "Stop not confirmed. Audio may still be playing. Waiting for the speech engine.": "停止を確認できません。音声が再生中の可能性があります。音声エンジンの応答を待っています。",
+  "Readout stop not confirmed": "読み上げ停止を確認できません",
+  "Speech engine responded.": "音声エンジンが応答しました。"
+};
+const localizeChatSpeechStopText = (text: string): string => chatSpeechStopTextJa[text] ?? text;
+
 const sourceLabels: Record<SourceKind, string> = {
-  screen: "Screen",
+  screen: "画面",
   pngtuber: "PNGTuber",
   live2d: "Live2D",
   vrm: "VRM",
-  image: "Image",
-  solid: "Solid",
-  text: "Text",
-  chat: "Chat",
-  "layered-rig": "Layered Rig"
+  image: "画像",
+  solid: "単色",
+  text: "テキスト",
+  chat: "コメント",
+  "layered-rig": "レイヤーリグ"
+};
+
+const expressionLabels: Record<AvatarExpression, string> = {
+  neutral: "通常",
+  happy: "喜び",
+  angry: "怒り",
+  surprised: "驚き"
+};
+
+const micPresetLabels: Record<string, string> = {
+  clean: "素の声",
+  broadcast: "配信向け",
+  bright: "明るめ",
+  robot: "ロボット",
+  deep: "低音",
+  cute: "かわいい",
+  room: "ルーム"
+};
+
+const broadcastMixerChannelLabels: Record<string, string> = {
+  mic: "マイク",
+  appAudio: "アプリ音声",
+  chatReadout: "コメント読み上げ"
+};
+
+const faceTrackingStatusLabels: Record<string, string> = {
+  disabled: "停止中",
+  tracking: "追跡中",
+  lost: "見失い"
+};
+
+const liveCaptionStatusLabels: Record<string, string> = {
+  idle: "待機中",
+  listening: "認識中",
+  unsupported: "非対応",
+  error: "エラー"
+};
+
+const streamStatusLabels: Record<string, string> = {
+  idle: "待機中",
+  preparing: "準備中",
+  live: "配信中",
+  reconnecting: "再接続中",
+  stopping: "停止処理中",
+  failed: "失敗"
 };
 
 const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "chat", "text", "image", "solid"];
 const textSourceModes: Array<{ mode: TextSourceMode; label: string }> = [
-  { mode: "label", label: "Label" },
-  { mode: "subtitle", label: "Subtitle" },
-  { mode: "ticker", label: "Ticker" },
-  { mode: "caption", label: "Caption" }
+  { mode: "label", label: "ラベル" },
+  { mode: "subtitle", label: "字幕" },
+  { mode: "ticker", label: "ティッカー" },
+  { mode: "caption", label: "キャプション" }
 ];
 const textSourceContentSources: Array<{ contentSource: TextSourceContentSource; label: string }> = [
-  { contentSource: "manual", label: "Manual" },
-  { contentSource: "runtime-caption", label: "Live caption" }
+  { contentSource: "manual", label: "手動入力" },
+  { contentSource: "runtime-caption", label: "ライブ字幕" }
 ];
 const textSourceVisibilityModes: Array<{ visibilityMode: TextSourceVisibilityMode; label: string }> = [
-  { visibilityMode: "always", label: "Always" },
-  { visibilityMode: "timed", label: "Timed" }
+  { visibilityMode: "always", label: "常時表示" },
+  { visibilityMode: "timed", label: "時間指定" }
 ];
 const textSourceTimerModes: Array<{ timerMode: TextSourceTimerMode; label: string }> = [
-  { timerMode: "none", label: "Static" },
-  { timerMode: "countdown", label: "Countdown" },
-  { timerMode: "uptime", label: "Uptime" }
+  { timerMode: "none", label: "固定文" },
+  { timerMode: "countdown", label: "カウントダウン" },
+  { timerMode: "uptime", label: "経過時間" }
 ];
 const textOverlayPresets: Array<{ presetId: TextOverlayPresetId; label: string }> = [
-  { presetId: "title", label: "Title" },
-  { presetId: "subtitle", label: "Subtitle" },
-  { presetId: "lower-third", label: "Lower Third" },
-  { presetId: "notice", label: "Notice" },
-  { presetId: "ticker", label: "Ticker" },
-  { presetId: "badge", label: "Badge" },
-  { presetId: "starting-soon-countdown", label: "Starting Soon countdown" },
-  { presetId: "uptime-badge", label: "Uptime badge" },
-  { presetId: "live-caption", label: "Live Caption" }
+  { presetId: "title", label: "タイトル" },
+  { presetId: "subtitle", label: "字幕" },
+  { presetId: "lower-third", label: "ロワーサード" },
+  { presetId: "notice", label: "お知らせ" },
+  { presetId: "ticker", label: "ティッカー" },
+  { presetId: "badge", label: "バッジ" },
+  { presetId: "starting-soon-countdown", label: "開始待機カウントダウン" },
+  { presetId: "uptime-badge", label: "配信経過バッジ" },
+  { presetId: "live-caption", label: "ライブ字幕" }
 ];
 const textSourceAlignments: TextSourceAlign[] = ["left", "center", "right"];
 const sceneTransitionKinds: Array<{ kind: SceneTransitionKind; label: string }> = [
-  { kind: "cut", label: "Cut" },
-  { kind: "fade", label: "Fade" }
+  { kind: "cut", label: "カット" },
+  { kind: "fade", label: "フェード" }
 ];
 
 const expressions: AvatarExpression[] = ["neutral", "happy", "angry", "surprised"];
@@ -406,13 +459,13 @@ const recoveryMetricLabel = (diagnostics: StreamDiagnostics): string => {
 
 const historyMetricLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.history.sampleCount === 0
-    ? "No samples yet"
+    ? "サンプルなし"
     : `${diagnostics.history.stability} / avg ${diagnostics.history.averageBitrateKbps} kbps / ${diagnostics.history.averageFps} fps`;
 
 const sessionMetricLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.session.lastSummary
     ? `${diagnostics.session.lastSummary.outcome} / ${Math.round(diagnostics.session.lastSummary.durationSeconds)}s / ${diagnostics.session.lastSummary.eventCount} events${diagnostics.session.lastSummary.nativeRuntime ? ` / native ${diagnostics.session.lastSummary.nativeRuntime.status}` : ""}`
-    : "No completed sessions yet";
+    : "完了した配信セッションなし";
 
 const nativeOverlayProofMetricLabel = ({
   appliedCount,
@@ -436,7 +489,7 @@ const liveRenderGraphMetricLabel = ({
 const encoderOutputMetricLabel = (diagnostics: StreamDiagnostics): string => {
   const probe = diagnostics.nativeRuntime?.encoderProbe;
   if (!probe) {
-    return "No active proof";
+    return "稼働中の証跡なし";
   }
   const configured = probe.videoConfigured && probe.audioConfigured;
   const activeInstancesReady = probe.activeEncoderInstancesVerified === true;
@@ -462,11 +515,11 @@ const sessionNativeRuntimeLabel = (summary: StreamSessionSummary): string =>
         skippedCount: summary.nativeRuntime.compositionSkippedCount,
         skippedKinds: summary.nativeRuntime.compositionSkippedKinds
       })} / ${liveRenderGraphMetricLabel(summary.nativeRuntime)} / ${live2dPoseMetricLabel(summary.nativeRuntime)} / vrm ${summary.nativeRuntime.vrmActivePoseCount}/${summary.nativeRuntime.vrmSourceCount} active payloads ${summary.nativeRuntime.vrmPosePayloadCount} renderer ${summary.nativeRuntime.vrmRendererStatus} ${summary.nativeRuntime.vrmRenderedSourceCount}/${summary.nativeRuntime.vrmSourceCount} models ${summary.nativeRuntime.vrmModelLoadedCount} bones ${summary.nativeRuntime.vrmHumanoidBoneCount} expressions ${vrmRenderabilityMetricLabel(summary.nativeRuntime)} pose ${summary.nativeRuntime.vrmPoseBoneAppliedCount}/${summary.nativeRuntime.vrmPoseBoneCount} bones ${summary.nativeRuntime.vrmPoseExpressionAppliedCount}/${summary.nativeRuntime.vrmPoseExpressionCount} expressions / ${vrmRenderTelemetryMetricLabel(summary.nativeRuntime)} / drops ${summary.nativeRuntime.droppedVideoFrames} video ${summary.nativeRuntime.droppedAudioFrames} audio / continuity ${summary.nativeRuntime.continuityStatus} incidents ${summary.nativeRuntime.videoStallCount} video ${summary.nativeRuntime.audioStallCount} audio max ${summary.nativeRuntime.maxVideoStallDurationMs}ms/${summary.nativeRuntime.maxAudioStallDurationMs}ms / A/V ${summary.nativeRuntime.avSyncStatus} ${summary.nativeRuntime.avSyncSkewMs}ms max ${summary.nativeRuntime.avSyncMaxAbsSkewMs}ms incidents ${summary.nativeRuntime.avSyncIncidentCount} critical ${summary.nativeRuntime.avSyncCriticalIncidentCount}`
-    : "No native runtime evidence stored.";
+    : "ネイティブ実行時の証跡は保存されていません。";
 
 const sessionHistoryMetricLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.session.historySummary.totalSessions === 0
-    ? "No baseline yet"
+    ? "基準値なし"
     : `${diagnostics.session.historySummary.stability} / ${diagnostics.session.historySummary.cleanRate}% clean / avg ${diagnostics.session.historySummary.averageDurationSeconds}s`;
 
 const validationMetricLabel = (diagnostics: StreamDiagnostics): string =>
@@ -526,12 +579,12 @@ const nativeRuntimeMetricLabel = (diagnostics: StreamDiagnostics): string =>
         skippedCount: diagnostics.nativeRuntime.composition.skippedCount,
         skippedKinds: diagnostics.nativeRuntime.composition.skippedKinds
       })} / ${liveRenderGraphMetricLabel(diagnostics.nativeRuntime.composition)} / ${formatNativeSceneTransitionMetric(diagnostics.nativeRuntime.composition)} / assets ${diagnostics.nativeRuntime.composition.stillImageAssetLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetCount ?? 0} decoded ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetDecodedPixelCount ?? 0} composited ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetCompositedPixelCount ?? 0} / app-group ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupLoadedCount ?? 0}/${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCount ?? 0} loaded ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedCount ?? 0} decoded pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupDecodedPixelCount ?? 0} ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedCount ?? 0} composited pixels ${diagnostics.nativeRuntime.composition.stillImageAssetAppGroupCompositedPixelCount ?? 0} / ${live2dPoseMetricLabel(diagnostics.nativeRuntime.composition)} / vrm ${diagnostics.nativeRuntime.composition.vrmActivePoseCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} active payloads ${diagnostics.nativeRuntime.composition.vrmPosePayloadCount ?? 0} renderer ${diagnostics.nativeRuntime.composition.vrmRendererStatus ?? ((diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0) > 0 ? "unavailable" : "not-required")} ${diagnostics.nativeRuntime.composition.vrmRenderedSourceCount ?? 0}/${diagnostics.nativeRuntime.composition.vrmSourceCount ?? 0} models ${diagnostics.nativeRuntime.composition.vrmModelLoadedCount ?? 0} bones ${diagnostics.nativeRuntime.composition.vrmHumanoidBoneCount ?? 0} expressions ${diagnostics.nativeRuntime.composition.vrmExpressionCount ?? 0} ${vrmRenderabilityMetricLabel(diagnostics.nativeRuntime.composition)} pose ${(diagnostics.nativeRuntime.composition.vrmPoseBoneAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseBoneCount ?? 0} bones ${(diagnostics.nativeRuntime.composition.vrmPoseExpressionAppliedCount ?? 0)}/${diagnostics.nativeRuntime.composition.vrmPoseExpressionCount ?? 0} expressions / ${vrmRenderTelemetryMetricLabel(diagnostics.nativeRuntime.composition)}${diagnostics.nativeRuntime.audioProcessing?.micEffectsEnabled ? ` / mic fx ${diagnostics.nativeRuntime.audioProcessing.micEffectsPresetId} ${diagnostics.nativeRuntime.audioProcessing.micEffectsProcessedFrames}` : ""}${nativeRuntimeBitrateMetricLabel(diagnostics)}${nativeRuntimeMonitorMetricLabel(diagnostics)}${nativeRuntimeContinuityMetricLabel(diagnostics)}${nativeRuntimeAvSyncMetricLabel(diagnostics)}${diagnostics.nativeRuntime.stale ? " / stale" : ""}${diagnostics.nativeRuntime.publisher.congested ? " / congested" : ""}`
-    : "Not linked";
+    : "未連携";
 
 const deviceResourceMetricLabel = (diagnostics: StreamDiagnostics): string => {
   const device = diagnostics.nativeRuntime?.device;
   if (!device) {
-    return "Not reported";
+    return "未報告";
   }
   const battery = device.batteryLevelPercent >= 0 ? `${device.batteryLevelPercent}%` : "unknown";
   const power = device.charging ? `charging ${device.powerSource}` : device.powerSource;
@@ -560,7 +613,7 @@ const qualityAdvisorTone = (diagnostics: StreamDiagnostics): "pass" | "warn" | "
 const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
   diagnostics.qualityAdvisor.suggestedTarget
     ? `${diagnostics.qualityAdvisor.suggestedTarget.profileName} / ${diagnostics.qualityAdvisor.suggestedTarget.videoBitrateKbps} kbps / ${diagnostics.qualityAdvisor.suggestedTarget.fps}fps`
-    : "Current target";
+    : "現在の目標";
 
 const qualityAutomationTone = (decision: StreamQualityAutomationDecision): "pass" | "warn" | "fail" =>
   decision.command === "none" ? "pass" : decision.severity === "fail" ? "fail" : "warn";
@@ -873,7 +926,7 @@ export const StudioScreen = ({
 
   const shareStreamAnnouncement = async () => {
     if (!streamAnnouncementPreview.text) {
-      setStreamAnnouncementShareStatus("Announcement preview is empty.");
+      setStreamAnnouncementShareStatus("配信告知のプレビューが空です。");
       return;
     }
 
@@ -881,17 +934,17 @@ export const StudioScreen = ({
     try {
       if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
         await navigator.share({ text: message });
-        setStreamAnnouncementShareStatus("Announcement shared.");
+        setStreamAnnouncementShareStatus("配信告知を共有しました。");
       } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(message);
-        setStreamAnnouncementShareStatus("Announcement copied to clipboard.");
+        setStreamAnnouncementShareStatus("配信告知をクリップボードにコピーしました。");
       } else {
-        setStreamAnnouncementShareStatus("Share unavailable; copy the preview manually.");
+        setStreamAnnouncementShareStatus("共有を利用できません。プレビューを手動でコピーしてください。");
       }
       setStreamAnnouncementPromptVisible(false);
     } catch (error) {
       const errorName = error instanceof DOMException ? error.name : "";
-      setStreamAnnouncementShareStatus(errorName === "AbortError" ? "Share cancelled." : "Announcement share failed.");
+      setStreamAnnouncementShareStatus(errorName === "AbortError" ? "共有をキャンセルしました。" : "配信告知の共有に失敗しました。");
     }
   };
   const updateMicEffects = (update: Partial<StudioProfile["micEffects"]>) => {
@@ -1010,23 +1063,23 @@ export const StudioScreen = ({
           </div>
           <div>
             <h1>MobileLiveCaster</h1>
-            <p>OBS Mode</p>
+            <p>OBSモード</p>
           </div>
         </div>
-        <div className="status-strip" aria-label="stream status">
-          <StatusPill label={snapshot.state.status} tone={isLive ? "live" : snapshot.state.status === "failed" ? "bad" : "idle"} />
+        <div className="status-strip" aria-label="配信状況">
+          <StatusPill label={streamStatusLabels[snapshot.state.status] ?? snapshot.state.status} tone={isLive ? "live" : snapshot.state.status === "failed" ? "bad" : "idle"} />
           <Metric icon={<Wifi size={16} />} label={`${snapshot.health.bitrateKbps} kbps`} />
           <Metric icon={<Activity size={16} />} label={`${snapshot.health.fps} fps`} />
-          <Metric icon={<Radio size={16} />} label={`${snapshot.health.droppedFrames} drops`} />
+          <Metric icon={<Radio size={16} />} label={`ドロップ ${snapshot.health.droppedFrames}`} />
           {snapshot.health.reconnectAttempts > 0 ? (
-            <Metric icon={<RotateCcw size={16} />} label={`${snapshot.health.reconnectAttempts} retries`} />
+            <Metric icon={<RotateCcw size={16} />} label={`再試行 ${snapshot.health.reconnectAttempts}`} />
           ) : null}
         </div>
       </header>
 
       <section className="studio-grid">
-        <aside className="left-rail" aria-label="scene sources">
-          <PanelTitle icon={<Clapperboard size={18} />} title="Scenes" />
+        <aside className="left-rail" aria-label="シーンとソース">
+          <PanelTitle icon={<Clapperboard size={18} />} title="シーン" />
           <div className="scene-list">
             {scenes.map((candidate) => (
               <button
@@ -1037,30 +1090,30 @@ export const StudioScreen = ({
                 onClick={() => onSceneSwitch(candidate.id)}
               >
                 <span className="scene-name">{candidate.name}</span>
-                <span className="scene-meta">{candidate.sources.length} sources</span>
+                <span className="scene-meta">ソース {candidate.sources.length}</span>
               </button>
             ))}
           </div>
           <div className="button-grid scene-tool-grid">
             <button className="tool-button" type="button" disabled={setupLocked} onClick={onSceneDuplicate}>
               <Copy size={16} />
-              <span>Duplicate</span>
+              <span>複製</span>
             </button>
             <button className="tool-button" type="button" disabled={setupLocked} onClick={() => onSceneCreate("starting-soon")}>
               <Plus size={16} />
-              <span>Start</span>
+              <span>開始待機</span>
             </button>
             <button className="tool-button" type="button" disabled={setupLocked} onClick={() => onSceneCreate("break")}>
               <Plus size={16} />
-              <span>Break</span>
+              <span>休憩</span>
             </button>
           </div>
           <div className="scene-transition-control">
             <div className="scene-transition-header">
-              <span>Transition</span>
-              <span>{sceneTransitionSettings.kind === "cut" ? "instant" : `${sceneTransitionSettings.durationMs}ms`}</span>
+              <span>切り替え</span>
+              <span>{sceneTransitionSettings.kind === "cut" ? "即時" : `${sceneTransitionSettings.durationMs}ms`}</span>
             </div>
-            <div className="scene-transition-buttons" role="group" aria-label="scene transition type">
+            <div className="scene-transition-buttons" role="group" aria-label="シーン切り替えの種類">
               {sceneTransitionKinds.map((item) => (
                 <button
                   key={item.kind}
@@ -1074,7 +1127,7 @@ export const StudioScreen = ({
               ))}
             </div>
             <label className="scene-duration-control">
-              <span>Duration</span>
+              <span>所要時間</span>
               <input
                 type="range"
                 min={0}
@@ -1087,7 +1140,7 @@ export const StudioScreen = ({
             </label>
           </div>
 
-          <PanelTitle icon={<Layers size={18} />} title="Sources" />
+          <PanelTitle icon={<Layers size={18} />} title="ソース" />
           <div className="source-list">
             {[...scene.sources].reverse().map((source) => (
               <button
@@ -1131,7 +1184,7 @@ export const StudioScreen = ({
             <button
               className="icon-button"
               type="button"
-              aria-label="move source up"
+              aria-label="ソースを前面へ"
               disabled={setupLocked}
               onClick={() => onSceneChange(reorderSource(scene, selectedSource.id, 1))}
             >
@@ -1140,7 +1193,7 @@ export const StudioScreen = ({
             <button
               className="icon-button"
               type="button"
-              aria-label="move source down"
+              aria-label="ソースを背面へ"
               disabled={setupLocked}
               onClick={() => onSceneChange(reorderSource(scene, selectedSource.id, -1))}
             >
@@ -1149,7 +1202,7 @@ export const StudioScreen = ({
             <button
               className="icon-button"
               type="button"
-              aria-label={selectedSource.visible ? "hide source" : "show source"}
+              aria-label={selectedSource.visible ? "ソースを非表示" : "ソースを表示"}
               disabled={setupLocked}
               onClick={() => onSceneChange(setVisibility(scene, selectedSource.id, !selectedSource.visible))}
             >
@@ -1158,7 +1211,7 @@ export const StudioScreen = ({
             <button
               className="icon-button"
               type="button"
-              aria-label={selectedSource.locked ? "unlock source" : "lock source"}
+              aria-label={selectedSource.locked ? "ソースのロックを解除" : "ソースをロック"}
               disabled={setupLocked}
               onClick={() => onSceneChange(setLocked(scene, selectedSource.id, !selectedSource.locked))}
             >
@@ -1167,7 +1220,7 @@ export const StudioScreen = ({
           </div>
         </aside>
 
-        <section className="program-column" aria-label="program preview">
+        <section className="program-column" aria-label="プログラムプレビュー">
           <ProgramPreview
             scene={scene}
             quality={profile.quality}
@@ -1188,19 +1241,19 @@ export const StudioScreen = ({
               onClick={onStart}
             >
               <Play size={18} />
-              <span>Go Live</span>
+              <span>配信開始</span>
             </button>
             <button className="danger-action" type="button" disabled={(operationBusy && !canInterruptReconnect) || isBusy || !canStop} onClick={onStop}>
               <Square size={18} />
-              <span>Stop</span>
+              <span>配信停止</span>
             </button>
             <button className="danger-action emergency-action" type="button" onClick={onPrivacyShieldActivate}>
               <ShieldCheck size={18} />
-              <span>Shield</span>
+              <span>プライバシー保護</span>
             </button>
             <button className="secondary-action" type="button" disabled={operationBusy || !isLive} onClick={onReconnect}>
               <RotateCcw size={18} />
-              <span>Reconnect</span>
+              <span>再接続</span>
             </button>
             <button
               className={`secondary-action${streamAnnouncementPromptVisible ? " announcement-action-highlight" : ""}`}
@@ -1209,7 +1262,7 @@ export const StudioScreen = ({
               onClick={shareStreamAnnouncement}
             >
               <Megaphone size={18} />
-              <span>Share announcement</span>
+              <span>配信告知を共有</span>
             </button>
             <div className="transport-readout">
               <span>{formatElapsed(snapshot.health.elapsedSeconds)}</span>
@@ -1219,22 +1272,22 @@ export const StudioScreen = ({
           {streamAnnouncementPromptVisible ? (
             <div className="stream-announcement-prompt" role="status">
               <div>
-                <strong>Stream announcement ready</strong>
+                <strong>配信告知の準備ができました</strong>
                 <p>{streamAnnouncementPreview.text}</p>
                 {streamAnnouncementPreview.sensitiveValueRemoved ? (
-                  <span className="stream-announcement-warning">sensitive value removed</span>
+                  <span className="stream-announcement-warning">機密情報を自動伏字済み</span>
                 ) : null}
                 {streamAnnouncementPreview.truncated ? (
-                  <span className="stream-announcement-warning">announcement shortened to Discord limit</span>
+                  <span className="stream-announcement-warning">Discord文字数上限に合わせて短縮済み</span>
                 ) : null}
               </div>
               <div className="stream-announcement-actions">
                 <button className="primary-action compact-action" type="button" onClick={shareStreamAnnouncement}>
                   <Megaphone size={16} />
-                  <span>Share announcement</span>
+                  <span>配信告知を共有</span>
                 </button>
                 <button className="secondary-action compact-action" type="button" onClick={() => setStreamAnnouncementPromptVisible(false)}>
-                  Dismiss
+                  閉じる
                 </button>
               </div>
             </div>
@@ -1251,7 +1304,7 @@ export const StudioScreen = ({
           ) : null}
           <div className="quick-subtitle-bar">
             <label className="quick-subtitle-field">
-              <span>Quick text</span>
+              <span>クイック字幕</span>
               <input
                 value={quickSubtitleText}
                 disabled={quickSubtitleLocked}
@@ -1267,7 +1320,7 @@ export const StudioScreen = ({
               />
             </label>
             <label className="quick-subtitle-field quick-text-style-field">
-              <span>Style</span>
+              <span>スタイル</span>
               <select
                 value={quickTextPresetId}
                 disabled={quickSubtitleLocked}
@@ -1275,13 +1328,13 @@ export const StudioScreen = ({
               >
                 {manualTextOverlayPresets.map((preset) => (
                   <option key={preset.presetId} value={preset.presetId}>
-                    {preset.label}
+                    {textOverlayPresets.find((item) => item.presetId === preset.presetId)?.label ?? preset.label}
                   </option>
                 ))}
               </select>
             </label>
             <fieldset className="quick-text-duration-field">
-              <legend>Hold</legend>
+              <legend>表示時間</legend>
               <div className="quick-text-duration-buttons">
                 {quickTextOverlayDurationPresets.map((preset) => (
                   <button
@@ -1298,7 +1351,7 @@ export const StudioScreen = ({
               </div>
             </fieldset>
             <fieldset className="quick-text-duration-field">
-              <legend>Preset action</legend>
+              <legend>プリセット動作</legend>
               <div className="quick-text-duration-buttons quick-text-action-buttons">
                 {quickTextOverlayPresetActions.map((option) => (
                   <button
@@ -1317,24 +1370,24 @@ export const StudioScreen = ({
             <div className="quick-subtitle-actions">
               <button className="secondary-action" type="button" disabled={!canShowQuickSubtitle} onClick={showQuickSubtitle}>
                 <MessageCircle size={18} />
-                <span>Show text</span>
+                <span>字幕を表示</span>
               </button>
               <button className="secondary-action" type="button" disabled={!canQueueQuickSubtitle} onClick={queueQuickSubtitle}>
                 <Plus size={18} />
-                <span>Queue text</span>
+                <span>次に予約</span>
               </button>
               <button className="secondary-action" type="button" disabled={!canPinQuickText} onClick={pinQuickText}>
                 <Pin size={18} />
-                <span>Pin text</span>
+                <span>固定表示</span>
               </button>
               <button className="secondary-action" type="button" disabled={!canHideManualTextOverlay} onClick={hideManualTextOverlay}>
                 <EyeOff size={18} />
-                <span>Hide text</span>
+                <span>字幕を隠す</span>
               </button>
             </div>
             <TextOverlayStatusStrip status={textOverlayRuntimeStatus} />
             <label className="quick-text-deck-field">
-              <span>Text deck</span>
+              <span>字幕デッキ</span>
               <textarea
                 value={quickTextDeckInput}
                 disabled={quickSubtitleLocked}
@@ -1344,8 +1397,8 @@ export const StudioScreen = ({
               />
             </label>
             {quickTextDeck.length > 0 ? (
-              <div className="quick-text-deck-row" aria-label="custom text deck">
-                <span className="quick-text-preset-group-label">Custom deck</span>
+              <div className="quick-text-deck-row" aria-label="カスタム字幕デッキ">
+                <span className="quick-text-preset-group-label">カスタムデッキ</span>
                 <div className="quick-text-preset-buttons">
                   {quickTextDeck.map((cue) => (
                     <button
@@ -1361,7 +1414,7 @@ export const StudioScreen = ({
                 </div>
               </div>
             ) : null}
-            <div className="quick-text-preset-row" aria-label="quick text overlay presets">
+            <div className="quick-text-preset-row" aria-label="クイック字幕プリセット">
               {quickTextOverlayPresetGroups.map((group) => (
                 <div key={group.category} className="quick-text-preset-group">
                   <span className="quick-text-preset-group-label">{group.label}</span>
@@ -1391,20 +1444,20 @@ export const StudioScreen = ({
           <PublicLaunchChecklistPanel checklist={publicLaunchChecklist} />
         </section>
 
-        <aside className="right-rail" aria-label="inspector and setup">
+        <aside className="right-rail" aria-label="インスペクターと設定">
           <section className="control-panel">
-            <PanelTitle icon={<SlidersHorizontal size={18} />} title="Transform" />
+            <PanelTitle icon={<SlidersHorizontal size={18} />} title="配置・調整" />
             <label className="field">
-              <span>Name</span>
+              <span>名前</span>
               <input value={selectedSource.name} disabled={setupLocked} onChange={(event) => updateSelectedName(event.target.value)} />
             </label>
             {selectedSource.kind === "pngtuber" || selectedSource.kind === "image" ? (
               <label className="field">
-                <span>{selectedSource.kind === "pngtuber" ? "Still image URI" : "Image URI"}</span>
+                <span>{selectedSource.kind === "pngtuber" ? "静止画URI" : "画像URI"}</span>
                 <input
                   value={selectedSource.kind === "pngtuber" ? selectedSource.imageUri : selectedSource.uri}
                   disabled={setupLocked}
-                  placeholder="content://, file://, or absolute path"
+                  placeholder="content://、file://、または絶対パス"
                   onChange={(event) =>
                     onSceneChange(
                       updateSource(scene, selectedSource.id, (source) =>
@@ -1422,7 +1475,7 @@ export const StudioScreen = ({
             {selectedSource.kind === "live2d" ? (
               <>
                 <label className="field">
-                  <span>Model ID</span>
+                  <span>モデルID</span>
                   <input
                     value={selectedSource.modelId}
                     disabled={setupLocked}
@@ -1440,7 +1493,7 @@ export const StudioScreen = ({
                   <input
                     value={selectedSource.modelJsonUri}
                     disabled={setupLocked}
-                    placeholder="file:// or absolute path to .model3.json"
+                    placeholder="file:// または .model3.json への絶対パス"
                     onChange={(event) =>
                       onSceneChange(
                         updateSource(scene, selectedSource.id, (source) =>
@@ -1455,7 +1508,7 @@ export const StudioScreen = ({
             {selectedSource.kind === "vrm" ? (
               <>
                 <label className="field">
-                  <span>Model ID</span>
+                  <span>モデルID</span>
                   <input
                     value={selectedSource.modelId}
                     disabled={setupLocked}
@@ -1473,7 +1526,7 @@ export const StudioScreen = ({
                   <input
                     value={selectedSource.modelUri}
                     disabled={setupLocked}
-                    placeholder="file:// or absolute path to .vrm/.glb"
+                    placeholder="file:// または .vrm/.glb への絶対パス"
                     onChange={(event) =>
                       onSceneChange(
                         updateSource(scene, selectedSource.id, (source) =>
@@ -1488,7 +1541,7 @@ export const StudioScreen = ({
             {selectedSource.kind === "text" ? (
               <>
                 <label className="field">
-                  <span>Preset style</span>
+                  <span>プリセットスタイル</span>
                   <select
                     value=""
                     disabled={setupLocked}
@@ -1507,7 +1560,7 @@ export const StudioScreen = ({
                       event.currentTarget.value = "";
                     }}
                   >
-                    <option value="">Apply preset...</option>
+                    <option value="">プリセットを適用...</option>
                     {textOverlayPresets.map((preset) => (
                       <option key={preset.presetId} value={preset.presetId}>
                         {preset.label}
@@ -1518,10 +1571,10 @@ export const StudioScreen = ({
                 <label className="field">
                   <span>
                     {selectedSource.timerMode !== "none"
-                      ? "Timer prefix"
+                      ? "タイマー接頭辞"
                       : selectedSource.contentSource === "runtime-caption"
-                        ? "Fallback text"
-                        : "Text"}
+                        ? "代替テキスト"
+                        : "テキスト"}
                   </span>
                   <textarea
                     value={selectedSource.text}
@@ -1537,7 +1590,7 @@ export const StudioScreen = ({
                   />
                 </label>
                 <fieldset className="quick-text-duration-field">
-                  <legend>Timer</legend>
+                  <legend>タイマー</legend>
                   <div className="quick-text-duration-buttons quick-text-action-buttons">
                     {textSourceTimerModes.map((mode) => (
                       <button
@@ -1574,7 +1627,7 @@ export const StudioScreen = ({
                 {selectedSource.timerMode === "countdown" ? (
                   <>
                     <label className="field">
-                      <span>Target time</span>
+                      <span>目標時刻</span>
                       <input
                         type="datetime-local"
                         value={formatDateTimeLocalInputValue(selectedSource.countdownTargetMs)}
@@ -1597,7 +1650,7 @@ export const StudioScreen = ({
                       />
                     </label>
                     <label className="field">
-                      <span>Complete text</span>
+                      <span>完了時のテキスト</span>
                       <input
                         value={selectedSource.timerCompleteText}
                         disabled={setupLocked}
@@ -1614,7 +1667,7 @@ export const StudioScreen = ({
                   </>
                 ) : null}
                 <label className="field">
-                  <span>Mode</span>
+                  <span>モード</span>
                   <select
                     value={selectedSource.mode}
                     disabled={setupLocked}
@@ -1634,7 +1687,7 @@ export const StudioScreen = ({
                   </select>
                 </label>
                 <label className="field">
-                  <span>Source</span>
+                  <span>テキストの入力元</span>
                   <select
                     value={selectedSource.contentSource}
                     disabled={setupLocked}
@@ -1685,11 +1738,11 @@ export const StudioScreen = ({
                     disabled={setupLocked || selectedSource.visibilityMode !== "timed"}
                     onClick={() => onSceneChange(activateTimedTextSource(scene, selectedSource.id))}
                   >
-                    Show now
+                    今すぐ表示
                   </button>
                 </div>
                 <SpeechSlider
-                  label="Show sec"
+                  label="表示秒数"
                   value={Math.round(selectedSource.displayDurationMs / 1000)}
                   min={1}
                   max={60}
@@ -1719,11 +1772,11 @@ export const StudioScreen = ({
                         )
                       }
                     />
-                    <span>Show speaker name</span>
+                    <span>話者名を表示</span>
                   </label>
                 ) : null}
                 <label className="field">
-                  <span>Align</span>
+                  <span>配置</span>
                   <select
                     value={selectedSource.align}
                     disabled={setupLocked}
@@ -1737,13 +1790,13 @@ export const StudioScreen = ({
                   >
                     {textSourceAlignments.map((align) => (
                       <option key={align} value={align}>
-                        {align}
+                        {align === "left" ? "左揃え" : align === "center" ? "中央揃え" : "右揃え"}
                       </option>
                     ))}
                   </select>
                 </label>
                 <SpeechSlider
-                  label="Font"
+                  label="文字サイズ"
                   value={selectedSource.fontSize}
                   min={10}
                   max={180}
@@ -1758,7 +1811,7 @@ export const StudioScreen = ({
                   }
                 />
                 <SpeechSlider
-                  label="Lines"
+                  label="最大行数"
                   value={selectedSource.maxLines}
                   min={1}
                   max={4}
@@ -1773,7 +1826,7 @@ export const StudioScreen = ({
                   }
                 />
                 <label className="field">
-                  <span>Text color</span>
+                  <span>文字色</span>
                   <input
                     value={selectedSource.color}
                     disabled={setupLocked}
@@ -1787,7 +1840,7 @@ export const StudioScreen = ({
                   />
                 </label>
                 <label className="field">
-                  <span>Backdrop color</span>
+                  <span>背景色</span>
                   <input
                     value={selectedSource.backgroundColor}
                     disabled={setupLocked}
@@ -1801,7 +1854,7 @@ export const StudioScreen = ({
                   />
                 </label>
                 <SpeechSlider
-                  label="Backdrop"
+                  label="背景の不透明度"
                   value={selectedSource.backgroundOpacity}
                   min={0}
                   max={1}
@@ -1816,7 +1869,7 @@ export const StudioScreen = ({
                   }
                 />
                 <label className="field">
-                  <span>Outline color</span>
+                  <span>輪郭色</span>
                   <input
                     value={selectedSource.outlineColor}
                     disabled={setupLocked}
@@ -1830,7 +1883,7 @@ export const StudioScreen = ({
                   />
                 </label>
                 <SpeechSlider
-                  label="Outline"
+                  label="輪郭の太さ"
                   value={selectedSource.outlineWidth}
                   min={0}
                   max={12}
@@ -1850,10 +1903,10 @@ export const StudioScreen = ({
               <>
                 <button className="secondary-action compact-action" type="button" disabled={setupLocked} onClick={autoRigSelectedAvatar}>
                   <Wand2 size={16} />
-                  <span>Auto rig</span>
+                  <span>自動リグ</span>
                 </button>
                 <AvatarRigQualityPanel rig={selectedSource.illustrationRig} />
-                <div className="segmented avatar-deformation-mode" role="group" aria-label="Avatar deformation mode">
+                <div className="segmented avatar-deformation-mode" role="group" aria-label="アバター変形方式">
                   <button
                     className={`segmented-button ${selectedSource.illustrationRig.deformationMode === "mesh-v1" ? "active" : ""}`}
                     type="button"
@@ -1861,7 +1914,7 @@ export const StudioScreen = ({
                     aria-pressed={selectedSource.illustrationRig.deformationMode === "mesh-v1"}
                     onClick={() => updateSelectedIllustrationRig("deformationMode", "mesh-v1")}
                   >
-                    Mesh
+                    メッシュ
                   </button>
                   <button
                     className={`segmented-button ${selectedSource.illustrationRig.deformationMode === "slices-v1" ? "active" : ""}`}
@@ -1870,11 +1923,11 @@ export const StudioScreen = ({
                     aria-pressed={selectedSource.illustrationRig.deformationMode === "slices-v1"}
                     onClick={() => updateSelectedIllustrationRig("deformationMode", "slices-v1")}
                   >
-                    Legacy
+                    従来方式
                   </button>
                 </div>
                 <SpeechSlider
-                  label="Face X"
+                  label="顔の中心X"
                   value={selectedSource.illustrationRig.faceCenterX}
                   min={0.05}
                   max={0.95}
@@ -1883,7 +1936,7 @@ export const StudioScreen = ({
                   onChange={(faceCenterX) => updateSelectedIllustrationRig("faceCenterX", faceCenterX)}
                 />
                 <SpeechSlider
-                  label="Face Y"
+                  label="顔の中心Y"
                   value={selectedSource.illustrationRig.faceCenterY}
                   min={0.15}
                   max={0.85}
@@ -1892,7 +1945,7 @@ export const StudioScreen = ({
                   onChange={(faceCenterY) => updateSelectedIllustrationRig("faceCenterY", faceCenterY)}
                 />
                 <SpeechSlider
-                  label="Face range"
+                  label="顔の範囲"
                   value={selectedSource.illustrationRig.faceRange}
                   min={0.08}
                   max={0.6}
@@ -1901,7 +1954,7 @@ export const StudioScreen = ({
                   onChange={(faceRange) => updateSelectedIllustrationRig("faceRange", faceRange)}
                 />
                 <SpeechSlider
-                  label="Hair line"
+                  label="生え際"
                   value={selectedSource.illustrationRig.hairLineY}
                   min={0.05}
                   max={0.55}
@@ -1910,7 +1963,7 @@ export const StudioScreen = ({
                   onChange={(hairLineY) => updateSelectedIllustrationRig("hairLineY", hairLineY)}
                 />
                 <SpeechSlider
-                  label="Shoulder"
+                  label="肩のライン"
                   value={selectedSource.illustrationRig.shoulderLineY}
                   min={0.45}
                   max={0.95}
@@ -1919,7 +1972,7 @@ export const StudioScreen = ({
                   onChange={(shoulderLineY) => updateSelectedIllustrationRig("shoulderLineY", shoulderLineY)}
                 />
                 <SpeechSlider
-                  label="Left eye X"
+                  label="左目X"
                   value={selectedSource.illustrationRig.leftEyeX}
                   min={0.05}
                   max={0.95}
@@ -1928,7 +1981,7 @@ export const StudioScreen = ({
                   onChange={(leftEyeX) => updateSelectedIllustrationRig("leftEyeX", leftEyeX)}
                 />
                 <SpeechSlider
-                  label="Right eye X"
+                  label="右目X"
                   value={selectedSource.illustrationRig.rightEyeX}
                   min={0.05}
                   max={0.95}
@@ -1937,7 +1990,7 @@ export const StudioScreen = ({
                   onChange={(rightEyeX) => updateSelectedIllustrationRig("rightEyeX", rightEyeX)}
                 />
                 <SpeechSlider
-                  label="Eye line"
+                  label="目のライン"
                   value={selectedSource.illustrationRig.eyeLineY}
                   min={0.12}
                   max={0.65}
@@ -1946,7 +1999,7 @@ export const StudioScreen = ({
                   onChange={(eyeLineY) => updateSelectedIllustrationRig("eyeLineY", eyeLineY)}
                 />
                 <SpeechSlider
-                  label="Mouth X"
+                  label="口の中心X"
                   value={selectedSource.illustrationRig.mouthCenterX}
                   min={0.05}
                   max={0.95}
@@ -1955,7 +2008,7 @@ export const StudioScreen = ({
                   onChange={(mouthCenterX) => updateSelectedIllustrationRig("mouthCenterX", mouthCenterX)}
                 />
                 <SpeechSlider
-                  label="Mouth line"
+                  label="口のライン"
                   value={selectedSource.illustrationRig.mouthLineY}
                   min={0.25}
                   max={0.85}
@@ -1966,7 +2019,7 @@ export const StudioScreen = ({
                 {selectedSource.illustrationRig.deformationMode === "mesh-v1" ? (
                   <>
                     <SpeechSlider
-                      label="Mesh columns"
+                      label="メッシュ列数"
                       value={selectedSource.illustrationRig.meshColumns}
                       min={4}
                       max={16}
@@ -1975,7 +2028,7 @@ export const StudioScreen = ({
                       onChange={(meshColumns) => updateSelectedIllustrationRig("meshColumns", Math.round(meshColumns))}
                     />
                     <SpeechSlider
-                      label="Mesh rows"
+                      label="メッシュ行数"
                       value={selectedSource.illustrationRig.meshRows}
                       min={8}
                       max={32}
@@ -1986,7 +2039,7 @@ export const StudioScreen = ({
                   </>
                 ) : (
                   <SpeechSlider
-                    label="Rig slices"
+                    label="リグ分割数"
                     value={selectedSource.illustrationRig.sliceCount}
                     min={12}
                     max={40}
@@ -2000,7 +2053,7 @@ export const StudioScreen = ({
             {selectedSource.kind === "chat" ? (
               <>
                 <SpeechSlider
-                  label="Messages"
+                  label="表示件数"
                   value={selectedSource.maxMessages}
                   min={1}
                   max={8}
@@ -2015,7 +2068,7 @@ export const StudioScreen = ({
                   }
                 />
                 <SpeechSlider
-                  label="Max length"
+                  label="最大文字数"
                   value={selectedSource.maxMessageLength}
                   min={40}
                   max={240}
@@ -2030,7 +2083,7 @@ export const StudioScreen = ({
                   }
                 />
                 <label className="field">
-                  <span>Text color</span>
+                  <span>文字色</span>
                   <input
                     value={selectedSource.color}
                     disabled={setupLocked}
@@ -2056,7 +2109,7 @@ export const StudioScreen = ({
                       )
                     }
                   >
-                    Author
+                    投稿者名
                   </button>
                   <button
                     className={`segmented-button ${selectedSource.redactUrls ? "active" : ""}`}
@@ -2070,7 +2123,7 @@ export const StudioScreen = ({
                       )
                     }
                   >
-                    URL Redact
+                    URLを伏字
                   </button>
                   <button
                     className={`segmented-button ${selectedSource.backgroundOpacity > 0 ? "active" : ""}`}
@@ -2086,7 +2139,7 @@ export const StudioScreen = ({
                       )
                     }
                   >
-                    Backdrop
+                    背景
                   </button>
                 </div>
               </>
@@ -2094,19 +2147,19 @@ export const StudioScreen = ({
             <Slider label="X" value={selectedSource.transform.x} disabled={setupLocked} onChange={(value) => updateSelectedTransform("x", value)} />
             <Slider label="Y" value={selectedSource.transform.y} disabled={setupLocked} onChange={(value) => updateSelectedTransform("y", value)} />
             <Slider
-              label="Width"
+              label="幅"
               value={selectedSource.transform.width}
               disabled={setupLocked}
               onChange={(value) => updateSelectedTransform("width", value)}
             />
             <Slider
-              label="Height"
+              label="高さ"
               value={selectedSource.transform.height}
               disabled={setupLocked}
               onChange={(value) => updateSelectedTransform("height", value)}
             />
             <Slider
-              label="Opacity"
+              label="不透明度"
               value={selectedSource.transform.opacity}
               disabled={setupLocked}
               onChange={(value) => updateSelectedTransform("opacity", value)}
@@ -2114,17 +2167,17 @@ export const StudioScreen = ({
           </section>
 
           <section className="control-panel">
-            <PanelTitle icon={<Mic size={18} />} title="Mixer" />
-            <Slider label="Lip sync" value={avatarRuntime.mouthOpen} onChange={onMicLevelChange} />
-            <div className="level-meter" aria-label="lip sync meter">
+            <PanelTitle icon={<Mic size={18} />} title="音声ミキサー" />
+            <Slider label="リップシンク" value={avatarRuntime.mouthOpen} onChange={onMicLevelChange} />
+            <div className="level-meter" aria-label="リップシンクメーター">
               <span style={{ width: `${Math.round(avatarRuntime.mouthOpen * 100)}%` }} />
             </div>
             <div className={`audio-guard-chip ${diagnostics.audio.audioGuard.status}`}>
-              <span>Peak guard</span>
+              <span>ピーク保護</span>
               <strong>{diagnostics.audio.audioGuard.summary}</strong>
             </div>
             <div className={`audio-guard-chip ${diagnostics.audio.audioSilenceGuard.status}`}>
-              <span>Silence guard</span>
+              <span>無音検知</span>
               <strong>{diagnostics.audio.audioSilenceGuard.summary}</strong>
             </div>
             <div className="expression-grid">
@@ -2135,19 +2188,19 @@ export const StudioScreen = ({
                   type="button"
                   onClick={() => onExpressionChange(expression)}
                 >
-                  {expression}
+                  {expressionLabels[expression]}
                 </button>
               ))}
             </div>
             <div className="mic-effects">
-              <div className="protocol-row" role="group" aria-label="mic effects power">
+              <div className="protocol-row" role="group" aria-label="マイクエフェクトの切り替え">
                 <button
                   className={`segmented-button ${!profile.micEffects.enabled ? "active" : ""}`}
                   type="button"
                   disabled={setupLocked}
                   onClick={() => updateMicEffects({ enabled: false })}
                 >
-                  Off
+                  OFF
                 </button>
                 <button
                   className={`segmented-button ${profile.micEffects.enabled ? "active" : ""}`}
@@ -2155,11 +2208,11 @@ export const StudioScreen = ({
                   disabled={setupLocked}
                   onClick={() => updateMicEffects({ enabled: true })}
                 >
-                  FX
+                  エフェクト
                 </button>
               </div>
               <label className="field">
-                <span>Mic preset</span>
+                <span>マイクプリセット</span>
                 <select
                   value={profile.micEffects.presetId}
                   disabled={setupLocked}
@@ -2167,13 +2220,13 @@ export const StudioScreen = ({
                 >
                   {micEffectPresets.map((preset) => (
                     <option key={preset.id} value={preset.id}>
-                      {preset.name}
+                      {micPresetLabels[preset.id] ?? preset.name}
                     </option>
                   ))}
                 </select>
               </label>
               <SpeechSlider
-                label="Gain dB"
+                label="入力ゲイン dB"
                 value={profile.micEffects.inputGainDb}
                 min={-12}
                 max={12}
@@ -2182,7 +2235,7 @@ export const StudioScreen = ({
                 onChange={(inputGainDb) => updateMicEffects({ inputGainDb })}
               />
               <SpeechSlider
-                label="Gate dB"
+                label="ノイズゲート dB"
                 value={profile.micEffects.noiseGateDb}
                 min={-70}
                 max={-25}
@@ -2190,15 +2243,15 @@ export const StudioScreen = ({
                 disabled={setupLocked}
                 onChange={(noiseGateDb) => updateMicEffects({ noiseGateDb })}
               />
-              <div className="section-kicker">Compressor mode</div>
-              <div className="protocol-row" role="group" aria-label="compressor mode">
+              <div className="section-kicker">コンプレッサー方式</div>
+              <div className="protocol-row" role="group" aria-label="コンプレッサー方式">
                 <button
                   className={`segmented-button ${!profile.micEffects.compressorAdvancedEnabled ? "active" : ""}`}
                   type="button"
                   disabled={setupLocked}
                   onClick={() => updateMicEffects({ compressorAdvancedEnabled: false })}
                 >
-                  Simple
+                  シンプル
                 </button>
                 <button
                   className={`segmented-button ${profile.micEffects.compressorAdvancedEnabled ? "active" : ""}`}
@@ -2206,12 +2259,12 @@ export const StudioScreen = ({
                   disabled={setupLocked}
                   onClick={() => updateMicEffects({ compressorAdvancedEnabled: true })}
                 >
-                  Advanced
+                  詳細
                 </button>
               </div>
               {!profile.micEffects.compressorAdvancedEnabled ? (
                 <SpeechSlider
-                  label="Compression"
+                  label="圧縮量"
                   value={profile.micEffects.compression}
                   min={0}
                   max={1}
@@ -2222,7 +2275,7 @@ export const StudioScreen = ({
               ) : (
                 <>
                   <SpeechSlider
-                    label="Threshold dB"
+                    label="スレッショルド dB"
                     value={profile.micEffects.compressorThresholdDb}
                     min={-40}
                     max={-3}
@@ -2231,7 +2284,7 @@ export const StudioScreen = ({
                     onChange={(compressorThresholdDb) => updateMicEffects({ compressorThresholdDb })}
                   />
                   <SpeechSlider
-                    label="Ratio :1"
+                    label="レシオ :1"
                     value={profile.micEffects.compressorRatio}
                     min={1}
                     max={20}
@@ -2240,7 +2293,7 @@ export const StudioScreen = ({
                     onChange={(compressorRatio) => updateMicEffects({ compressorRatio })}
                   />
                   <SpeechSlider
-                    label="Knee dB"
+                    label="ニー dB"
                     value={profile.micEffects.compressorKneeDb}
                     min={0}
                     max={12}
@@ -2249,7 +2302,7 @@ export const StudioScreen = ({
                     onChange={(compressorKneeDb) => updateMicEffects({ compressorKneeDb })}
                   />
                   <SpeechSlider
-                    label="Attack ms"
+                    label="アタック ms"
                     value={profile.micEffects.compressorAttackMs}
                     min={1}
                     max={100}
@@ -2258,7 +2311,7 @@ export const StudioScreen = ({
                     onChange={(compressorAttackMs) => updateMicEffects({ compressorAttackMs })}
                   />
                   <SpeechSlider
-                    label="Release ms"
+                    label="リリース ms"
                     value={profile.micEffects.compressorReleaseMs}
                     min={20}
                     max={1_000}
@@ -2267,7 +2320,7 @@ export const StudioScreen = ({
                     onChange={(compressorReleaseMs) => updateMicEffects({ compressorReleaseMs })}
                   />
                   <SpeechSlider
-                    label="Makeup dB"
+                    label="メイクアップ dB"
                     value={profile.micEffects.compressorMakeupGainDb}
                     min={0}
                     max={12}
@@ -2277,9 +2330,9 @@ export const StudioScreen = ({
                   />
                 </>
               )}
-              <div className="section-kicker">3-band EQ</div>
+              <div className="section-kicker">3バンドEQ</div>
               <SpeechSlider
-                label="Low dB"
+                label="低域 dB"
                 value={profile.micEffects.eqLowDb}
                 min={-12}
                 max={12}
@@ -2288,7 +2341,7 @@ export const StudioScreen = ({
                 onChange={(eqLowDb) => updateMicEffects({ eqLowDb })}
               />
               <SpeechSlider
-                label="Mid dB"
+                label="中域 dB"
                 value={profile.micEffects.eqMidDb}
                 min={-12}
                 max={12}
@@ -2297,7 +2350,7 @@ export const StudioScreen = ({
                 onChange={(eqMidDb) => updateMicEffects({ eqMidDb })}
               />
               <SpeechSlider
-                label="High dB"
+                label="高域 dB"
                 value={profile.micEffects.eqHighDb}
                 min={-12}
                 max={12}
@@ -2306,7 +2359,7 @@ export const StudioScreen = ({
                 onChange={(eqHighDb) => updateMicEffects({ eqHighDb })}
               />
               <SpeechSlider
-                label="Voice pitch"
+                label="ボイスピッチ"
                 value={profile.micEffects.voicePitchSemitones}
                 min={-12}
                 max={12}
@@ -2315,7 +2368,7 @@ export const StudioScreen = ({
                 onChange={(voicePitchSemitones) => updateMicEffects({ voicePitchSemitones })}
               />
               <SpeechSlider
-                label="Reverb"
+                label="リバーブ"
                 value={profile.micEffects.reverbMix}
                 min={0}
                 max={0.5}
@@ -2323,15 +2376,15 @@ export const StudioScreen = ({
                 disabled={setupLocked}
                 onChange={(reverbMix) => updateMicEffects({ reverbMix })}
               />
-              <div className="section-kicker">Auto duck</div>
-              <div className="protocol-row" role="group" aria-label="sidechain ducking">
+              <div className="section-kicker">オートダッキング</div>
+              <div className="protocol-row" role="group" aria-label="サイドチェーンダッキング">
                 <button
                   className={`segmented-button ${!profile.micEffects.duckingEnabled ? "active" : ""}`}
                   type="button"
                   disabled={setupLocked}
                   onClick={() => updateMicEffects({ duckingEnabled: false })}
                 >
-                  Off
+                  OFF
                 </button>
                 <button
                   className={`segmented-button ${profile.micEffects.duckingEnabled ? "active" : ""}`}
@@ -2340,13 +2393,13 @@ export const StudioScreen = ({
                   onClick={() => updateMicEffects({ duckingEnabled: true })}
                 >
                   <Volume2 size={16} />
-                  Duck
+                  ダッキング
                 </button>
               </div>
               {profile.micEffects.duckingEnabled ? (
                 <>
                   <SpeechSlider
-                    label="Duck threshold dB"
+                    label="ダッキング開始レベル dB"
                     value={profile.micEffects.duckingThresholdDb}
                     min={-60}
                     max={-10}
@@ -2355,7 +2408,7 @@ export const StudioScreen = ({
                     onChange={(duckingThresholdDb) => updateMicEffects({ duckingThresholdDb })}
                   />
                   <SpeechSlider
-                    label="Duck amount dB"
+                    label="ダッキング量 dB"
                     value={profile.micEffects.duckingAttenuationDb}
                     min={0}
                     max={24}
@@ -2364,7 +2417,7 @@ export const StudioScreen = ({
                     onChange={(duckingAttenuationDb) => updateMicEffects({ duckingAttenuationDb })}
                   />
                   <SpeechSlider
-                    label="Duck attack ms"
+                    label="ダッキングのアタック ms"
                     value={profile.micEffects.duckingAttackMs}
                     min={5}
                     max={250}
@@ -2373,7 +2426,7 @@ export const StudioScreen = ({
                     onChange={(duckingAttackMs) => updateMicEffects({ duckingAttackMs })}
                   />
                   <SpeechSlider
-                    label="Duck hold ms"
+                    label="ダッキングのホールド ms"
                     value={profile.micEffects.duckingHoldMs}
                     min={0}
                     max={1_000}
@@ -2382,7 +2435,7 @@ export const StudioScreen = ({
                     onChange={(duckingHoldMs) => updateMicEffects({ duckingHoldMs })}
                   />
                   <SpeechSlider
-                    label="Duck release ms"
+                    label="ダッキングのリリース ms"
                     value={profile.micEffects.duckingReleaseMs}
                     min={50}
                     max={2_000}
@@ -2400,7 +2453,7 @@ export const StudioScreen = ({
                   onClick={() => updateMicEffects({ monitorEnabled: !profile.micEffects.monitorEnabled })}
                 >
                   <Headphones size={16} />
-                  Monitor
+                  モニター
                 </button>
                 <button
                   className={`segmented-button ${profile.micEffects.monitorHeadphonesOnly ? "active" : ""}`}
@@ -2408,11 +2461,11 @@ export const StudioScreen = ({
                   disabled={setupLocked}
                   onClick={() => updateMicEffects({ monitorHeadphonesOnly: !profile.micEffects.monitorHeadphonesOnly })}
                 >
-                  Phones
+                  ヘッドホン限定
                 </button>
               </div>
               <SpeechSlider
-                label="Monitor"
+                label="モニター音量"
                 value={profile.micEffects.monitorVolume}
                 min={0}
                 max={1}
@@ -2421,8 +2474,8 @@ export const StudioScreen = ({
                 onChange={(monitorVolume) => updateMicEffects({ monitorVolume })}
               />
             </div>
-            <div className="broadcast-mixer" aria-label="broadcast audio mixer">
-              <div className="section-kicker">Broadcast mix</div>
+            <div className="broadcast-mixer" aria-label="配信音声ミキサー">
+              <div className="section-kicker">配信ミックス</div>
               {broadcastMixerChannels.map((channel) => {
                 const settings = profile.broadcastMixer[channel.id];
                 return (
@@ -2433,10 +2486,10 @@ export const StudioScreen = ({
                       disabled={setupLocked}
                       onClick={() => updateBroadcastMixerChannel(channel.id, { muted: !settings.muted })}
                     >
-                      {settings.muted ? "Muted" : "Live"}
+                      {settings.muted ? "ミュート中" : "出力中"}
                     </button>
                     <SpeechSlider
-                      label={channel.label}
+                      label={broadcastMixerChannelLabels[channel.id] ?? channel.label}
                       value={settings.volume}
                       min={0}
                       max={1}
@@ -2449,14 +2502,14 @@ export const StudioScreen = ({
               })}
             </div>
             <div className="face-tracking">
-              <div className="protocol-row" role="group" aria-label="face tracking power">
+              <div className="protocol-row" role="group" aria-label="顔トラッキングの切り替え">
                 <button
                   className={`segmented-button ${!profile.faceTracking.enabled ? "active" : ""}`}
                   type="button"
                   disabled={setupLocked}
                   onClick={() => updateFaceTracking({ enabled: false })}
                 >
-                  Off
+                  OFF
                 </button>
                 <button
                   className={`segmented-button ${profile.faceTracking.enabled ? "active" : ""}`}
@@ -2464,33 +2517,33 @@ export const StudioScreen = ({
                   disabled={setupLocked}
                   onClick={() => updateFaceTracking({ enabled: true })}
                 >
-                  Track
+                  トラッキング
                 </button>
               </div>
               <label className="field">
-                <span>Face input</span>
+                <span>顔トラッキング入力</span>
                 <select
                   value={profile.faceTracking.inputMode}
                   disabled={setupLocked}
                   onChange={(event) => updateFaceTracking({ inputMode: event.target.value as StudioProfile["faceTracking"]["inputMode"] })}
                 >
-                  <option value="simulated">Simulated</option>
-                  <option value="native-camera">Native camera</option>
+                  <option value="simulated">シミュレーション</option>
+                  <option value="native-camera">端末カメラ</option>
                 </select>
               </label>
               <label className="field">
-                <span>Rig</span>
+                <span>リグ方式</span>
                 <select
                   value={profile.faceTracking.rigMode}
                   disabled={setupLocked}
                   onChange={(event) => updateFaceTracking({ rigMode: event.target.value as StudioProfile["faceTracking"]["rigMode"] })}
                 >
-                  <option value="still-image-2d">Still image 2D</option>
-                  <option value="layered-2d">Layered 2D</option>
+                  <option value="still-image-2d">静止画2D</option>
+                  <option value="layered-2d">レイヤー2D</option>
                 </select>
               </label>
               <SpeechSlider
-                label="Strength"
+                label="追従の強さ"
                 value={profile.faceTracking.trackingStrength}
                 min={0}
                 max={1}
@@ -2499,7 +2552,7 @@ export const StudioScreen = ({
                 onChange={(trackingStrength) => updateFaceTracking({ trackingStrength })}
               />
               <SpeechSlider
-                label="Smoothing"
+                label="スムージング"
                 value={profile.faceTracking.smoothing}
                 min={0}
                 max={1}
@@ -2508,7 +2561,7 @@ export const StudioScreen = ({
                 onChange={(smoothing) => updateFaceTracking({ smoothing })}
               />
               <SpeechSlider
-                label="Dead zone"
+                label="不感帯"
                 value={profile.faceTracking.deadZone}
                 min={0}
                 max={0.2}
@@ -2517,7 +2570,7 @@ export const StudioScreen = ({
                 onChange={(deadZone) => updateFaceTracking({ deadZone })}
               />
               <SpeechSlider
-                label="Jump limit"
+                label="急な動きの上限"
                 value={profile.faceTracking.maxMotionStep}
                 min={0.04}
                 max={1}
@@ -2526,7 +2579,7 @@ export const StudioScreen = ({
                 onChange={(maxMotionStep) => updateFaceTracking({ maxMotionStep })}
               />
               <SpeechSlider
-                label="Lost return"
+                label="見失い時の復帰速度"
                 value={profile.faceTracking.lostReturnSpeed}
                 min={0}
                 max={1}
@@ -2535,7 +2588,7 @@ export const StudioScreen = ({
                 onChange={(lostReturnSpeed) => updateFaceTracking({ lostReturnSpeed })}
               />
               <SpeechSlider
-                label="Head range"
+                label="頭部可動域"
                 value={profile.faceTracking.headRange}
                 min={0}
                 max={1}
@@ -2544,7 +2597,7 @@ export const StudioScreen = ({
                 onChange={(headRange) => updateFaceTracking({ headRange })}
               />
               <SpeechSlider
-                label="Body range"
+                label="体の可動域"
                 value={profile.faceTracking.bodyRange}
                 min={0}
                 max={1}
@@ -2553,7 +2606,7 @@ export const StudioScreen = ({
                 onChange={(bodyRange) => updateFaceTracking({ bodyRange })}
               />
               <SpeechSlider
-                label="Illust warp"
+                label="イラスト変形"
                 value={profile.faceTracking.illustrationDeform}
                 min={0}
                 max={1}
@@ -2562,7 +2615,7 @@ export const StudioScreen = ({
                 onChange={(illustrationDeform) => updateFaceTracking({ illustrationDeform })}
               />
               <SpeechSlider
-                label="Hair sway"
+                label="髪の揺れ"
                 value={profile.faceTracking.hairSway}
                 min={0}
                 max={1}
@@ -2571,7 +2624,7 @@ export const StudioScreen = ({
                 onChange={(hairSway) => updateFaceTracking({ hairSway })}
               />
               <SpeechSlider
-                label="Eye deform"
+                label="目の変形"
                 value={profile.faceTracking.eyeDeform}
                 min={0}
                 max={1}
@@ -2580,7 +2633,7 @@ export const StudioScreen = ({
                 onChange={(eyeDeform) => updateFaceTracking({ eyeDeform })}
               />
               <SpeechSlider
-                label="Mouth deform"
+                label="口の変形"
                 value={profile.faceTracking.mouthDeform}
                 min={0}
                 max={1}
@@ -2589,7 +2642,7 @@ export const StudioScreen = ({
                 onChange={(mouthDeform) => updateFaceTracking({ mouthDeform })}
               />
               <SpeechSlider
-                label="Mouth"
+                label="口の感度"
                 value={profile.faceTracking.mouthSensitivity}
                 min={0.2}
                 max={2}
@@ -2598,7 +2651,7 @@ export const StudioScreen = ({
                 onChange={(mouthSensitivity) => updateFaceTracking({ mouthSensitivity })}
               />
               <SpeechSlider
-                label="Blink"
+                label="まばたきの感度"
                 value={profile.faceTracking.blinkSensitivity}
                 min={0.2}
                 max={2}
@@ -2613,23 +2666,23 @@ export const StudioScreen = ({
                   disabled={setupLocked}
                   onClick={() => updateFaceTracking({ autoExpression: !profile.faceTracking.autoExpression })}
                 >
-                  Auto Expr
+                  表情の自動切り替え
                 </button>
                 <button className="segmented-button" type="button" disabled={setupLocked} onClick={onFaceTrackingCalibrate}>
-                  Calibrate
+                  キャリブレーション
                 </button>
               </div>
               <div className={`tracking-readout ${faceTrackingRuntime.status}`}>
-                <span>{faceTrackingRuntime.status}</span>
-                <span>yaw {faceTrackingRuntime.yaw.toFixed(2)}</span>
-                <span>pitch {faceTrackingRuntime.pitch.toFixed(2)}</span>
-                <span>conf {Math.round(faceTrackingRuntime.confidence * 100)}%</span>
+                <span>{faceTrackingStatusLabels[faceTrackingRuntime.status] ?? faceTrackingRuntime.status}</span>
+                <span>ヨー {faceTrackingRuntime.yaw.toFixed(2)}</span>
+                <span>ピッチ {faceTrackingRuntime.pitch.toFixed(2)}</span>
+                <span>信頼度 {Math.round(faceTrackingRuntime.confidence * 100)}%</span>
                 <span>
-                  lm {Math.round((diagnostics.faceTracking.faceLandmarkConfidence ?? 0) * 100)}%{" "}
-                  {diagnostics.faceTracking.faceLandmarkReady ? "ok" : "low"}
+                  ランドマーク {Math.round((diagnostics.faceTracking.faceLandmarkConfidence ?? 0) * 100)}%{" "}
+                  {diagnostics.faceTracking.faceLandmarkReady ? "良好" : "低"}
                 </span>
                 <span>
-                  attn {Math.round(diagnostics.faceTracking.landmarkMotionScale * 100)}/
+                  補正 {Math.round(diagnostics.faceTracking.landmarkMotionScale * 100)}/
                   {Math.round(diagnostics.faceTracking.faceControlScale * 100)}%
                 </span>
               </div>
@@ -2735,16 +2788,16 @@ const StartPreflightBanner = ({ report }: { report: StreamStartPreflightReport }
 );
 
 const PublicLaunchChecklistPanel = ({ checklist }: { checklist: PublicLaunchChecklist }) => (
-  <div id="public-launch-readiness" className={`public-launch-checklist ${checklist.status}`} aria-label="public launch checklist">
+  <div id="public-launch-readiness" className={`public-launch-checklist ${checklist.status}`} aria-label="公開前チェックリスト">
     <div className="public-launch-header">
       <div className="public-launch-title">
         <ShieldCheck size={16} />
-        <span>Public checklist</span>
+        <span>公開前チェック</span>
       </div>
-      <div className="public-launch-counts" aria-label="public checklist counts">
-        <span className="public-launch-count pass">{checklist.passCount} pass</span>
-        <span className="public-launch-count warn">{checklist.warningCount} warn</span>
-        <span className="public-launch-count fail">{checklist.failCount} fail</span>
+      <div className="public-launch-counts" aria-label="公開前チェックの集計">
+        <span className="public-launch-count pass">{checklist.passCount} 合格</span>
+        <span className="public-launch-count warn">{checklist.warningCount} 警告</span>
+        <span className="public-launch-count fail">{checklist.failCount} 不合格</span>
       </div>
     </div>
     <strong className="public-launch-summary">{checklist.summary}</strong>
@@ -2801,7 +2854,7 @@ const StreamDiagnosticsPanel = ({
 
   return (
     <section className="control-panel">
-      <PanelTitle icon={<Activity size={18} />} title="Diagnostics" />
+      <PanelTitle icon={<Activity size={18} />} title="配信診断" />
       <div className="diagnostic-summary-row">
         <div className={`diagnostic-summary ${diagnostics.status}`}>{diagnostics.summary}</div>
         <div className="diagnostic-actions">
@@ -2811,7 +2864,7 @@ const StreamDiagnosticsPanel = ({
             onClick={() => downloadStreamDiagnosticReport(diagnostics, publicLaunchChecklist, secrets)}
           >
             <Download size={15} />
-            Diagnostics
+            診断レポート
           </button>
           <button
             className="secondary-action compact-action diagnostic-export"
@@ -2819,71 +2872,71 @@ const StreamDiagnosticsPanel = ({
             onClick={() => downloadSupportBundle({ scene, profile, readiness, preflight, diagnostics, secrets })}
           >
             <Download size={15} />
-            Support
+            サポート用データ
           </button>
           <button
             className="secondary-action compact-action diagnostic-export"
             type="button"
             disabled={diagnostics.session.summaries.length === 0}
             onClick={() => {
-              if (window.confirm("Clear completed stream session history on this device?")) {
+              if (window.confirm("この端末に保存されている完了済みの配信セッション履歴を消去しますか?")) {
                 onClearStreamSessionSummaries();
               }
             }}
           >
             <RotateCcw size={15} />
-            Clear History
+            履歴を消去
           </button>
         </div>
       </div>
       <div className="diagnostic-grid">
-        <span>Target</span>
+        <span>配信先</span>
         <strong>{diagnostics.target.platform}</strong>
-        <span>Endpoint</span>
+        <span>エンドポイント</span>
         <strong>{diagnostics.target.host}</strong>
-        <span>App</span>
+        <span>アプリケーション</span>
         <strong>{diagnostics.target.application}</strong>
-        <span>Publish URL</span>
+        <span>配信URL</span>
         <strong>{diagnostics.target.publishUrlPreview}</strong>
-        <span>Quality</span>
+        <span>画質</span>
         <strong>
           {diagnostics.quality.resolution} / {diagnostics.quality.fps}fps
         </strong>
-        <span>Upload target</span>
+        <span>目標アップロード帯域</span>
         <strong>{diagnostics.quality.estimatedUploadKbps} kbps</strong>
-        <span>Telemetry</span>
+        <span>テレメトリ</span>
         <strong>
           {diagnostics.telemetry.bitrateKbps} kbps / {diagnostics.telemetry.fps} fps
         </strong>
-        <span>Encoder output</span>
+        <span>エンコーダー出力</span>
         <strong>{encoderOutputMetricLabel(diagnostics)}</strong>
-        <span>Audio guard</span>
+        <span>音声ガード</span>
         <strong>{audioGuardMetricLabel(diagnostics)}</strong>
         <span>Audio silence</span>
         <strong>{audioSilenceGuardMetricLabel(diagnostics)}</strong>
-        <span>Dashboard</span>
+        <span>配信ダッシュボード</span>
         <strong>{platformPublishingFreshnessMetricLabel(diagnostics, platformPublishingFreshness)}</strong>
-        <span>Native runtime</span>
+        <span>ネイティブ実行環境</span>
         <strong>{nativeRuntimeMetricLabel(diagnostics)}</strong>
-        <span>Device resources</span>
+        <span>端末リソース</span>
         <strong>{deviceResourceMetricLabel(diagnostics)}</strong>
-        <span>Recovery</span>
+        <span>自動復旧</span>
         <strong>{recoveryMetricLabel(diagnostics)}</strong>
-        <span>History</span>
+        <span>履歴</span>
         <strong>{historyMetricLabel(diagnostics)}</strong>
-        <span>Completed sessions</span>
+        <span>完了セッション数</span>
         <strong>{diagnostics.session.summaries.length}</strong>
-        <span>Session trend</span>
+        <span>セッション傾向</span>
         <strong>{sessionHistoryMetricLabel(diagnostics)}</strong>
-        <span>Last session</span>
+        <span>直近のセッション</span>
         <strong>{sessionMetricLabel(diagnostics)}</strong>
-        <span>Advisor</span>
+        <span>画質アドバイス</span>
         <strong>{diagnostics.qualityAdvisor.action}</strong>
-        <span>Native comp</span>
+        <span>ネイティブ合成</span>
         <strong>{nativeCompositionMetricLabel(diagnostics)}</strong>
-        <span>Validation</span>
+        <span>検証状況</span>
         <strong>{validationMetricLabel(diagnostics)}</strong>
-        <span>Rehearsal</span>
+        <span>リハーサル</span>
         <strong>{rehearsalMetricLabel(diagnostics)}</strong>
       </div>
       <div className="diagnostic-incidents">
@@ -2893,7 +2946,7 @@ const StreamDiagnosticsPanel = ({
         <div className={`diagnostic-incident ${qualityAdvisorTone(diagnostics)}`}>
           <strong>{qualityAdvisorTargetLabel(diagnostics)}</strong>
           <span>{diagnostics.qualityAdvisor.recommendation}</span>
-          <em>{diagnostics.qualityAdvisor.reason || "No quality pressure detected."}</em>
+          <em>{diagnostics.qualityAdvisor.reason || "画質への負荷は検出されていません。"}</em>
           {diagnostics.qualityAdvisor.suggestedTarget ? (
             <button
               className="secondary-action compact-action"
@@ -2901,7 +2954,7 @@ const StreamDiagnosticsPanel = ({
               disabled={setupLocked}
               onClick={() => onProfileChange(applyStreamQualityAdvisorTarget(profile, diagnostics.qualityAdvisor.suggestedTarget))}
             >
-              Apply Quality
+              画質を適用
             </button>
           ) : null}
         </div>
@@ -2918,22 +2971,22 @@ const StreamDiagnosticsPanel = ({
           {diagnostics.validation.summary}
         </div>
         <div className={`diagnostic-incident ${validationTone(diagnostics)}`}>
-          <strong>Commercial validation</strong>
+          <strong>商用検証</strong>
           <span>{diagnostics.validation.recommendedNextStep}</span>
           <em>
-            {diagnostics.validation.passCount} pass / {diagnostics.validation.warningCount} warn / {diagnostics.validation.failCount} fail /{" "}
-            {diagnostics.validation.pendingCount} pending
+            合格 {diagnostics.validation.passCount} / 警告 {diagnostics.validation.warningCount} / 不合格 {diagnostics.validation.failCount} /{" "}
+            保留 {diagnostics.validation.pendingCount}
           </em>
         </div>
         <div className={`diagnostic-incident ${rehearsalTone(diagnostics)}`}>
-          <strong>Launch rehearsal</strong>
+          <strong>配信リハーサル</strong>
           <span>{diagnostics.rehearsal.summary}</span>
           <em>
-            Score {diagnostics.rehearsal.score}/100 grade {diagnostics.rehearsal.grade}. {diagnostics.rehearsal.primaryAction}
+            スコア {diagnostics.rehearsal.score}/100 評価 {diagnostics.rehearsal.grade}。{diagnostics.rehearsal.primaryAction}
           </em>
         </div>
         <div className={`diagnostic-incident ${platformPublishingFreshnessTone(platformPublishingFreshness.status)}`}>
-          <strong>Platform dashboard freshness</strong>
+          <strong>配信先ダッシュボードの鮮度</strong>
           <span>{platformPublishingFreshness.summary}</span>
           <em>{platformPublishingFreshness.recommendation}</em>
         </div>
@@ -2954,7 +3007,7 @@ const StreamDiagnosticsPanel = ({
       {diagnostics.session.lastSummary ? (
       <div className="diagnostic-incidents">
         <div className={`diagnostic-incident ${sessionHistoryTone(diagnostics)}`}>
-          <strong>History trend</strong>
+          <strong>履歴の傾向</strong>
           <span>{diagnostics.session.historySummary.summary}</span>
           <em>{diagnostics.session.historySummary.recommendation}</em>
         </div>
@@ -2962,15 +3015,15 @@ const StreamDiagnosticsPanel = ({
           {diagnostics.session.lastSummary.summary}
         </div>
         <div className={`diagnostic-incident ${sessionSummaryTone(diagnostics.session.lastSummary)}`}>
-          <strong>Next stream</strong>
+          <strong>次回配信に向けて</strong>
           <span>{diagnostics.session.lastSummary.recommendation}</span>
           <em>
-            Warnings {diagnostics.session.lastSummary.warningCount} / failures {diagnostics.session.lastSummary.failureCount} /
-            recoveries {diagnostics.session.lastSummary.recoveryEventCount}
+            警告 {diagnostics.session.lastSummary.warningCount} / 失敗 {diagnostics.session.lastSummary.failureCount} /
+            復旧 {diagnostics.session.lastSummary.recoveryEventCount}
           </em>
           <em>
-            Platform API {diagnostics.session.lastSummary.platformApiEventCount} events /{" "}
-            {diagnostics.session.lastSummary.platformApiFailureCount} failed
+            配信先API イベント {diagnostics.session.lastSummary.platformApiEventCount} 件 /{" "}
+            失敗 {diagnostics.session.lastSummary.platformApiFailureCount} 件
           </em>
           <em>{sessionNativeRuntimeLabel(diagnostics.session.lastSummary)}</em>
         </div>
@@ -2995,7 +3048,7 @@ const StreamDiagnosticsPanel = ({
           <span>{event.message}</span>
         </div>
       ))}
-      {diagnostics.session.events.length === 0 ? <span className="diagnostic-empty">No session events yet.</span> : null}
+      {diagnostics.session.events.length === 0 ? <span className="diagnostic-empty">配信セッションのイベントはまだありません。</span> : null}
     </div>
     <div className="diagnostic-checks">
       {diagnostics.checks.map((check) => (
@@ -3080,11 +3133,11 @@ const StreamValidationRecorder = ({
         {diagnostics.validationRunbook.summary}
       </div>
       <div className={`diagnostic-incident ${validationRunbookTone(diagnostics)}`}>
-        <strong>Private validation runbook</strong>
+        <strong>非公開検証の手順</strong>
         <span>{diagnostics.validationRunbook.nextAction}</span>
         <em>
-          {diagnostics.validationRunbook.passCount} pass / {diagnostics.validationRunbook.warningCount} warn /{" "}
-          {diagnostics.validationRunbook.failCount} fail / {diagnostics.validationRunbook.pendingCount} pending
+          合格 {diagnostics.validationRunbook.passCount} / 警告 {diagnostics.validationRunbook.warningCount} /{" "}
+          不合格 {diagnostics.validationRunbook.failCount} / 保留 {diagnostics.validationRunbook.pendingCount}
         </em>
       </div>
       {diagnostics.validationRunbook.items.map((item) => (
@@ -3095,7 +3148,7 @@ const StreamValidationRecorder = ({
         </div>
       ))}
       <div className={`diagnostic-incident ${validationEvidenceTone(diagnostics)}`}>
-        <strong>Physical validation evidence</strong>
+        <strong>実機検証の証跡</strong>
         <span>{diagnostics.validationEvidence.recommendation}</span>
         <em>
           {diagnostics.validationEvidence.eligibleRunCount}/{diagnostics.validationEvidence.totalRuns} eligible /{" "}
@@ -3118,28 +3171,28 @@ const StreamValidationRecorder = ({
           {diagnostics.validationEvidence.platformIngestIosPass ? "pass" : "missing"} / Android{" "}
           {diagnostics.validationEvidence.platformIngestAndroidPass ? "pass" : "missing"}
         </em>
-        <em>evidence fingerprint {diagnostics.validationEvidence.fingerprint}</em>
+        <em>証跡フィンガープリント {diagnostics.validationEvidence.fingerprint}</em>
       </div>
       {latestDashboardFreshness ? (
         <div className={`diagnostic-incident ${platformPublishingFreshnessTone(latestDashboardFreshness.status)}`}>
-          <strong>Validation dashboard freshness</strong>
+          <strong>検証時ダッシュボードの鮮度</strong>
           <span>{latestDashboardFreshness.summary}</span>
           <em>{latestDashboardFreshness.recommendation}</em>
         </div>
       ) : null}
       <div className={`diagnostic-incident ${validationItemTone(audioMonitorPreview?.monitorLatencyStatus ?? "warn")}`}>
-        <strong>Monitor latency preview</strong>
-        <span>{audioMonitorPreview?.summary ?? "Manual monitor latency is invalid."}</span>
+        <strong>モニター遅延のプレビュー</strong>
+        <span>{audioMonitorPreview?.summary ?? "手入力のモニター遅延が無効です。"}</span>
         {audioMonitorPreview ? <em>{audioMonitorPreview.recommendation}</em> : null}
       </div>
       <div className={`diagnostic-incident ${validationItemTone(nativeRuntimePreview.status)}`}>
-        <strong>Native runtime preview</strong>
+        <strong>ネイティブ実行環境のプレビュー</strong>
         <span>{nativeRuntimePreview.summary}</span>
         <em>{nativeRuntimePreview.recommendation}</em>
       </div>
       {latestRun ? (
         <div className={`diagnostic-incident ${validationRunTone(latestRun.result)}`}>
-          <strong>Latest validation run</strong>
+          <strong>直近の検証実行</strong>
           <span>{latestRun.summary}</span>
           <em>
             {latestRun.devicePlatform} / {latestRun.osVersion} / build {latestRun.appBuild} / {latestRun.networkProfile}
@@ -3149,7 +3202,7 @@ const StreamValidationRecorder = ({
             {" / "}
             {latestRun.physicalDevice ? "physical device" : `device ${latestRun.physicalDeviceStatus}`}
           </em>
-          <em>run fingerprint {latestRun.fingerprint}</em>
+          <em>実行フィンガープリント {latestRun.fingerprint}</em>
           {validationRunNativeRuntimeLabel(latestRun) ? <em>{validationRunNativeRuntimeLabel(latestRun)}</em> : null}
           {validationRunMonitorHoldLabel(latestRun) ? <em>{validationRunMonitorHoldLabel(latestRun)}</em> : null}
           {validationRunFaceTrackingLabel(latestRun) ? <em>{validationRunFaceTrackingLabel(latestRun)}</em> : null}
@@ -3160,7 +3213,7 @@ const StreamValidationRecorder = ({
         </div>
       ) : null}
       <div className="validation-recorder">
-        <div className="protocol-row" role="group" aria-label="validation device platform">
+        <div className="protocol-row" role="group" aria-label="検証端末のOS">
           {(["ios", "android"] as StreamValidationDevicePlatform[]).map((platform) => (
             <button
               key={platform}
@@ -3173,24 +3226,24 @@ const StreamValidationRecorder = ({
           ))}
         </div>
         <label className="field">
-          <span>Device</span>
+          <span>端末名</span>
           <input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} />
         </label>
         <label className="field">
-          <span>OS</span>
+          <span>OSバージョン</span>
           <input value={osVersion} onChange={(event) => setOsVersion(event.target.value)} placeholder="iOS 18 / Android 15" />
         </label>
         <label className="field">
-          <span>Build</span>
+          <span>ビルド</span>
           <input value={appBuild} onChange={(event) => setAppBuild(event.target.value)} />
         </label>
         <label className="field">
-          <span>Network</span>
+          <span>回線</span>
           <input value={networkProfile} onChange={(event) => setNetworkProfile(event.target.value)} />
         </label>
         <div>
           <label className="field">
-            <span>Monitor latency ms</span>
+            <span>モニター遅延 ms</span>
             <input
               inputMode="numeric"
               value={monitorLatencyMs}
@@ -3204,15 +3257,15 @@ const StreamValidationRecorder = ({
         </div>
         <div>
           <label className="field">
-            <span>Monitor route note</span>
+            <span>モニター経路のメモ</span>
             <input
               value={monitorTuningNote}
               onChange={(event) => setMonitorTuningNote(event.target.value)}
-              placeholder="wired baseline / Bluetooth reviewed"
+              placeholder="有線を基準 / Bluetoothは確認済み"
             />
           </label>
         </div>
-        <div className="protocol-row" role="group" aria-label="validation result">
+        <div className="protocol-row" role="group" aria-label="検証結果">
           {(["pass", "warn", "fail"] as StreamValidationRunResult[]).map((item) => (
             <button
               key={item}
@@ -3220,26 +3273,26 @@ const StreamValidationRecorder = ({
               type="button"
               onClick={() => setResult(item)}
             >
-              {item}
+              {item === "pass" ? "合格" : item === "warn" ? "警告" : "不合格"}
             </button>
           ))}
         </div>
         <button className="secondary-action compact-action diagnostic-export" type="button" disabled={manualLatency.invalid} onClick={record}>
           <ShieldCheck size={15} />
-          Record Evidence
+          証跡を記録
         </button>
         <button
           className="secondary-action compact-action diagnostic-export"
           type="button"
           disabled={diagnostics.validationEvidence.totalRuns === 0}
           onClick={() => {
-            if (window.confirm("Clear retained physical validation evidence on this device?")) {
+            if (window.confirm("この端末に保存されている実機検証の証跡を消去しますか?")) {
               onClearStreamValidationRuns();
             }
           }}
         >
           <RotateCcw size={15} />
-          Clear Evidence
+          証跡を消去
         </button>
       </div>
     </div>
@@ -3332,22 +3385,22 @@ const LiveCaptionPanel = ({
   const language = useCaptionLanguageEditor(liveCaption.settings.language, (value) => onSettingsChange({ language: value }));
   return (
     <section className="panel">
-      <PanelTitle icon={<Mic size={18} />} title="Live Captions" />
+      <PanelTitle icon={<Mic size={18} />} title="ライブ字幕" />
       <div className="segmented">
         <button
           className={`segmented-button ${liveCaption.settings.enabled ? "active" : ""}`}
           type="button"
           onClick={() => onSettingsChange({ enabled: !liveCaption.settings.enabled })}
         >
-          <span>{liveCaption.settings.enabled ? "Captions On" : "Captions Off"}</span>
+          <span>{liveCaption.settings.enabled ? "字幕ON" : "字幕OFF"}</span>
         </button>
-        <span className={`chat-source-status ${liveCaption.status}`}>{liveCaption.status}</span>
+        <span className={`chat-source-status ${liveCaption.status}`}>{liveCaptionStatusLabels[liveCaption.status] ?? liveCaption.status}</span>
       </div>
       <form className="field" onSubmit={(event) => {
         event.preventDefault();
         language.apply();
       }}>
-        <label htmlFor={languageId}>Language</label>
+        <label htmlFor={languageId}>認識言語</label>
         <input
           id={languageId}
           value={language.value}
@@ -3357,11 +3410,11 @@ const LiveCaptionPanel = ({
           autoCapitalize="none"
           spellCheck={false}
         />
-        <button className="secondary-action" type="submit" disabled={!language.changed}>Apply Language</button>
-        {language.invalid ? <span id={`${languageId}-error`} role="alert">Invalid language tag.</span> : null}
+        <button className="secondary-action" type="submit" disabled={!language.changed}>言語を適用</button>
+        {language.invalid ? <span id={`${languageId}-error`} role="alert">言語タグが無効です。</span> : null}
       </form>
       <SpeechSlider
-        label="Caption Length"
+        label="字幕の最大文字数"
         value={liveCaption.settings.maxCueLength}
         min={40}
         max={320}
@@ -3369,7 +3422,7 @@ const LiveCaptionPanel = ({
         onChange={(maxCueLength) => onSettingsChange({ maxCueLength })}
       />
       <SpeechSlider
-        label="Hold Seconds"
+        label="表示秒数"
         value={Math.round(liveCaption.settings.staleCueMillis / 1000)}
         min={2}
         max={30}
@@ -3382,24 +3435,24 @@ const LiveCaptionPanel = ({
           type="button"
           onClick={() => onSettingsChange({ interimResults: !liveCaption.settings.interimResults })}
         >
-          <span>{liveCaption.settings.interimResults ? "Interim On" : "Interim Off"}</span>
+          <span>{liveCaption.settings.interimResults ? "途中結果ON" : "途中結果OFF"}</span>
         </button>
         <button className="segmented-button" type="button" disabled={!liveCaption.settings.enabled} onClick={onTestCue}>
-          <span>Test Caption</span>
+          <span>テスト字幕</span>
         </button>
         <button className="segmented-button" type="button" disabled={liveCaption.cues.length === 0 && !liveCaption.testCue} onClick={onClear}>
-          <span>Clear</span>
+          <span>クリア</span>
         </button>
       </div>
       {liveCaption.errorMessage ? <span className="chat-network-message">{liveCaption.errorMessage}</span> : null}
       <div className="chat-history">
         {latestCue ? (
           <div className="chat-history-row">
-            <strong>{latestCue.speaker || "Caption"}</strong>
+            <strong>{latestCue.speaker || "字幕"}</strong>
             <span>{latestCue.text}</span>
           </div>
         ) : (
-          <span className="muted">No caption cues</span>
+          <span className="muted">字幕履歴はありません。</span>
         )}
       </div>
     </section>
@@ -3466,12 +3519,12 @@ const ChatReaderPanel = ({
   onPlatformChatSampleIngest(): void;
 }) => {
   const [author, setAuthor] = useState("viewer");
-  const [body, setBody] = useState("Nice stream!");
+  const [body, setBody] = useState("いい配信ですね!");
   const [mutedWords, setMutedWords] = useState(chatReader.settings.mutedWords.join(", "));
   const readToggleRef = useRef<HTMLButtonElement>(null);
   const retryHadFocus = useRef(false);
-  const readoutStopMessage = getChatSpeechStopMessage(chatReadoutStopStatus);
-  const readoutStopAnnouncement = useChatSpeechStopAnnouncement(chatReadoutStopStatus);
+  const readoutStopMessage = localizeChatSpeechStopText(getChatSpeechStopMessage(chatReadoutStopStatus));
+  const readoutStopAnnouncement = localizeChatSpeechStopText(useChatSpeechStopAnnouncement(chatReadoutStopStatus));
   const readoutStopAnnouncementId = useId();
   const canRetryReadoutStop = chatReadoutStopStatus === "unconfirmed";
 
@@ -3506,7 +3559,7 @@ const ChatReaderPanel = ({
 
   return (
     <section className="control-panel">
-      <PanelTitle icon={<MessageCircle size={18} />} title="Chat Reader" />
+      <PanelTitle icon={<MessageCircle size={18} />} title="コメント読み上げ" />
       <span className="chat-readout-live-status" id={readoutStopAnnouncementId} role="status">{readoutStopAnnouncement}</span>
       <div className="chat-reader-status">
         <button
@@ -3516,21 +3569,21 @@ const ChatReaderPanel = ({
           onClick={() => onSettingsChange({ enabled: !chatReader.settings.enabled })}
         >
           <Volume2 size={16} />
-          <span>{chatReader.settings.enabled ? "Read On" : "Read Off"}</span>
+          <span>{chatReader.settings.enabled ? "読み上げON" : "読み上げOFF"}</span>
         </button>
-        <span>{chatReader.queue.length} queued</span>
+        <span>待機 {chatReader.queue.length} 件</span>
         <button
           className="secondary-action compact-action"
           type="button"
           disabled={chatReader.queue.length === 0 && chatReader.history.length === 0}
           onClick={() => {
-            if (window.confirm("Clear queued and recent chat comments on this device?")) {
+            if (window.confirm("この端末の読み上げ待ちと直近のコメントを消去しますか?")) {
               onClearComments();
             }
           }}
         >
           <RotateCcw size={15} />
-          Clear
+          クリア
         </button>
       </div>
       {chatReadoutStopStatus !== "idle" ? (
@@ -3550,21 +3603,21 @@ const ChatReaderPanel = ({
             }}
           >
             <RotateCcw size={15} aria-hidden="true" />
-            Retry Stop
+            停止を再試行
           </button>
         </div>
       ) : null}
 
       <label className="field">
-        <span>Author</span>
+        <span>投稿者</span>
         <input value={author} onChange={(event) => setAuthor(event.target.value)} />
       </label>
       <label className="field">
-        <span>Comment</span>
+        <span>コメント</span>
         <input value={body} onChange={(event) => setBody(event.target.value)} onKeyDown={(event) => event.key === "Enter" && submit()} />
       </label>
       <button className="secondary-action chat-submit" type="button" onClick={submit}>
-        Test Read
+        テスト読み上げ
       </button>
 
       <div className="chat-platform-panel">
@@ -3575,7 +3628,7 @@ const ChatReaderPanel = ({
             onClick={() => onPlatformChatSettingsChange({ enabled: !platformChat.enabled })}
           >
             <Radio size={15} />
-            <span>{platformChat.enabled ? "Platform On" : "Platform Off"}</span>
+            <span>{platformChat.enabled ? "配信先チャットON" : "配信先チャットOFF"}</span>
           </button>
           <span className={`chat-source-status ${platformStatus.status}`}>{platformStatus.label}</span>
         </div>
@@ -3597,7 +3650,7 @@ const ChatReaderPanel = ({
         </div>
         <div className="chat-oauth-panel">
           <label className="field">
-            <span>OAuth client ID</span>
+            <span>OAuthクライアントID</span>
             <input
               autoComplete="off"
               value={oauthClientId}
@@ -3605,25 +3658,25 @@ const ChatReaderPanel = ({
             />
           </label>
           <label className="field">
-            <span>Redirect URI</span>
+            <span>リダイレクトURI</span>
             <input value={oauthRedirectUri} onChange={(event) => onPlatformChatOAuthChange({ [oauthRedirectKey]: event.target.value })} />
           </label>
           <div className="chat-platform-row">
             <span className={`chat-source-status ${platformChatOAuthFlow?.platform === platformChat.platform ? "connecting" : "idle"}`}>
-              {platformChatOAuthFlow?.platform === platformChat.platform ? "OAuth pending" : "OAuth idle"}
+              {platformChatOAuthFlow?.platform === platformChat.platform ? "OAuth認可待ち" : "OAuth未開始"}
             </span>
             <button className="secondary-action compact-action" type="button" disabled={platformApiBusy} onClick={onPlatformChatOAuthStart}>
               <ShieldCheck size={15} />
-              Start OAuth
+              OAuth認可を開始
             </button>
           </div>
           {platformChat.platform === "twitch" ? (
             <div className="chat-platform-row chat-device-row">
               <span className={`chat-source-status ${twitchDeviceOAuthFlow ? "connecting" : "idle"}`}>
-                {twitchDeviceOAuthFlow ? `Device code ${twitchDeviceOAuthFlow.userCode}` : "Device OAuth idle"}
+                {twitchDeviceOAuthFlow ? `デバイスコード ${twitchDeviceOAuthFlow.userCode}` : "デバイスOAuth未開始"}
               </span>
               <button className="secondary-action compact-action" type="button" disabled={platformApiBusy} onClick={onTwitchDeviceOAuthStart}>
-                Device OAuth
+                デバイスOAuth
               </button>
               <button
                 className="secondary-action compact-action"
@@ -3631,12 +3684,12 @@ const ChatReaderPanel = ({
                 disabled={platformApiBusy || !twitchDeviceOAuthFlow}
                 onClick={onTwitchDeviceOAuthPoll}
               >
-                Check
+                確認
               </button>
             </div>
           ) : null}
           <label className="field">
-            <span>Callback URL</span>
+            <span>コールバックURL</span>
             <input
               autoComplete="off"
               type="password"
@@ -3645,27 +3698,27 @@ const ChatReaderPanel = ({
             />
           </label>
           <button className="secondary-action compact-action chat-ingest-action" type="button" disabled={platformApiBusy} onClick={onPlatformChatOAuthCallbackApply}>
-            Apply OAuth Callback
+            OAuthコールバックを適用
           </button>
-          <span className="chat-network-message">{platformApiOperationLabel ? `Running ${platformApiOperationLabel}. ${platformChatOAuthStatus}` : platformChatOAuthStatus}</span>
+          <span className="chat-network-message">{platformApiOperationLabel ? `${platformApiOperationLabel}を実行中。${platformChatOAuthStatus}` : platformChatOAuthStatus}</span>
           <button className="secondary-action compact-action chat-ingest-action" type="button" disabled={platformApiBusy} onClick={onPlatformStreamKeyApply}>
             <KeyRound size={15} />
             {streamKeyOperationInfo.actionLabel}
           </button>
           <span className="chat-network-message">{streamKeyOperationInfo.description}</span>
-          <span className="chat-network-message">{platformApiOperationLabel ? `Running ${platformApiOperationLabel}. ${platformStreamKeyStatus}` : platformStreamKeyStatus}</span>
+          <span className="chat-network-message">{platformApiOperationLabel ? `${platformApiOperationLabel}を実行中。${platformStreamKeyStatus}` : platformStreamKeyStatus}</span>
         </div>
         {platformChat.platform === "youtube" ? (
           <>
             <label className="field">
-              <span>Live chat ID</span>
+              <span>ライブチャットID</span>
               <input
                 value={platformChat.youtubeLiveChatId}
                 onChange={(event) => onPlatformChatSettingsChange({ youtubeLiveChatId: event.target.value })}
               />
             </label>
             <label className="field">
-              <span>Access token</span>
+              <span>アクセストークン</span>
               <input
                 autoComplete="off"
                 type="password"
@@ -3677,11 +3730,11 @@ const ChatReaderPanel = ({
         ) : (
           <>
             <label className="field">
-              <span>Twitch channel</span>
+              <span>Twitchチャンネル</span>
               <input value={platformChat.twitchChannel} onChange={(event) => onPlatformChatSettingsChange({ twitchChannel: event.target.value })} />
             </label>
             <label className="field">
-              <span>Twitch login</span>
+              <span>Twitchログイン名</span>
               <input
                 autoComplete="off"
                 value={platformChatAuth.twitchLogin}
@@ -3689,7 +3742,7 @@ const ChatReaderPanel = ({
               />
             </label>
             <label className="field">
-              <span>Access token</span>
+              <span>アクセストークン</span>
               <input
                 autoComplete="off"
                 type="password"
@@ -3708,21 +3761,21 @@ const ChatReaderPanel = ({
             onClick={isNetworkConnected ? onPlatformChatDisconnect : onPlatformChatConnect}
           >
             <Wifi size={15} />
-            {isNetworkConnected ? "Disconnect" : "Connect"}
+            {isNetworkConnected ? "切断" : "接続"}
           </button>
         </div>
         <span className="chat-network-message">{platformChatConnection.message}</span>
         <button className="secondary-action compact-action chat-ingest-action" type="button" disabled={!platformChat.enabled} onClick={onPlatformChatSampleIngest}>
           <MessageCircle size={15} />
-          Test Platform Chat
+          配信先チャットをテスト
         </button>
       </div>
 
-      <SpeechSlider label="Rate" value={chatReader.settings.rate} min={0.5} max={1.5} step={0.05} onChange={(rate) => onSettingsChange({ rate })} />
-      <SpeechSlider label="Pitch" value={chatReader.settings.pitch} min={0.5} max={1.5} step={0.05} onChange={(pitch) => onSettingsChange({ pitch })} />
-      <SpeechSlider label="Volume" value={chatReader.settings.volume} min={0} max={1} step={0.05} onChange={(volume) => onSettingsChange({ volume })} />
+      <SpeechSlider label="読み上げ速度" value={chatReader.settings.rate} min={0.5} max={1.5} step={0.05} onChange={(rate) => onSettingsChange({ rate })} />
+      <SpeechSlider label="声の高さ" value={chatReader.settings.pitch} min={0.5} max={1.5} step={0.05} onChange={(pitch) => onSettingsChange({ pitch })} />
+      <SpeechSlider label="音量" value={chatReader.settings.volume} min={0} max={1} step={0.05} onChange={(volume) => onSettingsChange({ volume })} />
       <SpeechSlider
-        label="Max length"
+        label="最大文字数"
         value={chatReader.settings.maxMessageLength}
         min={40}
         max={240}
@@ -3730,7 +3783,7 @@ const ChatReaderPanel = ({
         onChange={(maxMessageLength) => onSettingsChange({ maxMessageLength })}
       />
       <SpeechSlider
-        label="Queue limit"
+        label="待機件数の上限"
         value={chatReader.settings.maxQueueLength}
         min={4}
         max={24}
@@ -3738,7 +3791,7 @@ const ChatReaderPanel = ({
         onChange={(maxQueueLength) => onSettingsChange({ maxQueueLength })}
       />
       <SpeechSlider
-        label="Dedupe window"
+        label="重複判定の秒数"
         value={chatReader.settings.duplicateWindowSeconds}
         min={0}
         max={120}
@@ -3746,7 +3799,7 @@ const ChatReaderPanel = ({
         onChange={(duplicateWindowSeconds) => onSettingsChange({ duplicateWindowSeconds })}
       />
       <SpeechSlider
-        label="Author/min"
+        label="投稿者ごとの毎分上限"
         value={chatReader.settings.maxMessagesPerAuthorPerMinute}
         min={1}
         max={30}
@@ -3759,14 +3812,14 @@ const ChatReaderPanel = ({
           type="button"
           onClick={() => onSettingsChange({ redactUrls: !chatReader.settings.redactUrls })}
         >
-          URL Redact
+          URLを伏字
         </button>
         <button
           className={`segmented-button ${chatReader.settings.skipCommandMessages ? "active" : ""}`}
           type="button"
           onClick={() => onSettingsChange({ skipCommandMessages: !chatReader.settings.skipCommandMessages })}
         >
-          Skip Commands
+          コマンドをスキップ
         </button>
       </div>
       <div className="monitor-row">
@@ -3775,32 +3828,32 @@ const ChatReaderPanel = ({
           type="button"
           onClick={() => onSettingsChange({ moderationEnabled: !chatReader.settings.moderationEnabled })}
         >
-          Spam Guard
+          スパム対策
         </button>
         <button
           className={`segmented-button ${chatReader.settings.blockLinkMessages ? "active" : ""}`}
           type="button"
           onClick={() => onSettingsChange({ blockLinkMessages: !chatReader.settings.blockLinkMessages })}
         >
-          Block Links
+          リンクをブロック
         </button>
         <button
           className={`segmented-button ${chatReader.settings.blockExcessiveCaps ? "active" : ""}`}
           type="button"
           onClick={() => onSettingsChange({ blockExcessiveCaps: !chatReader.settings.blockExcessiveCaps })}
         >
-          Block Caps
+          大文字連投をブロック
         </button>
       </div>
 
       <label className="field">
-        <span>Muted words</span>
+        <span>ミュートワード</span>
         <input value={mutedWords} onChange={(event) => updateMutedWords(event.target.value)} />
       </label>
 
-      <div className="chat-history" aria-label="recent comments">
+      <div className="chat-history" aria-label="直近のコメント">
         {chatReader.history.length === 0 ? (
-          <span className="chat-empty">No comments yet</span>
+          <span className="chat-empty">コメントはまだありません</span>
         ) : (
           chatReader.history.slice(0, 4).map((message) => {
             const isPinned = chatReader.pinnedMessage?.id === message.id;
@@ -3814,7 +3867,7 @@ const ChatReaderPanel = ({
                   aria-pressed={isPinned}
                   onClick={() => (isPinned ? onUnpin() : onPin(message.id))}
                 >
-                  {isPinned ? "解除" : "📌 ピン留め"}
+                  {isPinned ? "固定を解除" : "固定"}
                 </button>
               </span>
             );
@@ -4085,7 +4138,7 @@ const ProgramPreview = ({
       <div
         className={`program-stage ${portrait ? "portrait" : "landscape"}`}
         style={{ aspectRatio: `${quality.width} / ${quality.height}` }}
-        aria-label={`program output preview ${quality.width} by ${quality.height} ${portrait ? "portrait" : "landscape"}`}
+        aria-label={`プログラム出力プレビュー ${quality.width}x${quality.height} ${portrait ? "縦向き" : "横向き"}`}
       >
         <ScenePreviewLayer
           scene={scene}
@@ -4186,7 +4239,7 @@ const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode
     return (
       <div className="screen-visual">
         <MonitorSmartphone size={32} />
-        <span>Screen Capture</span>
+        <span>画面キャプチャ</span>
       </div>
     );
   }
@@ -4262,7 +4315,7 @@ const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode
   if (source.kind === "chat") {
     const text = typeof node?.payload.text === "string" ? node.payload.text : "";
     const messages = parseChatOverlayPayloadMessages(node);
-    const lines = text ? text.split("\n") : ["Chat overlay"];
+    const lines = text ? text.split("\n") : ["コメントオーバーレイ"];
     return (
       <div
         className={`chat-overlay-visual ${text ? "" : "empty"}`}
@@ -4295,14 +4348,14 @@ const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode
     );
   }
 
-  return <span className="image-visual">Image</span>;
+  return <span className="image-visual">画像</span>;
 };
 
 const TextOverlayStatusStrip = ({ status }: { status: TextOverlayRuntimeStatus }) => {
   const previewText = formatTextOverlayPreview(status.previewText);
   const queuedPreviewText = formatTextOverlayPreview(status.queuedPreviewText);
   return (
-    <div className="quick-text-status" aria-label="subtitle and text display status">
+    <div className="quick-text-status" aria-label="字幕とテキストの表示状況">
       <span>
         <strong>{status.activeSourceCount}</strong>表示中
       </span>
@@ -4340,33 +4393,33 @@ const AvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) => {
     top: `${faceTop}%`,
     height: `${Math.max(6, faceBottom - faceTop)}%`
   };
-  const issue = summary.issues[0] ?? "Ready for retained proof.";
+  const issue = summary.issues[0] ?? "リグの検証準備が整いました。";
 
   return (
-    <div className={`avatar-rig-quality ${summary.grade}`} aria-label="PNGTuber rig quality">
+    <div className={`avatar-rig-quality ${summary.grade}`} aria-label="PNGTuber リグ品質">
       <div className="rig-quality-head">
-        <span>Rig quality</span>
+        <span>リグ品質</span>
         <strong>{summary.highFidelityScore}/100</strong>
       </div>
       <div className="rig-quality-body">
         <div className="rig-map" aria-hidden="true">
           <span className="rig-face-band" style={faceBandStyle} />
-          <RigMapAnchor label="F" title="Face center" x={rig.faceCenterX} y={rig.faceCenterY} />
+          <RigMapAnchor label="F" title="顔の中心" x={rig.faceCenterX} y={rig.faceCenterY} />
           <RigMapAnchor label="L" x={rig.leftEyeX} y={rig.eyeLineY} />
           <RigMapAnchor label="R" x={rig.rightEyeX} y={rig.eyeLineY} />
           <RigMapAnchor label="M" x={rig.mouthCenterX} y={rig.mouthLineY} />
-          <RigMapLine label="H" title="Hair line" value={rig.hairLineY} side="left" />
-          <RigMapLine label="E" title="Eye line" value={rig.eyeLineY} />
-          <RigMapLine label="M" title="Mouth line" value={rig.mouthLineY} side="left" />
-          <RigMapLine label="S" title="Shoulder line" value={rig.shoulderLineY} />
+          <RigMapLine label="H" title="生え際" value={rig.hairLineY} side="left" />
+          <RigMapLine label="E" title="目のライン" value={rig.eyeLineY} />
+          <RigMapLine label="M" title="口のライン" value={rig.mouthLineY} side="left" />
+          <RigMapLine label="S" title="肩のライン" value={rig.shoulderLineY} />
         </div>
         <div className="rig-score-list">
-          <RigScoreBar label="Parts" score={summary.partSeparationScore} />
-          <RigScoreBar label="Depth" score={summary.depthContinuityScore} />
-          <RigScoreBar label="Semantic" score={summary.semanticSegmentScore} />
-          <RigScoreBar label="Eye/Mouth" score={summary.eyeMouthSegmentScore} />
-          <RigScoreBar label="Anchors" score={summary.horizontalAnchorScore} />
-          <RigScoreBar label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"} score={summary.meshContractScore} />
+          <RigScoreBar label="パーツ分離" score={summary.partSeparationScore} />
+          <RigScoreBar label="奥行き" score={summary.depthContinuityScore} />
+          <RigScoreBar label="意味分類" score={summary.semanticSegmentScore} />
+          <RigScoreBar label="目・口" score={summary.eyeMouthSegmentScore} />
+          <RigScoreBar label="アンカー" score={summary.horizontalAnchorScore} />
+          <RigScoreBar label={rig.deformationMode === "mesh-v1" ? "メッシュ" : "分割"} score={summary.meshContractScore} />
         </div>
       </div>
       <p className="rig-quality-message">{issue}</p>
@@ -4410,7 +4463,7 @@ const RigScoreBar = ({ label, score }: { label: string; score: number }) => {
       <span
         className="rig-score-track"
         role="progressbar"
-        aria-label={`${label} rig score`}
+        aria-label={`${label}のリグスコア`}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(normalized)}
@@ -4503,7 +4556,7 @@ const formatTextOverlayRemaining = (remainingMs: number): string => {
   if (remainingMs <= 0) {
     return "-";
   }
-  return `${Math.ceil(remainingMs / 1000)}s`;
+  return `${Math.ceil(remainingMs / 1000)}秒`;
 };
 
 const formatTextOverlayPreview = (value: string): string => {

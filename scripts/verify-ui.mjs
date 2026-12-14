@@ -159,21 +159,21 @@ async function selectPngTuberSourceForUiProof(page, viewportName) {
   const sourceRow = page.locator(".source-row").filter({ hasText: "PNGTuber" }).first();
   await sourceRow.waitFor({ timeout: 10_000 });
   await sourceRow.click();
-  await waitForRequiredText(page, "Rig quality", viewportName);
+  await waitForRequiredText(page, "リグ品質", viewportName);
   const progressBarCount = await page.locator('.avatar-rig-quality [role="progressbar"]').count();
   if (progressBarCount < 3) {
     throw new Error(`Rig quality panel is missing score bars at ${viewportName}`);
   }
-  await waitForRequiredText(page, "Mesh columns", viewportName);
-  await waitForRequiredText(page, "Mesh rows", viewportName);
-  const meshButton = page.getByRole("button", { name: "Mesh", exact: true }).first();
-  const legacyButton = page.getByRole("button", { name: "Legacy", exact: true }).first();
+  await waitForRequiredText(page, "メッシュ列数", viewportName);
+  await waitForRequiredText(page, "メッシュ行数", viewportName);
+  const meshButton = page.getByRole("button", { name: "メッシュ", exact: true }).first();
+  const legacyButton = page.getByRole("button", { name: "従来方式", exact: true }).first();
   await meshButton.waitFor({ timeout: 10_000 });
   await legacyButton.waitFor({ timeout: 10_000 });
   await legacyButton.click();
-  await waitForRequiredText(page, "Rig slices", viewportName);
+  await waitForRequiredText(page, "リグ分割数", viewportName);
   await meshButton.click();
-  await waitForRequiredText(page, "Mesh columns", viewportName);
+  await waitForRequiredText(page, "メッシュ列数", viewportName);
   return progressBarCount;
 }
 
@@ -186,7 +186,7 @@ async function verifyQuickTextInteraction(page, viewportName) {
   const input = page.locator(".quick-subtitle-field input").first();
   await input.waitFor({ timeout: 10_000 });
   await input.fill(proofText);
-  await page.locator("button").filter({ hasText: "Show text" }).first().click();
+  await page.locator("button").filter({ hasText: "字幕を表示" }).first().click();
   await waitForRequiredText(page, proofText, viewportName);
 
   const programText = page.locator(".program-source.text").filter({ hasText: proofText }).first();
@@ -233,12 +233,12 @@ async function verifyCaptionLanguageInteraction(browser, target, viewport) {
       } });
     });
     await page.goto(target);
-    const panel = page.locator("section.panel").filter({ has: page.getByText("Live Captions", { exact: true }) });
-    const input = panel.getByRole("textbox", { name: "Language" });
-    const applyButton = panel.getByRole("button", { name: "Apply Language" });
+    const panel = page.locator("section.panel").filter({ has: page.getByText("ライブ字幕", { exact: true }) });
+    const input = panel.getByRole("textbox", { name: "認識言語" });
+    const applyButton = panel.getByRole("button", { name: "言語を適用" });
     const starts = () => page.evaluate(() => window.__captionLanguageProof.starts);
     const emit = (text) => page.evaluate((cue) => window.__captionLanguageProof.emit(cue), text);
-    await panel.getByRole("button", { name: "Captions Off" }).click();
+    await panel.getByRole("button", { name: "字幕OFF" }).click();
     await page.waitForFunction(() => window.__captionLanguageProof.starts.includes("ja-JP"));
     await emit("Previous language caption");
     const previousCue = panel.getByText("Previous language caption", { exact: true });
@@ -249,7 +249,7 @@ async function verifyCaptionLanguageInteraction(browser, target, viewport) {
     await input.press("Tab");
     assert.equal(await input.inputValue(), "en-");
     await applyButton.click();
-    await panel.getByRole("alert").filter({ hasText: "Invalid language tag." }).waitFor({ timeout: 5000 });
+    await panel.getByRole("alert").filter({ hasText: "言語タグが無効です。" }).waitFor({ timeout: 5000 });
     assert.deepEqual(await starts(), ["ja-JP"]);
     assert.equal(await previousCue.isVisible(), true, "Invalid submission erased the current caption");
 
@@ -257,7 +257,7 @@ async function verifyCaptionLanguageInteraction(browser, target, viewport) {
     await input.press("Enter");
     await page.waitForFunction(() => window.__captionLanguageProof.starts.includes("en-GB"));
     assert.deepEqual(await starts(), ["ja-JP", "en-GB"]);
-    assert.equal(await panel.getByText("No caption cues", { exact: true }).isVisible(), true, "Previous language captions survived a successful switch");
+    assert.equal(await panel.getByText("字幕履歴はありません。", { exact: true }).isVisible(), true, "Previous language captions survived a successful switch");
     await emit("New language caption");
     await panel.getByText("New language caption", { exact: true }).waitFor({ timeout: 5000 });
 
@@ -285,10 +285,10 @@ async function verifyCaptionLanguageInteraction(browser, target, viewport) {
 }
 
 async function verifyQualityInteraction(page, viewportName) {
-  const setupPanel = page.locator(".control-panel").filter({ hasText: "Live Setup" }).first();
+  const setupPanel = page.locator(".control-panel").filter({ hasText: "配信設定" }).first();
   await setupPanel.waitFor({ timeout: 10_000 });
 
-  const preset = setupPanel.locator("label.field").filter({ hasText: "Quality preset" }).locator("select").first();
+  const preset = setupPanel.locator("label.field").filter({ hasText: "画質プリセット" }).locator("select").first();
   await preset.selectOption("quality-sharp");
   await setupPanel.locator(".quality-readout").getByText("1920x1080", { exact: true }).waitFor({ timeout: 10_000 });
 
@@ -298,7 +298,7 @@ async function verifyQualityInteraction(page, viewportName) {
   const videoBitrate = customSettings.locator('input[type="range"]').nth(0);
   const audioBitrate = customSettings.locator('input[type="range"]').nth(1);
 
-  const portraitOrientation = customSettings.locator(".quality-orientation-buttons").getByRole("radio", { name: "Portrait" });
+  const portraitOrientation = customSettings.locator(".quality-orientation-buttons").getByRole("radio", { name: "縦画面" });
   await portraitOrientation.click();
   if ((await portraitOrientation.getAttribute("aria-checked")) !== "true") {
     throw new Error(`Portrait stream orientation was not selected at ${viewportName}.`);
@@ -312,7 +312,7 @@ async function verifyQualityInteraction(page, viewportName) {
   await page.waitForFunction(
     (values) => {
       const panels = Array.from(document.querySelectorAll(".control-panel"));
-      const panel = panels.find((item) => item.textContent?.includes("Live Setup"));
+      const panel = panels.find((item) => item.textContent?.includes("配信設定"));
       const readout = panel?.querySelector(".quality-readout")?.textContent ?? "";
       return values.every((value) => readout.includes(value));
     },
@@ -327,9 +327,9 @@ async function verifyQualityInteraction(page, viewportName) {
 
   const customReadout = normalizeTextForReport(await setupPanel.locator(".quality-readout").innerText());
   const recommendation = setupPanel.locator(".platform-quality-recommendation");
-  await recommendation.getByText("TUNE", { exact: true }).waitFor({ timeout: 10_000 });
+  await recommendation.getByText("要調整", { exact: true }).waitFor({ timeout: 10_000 });
   const recommendationBeforeApply = normalizeTextForReport(await recommendation.innerText());
-  for (const value of ["540x960", "50 fps", "Video 6000 kbps", "Audio 128 kbps", "Upload 7660 kbps"]) {
+  for (const value of ["540x960", "50 fps", "映像 6000 kbps", "音声 128 kbps", "上り帯域 7660 kbps"]) {
     if (!recommendationBeforeApply.includes(value)) {
       throw new Error(`Platform quality recommendation is missing "${value}" at ${viewportName}.`);
     }
@@ -340,10 +340,10 @@ async function verifyQualityInteraction(page, viewportName) {
   await page.waitForFunction(
     (values) => {
       const panels = Array.from(document.querySelectorAll(".control-panel"));
-      const panel = panels.find((item) => item.textContent?.includes("Live Setup"));
+      const panel = panels.find((item) => item.textContent?.includes("配信設定"));
       const readout = panel?.querySelector(".quality-readout")?.textContent ?? "";
       const recommendationText = panel?.querySelector(".platform-quality-recommendation")?.textContent ?? "";
-      return values.every((value) => readout.includes(value)) && recommendationText.includes("MATCHED");
+      return values.every((value) => readout.includes(value)) && recommendationText.includes("適用済み");
     },
     recommendedValues,
     { timeout: 10_000 }

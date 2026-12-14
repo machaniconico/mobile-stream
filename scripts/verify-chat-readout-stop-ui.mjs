@@ -29,18 +29,18 @@ try {
       });
       page.on("dialog", (dialog) => dialog.accept());
       await page.goto(url);
-      const panel = page.locator("section.control-panel").filter({ has: page.getByText("Chat Reader", { exact: true }) });
-      await panel.getByRole("button", { name: "Read On", exact: true }).waitFor({ timeout: 5000 });
-      const retry = panel.getByRole("button", { name: "Retry Stop", exact: true });
-      const warning = panel.getByRole("status").filter({ hasText: "Readout stop not confirmed" });
+      const panel = page.locator("section.control-panel").filter({ has: page.getByText("コメント読み上げ", { exact: true }) });
+      await panel.getByRole("button", { name: "読み上げON", exact: true }).waitFor({ timeout: 5000 });
+      const retry = panel.getByRole("button", { name: "停止を再試行", exact: true });
+      const warning = panel.getByRole("status").filter({ hasText: "読み上げ停止を確認できません" });
       assert.equal(await retry.count(), 0, "healthy readout must not show retry");
       if (!baseline) {
         assert.equal(await panel.getByRole("status").count(), 1, "live region must exist before the first stop failure");
       }
-      await panel.getByRole("textbox", { name: "Comment", exact: true }).fill("test stop alert");
-      await panel.getByRole("button", { name: "Test Read", exact: true }).click();
+      await panel.getByRole("textbox", { name: "コメント", exact: true }).fill("test stop alert");
+      await panel.getByRole("button", { name: "テスト読み上げ", exact: true }).click();
       await page.waitForFunction(() => Boolean(window.speechUiProbe.active), null, { timeout: 5000 });
-      const clear = panel.getByRole("button", { name: "Clear", exact: true });
+      const clear = panel.getByRole("button", { name: "クリア", exact: true });
       await clear.click();
       await page.waitForFunction(() => window.speechUiProbe.stopCalls === 1, null, { timeout: 5000 });
       await clear.scrollIntoViewIfNeeded();
@@ -53,7 +53,7 @@ try {
       }
       await warning.waitFor({ state: "attached", timeout: 5000 });
       assert.equal(await retry.isEnabled(), true);
-      const visibleWarning = panel.locator(".chat-readout-recovery").getByText("Readout stop not confirmed", { exact: true });
+      const visibleWarning = panel.locator(".chat-readout-recovery").getByText("読み上げ停止を確認できません", { exact: true });
       const [panelBox, retryBox, warningBox] = await Promise.all([panel.boundingBox(), retry.boundingBox(), visibleWarning.boundingBox()]);
       assert(panelBox && retryBox && warningBox);
       assert(retryBox.x >= panelBox.x && retryBox.x + retryBox.width <= panelBox.x + panelBox.width);
@@ -66,7 +66,7 @@ try {
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => window.speechUiProbe.stopCalls === 3 && !window.speechUiProbe.active, null, { timeout: 5000 });
       await retry.waitFor({ state: "detached", timeout: 5000 });
-      const readOff = panel.getByRole("button", { name: "Read Off", exact: true });
+      const readOff = panel.getByRole("button", { name: "読み上げOFF", exact: true });
       assert.equal(await readOff.evaluate((element) => document.activeElement === element), true,
         "successful retry must return keyboard focus to the readout control");
       assert.equal(await panel.getByText("private mock details").count(), 0);

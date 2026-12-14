@@ -6,7 +6,7 @@ const browser = await chromium.launch({ channel: "chrome", headless: true });
 const failures = [];
 
 try {
-  for (const action of ["Read Off", "Clear", "Shield"]) {
+  for (const action of ["読み上げOFF", "クリア", "プライバシー保護"]) {
     const page = await browser.newPage();
     try {
       await verifyCancelledSpeech(page, action);
@@ -61,28 +61,28 @@ async function verifyCancelledSpeech(page, action) {
       }
     });
   });
-  if (action === "Clear") page.on("dialog", (dialog) => dialog.accept());
+  if (action === "クリア") page.on("dialog", (dialog) => dialog.accept());
   await page.goto(target);
-  const panel = page.locator("section.control-panel").filter({ has: page.getByText("Chat Reader", { exact: true }) });
-  const comment = panel.getByRole("textbox", { name: "Comment", exact: true });
+  const panel = page.locator("section.control-panel").filter({ has: page.getByText("コメント読み上げ", { exact: true }) });
+  const comment = panel.getByRole("textbox", { name: "コメント", exact: true });
   const add = async (text) => {
     await comment.fill(text);
-    await panel.getByRole("button", { name: "Test Read", exact: true }).click();
+    await panel.getByRole("button", { name: "テスト読み上げ", exact: true }).click();
   };
   const spokenLogs = page.getByText("Chat speech spoken", { exact: true });
 
   await add("cancelled utterance for validation");
   await page.waitForFunction(() => window.testChatSpeech.started === 1, null, { timeout: 5000 });
-  if (action === "Read Off") {
-    await panel.getByRole("button", { name: "Read On", exact: true }).click();
-    await panel.getByRole("button", { name: "Read Off", exact: true }).click();
-  } else if (action === "Clear") {
-    await panel.getByRole("button", { name: "Clear", exact: true }).click();
+  if (action === "読み上げOFF") {
+    await panel.getByRole("button", { name: "読み上げON", exact: true }).click();
+    await panel.getByRole("button", { name: "読み上げOFF", exact: true }).click();
+  } else if (action === "クリア") {
+    await panel.getByRole("button", { name: "クリア", exact: true }).click();
   } else {
-    await page.getByRole("button", { name: "Shield", exact: true }).click();
+    await page.getByRole("button", { name: "プライバシー保護", exact: true }).click();
   }
   await page.waitForFunction(() => window.testChatSpeech.hasCancelled(), null, { timeout: 5000 });
-  if (action === "Read Off") await add("new utterance for validation");
+  if (action === "読み上げOFF") await add("new utterance for validation");
 
   await page.evaluate(async () => {
     window.testChatSpeech.finishCancelled();
@@ -90,7 +90,7 @@ async function verifyCancelledSpeech(page, action) {
   });
   assert.equal(await spokenLogs.count(), 0, "cancelled speech emitted success evidence");
 
-  if (action === "Read Off") {
+  if (action === "読み上げOFF") {
     await page.waitForFunction(() => window.testChatSpeech.started === 2, null, { timeout: 5000 });
     await page.evaluate(() => window.testChatSpeech.finishActive());
     await spokenLogs.waitFor({ state: "attached", timeout: 5000 });

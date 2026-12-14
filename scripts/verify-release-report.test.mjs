@@ -648,12 +648,12 @@ describe("release report verifier", () => {
     const report = createReport();
     rewriteUiEvidence(report, (evidence) => {
       const mobile = evidence.viewports.find((viewport) => viewport.name === "mobile");
-      mobile.requiredTextChecks = mobile.requiredTextChecks.filter((check) => check.text !== "Go Live");
+      mobile.requiredTextChecks = mobile.requiredTextChecks.filter((check) => check.text !== "配信開始");
     });
 
     const failures = validateReport(report, reportOptions());
 
-    expect(failures).toContain('Browser UI evidence for mobile is missing text "Go Live".');
+    expect(failures).toContain('Browser UI evidence for mobile is missing text "配信開始".');
   });
 
   it("rejects UI evidence missing Quick Text interaction proof", () => {

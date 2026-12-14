@@ -194,9 +194,9 @@ export const LiveSetupScreen = ({
 
   return (
     <section className="control-panel">
-      <PanelTitle icon={<Settings size={18} />} title="Live Setup" />
+      <PanelTitle icon={<Settings size={18} />} title="配信設定" />
       <label className="field">
-        <span>Destination</span>
+        <span>配信先</span>
         <select
           value={profile.destination.presetId}
           disabled={locked}
@@ -210,7 +210,7 @@ export const LiveSetupScreen = ({
         </select>
       </label>
 
-      <div className="protocol-row" role="group" aria-label="protocol">
+      <div className="protocol-row" role="group" aria-label="配信プロトコル">
         {(["rtmp", "rtmps"] as StreamProtocol[]).map((protocol) => (
           <button
             key={protocol}
@@ -225,7 +225,7 @@ export const LiveSetupScreen = ({
       </div>
 
       <label className="field">
-        <span>Server URL</span>
+        <span>サーバーURL</span>
         <input
           value={profile.destination.serverUrl}
           disabled={locked}
@@ -234,7 +234,7 @@ export const LiveSetupScreen = ({
       </label>
 
       <label className="field">
-        <span>{activePreset?.streamKeyLabel ?? "Stream key"}</span>
+        <span>{activePreset?.streamKeyLabel ?? "ストリームキー"}</span>
         <input
           value={profile.destination.streamKey}
           type="password"
@@ -244,7 +244,7 @@ export const LiveSetupScreen = ({
         />
       </label>
       <div className="secret-tools">
-        <span>{profile.destination.streamKey ? `Saved as ${redactStreamKey(profile.destination.streamKey)}` : "No stream key saved"}</span>
+        <span>{profile.destination.streamKey ? `保存済み: ${redactStreamKey(profile.destination.streamKey)}` : "ストリームキー未保存"}</span>
         <button
           className="danger-action compact-action"
           type="button"
@@ -252,12 +252,12 @@ export const LiveSetupScreen = ({
           onClick={onClearStreamKey}
         >
           <Trash2 size={15} />
-          Clear key
+          キーを消去
         </button>
       </div>
 
       <label className="field">
-        <span>Stream title</span>
+        <span>配信タイトル</span>
         <input
           value={profile.platformPublishing.title}
           maxLength={100}
@@ -266,7 +266,7 @@ export const LiveSetupScreen = ({
         />
       </label>
       <label className="field">
-        <span>Description</span>
+        <span>説明</span>
         <textarea
           value={profile.platformPublishing.description}
           maxLength={5000}
@@ -276,7 +276,7 @@ export const LiveSetupScreen = ({
         />
       </label>
       <label className="field">
-        <span>Announcement template</span>
+        <span>告知テンプレート</span>
         <textarea
           value={profile.streamAnnouncement.template}
           maxLength={500}
@@ -292,7 +292,7 @@ export const LiveSetupScreen = ({
           disabled={locked}
           onChange={(event) => updateStreamAnnouncement({ promptAfterGoLive: event.target.checked })}
         />
-        <span>Prompt after Go Live</span>
+        <span>配信開始後に告知を確認する</span>
       </label>
       <label className="check-row">
         <input
@@ -301,10 +301,10 @@ export const LiveSetupScreen = ({
           disabled={locked}
           onChange={(event) => updateStreamAnnouncement({ autoPostEnabled: event.target.checked })}
         />
-        <span>Auto-post to Discord after platform Live</span>
+        <span>配信先でライブになったらDiscordへ自動投稿</span>
       </label>
       <label className="field">
-        <span>Discord webhook URL</span>
+        <span>Discord Webhook URL</span>
         <div className="secret-input-row">
           <input
             type="password"
@@ -318,8 +318,8 @@ export const LiveSetupScreen = ({
             className="icon-button"
             type="button"
             disabled={locked || !webhookUrlPresent}
-            title="Clear Discord webhook URL"
-            aria-label="Clear Discord webhook URL"
+            title="Discord Webhook URLを消去"
+            aria-label="Discord Webhook URLを消去"
             onClick={() => updateStreamAnnouncement({ discordWebhookUrl: "" })}
           >
             <Trash2 size={16} />
@@ -327,7 +327,7 @@ export const LiveSetupScreen = ({
         </div>
       </label>
       <div className="stream-announcement-webhook-row">
-        <span>{webhookUrlPresent ? (webhookUrlValid ? "Discord webhook configured." : "Discord webhook URL format is invalid.") : "Discord webhook not set."}</span>
+        <span>{webhookUrlPresent ? (webhookUrlValid ? "Discord Webhook設定済み" : "Discord Webhook URLの形式が正しくありません") : "Discord Webhook未設定"}</span>
         <button
           className="secondary-action compact-action"
           type="button"
@@ -335,7 +335,7 @@ export const LiveSetupScreen = ({
           onClick={() => void onStreamAnnouncementWebhookTest()}
         >
           <Megaphone size={16} />
-          <span>Test post</span>
+          <span>テスト投稿</span>
         </button>
       </div>
       <p className="field-note">{streamAnnouncementWebhookStorageNotice}</p>
@@ -345,20 +345,20 @@ export const LiveSetupScreen = ({
         </div>
       ) : null}
       <div className="stream-announcement-preview">
-        <span>Announcement preview</span>
+        <span>告知プレビュー</span>
         <p>{streamAnnouncementPreview.text}</p>
         {streamAnnouncementPreview.sensitiveValueRemoved ? (
-          <strong>sensitive value removed</strong>
+          <strong>機密情報を自動伏字済み</strong>
         ) : null}
         {streamAnnouncementPreview.truncated ? (
-          <strong>announcement shortened to Discord limit</strong>
+          <strong>Discord文字数上限に合わせて短縮済み</strong>
         ) : null}
       </div>
 
       {profile.destination.platform === "youtube-live" ? (
         <>
           <label className="field">
-            <span>YouTube privacy</span>
+            <span>YouTube公開設定</span>
             <select
               value={profile.platformPublishing.privacyStatus}
               disabled={locked}
@@ -366,13 +366,13 @@ export const LiveSetupScreen = ({
                 updatePublishing({ privacyStatus: event.target.value as StudioProfile["platformPublishing"]["privacyStatus"] })
               }
             >
-              <option value="private">Private</option>
-              <option value="unlisted">Unlisted</option>
-              <option value="public">Public</option>
+              <option value="private">非公開</option>
+              <option value="unlisted">限定公開</option>
+              <option value="public">公開</option>
             </select>
           </label>
           <label className="field">
-            <span>Start offset minutes</span>
+            <span>開始までの時間(分)</span>
             <input
               type="number"
               min={1}
@@ -389,7 +389,7 @@ export const LiveSetupScreen = ({
               disabled={locked}
               onClick={() => updatePublishing({ enableAutoStart: !profile.platformPublishing.enableAutoStart })}
             >
-              Auto Start
+              自動開始
             </button>
             <button
               className={`segmented-button ${profile.platformPublishing.enableAutoStop ? "active" : ""}`}
@@ -397,7 +397,7 @@ export const LiveSetupScreen = ({
               disabled={locked}
               onClick={() => updatePublishing({ enableAutoStop: !profile.platformPublishing.enableAutoStop })}
             >
-              Auto Stop
+              自動終了
             </button>
           </div>
           <div className="monitor-row">
@@ -407,28 +407,28 @@ export const LiveSetupScreen = ({
               disabled={locked}
               onClick={() => updatePublishing({ madeForKids: !profile.platformPublishing.madeForKids })}
             >
-              Made for Kids
+              子ども向け
             </button>
             <span className="platform-resource-id">
               {profile.platformPublishing.youtubeBroadcastStatus ||
                 profile.platformPublishing.youtubeBroadcastId ||
                 profile.platformPublishing.youtubeStreamId ||
-                "No YouTube resource ID"}
+                "YouTubeリソースIDなし"}
             </span>
           </div>
           <div className="platform-status-grid">
-            <span>Broadcast {profile.platformPublishing.youtubeBroadcastStatus || "unknown"}</span>
+            <span>配信枠 {profile.platformPublishing.youtubeBroadcastStatus || "不明"}</span>
             <span>
-              Bound {profile.platformPublishing.youtubeBroadcastBoundStreamId || "unknown"} / app{" "}
-              {profile.platformPublishing.youtubeStreamId || "unknown"}
+              紐付け {profile.platformPublishing.youtubeBroadcastBoundStreamId || "不明"} / アプリ{" "}
+              {profile.platformPublishing.youtubeStreamId || "不明"}
             </span>
             <span>
-              Privacy {profile.platformPublishing.youtubeBroadcastPrivacyStatus || "unknown"} / app{" "}
+              公開設定 {profile.platformPublishing.youtubeBroadcastPrivacyStatus || "不明"} / アプリ{" "}
               {profile.platformPublishing.privacyStatus}
             </span>
-            <span>Stream {profile.platformPublishing.youtubeStreamStatus || "unknown"}</span>
-            <span>Health {profile.platformPublishing.youtubeStreamHealthStatus || "unknown"}</span>
-            <span>Checked {formatStatusCheckedAt(profile.platformPublishing.youtubeStatusCheckedAt)}</span>
+            <span>ストリーム {profile.platformPublishing.youtubeStreamStatus || "不明"}</span>
+            <span>ヘルス {profile.platformPublishing.youtubeStreamHealthStatus || "不明"}</span>
+            <span>最終確認 {formatStatusCheckedAt(profile.platformPublishing.youtubeStatusCheckedAt)}</span>
           </div>
           {profile.platformPublishing.youtubeStreamHealthIssues.length > 0 ? (
             <div className="youtube-health-list">
@@ -457,7 +457,7 @@ export const LiveSetupScreen = ({
                   disabled={locked || !report.canProceed}
                   onClick={() => onYouTubeBroadcastTransition(broadcastStatus)}
                 >
-                  {broadcastStatus === "testing" ? "Test" : broadcastStatus === "live" ? "Live" : "Complete"}
+                  {broadcastStatus === "testing" ? "テスト" : broadcastStatus === "live" ? "ライブ" : "終了"}
                 </button>
               );
             })}
@@ -474,7 +474,7 @@ export const LiveSetupScreen = ({
       {profile.destination.platform === "twitch" ? (
         <>
           <label className="field">
-            <span>Twitch category</span>
+            <span>Twitchカテゴリ</span>
             <input
               value={profile.platformPublishing.twitchCategory}
               disabled={locked}
@@ -482,7 +482,7 @@ export const LiveSetupScreen = ({
             />
           </label>
           <label className="field">
-            <span>Twitch category ID</span>
+            <span>TwitchカテゴリID</span>
             <input
               value={profile.platformPublishing.twitchCategoryId}
               disabled={locked}
@@ -490,7 +490,7 @@ export const LiveSetupScreen = ({
             />
           </label>
           <label className="field">
-            <span>Twitch language</span>
+            <span>Twitch言語</span>
             <input
               value={profile.platformPublishing.twitchLanguage}
               maxLength={12}
@@ -499,26 +499,26 @@ export const LiveSetupScreen = ({
             />
           </label>
           <div className="platform-status-grid">
-            <span>Status {profile.platformPublishing.twitchLiveStatus || "unknown"}</span>
+            <span>状態 {profile.platformPublishing.twitchLiveStatus || "不明"}</span>
             <span>
-              Title {profile.platformPublishing.twitchChannelTitle || "unknown"} / app{" "}
-              {profile.platformPublishing.title || "unknown"}
+              タイトル {profile.platformPublishing.twitchChannelTitle || "不明"} / アプリ{" "}
+              {profile.platformPublishing.title || "不明"}
             </span>
             <span>
-              Category {profile.platformPublishing.twitchChannelCategory || "unknown"}{" "}
+              カテゴリ {profile.platformPublishing.twitchChannelCategory || "不明"}{" "}
               {profile.platformPublishing.twitchChannelCategoryId
                 ? `(${profile.platformPublishing.twitchChannelCategoryId})`
-                : "(no id)"}{" "}
-              / app {profile.platformPublishing.twitchCategory || "unknown"}{" "}
-              {profile.platformPublishing.twitchCategoryId ? `(${profile.platformPublishing.twitchCategoryId})` : "(no id)"}
+                : "(IDなし)"}{" "}
+              / アプリ {profile.platformPublishing.twitchCategory || "不明"}{" "}
+              {profile.platformPublishing.twitchCategoryId ? `(${profile.platformPublishing.twitchCategoryId})` : "(IDなし)"}
             </span>
             <span>
-              Language {profile.platformPublishing.twitchChannelLanguage || "unknown"} / app{" "}
-              {profile.platformPublishing.twitchLanguage || "unknown"}
+              言語 {profile.platformPublishing.twitchChannelLanguage || "不明"} / アプリ{" "}
+              {profile.platformPublishing.twitchLanguage || "不明"}
             </span>
-            <span>Viewers {profile.platformPublishing.twitchViewerCount.toLocaleString()}</span>
-            <span>Started {profile.platformPublishing.twitchStartedAt || "offline"}</span>
-            <span>Checked {formatStatusCheckedAt(profile.platformPublishing.twitchStatusCheckedAt)}</span>
+            <span>視聴者数 {profile.platformPublishing.twitchViewerCount.toLocaleString()}</span>
+            <span>開始 {profile.platformPublishing.twitchStartedAt || "オフライン"}</span>
+            <span>最終確認 {formatStatusCheckedAt(profile.platformPublishing.twitchStatusCheckedAt)}</span>
           </div>
           <button
             className="secondary-action compact-action platform-wide-action"
@@ -532,19 +532,19 @@ export const LiveSetupScreen = ({
       ) : null}
 
       <div className="secret-tools">
-        <span>{platformApiOperationLabel ? `Running ${platformApiOperationLabel}. ${platformPublishingStatus}` : platformPublishingStatus}</span>
+        <span>{platformApiOperationLabel ? `${platformApiOperationLabel}を実行中。${platformPublishingStatus}` : platformPublishingStatus}</span>
         <button
           className="secondary-action compact-action"
           type="button"
           disabled={locked || !canApplyPlatformPublishing}
           onClick={onPlatformPublishingApply}
         >
-          {profile.destination.platform === "youtube-live" ? "Create Broadcast" : "Update Metadata"}
+          {profile.destination.platform === "youtube-live" ? "配信枠を作成" : "配信情報を更新"}
         </button>
       </div>
 
       <label className="field">
-        <span>Quality preset</span>
+        <span>画質プリセット</span>
         <select
           value={activeQualityPreset?.id ?? "quality-custom"}
           disabled={locked}
@@ -558,7 +558,7 @@ export const LiveSetupScreen = ({
             }
           }}
         >
-          {!activeQualityPreset ? <option value="quality-custom">Custom</option> : null}
+          {!activeQualityPreset ? <option value="quality-custom">カスタム</option> : null}
           {qualityProfiles.map((quality) => {
             const appliedQuality = selectQualityPresetPreservingOrientation(profile.quality, quality);
             return (
@@ -571,10 +571,10 @@ export const LiveSetupScreen = ({
       </label>
 
       <fieldset className="quality-custom-settings" disabled={locked}>
-        <legend>Custom quality</legend>
+        <legend>カスタム画質</legend>
         <div className="quality-orientation-control">
-          <span>Orientation</span>
-          <div className="quality-orientation-buttons" role="radiogroup" aria-label="stream orientation">
+          <span>画面の向き</span>
+          <div className="quality-orientation-buttons" role="radiogroup" aria-label="配信画面の向き">
             <button
               className={`segmented-button ${qualityOrientation === "landscape" ? "active" : ""}`}
               type="button"
@@ -583,7 +583,7 @@ export const LiveSetupScreen = ({
               onClick={() => updateQualityOrientation("landscape")}
             >
               <RectangleHorizontal size={16} />
-              Landscape
+              横画面
             </button>
             <button
               className={`segmented-button ${qualityOrientation === "portrait" ? "active" : ""}`}
@@ -593,13 +593,13 @@ export const LiveSetupScreen = ({
               onClick={() => updateQualityOrientation("portrait")}
             >
               <RectangleVertical size={16} />
-              Portrait
+              縦画面
             </button>
           </div>
         </div>
         <div className="quality-custom-grid">
           <label className="field">
-            <span>Resolution</span>
+            <span>解像度</span>
             <select
               value={activeQualityResolution?.id ?? "current"}
               onChange={(event) => {
@@ -623,7 +623,7 @@ export const LiveSetupScreen = ({
           </label>
 
           <label className="field">
-            <span>Frame rate</span>
+            <span>フレームレート</span>
             <select
               value={profile.quality.fps}
               onChange={(event) =>
@@ -640,7 +640,7 @@ export const LiveSetupScreen = ({
 
           <label className="field quality-range-field">
             <span>
-              Video bitrate
+              映像ビットレート
               <output>{profile.quality.videoBitrateKbps} kbps</output>
             </span>
             <input
@@ -655,7 +655,7 @@ export const LiveSetupScreen = ({
 
           <label className="field quality-range-field">
             <span>
-              Audio bitrate
+              音声ビットレート
               <output>{profile.quality.audioBitrateKbps} kbps</output>
             </span>
             <input
@@ -672,23 +672,23 @@ export const LiveSetupScreen = ({
 
       <div className="quality-readout" aria-live="polite">
         <span>
-          <small>Output</small>
+          <small>出力</small>
           <strong>{profile.quality.width}x{profile.quality.height}</strong>
         </span>
         <span>
-          <small>Frame rate</small>
+          <small>フレームレート</small>
           <strong>{profile.quality.fps} fps</strong>
         </span>
         <span>
-          <small>Video</small>
+          <small>映像</small>
           <strong>{profile.quality.videoBitrateKbps} kbps</strong>
         </span>
         <span>
-          <small>Audio</small>
+          <small>音声</small>
           <strong>{profile.quality.audioBitrateKbps} kbps</strong>
         </span>
         <span>
-          <small>Upload target</small>
+          <small>推奨上り帯域</small>
           <strong>{estimatedUploadKbps} kbps</strong>
         </span>
       </div>
@@ -696,19 +696,19 @@ export const LiveSetupScreen = ({
       {platformQualityTarget ? (
         <section
           className={`platform-quality-recommendation ${platformQualityRecommendation.status}`}
-          aria-label={`${platformQualityRecommendation.platformLabel} quality recommendation`}
+          aria-label={`${platformQualityRecommendation.platformLabel}の画質推奨設定`}
           aria-live="polite"
         >
           <div className="platform-quality-header">
-            <span>{platformQualityRecommendation.platformLabel} target</span>
-            <strong>{platformQualityRecommendation.status === "matched" ? "MATCHED" : "TUNE"}</strong>
+            <span>{platformQualityRecommendation.platformLabel}の推奨設定</span>
+            <strong>{platformQualityRecommendation.status === "matched" ? "適用済み" : "要調整"}</strong>
           </div>
           <div className="platform-quality-target">
             <span>{platformQualityTarget.width}x{platformQualityTarget.height}</span>
             <span>{platformQualityTarget.fps} fps</span>
-            <span>Video {platformQualityTarget.videoBitrateKbps} kbps</span>
-            <span>Audio {platformQualityTarget.audioBitrateKbps} kbps</span>
-            <span>Upload {platformQualityRecommendation.estimatedUploadKbps} kbps</span>
+            <span>映像 {platformQualityTarget.videoBitrateKbps} kbps</span>
+            <span>音声 {platformQualityTarget.audioBitrateKbps} kbps</span>
+            <span>上り帯域 {platformQualityRecommendation.estimatedUploadKbps} kbps</span>
           </div>
           <small>{platformQualityRecommendation.sourceLabel}</small>
           <p>{platformQualityRecommendation.summary}</p>
@@ -727,8 +727,8 @@ export const LiveSetupScreen = ({
           >
             <Gauge size={15} />
             {platformQualityRecommendation.status === "matched"
-              ? `${platformQualityRecommendation.platformLabel} target matched`
-              : `Apply ${platformQualityRecommendation.platformLabel} target`}
+              ? `${platformQualityRecommendation.platformLabel}の推奨設定を適用済み`
+              : `${platformQualityRecommendation.platformLabel}の推奨設定を適用`}
           </button>
         </section>
       ) : null}
@@ -755,11 +755,11 @@ export const LiveSetupScreen = ({
       <div className={`readiness-card ${readiness.canStart ? "ready" : "blocked"}`}>
         <div className="readiness-card-header">
           <ShieldCheck size={16} />
-          <span>{readiness.canStart ? "Start checks passed" : "Start checks need attention"}</span>
+          <span>{readiness.canStart ? "配信開始前チェック: 問題なし" : "配信開始前チェック: 要確認"}</span>
         </div>
         <div className="readiness-list">
           {readiness.issues.length === 0 ? (
-            <span className="readiness-empty">No blocking issues found.</span>
+            <span className="readiness-empty">配信開始を妨げる問題は見つかりませんでした</span>
           ) : (
             readiness.issues.map((issue) => (
               <span key={issue.code} className={`readiness-issue ${issue.severity}`}>
@@ -784,7 +784,7 @@ const YouTubeTransitionPreflightList = ({
   <div className="youtube-transition-preflights">
     {reports.map(({ transitionStatus, report }) => (
       <span key={transitionStatus} className={`youtube-transition-preflight ${report.status}`}>
-        {transitionStatus === "testing" ? "Test" : transitionStatus === "live" ? "Live" : "Complete"}:{" "}
+        {transitionStatus === "testing" ? "テスト" : transitionStatus === "live" ? "ライブ" : "終了"}:{" "}
         {report.issues[0]?.message ?? report.summary}
       </span>
     ))}
@@ -793,11 +793,11 @@ const YouTubeTransitionPreflightList = ({
 
 const formatStatusCheckedAt = (value: string): string => {
   if (!value) {
-    return "never";
+    return "未確認";
   }
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) {
-    return "invalid";
+    return "日時が不正";
   }
   return new Date(timestamp).toLocaleString();
 };
