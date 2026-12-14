@@ -27,3 +27,8 @@
 
 # Keep the only class allowed to reference java.nio.file (absent below API 26) from being inlined or merged.
 -keep class com.mobilelivecaster.streaming.LayeredRigNioDirectoryReader { *; }
+
+# Signalsmith voice pitch JNI entry points bind to this class's binary and method names.
+-keep class com.mobilelivecaster.streaming.SignalsmithVoicePitchNative {
+    native <methods>;
+}

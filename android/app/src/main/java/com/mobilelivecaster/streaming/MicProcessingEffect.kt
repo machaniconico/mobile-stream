@@ -22,19 +22,59 @@ internal data class BroadcastAudioProcessingResult(
     val timelineOffsetUs: Long
 )
 
-class MicProcessingEffect(
+class MicProcessingEffect internal constructor(
     context: Context,
     @Volatile private var settings: MicEffectsProfile,
     @Volatile private var broadcastMixer: BroadcastMixerProfile = BroadcastMixerProfile(),
     private val sampleRate: Int = 44100,
     private val isStereo: Boolean = true,
-    private val broadcastTimelineAlignmentEnabled: Boolean = true
+    private val broadcastTimelineAlignmentEnabled: Boolean = true,
+    blockPitchEngineFactory: ((Int, Int, Int) -> BlockVoicePitchEngine?)?,
+    blockPitchEngineUnavailableReason: String = "build-flag-disabled"
 ) : CustomAudioEffect() {
+    constructor(
+        context: Context,
+        settings: MicEffectsProfile,
+        broadcastMixer: BroadcastMixerProfile = BroadcastMixerProfile(),
+        sampleRate: Int = 44100,
+        isStereo: Boolean = true,
+        broadcastTimelineAlignmentEnabled: Boolean = true
+    ) : this(
+        context,
+        settings,
+        broadcastMixer,
+        sampleRate,
+        isStereo,
+        broadcastTimelineAlignmentEnabled,
+        blockPitchEngineFactory = null
+    )
+
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val channelMask = if (isStereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
     private val channelCount = if (isStereo) 2 else 1
-    private val pcmProcessor = MicPcmProcessor(sampleRate, channelCount)
+    // The voice pitch engine is latched once per session; later profile updates never switch it.
+    private val voicePitchEngineRequestedAtStart = settings.voicePitchEngine == VOICE_PITCH_ENGINE_SIGNALSMITH
+    private val blockPitchEngine: BlockVoicePitchEngine? =
+        if (voicePitchEngineRequestedAtStart && broadcastTimelineAlignmentEnabled) {
+            blockPitchEngineFactory?.invoke(
+                sampleRate,
+                channelCount,
+                SignalsmithVoicePitchEngine.maximumBlockFrames(sampleRate)
+            )
+        } else {
+            null
+        }
+    private val voicePitchEngineActive =
+        if (blockPitchEngine != null) VOICE_PITCH_ENGINE_SIGNALSMITH else VOICE_PITCH_ENGINE_LEGACY
+    private val voicePitchEngineFallbackReason = when {
+        !voicePitchEngineRequestedAtStart -> ""
+        !broadcastTimelineAlignmentEnabled -> "publisher-unsupported"
+        blockPitchEngineFactory == null -> blockPitchEngineUnavailableReason
+        blockPitchEngine == null -> "engine-create-failed"
+        else -> ""
+    }
+    private val pcmProcessor = MicPcmProcessor(sampleRate, channelCount, blockPitchEngine)
     private val broadcastSidechainDucker = BroadcastSidechainDucker(
         sampleRate = sampleRate,
         channelCount = channelCount,
@@ -534,7 +574,16 @@ class MicProcessingEffect(
             broadcastAppAudioVolume = currentMixer.appAudio.volume,
             broadcastAppAudioMuted = currentMixer.appAudio.muted,
             broadcastChatReadoutVolume = currentMixer.chatReadout.volume,
-            broadcastChatReadoutMuted = currentMixer.chatReadout.muted
+            broadcastChatReadoutMuted = currentMixer.chatReadout.muted,
+            micEffectsVoicePitchEngineRequested =
+                if (currentSettings.voicePitchEngine == VOICE_PITCH_ENGINE_SIGNALSMITH) {
+                    VOICE_PITCH_ENGINE_SIGNALSMITH
+                } else {
+                    VOICE_PITCH_ENGINE_LEGACY
+                },
+            micEffectsVoicePitchEngineActive = voicePitchEngineActive,
+            micEffectsVoicePitchEngineFallbackReason = voicePitchEngineFallbackReason,
+            micEffectsVoicePitchEngineFailureCount = pcmProcessor.blockPitchEngineFailureCount
         )
     }
 
@@ -635,6 +684,7 @@ class MicProcessingEffect(
         synchronized(monitorTrackLock) {
             releaseMonitorTrackLocked(discardPendingAudio = false)
         }
+        pcmProcessor.close()
     }
 
     private fun writeMonitor(processed: ByteArray, startFrame: Int) {
@@ -1502,6 +1552,8 @@ class MicProcessingEffect(
         const val MONITOR_ROUTE_PROBE_FRAMES = 64
         const val MONITOR_TRACK_TARGET_BUFFER_DURATION_MS = 60
         const val MONITOR_BACKLOG_MAX_DURATION_MS = 120
+        const val VOICE_PITCH_ENGINE_LEGACY = "legacy"
+        const val VOICE_PITCH_ENGINE_SIGNALSMITH = "signalsmith"
     }
 }
 

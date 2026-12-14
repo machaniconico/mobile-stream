@@ -24,7 +24,8 @@ internal data class MicPcmProcessingStats(
 
 internal class MicPcmProcessor(
     private val sampleRate: Int,
-    private val channelCount: Int
+    private val channelCount: Int,
+    private val blockPitchEngine: BlockVoicePitchEngine? = null
 ) {
     private val robotStep: Float
     private val detectorReleaseCoefficient: Float
@@ -157,12 +158,17 @@ internal class MicPcmProcessor(
     }
 
     fun appliedAlgorithmicLatencyFrames(): Int =
-        if (pitchProcessingEnabled) (pitchMinimumDelayFrames + pitchMaximumDelayFrames) / 2 else 0
+        if (pitchProcessingEnabled) nominalPitchAlgorithmicLatencyFrames() else 0
 
     fun nominalPitchAlgorithmicLatencyFrames(): Int =
-        (pitchMinimumDelayFrames + pitchMaximumDelayFrames) / 2
+        if (blockPitchEngine != null) {
+            blockPitchLatencyFrames
+        } else {
+            (pitchMinimumDelayFrames + pitchMaximumDelayFrames) / 2
+        }
 
-    fun maximumPitchDelayFrames(): Int = pitchMaximumDelayFrames
+    fun maximumPitchDelayFrames(): Int =
+        if (blockPitchEngine != null) blockPitchLatencyFrames else pitchMaximumDelayFrames
 
     fun process(
         pcmBuffer: ByteArray,
@@ -254,6 +260,26 @@ internal class MicPcmProcessor(
         var compressedSamples = 0
         var maximumCompressorGainReductionDb = 0f
         var pitchWarmupFrames = 0
+
+        if (blockPitchEngine != null && pitchProcessingEnabled) {
+            return processWithBlockPitchEngine(
+                pcmBuffer = pcmBuffer,
+                gain = gain,
+                gateOpenThreshold = gateOpenThreshold,
+                compressorEnabled = compressorEnabled,
+                compressorRatio = compressorRatio,
+                compressorThresholdDb = compressorThresholdDb,
+                compressorKneeDb = compressorKneeDb,
+                compressorAttackCoefficient = compressorAttackCoefficient,
+                compressorReleaseCoefficient = compressorReleaseCoefficient,
+                compressorMakeupGain = compressorMakeupGain,
+                pitchSemitones = pitchSemitones,
+                reverbMix = reverbMix,
+                resolvedOutputVolume = resolvedOutputVolume,
+                isBrightPreset = isBrightPreset,
+                isRobotPreset = isRobotPreset
+            )
+        }
 
         while (sampleIndex < completeSampleCount) {
             if (currentFrameSampleCount == 0) {
@@ -368,6 +394,210 @@ internal class MicPcmProcessor(
         )
     }
 
+    // Block pitch engine path. Kept after the legacy sample loop so the legacy
+    // stage order and output stay untouched when no engine is attached.
+    private val blockPitchLatencyFrames = blockPitchEngine?.latencyFrames ?: 0
+    private var blockPitchScratch = FloatArray(
+        if (blockPitchEngine != null) {
+            SignalsmithVoicePitchEngine.maximumBlockFrames(sampleRate) * channelCount
+        } else {
+            0
+        }
+    )
+    private var blockPitchResetPending = true
+    private var blockPitchWarmupProcessedFrames = 0
+    private var blockPitchEngineClosed = false
+
+    var blockPitchEngineFailureCount = 0
+        private set
+
+    /** Releases the block pitch engine once; later pitch-configured audio is silenced. */
+    fun close() {
+        if (blockPitchEngineClosed) {
+            return
+        }
+        blockPitchEngineClosed = true
+        blockPitchEngine?.close()
+    }
+
+    private fun processWithBlockPitchEngine(
+        pcmBuffer: ByteArray,
+        gain: Float,
+        gateOpenThreshold: Float,
+        compressorEnabled: Boolean,
+        compressorRatio: Float,
+        compressorThresholdDb: Float,
+        compressorKneeDb: Float,
+        compressorAttackCoefficient: Float,
+        compressorReleaseCoefficient: Float,
+        compressorMakeupGain: Float,
+        pitchSemitones: Float,
+        reverbMix: Float,
+        resolvedOutputVolume: Float,
+        isBrightPreset: Boolean,
+        isRobotPreset: Boolean
+    ): MicPcmProcessingStats {
+        val engine = blockPitchEngine
+        val frameCount = pcmBuffer.size / PCM_BYTES_PER_SAMPLE / channelCount
+        val sampleCount = frameCount * channelCount
+        // A trailing incomplete frame (and any odd byte) is silenced and never carried.
+        pcmBuffer.fill(0, sampleCount * PCM_BYTES_PER_SAMPLE, pcmBuffer.size)
+        currentFrameSampleCount = 0
+        if (engine == null || blockPitchEngineClosed) {
+            pcmBuffer.fill(0)
+            return MicPcmProcessingStats(
+                processedSamples = 0,
+                gatedSamples = 0,
+                limitedSamples = 0,
+                pitchWarmupFrames = frameCount,
+                pitchAlignmentReady = false
+            )
+        }
+        if (blockPitchResetPending) {
+            engine.reset()
+            engine.setSemitones(pitchSemitones)
+            blockPitchWarmupProcessedFrames = 0
+            blockPitchResetPending = false
+        }
+        if (blockPitchScratch.size < sampleCount) {
+            blockPitchScratch = FloatArray(sampleCount)
+        }
+        val scratch = blockPitchScratch
+        var gatedSamples = 0
+        var limitedSamples = 0
+        var compressedSamples = 0
+        var maximumCompressorGainReductionDb = 0f
+        var pitchWarmupFrames = 0
+
+        var sampleIndex = 0
+        repeat(frameCount) {
+            currentFramePeak = 0f
+            currentFrameGateGain = gateGain
+            currentFrameCompressorPeak = 0f
+            currentFrameCompressorGain = compressorGain
+            for (channelIndex in 0 until channelCount) {
+                val inputNormalized =
+                    readPcm16(pcmBuffer, sampleIndex * PCM_BYTES_PER_SAMPLE) / PCM_NORMALIZATION_SCALE
+                if (inputNormalized.isFinite()) {
+                    currentFramePeak = maxOf(currentFramePeak, abs(inputNormalized))
+                }
+                var normalized = inputNormalized * currentFrameGateGain
+                if (currentFrameGateGain < 1f - GATE_UNITY_EPSILON) {
+                    gatedSamples += 1
+                }
+                normalized *= gain
+                if (eqProcessingEnabled) {
+                    normalized = processEq(normalized, channelIndex)
+                }
+                if (compressorEnabled) {
+                    if (normalized.isFinite()) {
+                        currentFrameCompressorPeak = maxOf(currentFrameCompressorPeak, abs(normalized))
+                    }
+                    val appliedGain = currentFrameCompressorGain.coerceIn(0f, 1f)
+                    normalized *= appliedGain
+                    if (appliedGain < 1f - COMPRESSOR_UNITY_EPSILON) {
+                        compressedSamples += 1
+                        maximumCompressorGainReductionDb = maxOf(
+                            maximumCompressorGainReductionDb,
+                            compressorGainReductionDb(appliedGain)
+                        )
+                    }
+                    normalized *= compressorMakeupGain
+                }
+                normalized = when {
+                    isBrightPreset -> normalized + normalized * abs(normalized) * 0.16f
+                    isRobotPreset -> {
+                        if (channelIndex == 0) {
+                            robotPhase = (robotPhase + robotStep) % (2f * PI.toFloat())
+                        }
+                        normalized * (0.55f + 0.45f * sin(robotPhase.toDouble()).toFloat())
+                    }
+                    else -> normalized
+                }
+                scratch[sampleIndex] = normalized
+                sampleIndex += 1
+            }
+            updateGate(currentFramePeak, gateOpenThreshold)
+            updateCompressor(
+                framePeak = currentFrameCompressorPeak,
+                enabled = compressorEnabled,
+                ratio = compressorRatio,
+                thresholdDb = compressorThresholdDb,
+                kneeDb = compressorKneeDb,
+                attackCoefficient = compressorAttackCoefficient,
+                releaseCoefficient = compressorReleaseCoefficient
+            )
+        }
+
+        if (frameCount > 0 && !engine.processInterleaved(scratch, frameCount)) {
+            // Never fall back to the dry microphone: silence the whole callback and restart.
+            pcmBuffer.fill(0)
+            engine.reset()
+            blockPitchWarmupProcessedFrames = 0
+            blockPitchEngineFailureCount += 1
+            return MicPcmProcessingStats(
+                processedSamples = sampleCount,
+                gatedSamples = gatedSamples,
+                limitedSamples = 0,
+                compressedSamples = compressedSamples,
+                maximumCompressorGainReductionDb = maximumCompressorGainReductionDb,
+                pitchWarmupFrames = frameCount,
+                pitchAlignmentReady = false
+            )
+        }
+
+        sampleIndex = 0
+        repeat(frameCount) {
+            val frameWarmupRequired = blockPitchWarmupProcessedFrames < blockPitchLatencyFrames
+            for (channelIndex in 0 until channelCount) {
+                var normalized = boundedFinite(scratch[sampleIndex], DSP_STATE_LIMIT)
+                if (reverbProcessingEnabled) {
+                    normalized = processReverb(normalized, channelIndex, reverbMix)
+                }
+                if (frameWarmupRequired) {
+                    normalized = 0f
+                }
+                if (abs(normalized) > NativeAudioSoftLimiter.KNEE_START) {
+                    limitedSamples += 1
+                }
+                normalized = softLimit(normalized) * resolvedOutputVolume
+                val output = (
+                    normalized.coerceIn(
+                        -NativeAudioSoftLimiter.TRUE_PEAK_CEILING,
+                        NativeAudioSoftLimiter.TRUE_PEAK_CEILING
+                    ) * Short.MAX_VALUE
+                    ).toInt().coerceIn(
+                    -NativeAudioSoftLimiter.PCM16_CEILING_SAMPLE,
+                    NativeAudioSoftLimiter.PCM16_CEILING_SAMPLE
+                ).toShort()
+                val byteIndex = sampleIndex * PCM_BYTES_PER_SAMPLE
+                pcmBuffer[byteIndex] = (output.toInt() and 0xff).toByte()
+                pcmBuffer[byteIndex + 1] = ((output.toInt() shr 8) and 0xff).toByte()
+                sampleIndex += 1
+            }
+            if (frameWarmupRequired) {
+                pitchWarmupFrames += 1
+                blockPitchWarmupProcessedFrames += 1
+            }
+            if (reverbProcessingEnabled) {
+                reverbWriteFrame += 1
+                if (reverbWriteFrame == reverbRingFrameCount) {
+                    reverbWriteFrame = 0
+                }
+            }
+        }
+
+        return MicPcmProcessingStats(
+            processedSamples = sampleCount,
+            gatedSamples = gatedSamples,
+            limitedSamples = limitedSamples,
+            compressedSamples = compressedSamples,
+            maximumCompressorGainReductionDb = maximumCompressorGainReductionDb,
+            pitchWarmupFrames = pitchWarmupFrames,
+            pitchAlignmentReady = blockPitchWarmupProcessedFrames >= blockPitchLatencyFrames
+        )
+    }
+
     private fun prepareGate(gateOpenThreshold: Float) {
         val requestedGeneration = gateResetGeneration.get()
         if (
@@ -423,6 +653,7 @@ internal class MicPcmProcessor(
         }
 
         resetDspState()
+        blockPitchResetPending = true
         configureEq(eqLowDb, eqMidDb, eqHighDb)
         configurePitch(pitchSemitones)
         reverbProcessingEnabled = reverbMix > 0f

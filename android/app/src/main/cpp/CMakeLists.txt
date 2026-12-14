@@ -18,3 +18,21 @@ if(ANDROID)
     target_link_libraries(livecaster_package_store PRIVATE live2d_package_store_posix)
     target_compile_options(livecaster_package_store PRIVATE -Wall -Wextra -Werror)
 endif()
+
+option(MLC_VOICE_PITCH_SIGNALSMITH "Build the Signalsmith Stretch voice pitch JNI library" OFF)
+
+if(MLC_VOICE_PITCH_SIGNALSMITH AND ANDROID)
+    set(MLC_VOICE_PITCH_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../..")
+    set(MLC_VOICE_PITCH_SHARED_DIR "${MLC_VOICE_PITCH_REPO_ROOT}/shared/cpp/voice-pitch")
+    set(MLC_VOICE_PITCH_SIGNALSMITH_DIR "${MLC_VOICE_PITCH_REPO_ROOT}/third_party/signalsmith")
+    add_library(livecaster_voice_pitch SHARED
+        VoicePitchJni.cpp
+        "${MLC_VOICE_PITCH_SHARED_DIR}/MlcVoicePitchShifter.cpp")
+    target_include_directories(livecaster_voice_pitch PRIVATE "${MLC_VOICE_PITCH_SHARED_DIR}")
+    target_include_directories(livecaster_voice_pitch SYSTEM PRIVATE
+        "${MLC_VOICE_PITCH_SIGNALSMITH_DIR}/signalsmith-stretch/include"
+        "${MLC_VOICE_PITCH_SIGNALSMITH_DIR}/signalsmith-linear/include")
+    target_compile_features(livecaster_voice_pitch PRIVATE cxx_std_17)
+    target_compile_options(livecaster_voice_pitch PRIVATE -Wall -Wextra -Werror)
+    target_link_options(livecaster_voice_pitch PRIVATE "-Wl,-z,max-page-size=16384")
+endif()
