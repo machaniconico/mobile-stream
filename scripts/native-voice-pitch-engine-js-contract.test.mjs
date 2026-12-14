@@ -77,9 +77,22 @@ describe("native voice pitch engine js contract", () => {
     expect(gradle.split("\n").map((line) => line.trim())).toContain(GRADLE_BUILD_CONFIG_LINE);
   });
 
-  it("ios does not expose the signalsmith flag yet", () => {
+  it("ios exposes the signalsmith flag through a dedicated constants type", () => {
     const bridge = read("ios/MobileLiveCaster/LiveCasterBridge.swift");
-    expect(bridge).not.toContain(SIGNALSMITH_FLAG_KEY);
+    const constantsStart = bridge.indexOf("constantsToExport(");
+    expect(constantsStart, "constantsToExport declaration").toBeGreaterThanOrEqual(0);
+    expect(
+      bridge.slice(constantsStart).includes("LiveCasterVoicePitchFeature.constants()"),
+      "constantsToExport must merge LiveCasterVoicePitchFeature.constants()"
+    ).toBe(true);
+
+    const feature = read("ios/MobileLiveCaster/LiveCasterVoicePitchFeature.swift");
+    const iosKey = /signalsmithEnabledConstantKey\s*=\s*"([^"]+)"/.exec(feature)?.[1];
+    expect(iosKey).toBe(SIGNALSMITH_FLAG_KEY);
+
+    const js = read("src/domain/voicePitchEngine.ts");
+    const jsKey = /VOICE_PITCH_SIGNALSMITH_ENABLED_CONSTANT\s*=\s*"([^"]+)"/.exec(js)?.[1];
+    expect(iosKey).toBe(jsKey);
   });
 
   it("both gate implementations define the voice pitch issue", () => {

@@ -1204,6 +1204,7 @@ struct BroadcastMicEffectsConfiguration: Equatable {
     let monitorEnabled: Bool
     let monitorVolume: Float
     let monitorHeadphonesOnly: Bool
+    let voicePitchEngine: String
 
     init(payload: [String: Any]?) {
         enabled = Self.boolValue(payload?["enabled"], fallback: false)
@@ -1232,6 +1233,7 @@ struct BroadcastMicEffectsConfiguration: Equatable {
         monitorEnabled = Self.boolValue(payload?["monitorEnabled"], fallback: false)
         monitorVolume = Self.floatValue(payload?["monitorVolume"], fallback: 0.45, range: 0...1)
         monitorHeadphonesOnly = Self.boolValue(payload?["monitorHeadphonesOnly"], fallback: true)
+        voicePitchEngine = Self.normalizedVoicePitchEngine(payload?["voicePitchEngine"])
     }
 
     func asDictionary() -> [String: Any] {
@@ -1259,10 +1261,35 @@ struct BroadcastMicEffectsConfiguration: Equatable {
             "eqHighDb": eqHighDb,
             "voicePitchSemitones": voicePitchSemitones,
             "reverbMix": reverbMix,
+            "voicePitchEngine": voicePitchEngine,
             "monitorEnabled": monitorEnabled,
             "monitorVolume": monitorVolume,
             "monitorHeadphonesOnly": monitorHeadphonesOnly
         ]
+    }
+
+    static func normalizedVoicePitchEngine(_ value: Any?) -> String {
+        (value as? String) == "signalsmith" ? "signalsmith" : "legacy"
+    }
+
+    static var voicePitchSignalsmithCompiled: Bool {
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        return true
+#else
+        return false
+#endif
+    }
+
+    static func initialVoicePitchEngineResolution(
+        requested: String,
+        signalsmithCompiled: Bool
+    ) -> (active: String, fallbackReason: String) {
+        guard requested == "signalsmith" else {
+            return (active: "legacy", fallbackReason: "")
+        }
+        return signalsmithCompiled
+            ? (active: "signalsmith", fallbackReason: "")
+            : (active: "legacy", fallbackReason: "build-flag-disabled")
     }
 
     private static func stringValue(_ value: Any?, fallback: String) -> String {
@@ -2377,6 +2404,9 @@ fileprivate struct BroadcastMicrophoneProcessingResult: Equatable {
     let alignmentWarmupFrames: Int
     let alignmentWarmupDiscardFrames: Int
     let alignmentReady: Bool
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+    var blockPitchEngineFailures: Int = 0
+#endif
 }
 
 fileprivate enum BroadcastAudioSoftLimiter {
@@ -2676,6 +2706,10 @@ struct BroadcastAudioEncoderStats: Equatable {
     private(set) var micEffectsAlignmentWarmupFrames = 0
     private(set) var micEffectsAppAudioAligned = false
     private(set) var micEffectsTimestampAdjusted = false
+    private(set) var micEffectsVoicePitchEngineRequested = "legacy"
+    private(set) var micEffectsVoicePitchEngineActive = "legacy"
+    private(set) var micEffectsVoicePitchEngineFallbackReason = ""
+    private(set) var micEffectsVoicePitchEngineFailureCount = 0
     private(set) var monitorEnabled = false
     private(set) var monitorRunning = false
     private(set) var monitorVolume: Float = 0
@@ -2795,6 +2829,14 @@ struct BroadcastAudioEncoderStats: Equatable {
         monitorLastRecoveryReason = ""
         monitorLastRecoveryAt = 0
         monitorSuspended = false
+        let voicePitchEngineResolution = BroadcastMicEffectsConfiguration.initialVoicePitchEngineResolution(
+            requested: configuration.voicePitchEngine,
+            signalsmithCompiled: BroadcastMicEffectsConfiguration.voicePitchSignalsmithCompiled
+        )
+        micEffectsVoicePitchEngineRequested = configuration.voicePitchEngine
+        micEffectsVoicePitchEngineActive = voicePitchEngineResolution.active
+        micEffectsVoicePitchEngineFallbackReason = voicePitchEngineResolution.fallbackReason
+        micEffectsVoicePitchEngineFailureCount = 0
     }
 
     mutating func updateMicEffectsConfiguration(_ configuration: BroadcastMicEffectsConfiguration) {
@@ -2840,6 +2882,22 @@ struct BroadcastAudioEncoderStats: Equatable {
             monitorEstimatedLatencyMs = 0
             monitorLatencySource = ""
         }
+        micEffectsVoicePitchEngineRequested = configuration.voicePitchEngine
+    }
+
+    mutating func recordVoicePitchEngineResolution(active: String, fallbackReason: String) {
+        micEffectsVoicePitchEngineActive = active
+        micEffectsVoicePitchEngineFallbackReason = fallbackReason
+    }
+
+    mutating func recordVoicePitchEngineFailures(_ count: Int) {
+        let maximumFailureCount = 2_147_483_647
+        guard count > 0 else {
+            return
+        }
+        micEffectsVoicePitchEngineFailureCount = count >= maximumFailureCount - micEffectsVoicePitchEngineFailureCount
+            ? maximumFailureCount
+            : micEffectsVoicePitchEngineFailureCount + count
     }
 
     fileprivate mutating func recordDucking(
@@ -3088,6 +3146,10 @@ struct BroadcastAudioEncoderStats: Equatable {
                 "alignmentWarmupFrames": micEffectsAlignmentWarmupFrames,
                 "appAudioAligned": micEffectsAppAudioAligned,
                 "timestampAdjusted": micEffectsTimestampAdjusted,
+                "voicePitchEngineRequested": micEffectsVoicePitchEngineRequested,
+                "voicePitchEngineActive": micEffectsVoicePitchEngineActive,
+                "voicePitchEngineFallbackReason": micEffectsVoicePitchEngineFallbackReason,
+                "voicePitchEngineFailureCount": micEffectsVoicePitchEngineFailureCount,
                 "monitor": [
                     "enabled": monitorEnabled,
                     "running": monitorRunning,
@@ -6365,6 +6427,225 @@ private final class BroadcastMicrophoneProcessor {
         pitchShifter = nil
         roomReverb = nil
     }
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+
+    private var blockEngineScratch: [Float] = []
+    private weak var blockEngineInUse: BroadcastBlockVoicePitchEngine?
+    private var blockEngineNeedsReset = true
+    private var blockEngineWarmupElapsedFrames = 0
+
+    func blockEngineAppliedLatencyFrames(engine: BroadcastBlockVoicePitchEngine?) -> Int {
+        guard pitchShiftEnabled, let engine else {
+            return 0
+        }
+        return engine.latencyFrames
+    }
+
+    func processWithBlockEngine(
+        _ samples: [Float],
+        channelCount: Int,
+        sampleRate: Double,
+        engine: BroadcastBlockVoicePitchEngine?
+    ) -> BroadcastMicrophoneProcessingResult {
+        guard configuration.enabled, !samples.isEmpty, pitchShiftEnabled else {
+            return process(samples, channelCount: channelCount, sampleRate: sampleRate)
+        }
+        let frameCount = samples.count / max(channelCount, 1)
+        guard let engine else {
+            return blockEngineSilence(sampleCount: samples.count, frameCount: frameCount, latencyFrames: 0, failures: 0)
+        }
+        let formatMatches = channelCount == engine.channelCount &&
+            sampleRate.isFinite &&
+            sampleRate > 0 &&
+            sampleRate < 1_000_000_000 &&
+            Int(sampleRate.rounded()) == engine.sampleRate
+        guard formatMatches else {
+            blockEngineNeedsReset = true
+            return blockEngineSilence(
+                sampleCount: samples.count,
+                frameCount: frameCount,
+                latencyFrames: engine.latencyFrames,
+                failures: 1
+            )
+        }
+        if processingSampleRate == 0 || blockEngineNeedsReset || blockEngineInUse !== engine {
+            engine.reset()
+            engine.setSemitones(configuration.voicePitchSemitones)
+            blockEngineInUse = engine
+            blockEngineNeedsReset = false
+            blockEngineWarmupElapsedFrames = 0
+        }
+
+        let resolvedSampleRate = Self.resolveSampleRate(sampleRate)
+        let robotStep = Float(2.0 * Double.pi * 32.0 / resolvedSampleRate)
+        let envelopeReleaseCoefficient = Float(
+            Darwin.exp(-1.0 / (Self.gateEnvelopeReleaseSeconds * resolvedSampleRate))
+        )
+        let gateHoldFrames = max(Int((Self.gateHoldSeconds * resolvedSampleRate).rounded()), 1)
+        let gateAttackStep = Float(1.0 / max(Self.gateAttackSeconds * resolvedSampleRate, 1.0))
+        let gateReleaseStep = Float(1.0 / max(Self.gateReleaseSeconds * resolvedSampleRate, 1.0))
+        let compressorAttackCoefficient = Float(
+            Darwin.exp(-1.0 / (resolvedCompressorAttackSeconds * resolvedSampleRate))
+        )
+        let compressorReleaseCoefficient = Float(
+            Darwin.exp(-1.0 / (resolvedCompressorReleaseSeconds * resolvedSampleRate))
+        )
+        if partialFrameSampleCount > 0 {
+            resetPartialFrame()
+        }
+        processingSampleRate = resolvedSampleRate
+        prepareExtendedEffects(sampleRate: resolvedSampleRate, channelCount: channelCount)
+
+        let sampleCount = frameCount * channelCount
+        if blockEngineScratch.count < sampleCount {
+            blockEngineScratch = [Float](repeating: 0, count: sampleCount)
+        }
+        var gatedSamples = 0
+        var compressedSamples = 0
+        var maximumCompressorGainReductionDb: Float = 0
+
+        // Pre-pitch stages, frame by frame: gate, gain, equalizer, compressor, preset.
+        for frame in 0..<frameCount {
+            let frameGateGain = gateGain
+            let frameIsGated = frameGateGain < 1 - Self.gateUnityEpsilon
+            let frameCompressorGain = min(1, max(0, compressorGain))
+            var framePeak: Float = 0
+            var frameCompressorPeak: Float = 0
+            if configuration.presetId == "robot" {
+                robotPhase = (robotPhase + robotStep).truncatingRemainder(dividingBy: 2 * Float.pi)
+            }
+            for channel in 0..<channelCount {
+                let index = frame * channelCount + channel
+                let sample = samples[index]
+                let sanitizedSample = sample.isFinite ? sample : 0
+                framePeak = max(framePeak, abs(sanitizedSample))
+                var normalized = sanitizedSample * frameGateGain
+                if frameIsGated {
+                    gatedSamples += 1
+                }
+                normalized *= gain
+                if equalizerEnabled, let equalizer {
+                    normalized = equalizer.process(normalized, channel: channel)
+                }
+                if compressorEnabled {
+                    if normalized.isFinite {
+                        frameCompressorPeak = max(frameCompressorPeak, abs(normalized))
+                    }
+                    normalized *= frameCompressorGain
+                    if frameCompressorGain < 1 - Self.compressorUnityEpsilon {
+                        compressedSamples += 1
+                        maximumCompressorGainReductionDb = max(
+                            maximumCompressorGainReductionDb,
+                            Self.compressorGainReductionDb(frameCompressorGain)
+                        )
+                    }
+                    normalized *= compressorMakeupGain
+                }
+                switch configuration.presetId {
+                case "bright":
+                    normalized += normalized * abs(normalized) * 0.16
+                case "robot":
+                    normalized *= 0.55 + 0.45 * Float(Darwin.sin(Double(robotPhase)))
+                default:
+                    break
+                }
+                blockEngineScratch[index] = normalized
+            }
+            advanceGate(
+                framePeak: framePeak,
+                envelopeReleaseCoefficient: envelopeReleaseCoefficient,
+                gateHoldFrames: gateHoldFrames,
+                gateAttackStep: gateAttackStep,
+                gateReleaseStep: gateReleaseStep
+            )
+            advanceCompressor(
+                framePeak: frameCompressorPeak,
+                attackCoefficient: compressorAttackCoefficient,
+                releaseCoefficient: compressorReleaseCoefficient
+            )
+        }
+
+        let engineSucceeded = frameCount == 0 || blockEngineScratch.withUnsafeMutableBufferPointer { buffer -> Bool in
+            guard let baseAddress = buffer.baseAddress else {
+                return false
+            }
+            return engine.processInterleaved(baseAddress, frameCount: frameCount)
+        }
+        let latencyFrames = engine.latencyFrames
+        guard engineSucceeded else {
+            blockEngineNeedsReset = true
+            return blockEngineSilence(
+                sampleCount: samples.count,
+                frameCount: frameCount,
+                latencyFrames: latencyFrames,
+                failures: 1
+            )
+        }
+
+        // Post-pitch stages: reverb, warm-up silence, limiter. A trailing incomplete frame stays zero.
+        var processed = [Float](repeating: 0, count: samples.count)
+        var limitedSamples = 0
+        var alignmentWarmupDiscardFrames = 0
+        for frame in 0..<frameCount {
+            let warmingUp = blockEngineWarmupElapsedFrames < latencyFrames
+            for channel in 0..<channelCount {
+                let index = frame * channelCount + channel
+                let pitched = blockEngineScratch[index]
+                var normalized = pitched.isFinite ? pitched : 0
+                if reverbEnabled, let roomReverb {
+                    normalized = roomReverb.process(normalized, channel: channel)
+                }
+                if warmingUp {
+                    normalized = 0
+                }
+                if abs(normalized) > BroadcastAudioSoftLimiter.kneeStart {
+                    limitedSamples += 1
+                }
+                processed[index] = BroadcastAudioSoftLimiter.limit(normalized)
+            }
+            if warmingUp {
+                alignmentWarmupDiscardFrames += 1
+                blockEngineWarmupElapsedFrames += 1
+            }
+            roomReverb?.advanceFrame()
+        }
+
+        return BroadcastMicrophoneProcessingResult(
+            applied: true,
+            samples: processed,
+            gatedSamples: gatedSamples,
+            limitedSamples: limitedSamples,
+            compressedSamples: compressedSamples,
+            maximumCompressorGainReductionDb: maximumCompressorGainReductionDb,
+            algorithmicLatencyFrames: latencyFrames,
+            alignmentWarmupFrames: latencyFrames,
+            alignmentWarmupDiscardFrames: alignmentWarmupDiscardFrames,
+            alignmentReady: blockEngineWarmupElapsedFrames >= latencyFrames,
+            blockPitchEngineFailures: 0
+        )
+    }
+
+    private func blockEngineSilence(
+        sampleCount: Int,
+        frameCount: Int,
+        latencyFrames: Int,
+        failures: Int
+    ) -> BroadcastMicrophoneProcessingResult {
+        BroadcastMicrophoneProcessingResult(
+            applied: true,
+            samples: [Float](repeating: 0, count: sampleCount),
+            gatedSamples: 0,
+            limitedSamples: 0,
+            compressedSamples: 0,
+            maximumCompressorGainReductionDb: 0,
+            algorithmicLatencyFrames: latencyFrames,
+            alignmentWarmupFrames: latencyFrames,
+            alignmentWarmupDiscardFrames: frameCount,
+            alignmentReady: false,
+            blockPitchEngineFailures: failures
+        )
+    }
+#endif
 
     private func prepareExtendedEffects(sampleRate: Double, channelCount: Int) {
         guard
@@ -7891,6 +8172,9 @@ final class BroadcastAudioEncoder {
     private let mixerSoloFlushFrameThreshold = 2048
     private var appGain: Float
     private var microphoneGain: Float
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+    private let voicePitchEngineSession: BroadcastVoicePitchEngineSession
+#endif
 
     var stats: BroadcastAudioEncoderStats {
         statsLock.performLocked {
@@ -7909,6 +8193,22 @@ final class BroadcastAudioEncoder {
         microphoneProcessor = BroadcastMicrophoneProcessor(configuration: configuration.micEffects)
         microphoneMonitor = BroadcastMicrophoneMonitor(configuration: configuration.micEffects)
         microphoneDucker = BroadcastAudioDucker(configuration: configuration.micEffects)
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        let voicePitchEngineResolution = BroadcastMicEffectsConfiguration.initialVoicePitchEngineResolution(
+            requested: configuration.micEffects.voicePitchEngine,
+            signalsmithCompiled: BroadcastMicEffectsConfiguration.voicePitchSignalsmithCompiled
+        )
+        voicePitchEngineSession = BroadcastVoicePitchEngineSession(
+            signalsmithLatched: voicePitchEngineResolution.active == "signalsmith",
+            factory: { sampleRate, channelCount, maximumBlockFrames in
+                BroadcastSignalsmithVoicePitchEngine.createOrNil(
+                    sampleRate: sampleRate,
+                    channelCount: channelCount,
+                    maximumBlockFrames: maximumBlockFrames
+                )
+            }
+        )
+#endif
         currentStats.configureMicEffects(configuration.micEffects)
     }
 
@@ -8050,6 +8350,9 @@ final class BroadcastAudioEncoder {
         pitchAlignmentWarmupFrames = 0
         pitchAlignmentReady = true
         lastAlignedPresentationTimeSeconds = nil
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        voicePitchEngineSession.close()
+#endif
         let monitorSnapshot = microphoneMonitor.finish()
         recordDuckingSnapshotLocked()
         statsLock.performLocked {
@@ -8130,6 +8433,9 @@ final class BroadcastAudioEncoder {
         microphoneDucker.resetEnvelope()
         recordDuckingSnapshotLocked()
         pitchAlignmentReady = pitchAlgorithmicLatencyFrames == 0
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        voicePitchEngineSession.resetAlignment()
+#endif
         return discardedQueuedFrames
     }
 
@@ -8191,12 +8497,38 @@ final class BroadcastAudioEncoder {
             mBitsPerChannel: UInt32(MemoryLayout<Float>.size * 8),
             mReserved: 0
         )
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        switch voicePitchEngineSession.materialize(sampleRate: resolvedSampleRate, channelCount: mixerChannelCount) {
+        case .demotedToLegacy:
+            statsLock.performLocked {
+                self.currentStats.recordVoicePitchEngineResolution(
+                    active: "legacy",
+                    fallbackReason: "engine-create-failed"
+                )
+            }
+        case .unavailable:
+            statsLock.performLocked {
+                self.currentStats.recordVoicePitchEngineFailures(1)
+            }
+        case .notRequired, .ready:
+            break
+        }
+#endif
         configurePitchAlignment(sampleRate: resolvedSampleRate)
     }
 
     private func configurePitchAlignment(sampleRate: Double, force: Bool = false) {
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        let latencyFrames = voicePitchEngineSession.isSignalsmithActive
+            ? microphoneProcessor.blockEngineAppliedLatencyFrames(engine: voicePitchEngineSession.engine)
+            : microphoneProcessor.algorithmicLatencyFrames(sampleRate: sampleRate)
+        let warmupFrames = voicePitchEngineSession.isSignalsmithActive
+            ? latencyFrames
+            : microphoneProcessor.alignmentWarmupFrames(sampleRate: sampleRate)
+#else
         let latencyFrames = microphoneProcessor.algorithmicLatencyFrames(sampleRate: sampleRate)
         let warmupFrames = microphoneProcessor.alignmentWarmupFrames(sampleRate: sampleRate)
+#endif
         guard
             force ||
             latencyFrames != pitchAlgorithmicLatencyFrames ||
@@ -8244,18 +8576,44 @@ final class BroadcastAudioEncoder {
             statsLock.performLocked {
                 self.currentStats.recordAppAudioLevel(levelMeasurement)
             }
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+            voicePitchEngineSession.recordMixerDelivery(frameCount: frame.frameCount)
+            let alignedSamples = voicePitchEngineSession.isSignalsmithActive
+                ? voicePitchEngineSession.alignAppAudio(frame.samples, channelCount: frame.channelCount)
+                : appAudioAlignmentDelay.process(
+                    frame.samples,
+                    delayFrames: pitchAlgorithmicLatencyFrames,
+                    channelCount: frame.channelCount
+                )
+#else
             let alignedSamples = appAudioAlignmentDelay.process(
                 frame.samples,
                 delayFrames: pitchAlgorithmicLatencyFrames,
                 channelCount: frame.channelCount
             )
+#endif
             appPCMQueue.append(contentsOf: alignedSamples)
         case .microphone:
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+            let processedFrame = voicePitchEngineSession.isSignalsmithActive
+                ? microphoneProcessor.processWithBlockEngine(
+                    frame.samples,
+                    channelCount: frame.channelCount,
+                    sampleRate: frame.sampleRate,
+                    engine: voicePitchEngineSession.engine
+                )
+                : microphoneProcessor.process(
+                    frame.samples,
+                    channelCount: frame.channelCount,
+                    sampleRate: frame.sampleRate
+                )
+#else
             let processedFrame = microphoneProcessor.process(
                 frame.samples,
                 channelCount: frame.channelCount,
                 sampleRate: frame.sampleRate
             )
+#endif
             let levelMeasurement = BroadcastAudioLevelMeasurement(
                 samples: processedFrame.samples,
                 levelGain: microphoneGain
@@ -8265,6 +8623,9 @@ final class BroadcastAudioEncoder {
                     processedFrame,
                     sampleRate: frame.sampleRate
                 )
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+                self.currentStats.recordVoicePitchEngineFailures(processedFrame.blockPitchEngineFailures)
+#endif
                 self.currentStats.recordMicrophoneLevel(levelMeasurement)
             }
             pitchAlignmentReady = processedFrame.alignmentReady
@@ -8285,7 +8646,20 @@ final class BroadcastAudioEncoder {
                     self.currentStats.recordMicrophoneMonitor(monitorSnapshot)
                 }
             }
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+            voicePitchEngineSession.recordMixerDelivery(frameCount: frame.frameCount)
+            microphonePCMQueue.append(
+                contentsOf: voicePitchEngineSession.isSignalsmithActive
+                    ? voicePitchEngineSession.alignMicrophone(
+                        processedFrame.samples,
+                        appliedLatencyFrames: processedFrame.algorithmicLatencyFrames,
+                        channelCount: frame.channelCount
+                    )
+                    : processedFrame.samples
+            )
+#else
             microphonePCMQueue.append(contentsOf: processedFrame.samples)
+#endif
         case .mixed:
             break
         }
@@ -8303,8 +8677,17 @@ final class BroadcastAudioEncoder {
             let appFrames = appPCMQueue.count / mixerChannelCount
             let microphoneFrames = microphonePCMQueue.count / mixerChannelCount
             let bothReady = appFrames >= mixerFramesPerAACPacket && microphoneFrames >= mixerFramesPerAACPacket
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+            let soloFlushFrameThreshold = voicePitchEngineSession.mixerSoloFlushFrameThreshold(
+                minimumFrames: mixerSoloFlushFrameThreshold,
+                packetFrames: mixerFramesPerAACPacket
+            )
+            let appSoloReady = appFrames >= soloFlushFrameThreshold && microphoneFrames < mixerFramesPerAACPacket
+            let microphoneSoloReady = microphoneFrames >= soloFlushFrameThreshold && appFrames < mixerFramesPerAACPacket
+#else
             let appSoloReady = appFrames >= mixerSoloFlushFrameThreshold && microphoneFrames < mixerFramesPerAACPacket
             let microphoneSoloReady = microphoneFrames >= mixerSoloFlushFrameThreshold && appFrames < mixerFramesPerAACPacket
+#endif
 
             guard bothReady || appSoloReady || microphoneSoloReady else {
                 break
@@ -8367,9 +8750,18 @@ final class BroadcastAudioEncoder {
         ) else {
             throw BroadcastAudioEncoderError.invalidPresentationTime
         }
+#if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
+        let presentationLatencyFrames = voicePitchEngineSession.isSignalsmithActive
+            ? voicePitchEngineSession.budgetFrames
+            : pitchAlgorithmicLatencyFrames
+        let latencySeconds = inputFormat.mSampleRate > 0
+            ? Double(presentationLatencyFrames) / inputFormat.mSampleRate
+            : 0
+#else
         let latencySeconds = inputFormat.mSampleRate > 0
             ? Double(pitchAlgorithmicLatencyFrames) / inputFormat.mSampleRate
             : 0
+#endif
         let latencyAdjustedPresentationTimeSeconds = scheduledPresentationTimeSeconds - latencySeconds
         let monotonicFloor = lastAlignedPresentationTimeSeconds.map { $0 + durationSeconds }
             ?? latencyAdjustedPresentationTimeSeconds

@@ -868,6 +868,7 @@ struct LiveCasterMicEffectsConfiguration {
     let monitorEnabled: Bool
     let monitorVolume: Double
     let monitorHeadphonesOnly: Bool
+    let voicePitchEngine: String
 
     init(payload: [String: Any]?) {
         enabled = Self.boolValue(payload?["enabled"], fallback: false)
@@ -896,6 +897,9 @@ struct LiveCasterMicEffectsConfiguration {
         monitorEnabled = Self.boolValue(payload?["monitorEnabled"], fallback: false)
         monitorVolume = Self.doubleValue(payload?["monitorVolume"], fallback: 0.45, range: 0...1)
         monitorHeadphonesOnly = Self.boolValue(payload?["monitorHeadphonesOnly"], fallback: true)
+        voicePitchEngine = (payload?["voicePitchEngine"] as? String) == "signalsmith"
+            ? "signalsmith"
+            : "legacy"
     }
 
     var payload: [String: Any] {
@@ -925,7 +929,8 @@ struct LiveCasterMicEffectsConfiguration {
             "reverbMix": reverbMix,
             "monitorEnabled": monitorEnabled,
             "monitorVolume": monitorVolume,
-            "monitorHeadphonesOnly": monitorHeadphonesOnly
+            "monitorHeadphonesOnly": monitorHeadphonesOnly,
+            "voicePitchEngine": voicePitchEngine
         ]
     }
 
@@ -1672,7 +1677,9 @@ final class LiveCasterNative: RCTEventEmitter {
     }
 
     override func constantsToExport() -> [AnyHashable: Any]! {
-        ["layeredRigEnabled": LiveCasterLayeredRigFeature.isEnabled]
+        var constants: [AnyHashable: Any] = ["layeredRigEnabled": LiveCasterLayeredRigFeature.isEnabled]
+        LiveCasterVoicePitchFeature.constants().forEach { constants[$0.key] = $0.value }
+        return constants
     }
 
     override func startObserving() {
@@ -3934,6 +3941,10 @@ final class LiveCasterNative: RCTEventEmitter {
                 "micEffectsAlignmentWarmupFrames": micEffects.intValue("alignmentWarmupFrames"),
                 "micEffectsAppAudioAligned": micEffects.boolValue("appAudioAligned"),
                 "micEffectsTimestampAdjusted": micEffects.boolValue("timestampAdjusted"),
+                "micEffectsVoicePitchEngineRequested": LiveCasterVoicePitchFeature.telemetryEngine(micEffects["voicePitchEngineRequested"]),
+                "micEffectsVoicePitchEngineActive": LiveCasterVoicePitchFeature.telemetryEngine(micEffects["voicePitchEngineActive"]),
+                "micEffectsVoicePitchEngineFallbackReason": LiveCasterVoicePitchFeature.telemetryFallbackReason(micEffects["voicePitchEngineFallbackReason"]),
+                "micEffectsVoicePitchEngineFailureCount": LiveCasterVoicePitchFeature.telemetryFailureCount(micEffects["voicePitchEngineFailureCount"]),
                 "micRmsLevel": audioEncoder.doubleValue("micRmsLevel"),
                 "micPeakLevel": audioEncoder.doubleValue("micPeakLevel"),
                 "micSampleCount": audioEncoder.intValue("micSampleCount"),

@@ -38,6 +38,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LiveCasterLayeredRigEnabled</key>
 	<string>$(LIVECASTER_LAYERED_RIG_ENABLED)</string>
+	<key>LiveCasterVoicePitchSignalsmithEnabled</key>
+	<string>$(LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSAppTransportSecurity</key>
