@@ -390,12 +390,12 @@ describe("voice pitch engine panel", () => {
       expect(source, expected).toContain(expected);
     }
 
-    const voicePitchControl = source.indexOf('label="Voice pitch"');
+    const voicePitchControl = source.indexOf('label="ボイスピッチ"');
     const panel = source.indexOf("<VoicePitchEnginePanel");
     expect(voicePitchControl).toBeGreaterThanOrEqual(0);
     expect(panel).toBeGreaterThan(voicePitchControl);
     // The panel sits directly after the Voice pitch stepper, before the next mixer control.
-    const reverbControl = source.indexOf('label="Reverb"');
+    const reverbControl = source.indexOf('label="リバーブ"');
     expect(reverbControl).toBeGreaterThan(voicePitchControl);
     expect(panel).toBeLessThan(reverbControl);
   });

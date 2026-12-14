@@ -42,8 +42,8 @@ describe("MobileStudioScreen pinned broadcast controls", () => {
 
     expect(pinned).toMatch(/<SafeAreaView style=\{styles\.safeArea\}>\s*<View/);
     expect(pinned).toContain("{startStopControls}");
-    expect(pinned).toContain('label="Back to studio"');
-    expect(pinned).toContain('label="Live Setup"');
+    expect(pinned).toContain('label="スタジオに戻る"');
+    expect(pinned).toContain('label="配信設定"');
     expect(layout.match(/\{[^{}\n]*\bstartStopControls\b[^{}\n]*\}/g)).toHaveLength(1);
   });
 
@@ -52,10 +52,10 @@ describe("MobileStudioScreen pinned broadcast controls", () => {
     const layout = source.slice(source.indexOf("<SafeAreaView style={styles.safeArea}>"));
     const pinned = layout.slice(0, layout.indexOf("<ScrollView"));
 
-    expect(source).toContain('<ActionButton label="Live Setup" onPress={jumpToIosLiveSetup} />');
+    expect(source).toContain('<ActionButton label="配信設定" onPress={jumpToIosLiveSetup} />');
     expect(pinned).toMatch(/!stackIosSetupShortcut \? iosSetupShortcut : null/);
     expect(pinned).toMatch(/stackIosSetupShortcut \? <View[^>]+>\{iosSetupShortcut\}/);
-    expect(source).toMatch(/<Panel\s+title="Live Setup"\s+onLayout=/);
+    expect(source).toMatch(/<Panel\s+title="配信設定"\s+onLayout=/);
     expect(source).toMatch(/\.scrollTo\(\{[^}]*animated: false\s*\}\)/);
     expect(pinned).toContain("setAndroidSetupRequested(true)");
   });
@@ -64,11 +64,11 @@ describe("MobileStudioScreen pinned broadcast controls", () => {
     const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
     const layout = source.slice(source.indexOf("<SafeAreaView style={styles.safeArea}>"));
     const scrollStart = layout.indexOf("<ScrollView");
-    const scenesStart = layout.indexOf('<Panel title="Scenes">');
+    const scenesStart = layout.indexOf('<Panel title="シーン">');
 
-    expect(layout.slice(0, scrollStart)).not.toContain('label="Mixer"');
-    expect(layout.slice(scrollStart, scenesStart)).toMatch(/\{isIosStudio \? \([\s\S]*label="Mixer"[\s\S]*onPress=\{jumpToIosMixer\}/);
-    expect(source).toMatch(/<Panel\s+title="Mixer"\s+onLayout=[^\n]+studioLayout\.current\.mixerY[^\n]+\s+titleRef=\{isIosStudio \? mixerTitleRef/);
+    expect(layout.slice(0, scrollStart)).not.toContain('label="音声ミキサー"');
+    expect(layout.slice(scrollStart, scenesStart)).toMatch(/\{isIosStudio \? \([\s\S]*label="音声ミキサー"[\s\S]*onPress=\{jumpToIosMixer\}/);
+    expect(source).toMatch(/<Panel\s+title="音声ミキサー"\s+onLayout=[^\n]+studioLayout\.current\.mixerY[^\n]+\s+titleRef=\{isIosStudio \? mixerTitleRef/);
     expect(source).toContain("jumpToIosStudioSection(studioLayout.current.mixerY, mixerTitleRef)");
   });
 });
@@ -76,7 +76,7 @@ describe("MobileStudioScreen pinned broadcast controls", () => {
 describe("MobileStudioScreen Android publisher selection", () => {
   it("switches the existing profile mode only from unlocked Android settings", () => {
     const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
-    const setup = source.slice(source.search(/<Panel\s+title="Live Setup"/), source.indexOf('<Label text="Stream title" />'));
+    const setup = source.slice(source.search(/<Panel\s+title="配信設定"/), source.indexOf('<Label text="配信タイトル" />'));
 
     expect(setup).toMatch(/Platform\.OS === "android"[\s\S]*?accessibilityRole="radiogroup"/);
     expect(setup).toContain('{ mode: "mediacodec", label: "MediaCodec" }');
@@ -138,10 +138,10 @@ describe("MobileStudioScreen subtitle and text controls", () => {
 
   it("exposes live-operation controls for manual subtitle and text display", () => {
     expect(source).toContain('placeholder="配信に表示する字幕・テキスト"');
-    expect(source).toContain('label="Show text"');
-    expect(source).toContain('label="Queue text"');
-    expect(source).toContain('label="Pin text"');
-    expect(source).toContain('label="Hide text"');
+    expect(source).toContain('label="字幕を表示"');
+    expect(source).toContain('label="次に予約"');
+    expect(source).toContain('label="固定表示"');
+    expect(source).toContain('label="字幕を隠す"');
     expect(source).toContain("showTimedTextOverlay(scene, {");
     expect(source).toContain("queueTimedTextOverlay(scene, {");
     expect(source).toContain("showPersistentTextOverlay(scene, {");
@@ -151,7 +151,7 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(source).toContain("createQuickTextOverlayDeck(quickTextDeckInput");
     expect(source).toContain("applyQuickTextOverlayDeckCue(scene, cue, quickTextPresetAction");
     expect(source).toContain("updateQuickTextOverlayDeckInput(scene, input)");
-    expect(source).toContain('text="Text deck"');
+    expect(source).toContain('text="字幕デッキ"');
     expect(source).toContain("quickTextDeck.map");
   });
 
@@ -159,38 +159,38 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(source).toContain("quickTextOverlayPresetGroups.map");
     expect(source).toContain("<TextOverlayStatusStrip status={textOverlayRuntimeStatus} />");
     expect(source).toContain("createTextOverlayPresetSource(presetId)");
-    expect(source).toContain('text="Preset style"');
-    expect(source).toContain('text="Timer"');
-    expect(source).toContain('label="Show now"');
-    expect(source).toContain('label="Show sec"');
+    expect(source).toContain('text="プリセットスタイル"');
+    expect(source).toContain('text="タイマー"');
+    expect(source).toContain('label="今すぐ表示"');
+    expect(source).toContain('label="秒数で表示"');
   });
 
   it("surfaces announcement redaction and truncation warnings on mobile", () => {
     expect(source).toContain("streamAnnouncementPreview.sensitiveValueRemoved");
     expect(source).toContain("streamAnnouncementPreview.truncated");
-    expect(source).toContain("announcement shortened to Discord limit");
+    expect(source).toContain("Discord文字数上限に合わせて短縮済み");
   });
 
   it("exposes preset and custom stream quality controls with accessible selection state", () => {
-    expect(source).toContain('text="Quality presets"');
+    expect(source).toContain('text="画質プリセット"');
     expect(source).toContain("orientedQualityResolutionOptions.map");
-    expect(source).toContain('label="Video bitrate (kbps)"');
-    expect(source).toContain('label="Audio bitrate (kbps)"');
+    expect(source).toContain('label="映像ビットレート (kbps)"');
+    expect(source).toContain('label="音声ビットレート (kbps)"');
     expect(source).toContain("applyCustomQualitySettings(profile, update)");
     expect(source).toContain("selectQualityPresetPreservingOrientation(profile.quality, quality)");
     expect(source).toContain("const selected = matchesQualityPreset(profile.quality, quality)");
     expect(source).toContain("selected && styles.qualityChipActive");
-    expect(source).toContain("${appliedQuality.width} by ${appliedQuality.height}");
+    expect(source).toContain("${appliedQuality.width}×${appliedQuality.height}");
     expect(source).toContain("{appliedQuality.width}x{appliedQuality.height}");
     expect(source).toContain('accessibilityRole="radio"');
     expect(source).toContain("accessibilityState={{ selected, disabled: setupLocked }}");
     expect(source).toContain("encoderCompatibility.status");
-    expect(source).toContain('label={encoderCheckBusy ? "Checking encoders..." : "Check on this device"}');
+    expect(source).toContain('label={encoderCheckBusy ? "エンコーダー確認中..." : "この端末で確認"}');
     expect(source).toContain("onPress={onEncoderCompatibilityCheck}");
-    expect(source).toContain("Device encoder check ${encoderCompatibility.status}");
+    expect(source).toContain("端末のエンコーダー確認 ${encoderCompatibility.status}");
     expect(source).toContain("selectEffectiveEncoderOutput(");
-    expect(source).toContain(">TARGET</Text>");
-    expect(source).toContain(">ACTIVE OUTPUT</Text>");
+    expect(source).toContain(">目標</Text>");
+    expect(source).toContain(">実効出力</Text>");
     expect(source).toContain("formatEffectiveEncoderOutput(effectiveEncoderOutput)");
     expect(source).toContain("effectiveEncoderOutput.status.toUpperCase()");
     expect(source).toContain("probe.videoMeasuredFps");
@@ -202,7 +202,7 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(qualityFrameRateOptions).toEqual([24, 25, 30, 50, 60]);
 
     expect(source).toContain("qualityFrameRateOptions.map((fps) => {");
-    expect(source).toContain('accessibilityLabel={`${fps} frames per second`}');
+    expect(source).toContain('accessibilityLabel={`${fps} フレーム毎秒`}');
     expect(source).toContain("accessibilityState={{ selected, disabled: setupLocked }}");
     expect(source).toContain("onPress={() => updateQuality({ fps })}");
     expect(source).toContain("{fps} fps");
@@ -218,7 +218,7 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(source).toContain("getQualityOrientation(profile.quality)");
     expect(source).toContain("getQualityResolutionOptions(qualityOrientation)");
     expect(source).toContain("applyQualityOrientation(profile, orientation)");
-    expect(source).toContain('accessibilityLabel={`${orientation} stream orientation`}');
+    expect(source).toContain('accessibilityLabel={`${orientation === "landscape" ? "横向き" : "縦向き"}の配信`}');
     expect(source).toContain('orientation === "landscape" ? "16:9" : "9:16"');
     expect(source).toContain("quality={profile.quality}");
     expect(source).toContain("portrait && styles.previewStagePortrait");
@@ -228,10 +228,10 @@ describe("MobileStudioScreen subtitle and text controls", () => {
   it("exposes localized mesh controls with an explicit legacy fallback", () => {
     expect(source).toContain('updateSelectedIllustrationRig("deformationMode", "mesh-v1")');
     expect(source).toContain('updateSelectedIllustrationRig("deformationMode", "slices-v1")');
-    expect(source).toContain('label="Mesh columns"');
-    expect(source).toContain('label="Mesh rows"');
-    expect(source).toContain('label="Rig slices"');
-    expect(source).toContain('label={rig.deformationMode === "mesh-v1" ? "Mesh" : "Slices"}');
+    expect(source).toContain('label="メッシュ列数"');
+    expect(source).toContain('label="メッシュ行数"');
+    expect(source).toContain('label="リグ分割数"');
+    expect(source).toContain('label={rig.deformationMode === "mesh-v1" ? "メッシュ" : "分割"}');
   });
 
   it("automatically analyzes newly prepared PNGTuber art without allowing stale async results to overwrite edits", () => {
@@ -242,17 +242,17 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(source).toContain("resolveNativeAvatarRigInferenceInput(preparedUri)");
     expect(source).toContain("applyPreparedStillImageAssetIfCurrent(");
     expect(source).toContain("applyStillImageAutoRigIfCurrent(");
-    expect(source).toContain("the stale result was ignored");
+    expect(source).toContain("古い結果は破棄しました");
     expect(source).toContain('disabled={setupLocked || assetPrepareStatus?.kind === "pending"}');
   });
 
   it("applies VRM picker results to the latest matching source without displaying raw native errors", () => {
     expect(source).toContain("completePreparedVrmAsset({");
     expect(source).toContain("applyPreparedVrmAssetIfCurrent(");
-    expect(source).toContain("The scene or VRM source changed while the model was processing");
-    expect(source).toContain('const message = "VRM model asset could not be prepared."');
-    expect(source).toContain('const message = "Still-image asset could not be prepared."');
-    expect(source).toContain('const message = "Auto rig analysis failed."');
+    expect(source).toContain("モデルの処理中にシーンまたは VRM ソースが変更されたため");
+    expect(source).toContain('const message = "VRM モデル素材を準備できませんでした。"');
+    expect(source).toContain('const message = "静止画素材を準備できませんでした。"');
+    expect(source).toContain('const message = "自動リグの解析に失敗しました。"');
     expect(source).not.toContain("error instanceof Error ? error.message");
   });
 
@@ -261,26 +261,26 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(source).toContain("prepareLive2DModelAsset(");
     expect(source).toContain("completePreparedLive2DAsset({");
     expect(source).toContain("applyPreparedLive2DAssetIfCurrent(");
-    expect(source).toContain('label="Pick Model Folder"');
-    expect(source).toContain('label="Prepare Package"');
-    expect(source).toContain('placeholder="Live2D model folder URI"');
+    expect(source).toContain('label="モデルフォルダを選択"');
+    expect(source).toContain('label="パッケージを準備"');
+    expect(source).toContain('placeholder="Live2D モデルフォルダ URI"');
     expect(source).not.toContain('model folder or .model3.json file URI');
-    expect(source).toContain("Live2D package selected, validated");
-    expect(source).toContain("The scene or Live2D source changed while the package was processing");
-    expect(source).toContain('const message = "Live2D model package could not be picked."');
-    expect(source).toContain('const message = "Live2D model package could not be prepared."');
+    expect(source).toContain("Live2D パッケージを選択して検証しました");
+    expect(source).toContain("パッケージの処理中にシーンまたは Live2D ソースが変更されたため");
+    expect(source).toContain('const message = "Live2D モデルパッケージを選択できませんでした。"');
+    expect(source).toContain('const message = "Live2D モデルパッケージを準備できませんでした。"');
   });
 
   it("shows native device resource telemetry in diagnostics", () => {
     expect(source).toContain("deviceResourceMetricLabel");
-    expect(source).toContain('label="Device resources"');
+    expect(source).toContain('label="端末リソース"');
     expect(source).toContain("batteryLevelPercent");
     expect(source).toContain("lowPowerMode");
   });
 
   it("shows encrypted evidence persistence failures and retry controls", () => {
-    expect(source).toContain("Encrypted evidence storage");
-    expect(source).toContain('label="Retry Storage"');
+    expect(source).toContain("暗号化証跡ストレージ");
+    expect(source).toContain('label="保存を再試行"');
     expect(source).toContain("evidencePersistence.validationRuns.pendingCount");
     expect(source).toContain("evidencePersistence.sessionSummaries.pendingCount");
     expect(source).toContain("createSupportBundle({ scene, profile, readiness, preflight, diagnostics, evidencePersistence })");
@@ -302,7 +302,7 @@ describe("MobileStudioScreen subtitle and text controls", () => {
   it("labels real PCM evidence in mobile audio diagnostics", () => {
     expect(source).toContain("audioSilenceGuard.evidenceSource");
     expect(source).toContain("formatBroadcastPcmMeter(diagnostics.audio.audioGuard)");
-    expect(source).toContain('label="Audio silence"');
+    expect(source).toContain('label="音声無音ガード"');
   });
 
   it("shows current and retained native media continuity evidence", () => {
@@ -314,7 +314,7 @@ describe("MobileStudioScreen subtitle and text controls", () => {
 
   it("shows and applies the active platform quality recommendation", () => {
     expect(source).toContain("createPlatformQualityRecommendation(profile)");
-    expect(source).toContain("platformQualityRecommendation.platformLabel} target");
+    expect(source).toContain("platformQualityRecommendation.platformLabel} の目標");
     expect(source).toContain("platformQualityRecommendation.status === \"matched\"");
     expect(source).toContain("applyPlatformQualityRecommendation(profile)");
     expect(source).toContain("platformQualityRecommendation.changes.map");

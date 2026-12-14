@@ -918,7 +918,7 @@ const checks = [
     expectIncludes(files.webStudioScreen, "quickTextOverlayPresetActions.map");
     expectIncludes(files.mobileStudioScreen, "quickTextOverlayPresetActions.map");
     expectIncludes(files.webStudioScreen, "プリセット動作");
-    expectIncludes(files.mobileStudioScreen, "Preset action");
+    expectIncludes(files.mobileStudioScreen, "プリセット動作");
     expectIncludes(files.webStudioScreen, "onClick={() => setQuickTextPresetAction(option.action)}");
     expectIncludes(files.mobileStudioScreen, "onPress={() => setQuickTextPresetAction(option.action)}");
     expectIncludes(files.webStyles, "quick-text-action-buttons");
@@ -945,7 +945,7 @@ const checks = [
     expectIncludes(files.webApp, "streamStartedAtMs");
     expectIncludes(files.mobileApp, "streamStartedAtMs");
     expectIncludes(files.webStudioScreen, "開始待機カウントダウン");
-    expectIncludes(files.mobileStudioScreen, "Starting Soon countdown");
+    expectIncludes(files.mobileStudioScreen, "開始待機カウントダウン");
     expectIncludes(files.webStudioScreen, "textSourceTimerModes.map");
     expectIncludes(files.mobileStudioScreen, "textSourceTimerModes.map");
     expectIncludes(files.webStudioScreen, "onChatCommentPin");
@@ -993,9 +993,9 @@ const checks = [
     expectIncludes(files.webStudioScreen, "clipboard.writeText");
     expectIncludes(files.webStudioScreen, "配信告知を共有");
     expectIncludes(files.mobileStudioScreen, "Share.share({ message: streamAnnouncementPreview.text })");
-    expectIncludes(files.mobileStudioScreen, "Share announcement");
+    expectIncludes(files.mobileStudioScreen, "配信告知を共有");
     expectIncludes(files.webStudioScreen, "機密情報を自動伏字済み");
-    expectIncludes(files.mobileStudioScreen, "sensitive value removed");
+    expectIncludes(files.mobileStudioScreen, "機密情報を自動伏字済み");
     expectIncludes(files.webStudioScreen, "streamAnnouncementPromptVisible");
     expectIncludes(files.mobileStudioScreen, "streamAnnouncementPromptVisible");
     expectIncludes(files.webStyles, "stream-announcement-prompt");
@@ -1022,9 +1022,9 @@ const checks = [
     expectIncludes(files.webStudioScreen, "streamAnnouncementAutoPostStatus");
     expectIncludes(files.mobileStudioScreen, "streamAnnouncementAutoPostStatus");
     expectIncludes(files.webLiveSetupScreen, "Discord Webhook URL");
-    expectIncludes(files.mobileStudioScreen, "Discord webhook URL");
+    expectIncludes(files.mobileStudioScreen, "Discord Webhook URL");
     expectIncludes(files.webLiveSetupScreen, "テスト投稿");
-    expectIncludes(files.mobileStudioScreen, "Test post");
+    expectIncludes(files.mobileStudioScreen, "テスト投稿");
     expectIncludes(files.readme, "Discord webhook auto-posting");
     expectIncludes(files.implementationStatus, "Discord webhook auto-posting");
   }),
