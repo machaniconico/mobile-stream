@@ -47,6 +47,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      # Cache Robolectric runtime dependencies to avoid intermittent Maven Central
+      # HTTP 429 failures during Android native builds.
+      - name: Cache Robolectric Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
 
       # ubuntu-latest no longer ships the Android SDK on PATH; install cmdline-tools first.
       - name: Setup Android SDK
