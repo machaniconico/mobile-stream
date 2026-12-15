@@ -143,13 +143,13 @@ class LayeredRigPackageImportControllerTest {
     // ---- source policy -----------------------------------------------------------------------
 
     @Test
-    fun resolvesContentUrisAsDocumentTrees() {
+    fun resolvesContentUrisForProviderClassification() {
         val roots = emptyList<File>()
 
         for (raw in listOf("content://a/tree/b", "CONTENT://a/tree/b", "  content://a/tree/b\n")) {
             assertEquals(
                 raw,
-                LayeredRigImportSourcePolicy.Resolution.DocumentTree(raw.trim()),
+                LayeredRigImportSourcePolicy.Resolution.ContentUri(raw.trim()),
                 LayeredRigImportSourcePolicy.resolve(raw, roots),
             )
         }

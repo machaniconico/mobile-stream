@@ -8,7 +8,8 @@ import java.util.concurrent.locks.Lock
 internal object LayeredRigImportSourcePolicy {
     sealed interface Resolution {
         data class LocalDirectory(val directory: File) : Resolution
-        data class DocumentTree(val uri: String) : Resolution
+        data class LocalZip(val file: File) : Resolution
+        data class ContentUri(val uri: String) : Resolution
         object Untrusted : Resolution
     }
 
@@ -18,7 +19,7 @@ internal object LayeredRigImportSourcePolicy {
     fun resolve(rawUri: String, appOwnedRoots: List<File>): Resolution {
         val trimmed = rawUri.trim()
         if (trimmed.isEmpty() || trimmed.contains('\u0000')) return Resolution.Untrusted
-        if (trimmed.startsWith(CONTENT_SCHEME, ignoreCase = true)) return Resolution.DocumentTree(trimmed)
+        if (trimmed.startsWith(CONTENT_SCHEME, ignoreCase = true)) return Resolution.ContentUri(trimmed)
         val path = when {
             trimmed.startsWith(FILE_SCHEME, ignoreCase = true) -> trimmed.substring(FILE_SCHEME.length)
             else -> trimmed
@@ -38,7 +39,8 @@ internal object LayeredRigImportSourcePolicy {
             }
             canonical == base || canonical.startsWith(base + File.separator)
         }
-        return if (owned) Resolution.LocalDirectory(directory) else Resolution.Untrusted
+        if (!owned) return Resolution.Untrusted
+        return if (directory.isFile) Resolution.LocalZip(directory) else Resolution.LocalDirectory(directory)
     }
 }
 
@@ -57,7 +59,7 @@ internal class LayeredRigPackageImportController(
 
     fun prepare(source: LayeredRigPackageSource?, requestedRetainIds: List<Any?>, shouldContinue: () -> Boolean): Outcome {
         if (!featureEnabled) return Outcome.Rejected(FEATURE_DISABLED, "Layered rig sources are disabled in this build")
-        if (source == null) return Outcome.Rejected(SOURCE_UNTRUSTED, "Layered rig package must be a local folder")
+        if (source == null) return Outcome.Rejected(SOURCE_UNTRUSTED, "Layered rig package must be in app-owned storage or selected through the system picker")
         val requested = sanitizeRetainIds(requestedRetainIds)
         return try {
             val staged = LayeredRigPackageStaging.stage(
