@@ -206,7 +206,7 @@ interface StudioScreenProps {
   platformChatConnection: PlatformChatConnectionState;
   avatarRuntime: AvatarRuntimeState;
   faceTrackingRuntime: FaceTrackingRuntimeState;
-  onSceneChange(scene: SceneDocument): void;
+  onSceneChange(scene: SceneDocument | ((current: SceneDocument) => SceneDocument)): void;
   onAvatarAutoRig(target: Omit<WebAvatarAutoRigRequest, "ticket">, analyze: () => Promise<WebAvatarAutoRigInput>): void;
   onSceneSwitch(sceneId: string): void;
   onSceneCreate(templateId: SceneTemplateId): void;
@@ -315,7 +315,28 @@ const streamStatusLabels: Record<string, string> = {
   failed: "失敗"
 };
 
-const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "chat", "text", "image", "solid"];
+const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "layered-rig", "chat", "text", "image", "solid"];
+
+type LayeredRigSessionAsset = { packageId: string; previewUri?: string; zip: Uint8Array<ArrayBuffer> };
+type LayeredRigImportState = { sourceKey: string; pending: true } | { sourceKey: string; error: string };
+const layeredRigSourceKey = (sceneId: string, sourceId: string) => JSON.stringify([sceneId, sourceId]);
+export const layeredRigPackageKey = ({ packageId, packageHash }: { packageId: string; packageHash: string }) =>
+  JSON.stringify([packageId, packageHash]);
+
+const downloadLayeredRigZip = ({ packageId, zip }: LayeredRigSessionAsset) => {
+  const anchor = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
+  try {
+    anchor.href = url;
+    anchor.download = `${packageId}.zip`;
+    document.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    // Let the browser start the download even if Studio unmounts in the meantime.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+};
 const textSourceModes: Array<{ mode: TextSourceMode; label: string }> = [
   { mode: "label", label: "ラベル" },
   { mode: "subtitle", label: "字幕" },
@@ -727,6 +748,36 @@ export const StudioScreen = ({
   const platformApiBusy = Boolean(platformApiOperationLabel);
   const setupLocked = isLive || isBusy || operationBusy || platformApiBusy;
   const sceneSwitchLocked = isBusy || operationBusy || platformApiBusy;
+  const [layeredRigAssets, setLayeredRigAssets] = useState(() => new Map<string, LayeredRigSessionAsset>());
+  const [layeredRigImport, setLayeredRigImport] = useState<LayeredRigImportState>();
+  const layeredRigImportRef = useRef<symbol | null>(null);
+  const latestRigContext = useRef({ scene, setupLocked });
+  useLayoutEffect(() => {
+    latestRigContext.current = { scene, setupLocked };
+  }, [scene, setupLocked]);
+  useLayoutEffect(() => () => { layeredRigImportRef.current = null; }, []);
+  useEffect(() => {
+    setLayeredRigAssets((assets) => {
+      if (assets.size === 0) return assets;
+      const referencedKeys = new Set<string>();
+      for (const { sources } of scenes) {
+        for (const source of sources) {
+          if (source.kind === "layered-rig") referencedKeys.add(layeredRigPackageKey(source));
+        }
+      }
+      const retained = new Map([...assets].filter(([key]) => referencedKeys.has(key)));
+      return retained.size === assets.size ? assets : retained;
+    });
+  }, [scenes]);
+  const rigImportStatusId = useId();
+  const selectedRigKey = layeredRigSourceKey(scene.id, selectedSource.id);
+  const selectedRigAsset = selectedSource.kind === "layered-rig"
+    ? layeredRigAssets.get(layeredRigPackageKey(selectedSource))
+    : undefined;
+  const selectedRigError = layeredRigImport?.sourceKey === selectedRigKey && "error" in layeredRigImport
+    ? layeredRigImport.error
+    : undefined;
+  const rigImportPending = layeredRigImport !== undefined && "pending" in layeredRigImport;
   const chatOverlayMessages = selectChatOverlayMessages(chatReader);
   const [textOverlayClock, setTextOverlayClock] = useState(() => Date.now());
   const [quickSubtitleText, setQuickSubtitleText] = useState("");
@@ -1005,6 +1056,46 @@ export const StudioScreen = ({
     onSelectSource(source.id);
   };
 
+  const importSelectedLayeredRig = async (file: File) => {
+    if (setupLocked || selectedSource.kind !== "layered-rig" || selectedSource.locked || layeredRigImportRef.current) return;
+    const ticket = Symbol();
+    layeredRigImportRef.current = ticket;
+    setLayeredRigImport({ sourceKey: selectedRigKey, pending: true });
+    let importer: typeof import("../app/webLayeredRigPsdImporter") | undefined;
+    try {
+      importer = await import("../app/webLayeredRigPsdImporter");
+      const { packageId, packageHash, files, preview } = await importer.importLayeredRigPsdFile(file);
+      const zip = await importer.createLayeredRigPackageZip(files);
+      const latest = latestRigContext.current;
+      if (layeredRigImportRef.current !== ticket || latest.scene.id !== scene.id || latest.setupLocked ||
+          !latest.scene.sources.some((source) => source.id === selectedSource.id && source.kind === "layered-rig" && !source.locked)) return;
+
+      const previewUri = importer.layeredRigPreviewDataUrl(preview);
+      onSceneChange((current) => current.id === scene.id
+        ? updateSource(current, selectedSource.id, (source) => source.kind === "layered-rig" && !source.locked
+          ? { ...source, packageId, packageHash }
+          : source)
+        : current);
+      setLayeredRigAssets((assets) => new Map(assets).set(layeredRigPackageKey({ packageId, packageHash }), { packageId, zip, previewUri }));
+    } catch (error) {
+      if (layeredRigImportRef.current !== ticket) return;
+      const message = importer?.getLayeredRigPsdImportErrorMessage(error) ?? "PSDの取り込みに失敗しました。もう一度お試しください。";
+      setLayeredRigImport({ sourceKey: selectedRigKey, error: message });
+    } finally {
+      if (layeredRigImportRef.current === ticket) {
+        layeredRigImportRef.current = null;
+        setLayeredRigImport((status) => status && "pending" in status ? undefined : status);
+      }
+    }
+  };
+
+  const clearSelectedLayeredRig = () => {
+    onSceneChange(updateSource(scene, selectedSource.id, (source) => source.kind === "layered-rig"
+      ? { ...source, packageId: "", packageHash: "" }
+      : source));
+    setLayeredRigImport((status) => status?.sourceKey === selectedRigKey ? undefined : status);
+  };
+
   const addTextOverlayPreset = (presetId: TextOverlayPresetId) => {
     if (setupLocked) {
       return;
@@ -1223,6 +1314,7 @@ export const StudioScreen = ({
         <section className="program-column" aria-label="プログラムプレビュー">
           <ProgramPreview
             scene={scene}
+            layeredRigAssets={layeredRigAssets}
             quality={profile.quality}
             selectedSourceId={selectedSource.id}
             chatMessages={chatOverlayMessages}
@@ -1537,6 +1629,62 @@ export const StudioScreen = ({
                   />
                 </label>
               </>
+            ) : null}
+            {selectedSource.kind === "layered-rig" ? (
+              <div className="layered-rig-inspector">
+                <label className="field">
+                  <span>PSDから取り込む</span>
+                  <input
+                    type="file"
+                    accept=".psd,image/vnd.adobe.photoshop"
+                    disabled={setupLocked || selectedSource.locked || rigImportPending}
+                    aria-invalid={selectedRigError ? true : undefined}
+                    aria-describedby={rigImportStatusId}
+                    onChange={(event) => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = "";
+                      if (file) void importSelectedLayeredRig(file);
+                    }}
+                  />
+                </label>
+                <div id={rigImportStatusId} className="layered-rig-status" role="status">
+                  {rigImportPending && layeredRigImport.sourceKey === selectedRigKey ? "PSDを取り込み中…" : null}
+                  {selectedRigError ? <span className="layered-rig-error">{selectedRigError}</span> : null}
+                </div>
+                {selectedSource.packageId ? (
+                  <>
+                    <p className="layered-rig-package">
+                      <bdi title={selectedSource.packageId} aria-label={selectedSource.packageId}>
+                        {selectedSource.packageId.length > 16
+                          ? `${selectedSource.packageId.slice(0, 12)}…${selectedSource.packageId.slice(-4)}`
+                          : selectedSource.packageId}
+                      </bdi>
+                      <span>20 パーツ</span>
+                    </p>
+                    {selectedRigAsset ? (
+                      <button className="tool-button" type="button" onClick={() => downloadLayeredRigZip(selectedRigAsset)}>
+                        <Download size={16} aria-hidden="true" />
+                        <span>v1 パッケージ ZIP を保存</span>
+                      </button>
+                    ) : null}
+                    <Slider
+                      label="呼吸の振幅"
+                      value={selectedSource.breathingAmplitude}
+                      disabled={setupLocked || selectedSource.locked}
+                      onChange={(breathingAmplitude) => onSceneChange(updateSource(scene, selectedSource.id, (source) =>
+                        source.kind === "layered-rig" ? { ...source, breathingAmplitude } : source))}
+                    />
+                    <button
+                      className="tool-button"
+                      type="button"
+                      disabled={setupLocked || selectedSource.locked || (rigImportPending && layeredRigImport.sourceKey === selectedRigKey)}
+                      onClick={clearSelectedLayeredRig}
+                    >
+                      パッケージ解除
+                    </button>
+                  </>
+                ) : null}
+              </div>
             ) : null}
             {selectedSource.kind === "text" ? (
               <>
@@ -4104,6 +4252,7 @@ const isCrossOriginHttpUri = (uri: string): boolean => {
 
 interface ProgramPreviewProps {
   scene: SceneDocument;
+  layeredRigAssets: ReadonlyMap<string, LayeredRigSessionAsset>;
   quality: StudioProfile["quality"];
   selectedSourceId: string;
   chatMessages: ReturnType<typeof selectChatOverlayMessages>;
@@ -4116,6 +4265,7 @@ interface ProgramPreviewProps {
 
 const ProgramPreview = ({
   scene,
+  layeredRigAssets,
   quality,
   selectedSourceId,
   chatMessages,
@@ -4142,6 +4292,7 @@ const ProgramPreview = ({
       >
         <ScenePreviewLayer
           scene={scene}
+          layeredRigAssets={layeredRigAssets}
           selectedSourceId={selectedSourceId}
           chatMessages={chatMessages}
           captions={captions}
@@ -4154,6 +4305,7 @@ const ProgramPreview = ({
           <div className="program-transition-layer" style={{ opacity: transitionOpacity }} aria-hidden="true">
             <ScenePreviewLayer
               scene={transitionPreview.scene}
+              layeredRigAssets={layeredRigAssets}
               chatMessages={chatMessages}
               captions={captions}
               captionsEnabled={captionsEnabled}
@@ -4168,6 +4320,7 @@ const ProgramPreview = ({
 
 const ScenePreviewLayer = ({
   scene,
+  layeredRigAssets,
   selectedSourceId = "",
   chatMessages,
   captions,
@@ -4177,6 +4330,7 @@ const ScenePreviewLayer = ({
   onSelectSource
 }: {
   scene: SceneDocument;
+  layeredRigAssets: ReadonlyMap<string, LayeredRigSessionAsset>;
   selectedSourceId?: string;
   chatMessages: ReturnType<typeof selectChatOverlayMessages>;
   captions: CaptionOverlayCue[];
@@ -4184,34 +4338,39 @@ const ScenePreviewLayer = ({
   nowMs: number;
   interactive?: boolean;
   onSelectSource?(sourceId: string): void;
-}) => (
-  <>
-    {toRenderGraph(scene, { chatMessages, captions, captionsEnabled, nowMs }).map((node) => {
-      const source = scene.sources.find((item) => item.id === node.id);
-      if (!source) {
-        return null;
-      }
-      const style = {
-        left: `${source.transform.x * 100}%`,
-        top: `${source.transform.y * 100}%`,
-        width: `${source.transform.width * 100}%`,
-        height: `${source.transform.height * 100}%`,
-        opacity: source.transform.opacity,
-        transform: `rotate(${source.transform.rotation}deg)`
-      };
-      const className = `program-source ${source.kind} ${source.id === selectedSourceId ? "selected" : ""}`;
-      return interactive && onSelectSource ? (
-        <button key={source.id} className={className} style={style} type="button" onClick={() => onSelectSource(source.id)}>
-          <SourceVisual source={source} node={node} />
-        </button>
-      ) : (
-        <div key={source.id} className={className} style={style}>
-          <SourceVisual source={source} node={node} />
-        </div>
-      );
-    })}
-  </>
-);
+}) => {
+  const nodes = new Map(toRenderGraph(scene, { chatMessages, captions, captionsEnabled, nowMs }).map((node) => [node.id, node]));
+  return (
+    <>
+      {scene.sources.map((source) => {
+        const node = nodes.get(source.id);
+        // Web preview can show an unassigned rig without enabling any native output.
+        if (!node && !(source.kind === "layered-rig" && source.visible)) return null;
+        const rigPreviewUri = source.kind === "layered-rig"
+          ? layeredRigAssets.get(layeredRigPackageKey(source))?.previewUri
+          : undefined;
+        const style = {
+          left: `${source.transform.x * 100}%`,
+          top: `${source.transform.y * 100}%`,
+          width: `${source.transform.width * 100}%`,
+          height: `${source.transform.height * 100}%`,
+          opacity: source.transform.opacity,
+          transform: `rotate(${source.transform.rotation}deg)`
+        };
+        const className = `program-source ${source.kind} ${source.id === selectedSourceId ? "selected" : ""}`;
+        return interactive && onSelectSource ? (
+          <button key={source.id} className={className} style={style} type="button" onClick={() => onSelectSource(source.id)}>
+            <SourceVisual source={source} node={node} rigPreviewUri={rigPreviewUri} />
+          </button>
+        ) : (
+          <div key={source.id} className={className} style={style}>
+            <SourceVisual source={source} node={node} rigPreviewUri={rigPreviewUri} />
+          </div>
+        );
+      })}
+    </>
+  );
+};
 
 const useSceneTransitionOpacity = (transitionPreview: SceneTransitionPreview | null): number => {
   const [opacity, setOpacity] = useState(0);
@@ -4234,7 +4393,7 @@ const useSceneTransitionOpacity = (transitionPreview: SceneTransitionPreview | n
   return opacity;
 };
 
-const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode }) => {
+const SourceVisual = ({ source, node, rigPreviewUri }: { source: SceneSource; node?: RenderNode; rigPreviewUri?: string }) => {
   if (source.kind === "screen") {
     return (
       <div className="screen-visual">
@@ -4242,6 +4401,12 @@ const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode
         <span>画面キャプチャ</span>
       </div>
     );
+  }
+
+  if (source.kind === "layered-rig") {
+    return rigPreviewUri
+      ? <img className="layered-rig-stage-image" src={rigPreviewUri} alt="レイヤーリグのプレビュー" />
+      : <span className="layered-rig-stage-badge">レイヤーリグ</span>;
   }
 
   if (source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm") {
