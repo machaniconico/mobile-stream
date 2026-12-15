@@ -162,4 +162,50 @@ describe("layered-rig package store", () => {
     await expect(rejecting.discardLayeredRigPackage("rig-a")).resolves.toBe(false);
     expect(discard).toHaveBeenCalledTimes(1);
   });
+
+  it("reports zip import support only when the flag, the zip picker and discard exist", async () => {
+    const zip = vi.fn();
+    const discard = vi.fn();
+    const rows: Array<[string, unknown, Record<string, unknown> | null, boolean]> = [
+      ["zip + discard", true, { pickLayeredRigZipPackage: zip, discardLayeredRigPackage: discard }, true],
+      ["no zip picker", true, { pickLayeredRigPackage: vi.fn(), discardLayeredRigPackage: discard }, false],
+      ["no discard", true, { pickLayeredRigZipPackage: zip }, false],
+      ["no store", true, null, false],
+      ["flag off", false, { pickLayeredRigZipPackage: zip, discardLayeredRigPackage: discard }, false]
+    ];
+    for (const [label, enabled, sceneStore, expected] of rows) {
+      installNative({ enabled, sceneStore });
+      expect((await loadStore()).isLayeredRigZipImportSupported(), label).toBe(expected);
+    }
+  });
+
+  it("calls the zip picker with sanitized retain ids and passes results through", async () => {
+    const zip = vi.fn().mockResolvedValueOnce(PREPARED).mockResolvedValueOnce(null);
+    const folder = vi.fn();
+    installNative({
+      enabled: true,
+      sceneStore: { pickLayeredRigPackage: folder, pickLayeredRigZipPackage: zip, discardLayeredRigPackage: vi.fn() }
+    });
+    const store = await loadStore();
+
+    await expect(store.pickLayeredRigZipPackage(["rig-a", "rig-a", "../x", ""])).resolves.toEqual(PREPARED);
+    await expect(store.pickLayeredRigZipPackage([])).resolves.toBeNull();
+
+    expect(zip).toHaveBeenNthCalledWith(1, ["rig-a"]);
+    expect(zip).toHaveBeenNthCalledWith(2, []);
+    expect(folder).not.toHaveBeenCalled();
+  });
+
+  it("keeps the zip rejection and throws a coded error when the zip picker is missing", async () => {
+    const rejection = Object.assign(new Error("E_FS_PATH_ESCAPE"), { code: "layered_rig_package_invalid" });
+    installNative({
+      enabled: true,
+      sceneStore: { pickLayeredRigZipPackage: vi.fn().mockRejectedValue(rejection), discardLayeredRigPackage: vi.fn() }
+    });
+    await expect((await loadStore()).pickLayeredRigZipPackage([])).rejects.toBe(rejection);
+
+    installNative({ enabled: true, sceneStore: { pickLayeredRigPackage: vi.fn(), discardLayeredRigPackage: vi.fn() } });
+    const withoutZip = await loadStore();
+    await expect(withoutZip.pickLayeredRigZipPackage([])).rejects.toMatchObject({ code: "layered_rig_import_unavailable" });
+  });
 });
