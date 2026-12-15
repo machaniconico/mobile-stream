@@ -4,9 +4,14 @@ This file lists third-party source code vendored in this repository and the
 license terms that apply to it. The pinned upstream revisions and per-file
 SHA-256 digests are recorded in `third_party/signalsmith/VENDORED.json`.
 
-The Signalsmith libraries below are compiled only when the Android build is run
-with `-PliveCasterVoicePitchSignalsmithEnabled=true` (default OFF). Builds with
-the flag OFF do not contain this code.
+- Android builds compile and package the Signalsmith code in
+  `liblivecaster_voice_pitch.so` with
+  `-PliveCasterVoicePitchSignalsmithEnabled=true` (default OFF).
+- iOS builds compile the Signalsmith code only into
+  `MobileLiveCasterBroadcastUpload.appex` with
+  `LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED=YES` (default `NO`).
+
+Builds with the corresponding flag OFF do not contain this code.
 
 ## Signalsmith Stretch
 
@@ -36,7 +41,8 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.```
+SOFTWARE.
+```
 
 ## Signalsmith Linear
 
