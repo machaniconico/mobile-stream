@@ -440,10 +440,11 @@ describe("layered-rig import ui", () => {
     expect(source).not.toContain("error instanceof Error ? error.message");
   });
 
-  it("web studio does not expose layered-rig", () => {
+  it("web studio exposes layered-rig PSD import independently of mobile feature gating", () => {
     const source = readSource("../screens/StudioScreen.tsx");
 
     expect(source).not.toContain("getAddableSourceKinds");
-    expect(source).toContain('const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "chat", "text", "image", "solid"];');
+    expect(source).toContain('const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "layered-rig", "chat", "text", "image", "solid"];');
+    expect(source).toContain("webLayeredRigPsdImporter");
   });
 });
