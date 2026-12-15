@@ -140,6 +140,16 @@ import {
   serializeStreamDiagnosticReport,
   type StreamDiagnostics
 } from "../domain/streamDiagnostics";
+import {
+  localizeDiagnosticCheck,
+  localizeDiagnosticSummary,
+  localizeDisplayStatusMessage,
+  localizeQualityAdvisor,
+  localizeQualityIncidentSummary,
+  localizeStreamStartPreflight,
+  qualityAdvisorActionLabel,
+  redactDisplayText
+} from "../domain/japaneseDisplayMessages";
 import { createStreamAnnouncementPreview } from "../domain/streamAnnouncement";
 import { applyStreamQualityAdvisorTarget } from "../domain/streamQualityAdvisor";
 import type { StreamQualityAutomationDecision } from "../domain/streamQualityAutomation";
@@ -1266,7 +1276,7 @@ export const StudioScreen = ({
             </button>
             <div className="transport-readout">
               <span>{formatElapsed(snapshot.health.elapsedSeconds)}</span>
-              <span>{snapshot.health.message}</span>
+              <span>{redactDisplayText(snapshot.health.message)}</span>
             </div>
           </div>
           {streamAnnouncementPromptVisible ? (
@@ -1437,10 +1447,10 @@ export const StudioScreen = ({
           </div>
           {operationStatus ? (
             <div className={`operation-banner ${operationStatus.kind}`} role={operationStatus.kind === "error" ? "alert" : "status"}>
-              {operationStatus.message}
+              {localizeDisplayStatusMessage(operationStatus.message)}
             </div>
           ) : null}
-          <StartPreflightBanner report={startPreflight} />
+          <StartPreflightBanner report={localizeStreamStartPreflight(startPreflight)} />
           <PublicLaunchChecklistPanel checklist={publicLaunchChecklist} />
         </section>
 
@@ -2804,13 +2814,13 @@ const PublicLaunchChecklistPanel = ({ checklist }: { checklist: PublicLaunchChec
     <span className={`public-launch-lock ${checklist.startLock.blocked ? "blocked" : checklist.startLock.applies ? "active" : "off"}`}>
       {checklist.startLock.summary}
     </span>
-    <span className="public-launch-action">{checklist.primaryAction}</span>
+    <span className="public-launch-action">{redactDisplayText(checklist.primaryAction)}</span>
     <div className="public-launch-items">
       {checklist.items.map((item) => (
         <div key={item.id} className={`public-launch-item ${publicLaunchChecklistTone(item.status)}`}>
           <strong>{item.label}</strong>
-          <span>{item.detail}</span>
-          <em>{item.action}</em>
+          <span>{redactDisplayText(item.detail)}</span>
+          <em>{redactDisplayText(item.action)}</em>
         </div>
       ))}
     </div>
@@ -2856,7 +2866,7 @@ const StreamDiagnosticsPanel = ({
     <section className="control-panel">
       <PanelTitle icon={<Activity size={18} />} title="配信診断" />
       <div className="diagnostic-summary-row">
-        <div className={`diagnostic-summary ${diagnostics.status}`}>{diagnostics.summary}</div>
+        <div className={`diagnostic-summary ${diagnostics.status}`}>{localizeDiagnosticSummary(diagnostics)}</div>
         <div className="diagnostic-actions">
           <button
             className="secondary-action compact-action diagnostic-export"
@@ -2931,7 +2941,7 @@ const StreamDiagnosticsPanel = ({
         <span>直近のセッション</span>
         <strong>{sessionMetricLabel(diagnostics)}</strong>
         <span>画質アドバイス</span>
-        <strong>{diagnostics.qualityAdvisor.action}</strong>
+        <strong>{qualityAdvisorActionLabel(diagnostics.qualityAdvisor.action)}</strong>
         <span>ネイティブ合成</span>
         <strong>{nativeCompositionMetricLabel(diagnostics)}</strong>
         <span>検証状況</span>
@@ -2941,12 +2951,12 @@ const StreamDiagnosticsPanel = ({
       </div>
       <div className="diagnostic-incidents">
         <div className={`diagnostic-incident-summary ${qualityAdvisorTone(diagnostics)}`}>
-          {diagnostics.qualityAdvisor.summary}
+          {localizeQualityAdvisor(diagnostics.qualityAdvisor).summary}
         </div>
         <div className={`diagnostic-incident ${qualityAdvisorTone(diagnostics)}`}>
           <strong>{qualityAdvisorTargetLabel(diagnostics)}</strong>
-          <span>{diagnostics.qualityAdvisor.recommendation}</span>
-          <em>{diagnostics.qualityAdvisor.reason || "画質への負荷は検出されていません。"}</em>
+          <span>{localizeQualityAdvisor(diagnostics.qualityAdvisor).recommendation}</span>
+          <em>{localizeQualityAdvisor(diagnostics.qualityAdvisor).reason || "画質への負荷は検出されていません。"}</em>
           {diagnostics.qualityAdvisor.suggestedTarget ? (
             <button
               className="secondary-action compact-action"
@@ -3031,13 +3041,13 @@ const StreamDiagnosticsPanel = ({
     ) : null}
     <div className="diagnostic-incidents">
       <div className={`diagnostic-incident-summary ${qualityIncidentSummaryTone(diagnostics)}`}>
-        {diagnostics.qualityIncidents.summary}
+        {localizeQualityIncidentSummary(diagnostics.qualityIncidents.summary)}
       </div>
       {diagnostics.qualityIncidents.incidents.map((incident) => (
         <div key={incident.code} className={`diagnostic-incident ${incident.severity}`}>
           <strong>{incident.label}</strong>
-          <span>{incident.message}</span>
-          <em>{incident.recommendation}</em>
+          <span>{redactDisplayText(incident.message)}</span>
+          <em>{redactDisplayText(incident.recommendation)}</em>
         </div>
       ))}
     </div>
@@ -3045,13 +3055,13 @@ const StreamDiagnosticsPanel = ({
       {diagnostics.session.events.slice(-5).map((event) => (
         <div key={event.id} className={`diagnostic-event ${event.severity}`}>
           <strong>{event.title}</strong>
-          <span>{event.message}</span>
+          <span>{redactDisplayText(event.message)}</span>
         </div>
       ))}
       {diagnostics.session.events.length === 0 ? <span className="diagnostic-empty">配信セッションのイベントはまだありません。</span> : null}
     </div>
     <div className="diagnostic-checks">
-      {diagnostics.checks.map((check) => (
+      {diagnostics.checks.map(localizeDiagnosticCheck).map((check) => (
         <div key={check.code} className={`diagnostic-check ${check.status}`}>
           <strong>{check.label}</strong>
           <span>{check.message}</span>
@@ -3764,7 +3774,7 @@ const ChatReaderPanel = ({
             {isNetworkConnected ? "切断" : "接続"}
           </button>
         </div>
-        <span className="chat-network-message">{platformChatConnection.message}</span>
+        <span className="chat-network-message">{redactDisplayText(platformChatConnection.message)}</span>
         <button className="secondary-action compact-action chat-ingest-action" type="button" disabled={!platformChat.enabled} onClick={onPlatformChatSampleIngest}>
           <MessageCircle size={15} />
           配信先チャットをテスト

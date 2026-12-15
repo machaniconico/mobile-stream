@@ -147,6 +147,19 @@ import {
   formatStreamDiagnosticReport,
   type StreamDiagnostics
 } from "../domain/streamDiagnostics";
+import {
+  localizeDiagnosticCheck,
+  localizeDiagnosticSummary,
+  localizeDisplayStatusMessage,
+  localizePlatformPublishingPreflight,
+  localizePlatformQualityRecommendation,
+  localizeQualityAdvisor,
+  localizeQualityIncidentSummary,
+  localizeReadinessIssueMessage,
+  localizeStreamStartPreflight,
+  qualityAdvisorActionLabel,
+  redactDisplayText
+} from "../domain/japaneseDisplayMessages";
 import { createStreamAnnouncementPreview } from "../domain/streamAnnouncement";
 import { isValidDiscordWebhookUrl } from "../domain/streamAnnouncementAutoPost";
 import { applyStreamQualityAdvisorTarget } from "../domain/streamQualityAdvisor";
@@ -801,7 +814,7 @@ export const MobileStudioScreen = ({
   const customQualityActive = !qualityProfiles.some((quality) => matchesQualityPreset(profile.quality, quality));
   const qualityOrientation = getQualityOrientation(profile.quality);
   const orientedQualityResolutionOptions = getQualityResolutionOptions(qualityOrientation);
-  const platformQualityRecommendation = createPlatformQualityRecommendation(profile);
+  const platformQualityRecommendation = localizePlatformQualityRecommendation(createPlatformQualityRecommendation(profile));
   const platformQualityTarget = platformQualityRecommendation.target;
   const effectiveEncoderOutput = selectEffectiveEncoderOutput(
     profile.quality,
@@ -1756,7 +1769,7 @@ export const MobileStudioScreen = ({
     if (setupLocked || assetOperationInFlight || !layeredRigEnabled) {
       return;
     }
-    Alert.alert(confirmation.title, confirmation.message, [
+    Alert.alert(confirmation.title, redactDisplayText(confirmation.message), [
       { text: confirmation.cancelLabel, style: "cancel" },
       { text: confirmation.confirmLabel, style: "destructive", onPress: removeSelectedLayeredRigPackage }
     ]);
@@ -2010,7 +2023,7 @@ export const MobileStudioScreen = ({
           />
           <View style={styles.transportReadout}>
             <Text style={styles.mutedText}>{formatElapsed(snapshot.health.elapsedSeconds)}</Text>
-            <Text style={styles.mutedText}>{snapshot.health.message}</Text>
+            <Text style={styles.mutedText}>{redactDisplayText(snapshot.health.message)}</Text>
           </View>
           {streamAnnouncementPromptVisible ? (
             <View style={styles.streamAnnouncementPrompt}>
@@ -2154,11 +2167,11 @@ export const MobileStudioScreen = ({
                   operationStatus.kind === "error" ? styles.operationBannerErrorText : styles.operationBannerPendingText
                 ]}
               >
-                {operationStatus.message}
+                {localizeDisplayStatusMessage(operationStatus.message)}
               </Text>
             </View>
           ) : null}
-          <StartPreflightBanner report={startPreflight} />
+          <StartPreflightBanner report={localizeStreamStartPreflight(startPreflight)} />
           <PublicLaunchChecklistPanel checklist={publicLaunchChecklist} />
         </View>
 
@@ -2208,7 +2221,7 @@ export const MobileStudioScreen = ({
                     assetPrepareStatus.kind === "error" && styles.assetPrepareError
                   ]}
                 >
-                  {assetPrepareStatus.message}
+                  {redactDisplayText(assetPrepareStatus.message)}
                 </Text>
               ) : null}
             </>
@@ -2262,7 +2275,7 @@ export const MobileStudioScreen = ({
                     assetPrepareStatus.kind === "error" && styles.assetPrepareError
                   ]}
                 >
-                  {assetPrepareStatus.message}
+                  {redactDisplayText(assetPrepareStatus.message)}
                 </Text>
               ) : null}
             </>
@@ -2314,7 +2327,7 @@ export const MobileStudioScreen = ({
                     assetPrepareStatus.kind === "error" && styles.assetPrepareError
                   ]}
                 >
-                  {assetPrepareStatus.message}
+                  {redactDisplayText(assetPrepareStatus.message)}
                 </Text>
               ) : null}
             </>
@@ -3809,7 +3822,9 @@ export const MobileStudioScreen = ({
             onPress={onPlatformPublishingApply}
           />
           <Text style={styles.platformConnectionMessage}>
-            {platformApiOperationLabel ? `${platformApiOperationLabel} を実行中。${platformPublishingStatus}` : platformPublishingStatus}
+            {platformApiOperationLabel
+              ? `${platformApiOperationLabel} を実行中。${localizeDisplayStatusMessage(platformPublishingStatus)}`
+              : localizeDisplayStatusMessage(platformPublishingStatus)}
           </Text>
 
           <Label text="画質プリセット" />
@@ -3969,7 +3984,7 @@ export const MobileStudioScreen = ({
               <View
                 accessible
                 accessibilityRole="summary"
-                accessibilityLabel={`実効エンコーダー出力 ${effectiveEncoderOutput.status}。${effectiveEncoderOutput.message}`}
+                accessibilityLabel={`実効エンコーダー出力 ${effectiveEncoderOutput.status}。${redactDisplayText(effectiveEncoderOutput.message)}`}
                 style={styles.qualitySummaryMetric}
               >
                 <Text style={styles.qualitySummaryLabel}>実効出力</Text>
@@ -4019,7 +4034,7 @@ export const MobileStudioScreen = ({
                   {encoderCompatibilityStatusLabel(encoderCompatibility.status)}
                 </Text>
               </View>
-              <Text style={styles.encoderCompatibilityMessage}>{encoderCompatibility.message}</Text>
+              <Text style={styles.encoderCompatibilityMessage}>{redactDisplayText(encoderCompatibility.message)}</Text>
               {encoderCompatibility.report ? (
                 <Text style={styles.encoderCompatibilityBackend}>
                   Video {encoderCompatibility.report.video.backend} / Audio {encoderCompatibility.report.audio.backend} /{" "}
@@ -4239,7 +4254,7 @@ const StreamDiagnosticsPanel = ({
   return (
   <Panel title="配信診断">
     <View style={[styles.diagnosticSummary, diagnosticSummaryStyle(diagnostics.status)]}>
-      <Text style={[styles.diagnosticSummaryText, diagnosticSummaryTextStyle(diagnostics.status)]}>{diagnostics.summary}</Text>
+      <Text style={[styles.diagnosticSummaryText, diagnosticSummaryTextStyle(diagnostics.status)]}>{localizeDiagnosticSummary(diagnostics)}</Text>
     </View>
     <View
       accessible
@@ -4314,7 +4329,7 @@ const StreamDiagnosticsPanel = ({
       <DiagnosticMetric label="完了セッション" value={`${diagnostics.session.summaries.length}`} />
       <DiagnosticMetric label="セッション傾向" value={sessionHistoryMetricLabel(diagnostics)} />
       <DiagnosticMetric label="直近セッション" value={sessionMetricLabel(diagnostics)} />
-      <DiagnosticMetric label="アドバイザー" value={diagnostics.qualityAdvisor.action} />
+      <DiagnosticMetric label="アドバイザー" value={qualityAdvisorActionLabel(diagnostics.qualityAdvisor.action)} />
       <DiagnosticMetric label="ネイティブ合成" value={nativeCompositionMetricLabel(diagnostics)} />
       <DiagnosticMetric label="検証" value={validationMetricLabel(diagnostics)} />
       <DiagnosticMetric label="リハーサル" value={rehearsalMetricLabel(diagnostics)} />
@@ -4323,14 +4338,14 @@ const StreamDiagnosticsPanel = ({
     <View style={styles.diagnosticIncidents}>
       <View style={[styles.diagnosticIncidentSummary, diagnosticAdvisorSummaryStyle(diagnostics)]}>
         <Text style={[styles.diagnosticIncidentSummaryText, diagnosticAdvisorSummaryTextStyle(diagnostics)]}>
-          {diagnostics.qualityAdvisor.summary}
+          {localizeQualityAdvisor(diagnostics.qualityAdvisor).summary}
         </Text>
       </View>
       <View style={[styles.diagnosticIncident, diagnosticAdvisorStyle(diagnostics)]}>
         <Text style={styles.diagnosticIncidentTitle}>{qualityAdvisorTargetLabel(diagnostics)}</Text>
-        <Text style={styles.diagnosticIncidentText}>{diagnostics.qualityAdvisor.recommendation}</Text>
+        <Text style={styles.diagnosticIncidentText}>{localizeQualityAdvisor(diagnostics.qualityAdvisor).recommendation}</Text>
         <Text style={styles.diagnosticIncidentRecommendation}>
-          {diagnostics.qualityAdvisor.reason || "画質への負荷は検出されていません。"}
+          {localizeQualityAdvisor(diagnostics.qualityAdvisor).reason || "画質への負荷は検出されていません。"}
         </Text>
         {diagnostics.qualityAdvisor.suggestedTarget ? (
           <ActionButton
@@ -4419,14 +4434,14 @@ const StreamDiagnosticsPanel = ({
     <View style={styles.diagnosticIncidents}>
       <View style={[styles.diagnosticIncidentSummary, diagnosticIncidentSummaryStyle(diagnostics)]}>
         <Text style={[styles.diagnosticIncidentSummaryText, diagnosticIncidentSummaryTextStyle(diagnostics)]}>
-          {diagnostics.qualityIncidents.summary}
+          {localizeQualityIncidentSummary(diagnostics.qualityIncidents.summary)}
         </Text>
       </View>
       {diagnostics.qualityIncidents.incidents.map((incident) => (
         <View key={incident.code} style={[styles.diagnosticIncident, diagnosticIncidentStyle(incident.severity)]}>
           <Text style={styles.diagnosticIncidentTitle}>{incident.label}</Text>
-          <Text style={[styles.diagnosticIncidentText, diagnosticIncidentTextStyle(incident.severity)]}>{incident.message}</Text>
-          <Text style={styles.diagnosticIncidentRecommendation}>{incident.recommendation}</Text>
+          <Text style={[styles.diagnosticIncidentText, diagnosticIncidentTextStyle(incident.severity)]}>{redactDisplayText(incident.message)}</Text>
+          <Text style={styles.diagnosticIncidentRecommendation}>{redactDisplayText(incident.recommendation)}</Text>
         </View>
       ))}
     </View>
@@ -4437,13 +4452,13 @@ const StreamDiagnosticsPanel = ({
         diagnostics.session.events.slice(-5).map((event) => (
           <View key={event.id} style={[styles.diagnosticEvent, diagnosticEventStyle(event.severity)]}>
             <Text style={styles.diagnosticEventTitle}>{event.title}</Text>
-            <Text style={styles.diagnosticEventText}>{event.message}</Text>
+            <Text style={styles.diagnosticEventText}>{redactDisplayText(event.message)}</Text>
           </View>
         ))
       )}
     </View>
     <View style={styles.diagnosticChecks}>
-      {diagnostics.checks.map((check) => (
+      {diagnostics.checks.map(localizeDiagnosticCheck).map((check) => (
         <View key={check.code} style={[styles.diagnosticCheck, diagnosticCheckStyle(check.status)]}>
           <Text style={styles.diagnosticCheckLabel}>{check.label}</Text>
           <Text style={[styles.diagnosticCheckText, diagnosticCheckTextStyle(check.status)]}>{check.message}</Text>
@@ -5192,7 +5207,7 @@ const ChatReaderPanel = ({
             onPress={isNetworkConnected ? onPlatformChatDisconnect : onPlatformChatConnect}
           />
         </View>
-        <Text style={styles.platformConnectionMessage}>{platformChatConnection.message}</Text>
+        <Text style={styles.platformConnectionMessage}>{redactDisplayText(platformChatConnection.message)}</Text>
         <ActionButton label="プラットフォームチャットをテスト" disabled={!platformChat.enabled} onPress={onPlatformChatSampleIngest} />
       </View> : null}
 
@@ -5703,16 +5718,16 @@ const PublicLaunchChecklistPanel = ({ checklist }: { checklist: PublicLaunchChec
     </View>
     <Text style={[styles.publicLaunchSummary, publicLaunchChecklistTextStyle(checklist.status)]}>{checklist.summary}</Text>
     <Text style={[styles.publicLaunchLock, publicLaunchLockTextStyle(checklist)]}>{checklist.startLock.summary}</Text>
-    <Text style={styles.publicLaunchAction}>{checklist.primaryAction}</Text>
+    <Text style={styles.publicLaunchAction}>{redactDisplayText(checklist.primaryAction)}</Text>
     <View style={styles.publicLaunchItems}>
       {checklist.items.map((item) => (
         <View key={item.id} style={[styles.publicLaunchItem, publicLaunchItemStyle(item.status)]}>
           <Text style={[styles.publicLaunchItemLabel, publicLaunchItemTextStyle(item.status)]}>{item.label}</Text>
           <Text style={styles.publicLaunchItemDetail} numberOfLines={3}>
-            {item.detail}
+            {redactDisplayText(item.detail)}
           </Text>
           <Text style={styles.publicLaunchItemAction} numberOfLines={3}>
-            {item.action}
+            {redactDisplayText(item.action)}
           </Text>
         </View>
       ))}
@@ -5734,7 +5749,7 @@ const ReadinessPanel = ({ readiness }: { readiness: ReadinessReport }) => (
 const ReadinessIssueRow = ({ issue }: { issue: ReadinessIssue }) => (
   <View style={[styles.readinessIssue, issue.severity === "error" ? styles.readinessIssueError : styles.readinessIssueWarning]}>
     <Text style={[styles.readinessIssueText, issue.severity === "error" ? styles.readinessIssueErrorText : styles.readinessIssueWarningText]}>
-      {issue.message}
+      {localizeReadinessIssueMessage(issue)}
     </Text>
   </View>
 );
@@ -5748,7 +5763,9 @@ const YouTubeTransitionPreflightList = ({
   }>;
 }) => (
   <View style={styles.youtubeTransitionPreflights}>
-    {reports.map(({ transitionStatus, report }) => (
+    {reports
+      .map((entry) => ({ ...entry, report: localizePlatformPublishingPreflight(entry.report) }))
+      .map(({ transitionStatus, report }) => (
       <Text
         key={transitionStatus}
         style={[styles.youtubeTransitionPreflight, platformPublishingPreflightTextStyle(report.status)]}
