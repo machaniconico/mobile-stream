@@ -27,6 +27,12 @@ import {
   applyPlatformQualityRecommendation,
   createPlatformQualityRecommendation
 } from "../domain/platformQualityRecommendation";
+import {
+  localizeDisplayStatusMessage,
+  localizePlatformPublishingPreflight,
+  localizePlatformQualityRecommendation,
+  localizeReadinessIssueMessage
+} from "../domain/japaneseDisplayMessages";
 import type { PlatformChatOAuthCredentialStore } from "../domain/platformChatOAuth";
 import {
   createYouTubeBroadcastTransitionPreflightReport,
@@ -101,7 +107,7 @@ export const LiveSetupScreen = ({
   const estimatedUploadKbps = Math.round(
     (profile.quality.videoBitrateKbps + profile.quality.audioBitrateKbps) * 1.25
   );
-  const platformQualityRecommendation = createPlatformQualityRecommendation(profile);
+  const platformQualityRecommendation = localizePlatformQualityRecommendation(createPlatformQualityRecommendation(profile));
   const platformQualityTarget = platformQualityRecommendation.target;
   const youtubeTransitionReport = (transitionStatus: YouTubeBroadcastTransitionStatus) =>
     createYouTubeBroadcastTransitionPreflightReport({
@@ -447,7 +453,7 @@ export const LiveSetupScreen = ({
           </button>
           <div className="broadcast-transition-row">
             {(["testing", "live", "complete"] as YouTubeBroadcastTransitionStatus[]).map((broadcastStatus) => {
-              const report = youtubeTransitionReport(broadcastStatus);
+              const report = localizePlatformPublishingPreflight(youtubeTransitionReport(broadcastStatus));
               return (
                 <button
                   key={broadcastStatus}
@@ -532,7 +538,11 @@ export const LiveSetupScreen = ({
       ) : null}
 
       <div className="secret-tools">
-        <span>{platformApiOperationLabel ? `${platformApiOperationLabel}を実行中。${platformPublishingStatus}` : platformPublishingStatus}</span>
+        <span>
+          {platformApiOperationLabel
+            ? `${platformApiOperationLabel}を実行中。${localizeDisplayStatusMessage(platformPublishingStatus)}`
+            : localizeDisplayStatusMessage(platformPublishingStatus)}
+        </span>
         <button
           className="secondary-action compact-action"
           type="button"
@@ -763,7 +773,7 @@ export const LiveSetupScreen = ({
           ) : (
             readiness.issues.map((issue) => (
               <span key={issue.code} className={`readiness-issue ${issue.severity}`}>
-                {issue.message}
+                {localizeReadinessIssueMessage(issue)}
               </span>
             ))
           )}
@@ -782,7 +792,9 @@ const YouTubeTransitionPreflightList = ({
   }>;
 }) => (
   <div className="youtube-transition-preflights">
-    {reports.map(({ transitionStatus, report }) => (
+    {reports
+      .map((entry) => ({ ...entry, report: localizePlatformPublishingPreflight(entry.report) }))
+      .map(({ transitionStatus, report }) => (
       <span key={transitionStatus} className={`youtube-transition-preflight ${report.status}`}>
         {transitionStatus === "testing" ? "テスト" : transitionStatus === "live" ? "ライブ" : "終了"}:{" "}
         {report.issues[0]?.message ?? report.summary}
