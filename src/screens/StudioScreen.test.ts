@@ -1,5 +1,34 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { createDefaultScene, createSource, duplicateActiveScene, selectActiveScene } from "../domain/scene";
+import { layeredRigPackageKey } from "./StudioScreen";
+
+describe("web layered-rig session assets", () => {
+  it("shares the preview and ZIP with a duplicated scene by package ID and hash", () => {
+    const packageHash = "a".repeat(64);
+    const packageId = `rig-${packageHash}`;
+    const source = { ...createSource("layered-rig"), packageId, packageHash };
+    const scene = { ...createDefaultScene(), sources: [source] };
+    const duplicate = selectActiveScene(duplicateActiveScene({
+      version: 1, activeSceneId: scene.id, scenes: [scene], transition: { kind: "cut", durationMs: 0 }
+    }));
+    const copiedSource = duplicate.sources[0];
+    expect(duplicate.id).not.toBe(scene.id);
+    expect(copiedSource.id).not.toBe(source.id);
+    if (copiedSource.kind !== "layered-rig") throw new Error("Expected the duplicated layered-rig source");
+
+    const asset = { previewUri: "data:image/png;base64,fixture", zip: Uint8Array.of(1, 2, 3) };
+    const assets = new Map([[layeredRigPackageKey(source), asset]]);
+    expect(assets.get(layeredRigPackageKey(copiedSource))).toBe(asset);
+    expect(assets.has(layeredRigPackageKey({ packageId, packageHash: "b".repeat(64) }))).toBe(false);
+    expect(assets.has(layeredRigPackageKey({ packageId: `rig-${"b".repeat(64)}`, packageHash }))).toBe(false);
+
+    const studioSource = readFileSync(new URL("./StudioScreen.tsx", import.meta.url), "utf8");
+    expect(studioSource).toContain("layeredRigAssets.get(layeredRigPackageKey(selectedSource))");
+    expect(studioSource).toContain("downloadLayeredRigZip(selectedRigAsset)");
+    expect(studioSource).toContain("layeredRigAssets.get(layeredRigPackageKey(source))?.previewUri");
+  });
+});
 
 describe("web stream announcement UI", () => {
   const studioSource = readFileSync(new URL("./StudioScreen.tsx", import.meta.url), "utf8");
