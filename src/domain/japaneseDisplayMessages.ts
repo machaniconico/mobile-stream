@@ -1460,7 +1460,6 @@ export const localizeStreamStartPreflightBlockMessage = (report: StreamStartPref
 
 const diagnosticLabelJa: Record<string, string> = {
   serverUrl: "配信先",
-  streamKey: "ストリームキー",
   quality: "画質",
   scene: "シーン",
   security: "セキュリティ",
@@ -1491,7 +1490,8 @@ const diagnosticLabelJa: Record<string, string> = {
   Recovery: "自動復旧"
 };
 
-export const localizeDiagnosticLabel = (label: string): string => redactDisplayText(lookup(diagnosticLabelJa, label) ?? label);
+export const localizeDiagnosticLabel = (label: string): string =>
+  label === "streamKey" ? "ストリームキー" : redactDisplayText(lookup(diagnosticLabelJa, label) ?? label);
 
 const recoveryMessageJa: Record<string, string> = {
   "Automatic recovery policy is disabled.": "自動復旧は無効です。",
