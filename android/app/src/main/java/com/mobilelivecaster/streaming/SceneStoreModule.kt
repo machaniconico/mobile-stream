@@ -1277,13 +1277,30 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
                 outputRightEye = rightEye.copy(x = refinedRight.x)
             }
         }
+        var outputMouthCenter = mouthCenter
+        val leftSeed = outputLeftEye
+        val rightSeed = outputRightEye
+        if (leftSeed != null && rightSeed != null) {
+            val refined = StillImageAutoRigAnchorRefiner.refine(
+                pixels, width, height,
+                StillImageAutoRigAnchorRefiner.Point(leftSeed.x, leftSeed.y),
+                StillImageAutoRigAnchorRefiner.Point(rightSeed.x, rightSeed.y),
+                StillImageAutoRigAnchorRefiner.Point(mouthCenter.x, mouthCenter.y),
+                bounds?.height
+            )
+            if (refined != null) {
+                outputLeftEye = leftSeed.copy(x = refined.leftEye.x, y = refined.leftEye.y)
+                outputRightEye = rightSeed.copy(x = refined.rightEye.x, y = refined.rightEye.y)
+                outputMouthCenter = mouthCenter.copy(x = refined.mouthCenter.x, y = refined.mouthCenter.y)
+            }
+        }
         return JSONObject()
             .put("confidence", confidence)
             .put("source", "pixel-features")
             .put("faceCenter", NativeRigPoint(mouthCenter.x, clamp(eyeLine.y + eyeMouthGap * 0.44, activeBounds.top + 0.08, activeBounds.bottom - 0.08), confidence).toJson())
             .put("leftEye", outputLeftEye?.copy(confidence = confidence)?.toJson())
             .put("rightEye", outputRightEye?.copy(confidence = confidence)?.toJson())
-            .put("mouthCenter", mouthCenter.copy(confidence = confidence).toJson())
+            .put("mouthCenter", outputMouthCenter.copy(confidence = confidence).toJson())
             .put("hairLineY", clamp01(max(activeBounds.top, eyeLine.y - eyeMouthGap * 0.85)))
             .put("shoulderLineY", clamp01(min(activeBounds.bottom, mouthLine.y + eyeMouthGap * 1.45)))
     }
