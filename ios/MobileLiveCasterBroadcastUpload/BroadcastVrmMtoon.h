@@ -693,11 +693,13 @@ inline NSDictionary *sourceForCustomSwap(NSMutableDictionary *root, const Labels
 enum class Variant { Opaque, Masked, Fade };
 inline constexpr std::array variantNames{"opaque", "masked", "fade"};
 
-enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap };
+enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap, Normal };
 inline constexpr std::array textureSlotParameters{
-    "baseColorMap", "shadeMultiplyMap", "shadingShiftMap", "emissiveMap", "rimMultiplyMap", "matcapMap"
+    "baseColorMap", "shadeMultiplyMap", "shadingShiftMap", "emissiveMap", "rimMultiplyMap", "matcapMap", "normalMap"
 };
-inline constexpr bool textureSlotSrgb(TextureSlot slot) { return slot != TextureSlot::ShadingShift; }
+inline constexpr bool textureSlotSrgb(TextureSlot slot) {
+    return slot != TextureSlot::ShadingShift && slot != TextureSlot::Normal;
+}
 
 // Enumerator order and names match Filament's TextureSampler enums; codes are the glTF sampler values.
 enum class Wrap { Repeat, ClampToEdge, MirroredRepeat };
@@ -1171,7 +1173,6 @@ inline void checkGeometry(NSDictionary *root, NSUInteger materialIndex, bool pin
 
 inline NSDictionary *checkMaterialFeatures(NSDictionary *material, NSDictionary *extensions) {
     NSDictionary *pbr = optionalObject(material, @"pbrMetallicRoughness");
-    if (material[@"normalTexture"]) reject("normal-texture");
     if (material[@"occlusionTexture"]) reject("occlusion-texture");
     if (pbr[@"metallicRoughnessTexture"]) reject("metallic-roughness-texture");
     static NSSet *allowedExtensions = [NSSet setWithArray:@[
@@ -1191,7 +1192,7 @@ inline std::optional<float> maskThreshold(Variant variant, double cutoff) {
 inline std::map<std::string, std::vector<float>> uniforms(
         const std::vector<double> &color, const std::vector<double> &shade, std::vector<double> emission,
         const std::vector<double> &matcap, const std::vector<double> &rim, const std::vector<double> &shading,
-        const std::vector<double> &rimParams, const std::map<UvSlot, UvBaseline> &uv) {
+        const std::vector<double> &rimParams, double normalScale, const std::map<UvSlot, UvBaseline> &uv) {
     for (double &value : emission) value = std::clamp(value, 0.0, static_cast<double>(maxFloat));
     const auto uvMatrix = [&uv](UvSlot slot) {
         const auto found = uv.find(slot);
@@ -1207,6 +1208,7 @@ inline std::map<std::string, std::vector<float>> uniforms(
         {"parametricRimColorFactor", floats(rim)},
         {"shadingParams", floats(shading)},
         {"rimParams", floats(rimParams)},
+        {"normalScale", floats({normalScale})},
         {"lightDirection", vector3(lightDirection())},
         {"lightColor", vector3(lightColor)},
         {"ambientSkyColor", vector3(ambientSkyColor)},
@@ -1268,10 +1270,11 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
     const auto matcap = clamped(factor(mtoon, @"matcapFactor", {1.0, 1.0, 1.0}));
     const auto rim = clamped(factor(mtoon, @"parametricRimColorFactor", {0.0, 0.0, 0.0}));
 
-    const std::array<NSDictionary *, 6> infos{
+    const std::array<NSDictionary *, 7> infos{
         textureInfo(pbr, @"baseColorTexture"), textureInfo(mtoon, @"shadeMultiplyTexture"),
         textureInfo(mtoon, @"shadingShiftTexture"), textureInfo(material, @"emissiveTexture"),
-        textureInfo(mtoon, @"rimMultiplyTexture"), textureInfo(mtoon, @"matcapTexture")
+        textureInfo(mtoon, @"rimMultiplyTexture"), textureInfo(mtoon, @"matcapTexture"),
+        textureInfo(material, @"normalTexture")
     };
     const auto info = [&infos](TextureSlot slot) { return infos[static_cast<size_t>(slot)]; };
     for (size_t i = 0; i < infos.size(); ++i) {
@@ -1280,22 +1283,25 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
     }
     if (NSDictionary *outline = textureInfo(mtoon, @"outlineWidthMultiplyTexture")) checkTextureInfo(outline, false);
     if (uvBound && (info(TextureSlot::ShadeMultiply) || info(TextureSlot::ShadingShift) ||
-                    info(TextureSlot::RimMultiply))) reject("uv-bind-conflict");
+                    info(TextureSlot::RimMultiply) || info(TextureSlot::Normal))) reject("uv-bind-conflict");
     std::vector<TextureBinding> bindings;
     for (size_t i = 0; i < infos.size(); ++i) {
         if (infos[i]) bindings.push_back(resolveTexture(root, static_cast<TextureSlot>(i), infos[i], bin, images));
     }
-    checkGeometry(root, index, info(TextureSlot::BaseColor) || info(TextureSlot::Emissive));
+    checkGeometry(root, index, info(TextureSlot::BaseColor) || info(TextureSlot::Emissive) ||
+                  info(TextureSlot::Normal));
 
     NSDictionary *shift = info(TextureSlot::ShadingShift);
     const double shiftScale = shift ? scalar(shift, @"scale", 1.0) : 0.0;
+    NSDictionary *normal = info(TextureSlot::Normal);
+    const double normalScale = normal ? scalar(normal, @"scale", 1.0) : 0.0;
     const std::vector<double> shading{scalar(mtoon, @"shadingShiftFactor", 0.0),
         scalar(mtoon, @"shadingToonyFactor", 0.9), shiftScale, scalar(mtoon, @"giEqualizationFactor", 0.9)};
     const std::vector<double> rimParams{scalar(mtoon, @"parametricRimFresnelPowerFactor", 5.0),
         scalar(mtoon, @"parametricRimLiftFactor", 0.0), scalar(mtoon, @"rimLightingMixFactor", 1.0),
         info(TextureSlot::Matcap) ? 1.0 : 0.0};
     return {index, *label, variant, maskThreshold(variant, cutoff), doubleSided,
-        uniforms(color, shade, emission, matcap, rim, shading, rimParams, descriptor->uvBaselines),
+        uniforms(color, shade, emission, matcap, rim, shading, rimParams, normalScale, descriptor->uvBaselines),
         std::move(bindings), descriptor->uvBaselines};
 }
 
@@ -1339,7 +1345,6 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
     if (variant == Variant::Fade && queue != 3000.0) reject("render-queue");
     const double cull = scalar(floats, @"_CullMode", 2.0);
     if (cull != 0.0 && cull != 2.0) reject("cull-mode");
-    if (textures[@"_BumpMap"]) reject("normal-texture");
     NSDictionary *pbr = checkMaterialFeatures(material, extensions);
     if (scalar(floats, @"_OutlineWidthMode", 0.0) != 0.0 ||
             [keywords[@"MTOON_OUTLINE_WIDTH_WORLD"] boolValue] || [keywords[@"MTOON_OUTLINE_WIDTH_SCREEN"] boolValue]) {
@@ -1359,6 +1364,7 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
     if (scalar(strength, @"emissiveStrength", 1.0) < 0.0) reject("malformed-material");
     NSDictionary *gltfBase = textureInfo(pbr, @"baseColorTexture");
     NSDictionary *gltfEmission = textureInfo(material, @"emissiveTexture");
+    NSDictionary *gltfNormal = textureInfo(material, @"normalTexture");
     NSArray *gltfTextures = array(root[@"textures"]);
     const auto selected = [&](NSString *key, NSDictionary *fallback = nil) -> NSDictionary * {
         id authored = textures[key];
@@ -1367,12 +1373,15 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
         if (!textureIndex) reject("invalid-texture");
         return index(fallback[@"index"], intLimit) == textureIndex ? fallback : @{@"index": authored};
     };
-    const std::array<NSDictionary *, 6> infos{
+    // _BumpMap wins; a core normalTexture is the fallback when it is absent.
+    const std::array<NSDictionary *, 7> infos{
         selected(@"_MainTex", gltfBase), selected(@"_ShadeTexture"), nil,
-        selected(@"_EmissionMap", gltfEmission), selected(@"_RimTexture"), selected(@"_SphereAdd")
+        selected(@"_EmissionMap", gltfEmission), selected(@"_RimTexture"), selected(@"_SphereAdd"),
+        selected(@"_BumpMap", gltfNormal)
     };
     if (gltfBase) checkTextureInfo(gltfBase, true);
     if (gltfEmission) checkTextureInfo(gltfEmission, true);
+    if (gltfNormal) checkTextureInfo(gltfNormal, false);
     const auto khr = [](NSDictionary *info) {
         return readTransform(dictionary(dictionary(info[@"extensions"])[@"KHR_texture_transform"]));
     };
@@ -1400,7 +1409,8 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
         const auto baseline = independentEmission ? emissionKhr.value_or(legacyEmission.value_or(UvTransform{})) : main;
         uv.emplace(UvSlot::Emissive, UvBaseline{baseline, independentEmission ? UvScope::Emission : UvScope::Main});
     }
-    if (info(TextureSlot::ShadeMultiply) || info(TextureSlot::RimMultiply)) {
+    // These samplers read raw UV0, while the legacy shader samples them through Main UV.
+    if (info(TextureSlot::ShadeMultiply) || info(TextureSlot::RimMultiply) || info(TextureSlot::Normal)) {
         const UvTransform identity;
         if (main.scale != identity.scale || main.offset != identity.offset || main.rotation != identity.rotation) {
             reject("texture-transform");
@@ -1415,9 +1425,14 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
         const auto textureIndex = index(row[@"index"], gltfTextures.count);
         return textureIndex && dictionary(gltfTextures[*textureIndex]);
     };
-    checkGeometry(root, materialIndex, pinsUv0(gltfBase) || pinsUv0(gltfEmission));
+    // A legacy-only _BumpMap is not loaded by Filament, so only original glTF textures pin UV0.
+    checkGeometry(root, materialIndex, pinsUv0(gltfBase) || pinsUv0(gltfEmission) || pinsUv0(gltfNormal));
 
     const auto rgb = [](const Color &value) { return std::vector<double>(value.begin(), value.begin() + 3); };
+    // _BumpScale pairs with _BumpMap; the core scale applies only to the core-only fallback.
+    const std::optional<double> coreNormalScale = gltfNormal ? std::optional(scalar(gltfNormal, @"scale", 1.0))
+                                                             : std::nullopt;
+    const double normalScale = textures[@"_BumpMap"] ? scalar(floats, @"_BumpScale", 1.0) : coreNormalScale.value_or(0.0);
     const auto &lighting = descriptor->lighting;
     const double hasMatcap = info(TextureSlot::Matcap) ? 1.0 : 0.0;
     const auto emission = customLegacyVector(array(vectors[@"_EmissionColor"]), Channel::Emission);
@@ -1426,7 +1441,7 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
         rgb(emission.value_or(descriptor->emission)), std::vector<double>(3, hasMatcap),
         rim ? rgb(*rim) : clamped(rgb(descriptor->rim)),
         {lighting.shift, lighting.toony, 0.0, lighting.gi},
-        {lighting.rimPower, lighting.rimLift, lighting.rimMix, hasMatcap}, uv);
+        {lighting.rimPower, lighting.rimLift, lighting.rimMix, hasMatcap}, normalScale, uv);
     return {materialIndex, *label, variant, maskThreshold(variant, scalar(floats, @"_Cutoff", 0.5)), cull == 0.0,
         std::move(staged), std::move(bindings), std::move(uv)};
 }

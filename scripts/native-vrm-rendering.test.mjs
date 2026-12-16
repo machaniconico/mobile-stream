@@ -740,7 +740,7 @@ describe("native Android VRM custom MToon shader swap", () => {
     const legacyCases = fixture.cases.filter((row) => row.gltf.extensions.VRM && !row.gltf.extensions.VRMC_vrm);
     const outcomes = legacyCases.flatMap((row) => Object.values(row.expected.materials));
     for (const reason of [
-      "cull-mode", "shading-grade-texture", "light-color-attenuation", "normal-texture", "outline",
+      "cull-mode", "shading-grade-texture", "light-color-attenuation", "occlusion-texture", "outline",
       "uv-bind-conflict", "uv-animation", "blend-zwrite", "render-queue", "texture-transform", "extra-uv-set",
     ]) {
       expect(outcomes.some((row) => row.reason === reason), reason).toBe(true);
@@ -769,6 +769,68 @@ describe("native Android VRM custom MToon shader swap", () => {
     }
   });
 
+  it("stages normalScale and a linear normalMap for core and legacy normal maps", () => {
+    expect(mtoon).toContain('NORMAL("normalMap", false)');
+    expect(mtoon).not.toContain('reject("normal-texture")');
+    expect(mtoon).toContain('"normalScale" to floats(listOf(normalScale))');
+    const modern = functionBody(mtoon, "private fun planMaterial(");
+    inOrder(
+      modern,
+      'MtoonTextureSlot.NORMAL to textureInfo(material, "normalTexture")',
+      "MtoonTextureSlot.NORMAL",
+      'reject("uv-bind-conflict")',
+      "infos[MtoonTextureSlot.NORMAL] != null)",
+      'infos[MtoonTextureSlot.NORMAL]?.let { scalar(it, "scale", 1.0) } ?: 0.0'
+    );
+    const legacy = functionBody(mtoon, "private fun planLegacyMaterial(");
+    inOrder(
+      legacy,
+      'val gltfNormal = textureInfo(material, "normalTexture")',
+      'MtoonTextureSlot.NORMAL to selected("_BumpMap", gltfNormal)',
+      "checkTextureInfo(it, transformable = false)",
+      "infos[MtoonTextureSlot.NORMAL] != null",
+      'reject("texture-transform")',
+      'reject("uv-bind-conflict")',
+      "listOfNotNull(gltfBase, gltfEmission, gltfNormal)",
+      'scalar(floats, "_BumpScale", 1.0) else coreNormalScale ?: 0.0'
+    );
+    const stage = functionBody(renderer, "private fun stageCustomMtoon(");
+    inOrder(
+      stage,
+      "for ((name, values) in material.uniforms)",
+      "1 -> if (instance.material.hasParameter(name)) instance.setParameter(name, values[0])",
+      "for (slot in MtoonTextureSlot.entries)",
+      "instance.setParameter(slot.parameter, white, TextureSampler())",
+      "textures.getValue(binding.key)"
+    );
+    expect(functionBody(renderer, "private fun stageCustomTextures(")).toContain(
+      "if (key.srgb) Texture.InternalFormat.SRGB8_A8 else Texture.InternalFormat.RGBA8"
+    );
+
+    const rows = fixture.cases.flatMap((vector) => Object.values(vector.expected.materials)).filter((row) => row.eligible);
+    expect(rows.every((row) => row.uniforms.normalScale?.length === 1)).toBe(true);
+    const normal = rows.filter((row) => row.textures.normalMap);
+    expect(normal.length).toBeGreaterThan(0);
+    expect(normal.every((row) => row.textures.normalMap.srgb === false)).toBe(true);
+    expect(rows.filter((row) => !row.textures.normalMap).every((row) => row.uniforms.normalScale[0] === 0)).toBe(true);
+    const scales = new Set(normal.map((row) => row.uniforms.normalScale[0]));
+    for (const scale of [1, 0.5, 0, -2.5, 3.4028234663852886e38, 0.25, -1, 2]) expect(scales, String(scale)).toContain(scale);
+    const dual = fixture.cases.filter((vector) =>
+      vector.expected.textureRequests?.some(([image, srgb]) => srgb && vector.expected.textureRequests.some(
+        ([other, linear]) => other === image && !linear
+      ))
+    );
+    expect(dual.length).toBeGreaterThanOrEqual(2);
+    for (const version of ["VRMC_vrm", "VRM"]) {
+      const cases = fixture.cases.filter((vector) => vector.name.includes("normal maps") && vector.gltf.extensions[version]);
+      expect(cases, version).toHaveLength(1);
+      const reasons = Object.values(cases[0].expected.materials).map((row) => row.reason).filter(Boolean);
+      for (const reason of ["malformed-material", "invalid-texture", "tex-coord", "texture-transform", "uv-bind-conflict"]) {
+        expect(reasons, `${version} ${reason}`).toContain(reason);
+      }
+    }
+  });
+
   it("ships a platform-neutral shared fixture covering every fallback rule", () => {
     expect(Array.isArray(fixture.schema)).toBe(true);
     expect(fixture.uvParity.expected).toEqual([-0.95, 0.275]);
@@ -777,7 +839,7 @@ describe("native Android VRM custom MToon shader swap", () => {
     );
     for (const reason of [
       "vrm-spec-version", "material-variants", "lights-punctual", "not-mtoon", "mtoon-spec-version", "alpha-mode",
-      "normal-texture", "occlusion-texture", "metallic-roughness-texture", "material-extension", "outline",
+      "occlusion-texture", "metallic-roughness-texture", "material-extension", "outline",
       "uv-animation", "blend-zwrite", "render-queue", "malformed-material", "tex-coord", "texture-extension",
       "texture-transform", "uv-bind-conflict", "invalid-texture", "invalid-sampler", "invalid-image", "image-uri",
       "image-data-uri", "image-mime", "image-signature", "buffer-bounds", "primitive-mode", "missing-attribute",
@@ -785,6 +847,8 @@ describe("native Android VRM custom MToon shader swap", () => {
     ]) {
       expect(reasons, reason).toContain(reason);
     }
+    expect(reasons.has("normal-texture")).toBe(false);
+    expect(fixture.runtimeCases.flatMap((row) => Object.values(row.eligibility))).not.toContain("normal-texture");
     const variants = new Set(
       fixture.cases.flatMap((vector) => Object.values(vector.expected.materials).map((row) => row.variant)).filter(Boolean)
     );
@@ -949,6 +1013,51 @@ describe("native iOS VRM custom MToon shader swap", () => {
       methodBody(bridge, "void destroyCustomMaterials()"),
       "_engine->destroy(material)",
       "_engine->destroy(_customWhiteTexture)"
+    );
+  });
+
+  it("stages normalScale and a linear normalMap for core and legacy normal maps", () => {
+    inOrder(
+      mtoonHeader,
+      "enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap, Normal };",
+      '"matcapMap", "normalMap"',
+      "return slot != TextureSlot::ShadingShift && slot != TextureSlot::Normal;"
+    );
+    expect(mtoonHeader).not.toContain('reject("normal-texture")');
+    expect(mtoonHeader).toContain('{"normalScale", floats({normalScale})}');
+    const modern = methodBody(mtoonHeader, "inline CustomMaterial planMaterial(");
+    inOrder(
+      modern,
+      'textureInfo(material, @"normalTexture")',
+      'info(TextureSlot::Normal))) reject("uv-bind-conflict")',
+      "info(TextureSlot::Normal));",
+      'const double normalScale = normal ? scalar(normal, @"scale", 1.0) : 0.0;'
+    );
+    const legacy = methodBody(mtoonHeader, "inline CustomMaterial planLegacyMaterial(");
+    inOrder(
+      legacy,
+      'NSDictionary *gltfNormal = textureInfo(material, @"normalTexture");',
+      'selected(@"_BumpMap", gltfNormal)',
+      "if (gltfNormal) checkTextureInfo(gltfNormal, false);",
+      "info(TextureSlot::Normal)) {",
+      'reject("texture-transform")',
+      'reject("uv-bind-conflict")',
+      "pinsUv0(gltfBase) || pinsUv0(gltfEmission) || pinsUv0(gltfNormal)",
+      'textures[@"_BumpMap"] ? scalar(floats, @"_BumpScale", 1.0) : coreNormalScale.value_or(0.0)'
+    );
+    const stage = methodBody(bridge, "std::unique_ptr<CustomMtoonSwap> stageCustomMtoon(");
+    inOrder(
+      stage,
+      "for (const auto &uniform : material.uniforms)",
+      "case 1:",
+      "if (instance->getMaterial()->hasParameter(name)) instance->setParameter(name, values[0]);",
+      "mtoon::textureSlotParameters.size()",
+      "instance->setParameter(parameter, white, filament::TextureSampler{})",
+      "textures.at(binding->key())"
+    );
+    const textures = methodBody(bridge, "std::map<mtoon::TextureKey, filament::Texture *> stageCustomTextures(");
+    expect(textures).toContain(
+      "entry.first.srgb ? filament::Texture::InternalFormat::SRGB8_A8"
     );
   });
 

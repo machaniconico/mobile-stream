@@ -21,12 +21,14 @@ material {
         { type : float3, name : ambientGroundColor },
         { type : mat3, name : baseColorUvMatrix },
         { type : mat3, name : emissiveUvMatrix },
+        { type : float, name : normalScale, precision : high },
         { type : sampler2d, name : baseColorMap },
         { type : sampler2d, name : shadeMultiplyMap },
         { type : sampler2d, name : shadingShiftMap },
         { type : sampler2d, name : emissiveMap },
         { type : sampler2d, name : rimMultiplyMap },
-        { type : sampler2d, name : matcapMap }
+        { type : sampler2d, name : matcapMap },
+        { type : sampler2d, name : normalMap }
     ]
 }
 
@@ -34,6 +36,7 @@ fragment {
     #include "vrm_mtoon.glsl"
 
     void material(inout MaterialInputs material) {
+        material.normal = mtoonTangentNormal();
         prepareMaterial(material);
         vec4 color = evaluateMToon();
         material.baseColor = color;

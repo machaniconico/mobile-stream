@@ -1,3 +1,18 @@
+// Tangent-space normal for material.normal. Zero scale skips the sample so an absent map
+// can bind the linear white fallback. The common rescale keeps large scales finite.
+highp vec3 mtoonTangentNormal() {
+    highp float normalScale = materialParams.normalScale;
+    if (normalScale == 0.0) {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    highp vec3 raw = texture(materialParams_normalMap, getUV0()).xyz * 2.0 - 1.0;
+    highp float absScale = abs(normalScale);
+    highp vec3 n = absScale > 1.0
+        ? vec3(raw.xy * sign(normalScale), raw.z / absScale)
+        : vec3(raw.xy * normalScale, raw.z);
+    return dot(n, n) <= 1e-12 ? vec3(0.0, 0.0, 1.0) : n;
+}
+
 vec4 evaluateMToon() {
     highp vec3 normal = getWorldNormalVector();
     highp vec3 view = getWorldViewVector();

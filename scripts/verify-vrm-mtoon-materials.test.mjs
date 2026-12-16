@@ -5,13 +5,130 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   manifestPath,
   outputs,
+  parseInterfaceBlock,
+  precisions,
   repoRoot,
+  requiredSamplers,
+  requiredUniforms,
+  samplerTypes,
+  sha256,
+  uniformTypes,
+  validateMaterialParameters,
   verifyVrmMtoonMaterials
 } from "./verify-vrm-mtoon-materials.mjs";
 
 const glOpaque = outputs.find(({ backend, variant }) => backend === "opengl" && variant === "opaque").path;
 const glMasked = outputs.find(({ backend, variant }) => backend === "opengl" && variant === "masked").path;
 const metalOpaque = outputs.find(({ backend, variant }) => backend === "metal" && variant === "opaque").path;
+
+function chunk(bytes, tag) {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const size = bytes.readUInt32LE(offset + 8);
+    if (Buffer.from(bytes.subarray(offset, offset + 8)).reverse().toString("latin1") === tag) {
+      return { start: offset + 12, bytes: bytes.subarray(offset + 12, offset + 12 + size) };
+    }
+    offset += 12 + size;
+  }
+  throw new Error(`no ${tag}`);
+}
+
+const cstring = (value) => Buffer.from(`${value}\0`, "latin1");
+const u64 = (value) => {
+  const bytes = Buffer.alloc(8);
+  bytes.writeBigUInt64LE(BigInt(value));
+  return bytes;
+};
+
+function syntheticUib(overrides = {}) {
+  const fields = { ...requiredUniforms, ...overrides };
+  const entries = Object.entries(fields).filter(([, value]) => value);
+  return Buffer.concat([cstring("MaterialParams"), u64(entries.length), ...entries.flatMap(([name, [type, precision]]) =>
+    [cstring(name), u64(0), Buffer.from([type, precision, 0])])]);
+}
+
+function syntheticSib(overrides = {}) {
+  const fields = { ...Object.fromEntries(requiredSamplers.map((name) => [name, samplerTypes.SAMPLER_2D])), ...overrides };
+  const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
+  return Buffer.concat([cstring("MaterialParams"), u64(entries.length), ...entries.flatMap(([name, type], index) =>
+    [cstring(name), Buffer.from([index + 1, type, 2, precisions.DEFAULT, 1, 0]), cstring("")])]);
+}
+
+function syntheticDsli() {
+  const uniformBuffer = [26, 3, 0, 1, 0, 0];
+  const samplers = requiredSamplers.flatMap((_, index) => [0, 2, index + 1, 0, 0, 0]);
+  return Buffer.from([requiredSamplers.length + 1, ...uniformBuffer, ...samplers]);
+}
+
+describe("VRM MToon material parameter declarations", () => {
+  it("parses every checked-in package with normalScale as high-precision float and normalMap as sampler2d", () => {
+    for (const { path } of outputs) {
+      const bytes = readFileSync(join(repoRoot, path));
+      const uib = parseInterfaceBlock(chunk(bytes, "MAT_UIB ").bytes, "MAT_UIB");
+      const sib = parseInterfaceBlock(chunk(bytes, "MAT_SIB ").bytes, "MAT_SIB");
+      expect(uib.fields.get("normalScale")).toMatchObject({ type: uniformTypes.FLOAT, precision: precisions.HIGH });
+      expect(sib.fields.get("normalMap")).toMatchObject({ type: samplerTypes.SAMPLER_2D, format: 2 });
+      expect(() => validateMaterialParameters(
+        chunk(bytes, "MAT_UIB ").bytes, chunk(bytes, "MAT_SIB ").bytes, chunk(bytes, "MAT_DSLI").bytes
+      )).not.toThrow();
+    }
+  });
+
+  it("accepts synthetic chunks with the full required table", () => {
+    expect(() => validateMaterialParameters(syntheticUib(), syntheticSib(), syntheticDsli())).not.toThrow();
+  });
+
+  it("rejects a missing normalScale", () => {
+    expect(() => validateMaterialParameters(syntheticUib({ normalScale: null }), syntheticSib(), syntheticDsli()))
+      .toThrow(/MAT_UIB missing parameter normalScale/);
+  });
+
+  it.each([
+    ["INT", [uniformTypes.INT, precisions.HIGH]],
+    ["float2", [uniformTypes.FLOAT2, precisions.HIGH]],
+    ["default-precision float", [uniformTypes.FLOAT, precisions.DEFAULT]]
+  ])("rejects normalScale declared as %s", (_, declaration) => {
+    expect(() => validateMaterialParameters(syntheticUib({ normalScale: declaration }), syntheticSib(), syntheticDsli()))
+      .toThrow(/MAT_UIB parameter normalScale has unexpected type/);
+  });
+
+  it("rejects a missing normalMap", () => {
+    expect(() => validateMaterialParameters(syntheticUib(), syntheticSib({ normalMap: undefined }), syntheticDsli()))
+      .toThrow(/MAT_SIB missing parameter normalMap/);
+  });
+
+  it.each([
+    ["samplerCubemap", samplerTypes.SAMPLER_CUBEMAP],
+    ["sampler2dArray", samplerTypes.SAMPLER_2D_ARRAY],
+    ["samplerExternal", samplerTypes.SAMPLER_EXTERNAL]
+  ])("rejects normalMap declared as %s", (_, type) => {
+    expect(() => validateMaterialParameters(syntheticUib(), syntheticSib({ normalMap: type }), syntheticDsli()))
+      .toThrow(/MAT_SIB parameter normalMap is not a float sampler2d/);
+  });
+
+  it("rejects truncated and missing interface chunks", () => {
+    const uib = syntheticUib();
+    const sib = syntheticSib();
+    const dsli = syntheticDsli();
+    expect(() => validateMaterialParameters(uib.subarray(0, -1), sib, dsli)).toThrow(/truncated MAT_UIB chunk/);
+    expect(() => validateMaterialParameters(uib, sib.subarray(0, -3), dsli)).toThrow(/truncated MAT_SIB chunk/);
+    expect(() => validateMaterialParameters(uib.subarray(0, 20), sib, dsli)).toThrow(/truncated MAT_UIB chunk/);
+    expect(() => validateMaterialParameters(undefined, sib, dsli)).toThrow(/missing MAT_UIB chunk/);
+    expect(() => validateMaterialParameters(Buffer.concat([uib, Buffer.from([0])]), sib, dsli))
+      .toThrow(/trailing bytes in MAT_UIB chunk/);
+  });
+
+  it("rejects a missing, truncated, or oversized descriptor layout chunk", () => {
+    const uib = syntheticUib();
+    const sib = syntheticSib();
+    const dsli = syntheticDsli();
+    expect(() => validateMaterialParameters(uib, sib, undefined)).toThrow(/missing MAT_DSLI chunk/);
+    expect(() => validateMaterialParameters(uib, sib, dsli.subarray(0, -1)))
+      .toThrow(/invalid MAT_DSLI descriptor count or chunk length/);
+    expect(() => validateMaterialParameters(uib, sib, Buffer.concat([dsli, Buffer.from([0])])))
+      .toThrow(/invalid MAT_DSLI descriptor count or chunk length/);
+  });
+});
 
 describe("VRM MToon material verifier", () => {
   let root;
@@ -95,5 +212,63 @@ describe("VRM MToon material verifier", () => {
     const path = join(root, glOpaque);
     copyFileSync(path, join(dirname(path), "unexpected.filamat"));
     expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/unexpected \.filamat file unexpected\.filamat/);
+  });
+
+  it.each([
+    ["missing normalScale", "MAT_UIB ", (bytes, start) => {
+      const at = bytes.indexOf("normalScale\0", start);
+      bytes.write("normalScalX", at, "latin1");
+    }, /MAT_UIB missing parameter normalScale/],
+    ["mistyped normalScale", "MAT_UIB ", (bytes, start) => {
+      const at = bytes.indexOf("normalScale\0", start) + "normalScale\0".length + 8;
+      bytes[at] = uniformTypes.INT;
+    }, /MAT_UIB parameter normalScale has unexpected type/],
+    ["missing normalMap", "MAT_SIB ", (bytes, start) => {
+      const at = bytes.indexOf("normalMap\0", start);
+      bytes.write("normalMaX", at, "latin1");
+    }, /MAT_SIB missing parameter normalMap/],
+    ["mistyped normalMap", "MAT_SIB ", (bytes, start) => {
+      const at = bytes.indexOf("normalMap\0", start) + "normalMap\0".length + 1;
+      bytes[at] = samplerTypes.SAMPLER_CUBEMAP;
+    }, /MAT_SIB parameter normalMap is not a float sampler2d/],
+    ...[0, 255].map((binding) => [
+      `normalMap binding ${binding}`, "MAT_SIB ", (bytes, start) => {
+        const at = bytes.indexOf("normalMap\0", start) + "normalMap\0".length;
+        bytes[at] = binding;
+      }, new RegExp(`MAT_SIB parameter normalMap has invalid sampler binding ${binding}`)
+    ]),
+    ["duplicate normalMap binding", "MAT_SIB ", (bytes, start) => {
+      const normalAt = bytes.indexOf("normalMap\0", start) + "normalMap\0".length;
+      const baseAt = bytes.indexOf("baseColorMap\0", start) + "baseColorMap\0".length;
+      bytes[normalAt] = bytes[baseAt];
+    }, /MAT_SIB parameter normalMap has duplicate binding/],
+    ["invalid normalMap precision", "MAT_SIB ", (bytes, start) => {
+      const at = bytes.indexOf("normalMap\0", start) + "normalMap\0".length + 3;
+      bytes[at] = 255;
+    }, /MAT_SIB parameter normalMap has invalid precision 255/],
+    ["a non-sampler descriptor at the normalMap binding", "MAT_DSLI", (bytes, start) => {
+      const normalMapDescriptor = 1 + requiredSamplers.length * 6;
+      bytes[start + normalMapDescriptor] = 26;
+    }, /MAT_SIB parameter normalMap has invalid sampler binding 7/],
+    ["a duplicate descriptor binding", "MAT_DSLI", (bytes, start) => {
+      bytes[start + 1 + 6 + 2] = 0;
+    }, /MAT_DSLI has duplicate binding 0/],
+    ["an out-of-range descriptor binding", "MAT_DSLI", (bytes, start) => {
+      bytes[start + 1 + 6 + 2] = 255;
+    }, /MAT_DSLI has invalid descriptor type 0 or binding 255/]
+  ])("rejects a package with %s even when the manifest hash matches", (_, tag, mutate, message) => {
+    for (const { path } of outputs) {
+      const file = join(root, path);
+      const bytes = readFileSync(file);
+      mutate(bytes, chunk(bytes, tag).start);
+      writeFileSync(file, bytes);
+      const manifestFile = join(root, manifestPath);
+      const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+      Object.assign(manifest.outputs.find((record) => record.path === path), { sha256: sha256(bytes) });
+      writeFileSync(manifestFile, JSON.stringify(manifest));
+      expect(() => verifyVrmMtoonMaterials({ root })).toThrow(message);
+      copyFileSync(join(repoRoot, path), file);
+      copyFileSync(join(repoRoot, manifestPath), manifestFile);
+    }
   });
 });
