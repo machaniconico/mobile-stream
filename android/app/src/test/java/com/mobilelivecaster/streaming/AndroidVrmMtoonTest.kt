@@ -173,6 +173,25 @@ class AndroidVrmMtoonTest {
             return Triple(descriptor, labels, AndroidVrmMtoonSwap.plan(prepared.gltf, descriptor, labels, bin(vector)))
         }
         val descriptor = AndroidVrmMtoon.parse(model)
+        vector.optJSONObject("rawOnlyLegacyUv")?.let { expected ->
+            val filtered = descriptor.uvExpressions
+            val raw = descriptor.legacyUvExpressions!!
+            val rawOnly = raw.mapValues { (name, binds) ->
+                binds.filterNot { it in filtered[name].orEmpty() }
+            }.filterValues { it.isNotEmpty() }
+            val expectedOnly = expected.keys().asSequence().associateWith { name ->
+                val binds = expected.getJSONArray(name)
+                List(binds.length()) { index ->
+                    val bind = binds.getJSONObject(index)
+                    val target = bind.getJSONObject("target")
+                    fun components(key: String) = target.getJSONArray(key).let { listOf(it.getDouble(0), it.getDouble(1)) }
+                    UvBind(bind.getInt("materialIndex"), UvScope.valueOf(bind.getString("scope")),
+                        UvTransform(components("scale"), components("offset"), target.getDouble("rotation")),
+                        UvAxes.valueOf(bind.getString("axes")))
+                }
+            }
+            assertEquals(vector.getString("name"), expectedOnly, rawOnly)
+        }
         val labels = AndroidVrmMtoon.assignLabels(model, descriptor)
         val source = AndroidVrmMtoon.sourceForCustomSwap(model, labels)
         return Triple(descriptor, labels, AndroidVrmMtoonSwap.plan(source, descriptor, labels, bin(vector)))
