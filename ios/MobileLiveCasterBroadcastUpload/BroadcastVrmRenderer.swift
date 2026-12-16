@@ -54,10 +54,11 @@ final class BroadcastVrmRenderer {
     private struct SourceState {
         let modelURI: String
         var requestedPoseJSON: String
-        var renderedPoseJSON: String
+        var renderedPoseJSON: String?
         var image: CGImage?
         var status: String
         var modelLoaded: Bool
+        var productionCompatible: Bool
         var appliedBoneCount: Int
         var appliedExpressionCount: Int
         var lastAttemptAt: TimeInterval
@@ -140,10 +141,11 @@ final class BroadcastVrmRenderer {
                 sourceState = SourceState(
                     modelURI: normalizedModelURI,
                     requestedPoseJSON: normalizedPoseJSON,
-                    renderedPoseJSON: "",
+                    renderedPoseJSON: nil,
                     image: nil,
                     status: "loading",
                     modelLoaded: false,
+                    productionCompatible: false,
                     appliedBoneCount: 0,
                     appliedExpressionCount: 0,
                     lastAttemptAt: now
@@ -228,10 +230,13 @@ final class BroadcastVrmRenderer {
             let matches = activeSourceID == firstSource.id &&
                 sourceState?.modelURI == firstSource.modelURI.trimmingCharacters(in: .whitespacesAndNewlines)
             let state = matches ? sourceState : nil
-            let frameCurrent = state?.image != nil && state?.renderedPoseJSON == state?.requestedPoseJSON
+            let frameCurrent = state?.image != nil &&
+                state?.productionCompatible == true &&
+                state?.renderedPoseJSON == state?.requestedPoseJSON
             let renderedCount = frameCurrent ? 1 : 0
             let sourceOverflow = max(0, sources.count - Self.maximumSourceCount)
-            let degraded = state?.status == "degraded"
+            let degraded = state?.status == "degraded" ||
+                (state?.image != nil && state?.productionCompatible == false)
             let failed = state?.status == "failed"
             let pressureSuspended = memoryPressureSuspended
             let status: String
@@ -336,7 +341,14 @@ final class BroadcastVrmRenderer {
             return
         }
         guard let modelURL = Self.localFileURL(request.modelURI), Self.isAllowedModelFile(modelURL) else {
-            recordFailure(request, durationMs: Self.elapsedMilliseconds(since: startedAt), code: "invalid-model")
+            bridge?.releaseResources()
+            bridge = nil
+            recordFailure(
+                request,
+                durationMs: Self.elapsedMilliseconds(since: startedAt),
+                code: "invalid-model",
+                clearModelState: true
+            )
             return
         }
         let activeBridge = bridge ?? BroadcastVrmRendererBridge()
@@ -358,18 +370,48 @@ final class BroadcastVrmRenderer {
                 sourceState?.renderedPoseJSON = request.poseJSON
                 sourceState?.status = result.productionCompatible ? "ready" : "degraded"
                 sourceState?.modelLoaded = result.modelLoaded
+                sourceState?.productionCompatible = result.productionCompatible
                 sourceState?.appliedBoneCount = result.appliedBoneCount
                 sourceState?.appliedExpressionCount = result.appliedExpressionCount
             }
         } catch {
             let durationMs = Self.elapsedMilliseconds(since: startedAt)
-            activeBridge.releaseResources()
-            bridge = nil
-            recordFailure(request, durationMs: durationMs, code: Self.failureCode(for: error))
+            let code = Self.failureCode(for: error)
+            if Self.shouldReleaseBridge(for: error) {
+                activeBridge.releaseResources()
+                bridge = nil
+                recordFailure(
+                    request,
+                    durationMs: durationMs,
+                    code: code,
+                    clearModelState: true
+                )
+            } else {
+                recordFailure(
+                    request,
+                    durationMs: durationMs,
+                    code: code,
+                    clearModelState: false
+                )
+            }
         }
     }
 
-    private func recordFailure(_ request: RenderRequest, durationMs: Int, code: String) {
+    private static func shouldReleaseBridge(for error: Error) -> Bool {
+        let nativeError = error as NSError
+        if nativeError.domain == BroadcastVrmRendererErrorDomain &&
+            nativeError.code == BroadcastVrmRendererErrorCode.transientFrame.rawValue {
+            return false
+        }
+        return true
+    }
+
+    private func recordFailure(
+        _ request: RenderRequest,
+        durationMs: Int,
+        code: String,
+        clearModelState: Bool
+    ) {
         lock.performLocked {
             guard !released,
                   request.generation == generation,
@@ -383,6 +425,16 @@ final class BroadcastVrmRenderer {
             lastFailureCode = code
             sourceState?.status = "failed"
             sourceState?.lastAttemptAt = ProcessInfo.processInfo.systemUptime
+            // A failed render never proves the retained image matches any pose.
+            sourceState?.renderedPoseJSON = nil
+            if clearModelState {
+                sourceState?.image = nil
+                sourceState?.renderedPoseJSON = nil
+                sourceState?.modelLoaded = false
+                sourceState?.productionCompatible = false
+                sourceState?.appliedBoneCount = 0
+                sourceState?.appliedExpressionCount = 0
+            }
         }
     }
 
@@ -406,9 +458,10 @@ final class BroadcastVrmRenderer {
             generation &+= 1
             pendingRequest = nil
             sourceState?.image = nil
-            sourceState?.renderedPoseJSON = ""
+            sourceState?.renderedPoseJSON = nil
             sourceState?.status = "loading"
             sourceState?.modelLoaded = false
+            sourceState?.productionCompatible = false
             lastFailureCode = "memory-pressure"
         }
     }

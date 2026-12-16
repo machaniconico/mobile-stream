@@ -272,6 +272,172 @@ describe("native iOS VRM rendering", () => {
     expect(bridge).toContain("_readback[3] < 32 &&");
   });
 
+  it("distinguishes transient VRM frame failures from session failures", () => {
+    expect(bridgeHeader).toContain("BroadcastVrmRendererErrorDomain");
+    expect(bridgeHeader).toContain("BroadcastVrmRendererErrorInvalidURL = 1");
+    expect(bridgeHeader).toContain("BroadcastVrmRendererErrorSessionFailure = 2");
+    expect(bridgeHeader).toContain("BroadcastVrmRendererErrorTransientFrame = 3");
+    expect(bridge).toContain('NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";');
+    expect(bridge.indexOf('NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";')).toBeGreaterThanOrEqual(0);
+    expect(bridge.indexOf('NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";')).toBeLessThan(
+      bridge.indexOf("namespace {")
+    );
+    expect(bridge).toContain("errorCode = BroadcastVrmRendererErrorTransientFrame");
+    expect(bridge).toContain("errorCode = BroadcastVrmRendererErrorSessionFailure");
+    expect(bridge).toContain(
+      "if (!image && errorCode != BroadcastVrmRendererErrorTransientFrame) destroyModel();"
+    );
+    const parsePoseFailure = bridge.slice(
+      bridge.indexOf("if (!parsePose(poseJSON, pose, errorMessage))"),
+      bridge.indexOf("applyPose(pose, appliedBoneCount, appliedExpressionCount);"),
+    );
+    expect(parsePoseFailure).toContain("errorCode = BroadcastVrmRendererErrorTransientFrame");
+    expect(parsePoseFailure).not.toContain("destroyModel()");
+    expect(renderer).toContain("private static func shouldReleaseBridge(for error: Error) -> Bool");
+    expect(renderer).toContain(
+      "nativeError.code == BroadcastVrmRendererErrorCode.transientFrame.rawValue"
+    );
+    expect(renderer).toContain("if Self.shouldReleaseBridge(for: error)");
+    expect(renderer).toContain("activeBridge.releaseResources()");
+
+    const renderImage = bridge.slice(
+      bridge.indexOf("CGImageRef renderImage("),
+      bridge.indexOf("EntityManager *_entityManager = nullptr;")
+    );
+    const beganFrameFailure = renderImage.slice(
+      renderImage.indexOf("if (!beganFrame) {"),
+      renderImage.indexOf("_readback.assign(")
+    );
+    expect(beganFrameFailure).toContain("errorCode = BroadcastVrmRendererErrorSessionFailure");
+    expect(beganFrameFailure).not.toContain("TransientFrame");
+
+    const blankFrameFailure = renderImage.slice(
+      renderImage.indexOf("if (visibleSamples < 16 || !transparentCorner) {"),
+      renderImage.indexOf("CGImageRef image = createImage(_readback);")
+    );
+    expect(blankFrameFailure).toContain("errorCode = BroadcastVrmRendererErrorTransientFrame");
+    expect(blankFrameFailure).not.toContain("SessionFailure");
+
+    const createImageFailure = renderImage.slice(
+      renderImage.indexOf("CGImageRef image = createImage(_readback);"),
+      renderImage.indexOf("return image;")
+    );
+    expect(createImageFailure).toContain("if (!image) {");
+    expect(createImageFailure).toContain("errorCode = BroadcastVrmRendererErrorSessionFailure");
+    expect(createImageFailure).not.toContain("TransientFrame");
+
+    const renderMethod = renderer.slice(
+      renderer.indexOf("private func render(_ request: RenderRequest)"),
+      renderer.indexOf("private static func shouldReleaseBridge(for error: Error) -> Bool")
+    );
+    const invalidModelBranch = renderMethod.slice(
+      renderMethod.indexOf("guard let modelURL = Self.localFileURL(request.modelURI)"),
+      renderMethod.indexOf("let activeBridge = bridge ?? BroadcastVrmRendererBridge()")
+    );
+    expect(invalidModelBranch).toContain("bridge?.releaseResources()");
+    expect(invalidModelBranch).toContain("bridge = nil");
+    expect(invalidModelBranch).toContain("clearModelState: true");
+    expect(invalidModelBranch).not.toContain("clearModelState: false");
+    expect(invalidModelBranch.indexOf("bridge = nil")).toBeLessThan(
+      invalidModelBranch.indexOf("recordFailure(")
+    );
+
+    const catchBlock = renderMethod.slice(
+      renderMethod.indexOf("} catch {"),
+      renderMethod.indexOf("private static func shouldReleaseBridge(for error: Error) -> Bool")
+    );
+    const fatalBranch = catchBlock.slice(
+      catchBlock.indexOf("if Self.shouldReleaseBridge(for: error)"),
+      catchBlock.indexOf("} else {")
+    );
+    expect(fatalBranch).toContain("activeBridge.releaseResources()");
+    expect(fatalBranch).toContain("bridge = nil");
+    expect(fatalBranch).toContain("clearModelState: true");
+    expect(fatalBranch).not.toContain("clearModelState: false");
+
+    const transientBranch = catchBlock.slice(catchBlock.indexOf("} else {"));
+    expect(transientBranch).toContain("clearModelState: false");
+    expect(transientBranch).not.toContain("releaseResources()");
+    expect(transientBranch).not.toContain("bridge = nil");
+    expect(transientBranch).not.toContain("clearModelState: true");
+
+    const recordFailure = renderer.slice(
+      renderer.indexOf("private func recordFailure("),
+      renderer.indexOf("private func handleMemoryPressure()")
+    );
+    expect(recordFailure).toContain("clearModelState: Bool");
+    expect(recordFailure).toContain('sourceState?.status = "failed"');
+    expect(recordFailure).toContain("lastFailureCode = code");
+    const clearModelStart = recordFailure.indexOf("if clearModelState {");
+    expect(clearModelStart).toBeGreaterThan(-1);
+    const clearModelOpen = clearModelStart + "if clearModelState ".length;
+    let clearModelDepth = 0;
+    let clearModelEnd = -1;
+    for (let index = clearModelOpen; index < recordFailure.length; index += 1) {
+      if (recordFailure[index] === "{") clearModelDepth += 1;
+      if (recordFailure[index] === "}") {
+        clearModelDepth -= 1;
+        if (clearModelDepth === 0) {
+          clearModelEnd = index;
+          break;
+        }
+      }
+    }
+    expect(clearModelEnd).toBeGreaterThan(clearModelOpen);
+    const clearModelBlock = recordFailure.slice(clearModelOpen, clearModelEnd + 1);
+    const afterClearModel = recordFailure.slice(clearModelEnd + 1);
+    expect(clearModelBlock).toContain("sourceState?.image = nil");
+    expect(clearModelBlock).toContain("sourceState?.renderedPoseJSON = nil");
+    expect(clearModelBlock).toContain("sourceState?.modelLoaded = false");
+    expect(clearModelBlock).toContain("sourceState?.appliedBoneCount = 0");
+    expect(clearModelBlock).toContain("sourceState?.appliedExpressionCount = 0");
+    const beforeClearModel = recordFailure.slice(0, recordFailure.indexOf("if clearModelState {"));
+    expect(beforeClearModel).not.toContain("sourceState?.image = nil");
+    expect(beforeClearModel).not.toContain("sourceState?.modelLoaded = false");
+    expect(beforeClearModel).not.toContain("sourceState?.appliedBoneCount = 0");
+    expect(beforeClearModel).not.toContain("sourceState?.appliedExpressionCount = 0");
+    expect(beforeClearModel).toContain("sourceState?.renderedPoseJSON = nil");
+    for (const clearing of [
+      "sourceState?.image = nil",
+      "sourceState?.modelLoaded = false",
+      "sourceState?.appliedBoneCount = 0",
+      "sourceState?.appliedExpressionCount = 0"
+    ]) {
+      expect(afterClearModel).not.toContain(clearing);
+    }
+
+    const sourceStateStruct = renderer.slice(
+      renderer.indexOf("private struct SourceState {"),
+      renderer.indexOf("private static let rendererBackend")
+    );
+    expect(sourceStateStruct).toContain("var productionCompatible: Bool");
+    // nil (not "") marks an unrendered/invalidated pose so a retried empty neutral pose is never "current".
+    expect(sourceStateStruct).toContain("var renderedPoseJSON: String?");
+    expect(renderer).not.toContain('renderedPoseJSON = ""');
+    expect(renderer).not.toContain('renderedPoseJSON: "",');
+    expect(renderer).toContain("renderedPoseJSON: nil,");
+    expect(renderMethod).toContain("sourceState?.productionCompatible = result.productionCompatible");
+    expect(clearModelBlock).toContain("sourceState?.productionCompatible = false");
+
+    const evidenceMethod = renderer.slice(
+      renderer.indexOf("func evidence(for sources: [BroadcastVrmSourceReference])"),
+      renderer.indexOf("func releaseResources()")
+    );
+    const frameCurrentDecl = evidenceMethod.slice(
+      evidenceMethod.indexOf("let frameCurrent ="),
+      evidenceMethod.indexOf("let renderedCount =")
+    );
+    expect(frameCurrentDecl).toContain("state?.productionCompatible == true");
+    expect(frameCurrentDecl).toContain("state?.renderedPoseJSON == state?.requestedPoseJSON");
+    const degradedDecl = evidenceMethod.slice(
+      evidenceMethod.indexOf("let degraded ="),
+      evidenceMethod.indexOf("let failed =")
+    );
+    expect(degradedDecl).toContain('state?.status == "degraded"');
+    expect(degradedDecl).toContain("state?.productionCompatible == false");
+    expect(evidenceMethod).toMatch(/if sourceOverflow > 0 \|\| failed \|\| degraded \|\| pressureSuspended \{\s*status = "failed"/);
+  });
+
   it("maps VRM rig nodes deterministically and resets then applies pose state", () => {
     expect(bridge).toContain('prefix = "__mobile_live_vrm_"');
     expect(bridge).toContain("getEntitiesByName(entry.second.c_str(), &entity, 1)");

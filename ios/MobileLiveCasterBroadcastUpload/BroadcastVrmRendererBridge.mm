@@ -66,6 +66,8 @@ using utils::Entity;
 using utils::EntityManager;
 using utils::NameComponentManager;
 
+NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";
+
 namespace {
 
 namespace mtoon = broadcast_vrm_mtoon;
@@ -82,7 +84,6 @@ constexpr uint32_t kGlbVersion = 2;
 constexpr uint32_t kJsonChunkType = 0x4e4f534a;
 constexpr double kCameraVerticalFovDegrees = 32.0;
 constexpr float kPi = 3.14159265358979323846f;
-NSString *const kRendererErrorDomain = @"MobileLiveCaster.BroadcastVrmRenderer";
 
 struct MorphBind {
     uint32_t nodeIndex = 0;
@@ -562,21 +563,30 @@ public:
             NSInteger &appliedBoneCount,
             NSInteger &appliedExpressionCount,
             bool &productionCompatible,
-            NSString **errorMessage) {
+            NSString **errorMessage,
+            BroadcastVrmRendererErrorCode &errorCode) {
+        errorCode = BroadcastVrmRendererErrorSessionFailure;
         if (!ready()) {
             if (errorMessage) *errorMessage = @"Filament Metal renderer could not be initialized";
+            errorCode = BroadcastVrmRendererErrorSessionFailure;
             return nullptr;
         }
         const std::string modelKey = utf8String(modelURL.path);
         if (!_asset || _loadedModelKey != modelKey) {
-            if (!loadModel(modelURL, errorMessage)) return nullptr;
+            if (!loadModel(modelURL, errorMessage)) {
+                errorCode = BroadcastVrmRendererErrorSessionFailure;
+                return nullptr;
+            }
         }
         VrmPose pose;
-        if (!parsePose(poseJSON, pose, errorMessage)) return nullptr;
+        if (!parsePose(poseJSON, pose, errorMessage)) {
+            errorCode = BroadcastVrmRendererErrorTransientFrame;
+            return nullptr;
+        }
         applyPose(pose, appliedBoneCount, appliedExpressionCount);
         productionCompatible = !_descriptor.requiresMtoonFallback && !_descriptor.requiresExpressionFallback;
-        CGImageRef image = renderImage(errorMessage);
-        if (!image) destroyModel();
+        CGImageRef image = renderImage(errorMessage, errorCode);
+        if (!image && errorCode != BroadcastVrmRendererErrorTransientFrame) destroyModel();
         return image;
     }
 
@@ -776,7 +786,9 @@ private:
         }
     }
 
-    CGImageRef renderImage(NSString **errorMessage) {
+    CGImageRef renderImage(
+            NSString **errorMessage, BroadcastVrmRendererErrorCode &errorCode) {
+        errorCode = BroadcastVrmRendererErrorSessionFailure;
         bool beganFrame = false;
         for (int attempt = 0; attempt < 3 && !beganFrame; ++attempt) {
             beganFrame = _renderer->beginFrame(_swapChain);
@@ -784,6 +796,7 @@ private:
         }
         if (!beganFrame) {
             if (errorMessage) *errorMessage = @"Filament rejected the offscreen VRM frame";
+            errorCode = BroadcastVrmRendererErrorSessionFailure;
             return nullptr;
         }
         _readback.assign(static_cast<size_t>(kRenderWidth) * kRenderHeight * 4, 0);
@@ -816,10 +829,14 @@ private:
             if (errorMessage) *errorMessage = visibleSamples < 16
                     ? @"Filament produced an empty VRM frame"
                     : @"Filament VRM frame did not preserve a transparent background";
+            errorCode = BroadcastVrmRendererErrorTransientFrame;
             return nullptr;
         }
         CGImageRef image = createImage(_readback);
-        if (!image && errorMessage) *errorMessage = @"VRM readback could not be converted to a compositing image";
+        if (!image) {
+            if (errorMessage) *errorMessage = @"VRM readback could not be converted to a compositing image";
+            errorCode = BroadcastVrmRendererErrorSessionFailure;
+        }
         return image;
     }
 
@@ -897,7 +914,9 @@ private:
                                                   poseJSON:(NSString *)poseJSON
                                                      error:(NSError **)error {
     if (!modelURL.isFileURL) {
-        if (error) *error = [NSError errorWithDomain:kRendererErrorDomain code:1 userInfo:@{
+        if (error) *error = [NSError errorWithDomain:BroadcastVrmRendererErrorDomain
+                                                code:BroadcastVrmRendererErrorInvalidURL
+                                            userInfo:@{
             NSLocalizedDescriptionKey: @"VRM renderer accepts extension-accessible local files only"
         }];
         return nil;
@@ -907,15 +926,19 @@ private:
     NSInteger appliedExpressionCount = 0;
     bool productionCompatible = false;
     NSString *message = nil;
+    BroadcastVrmRendererErrorCode errorCode = BroadcastVrmRendererErrorSessionFailure;
     CGImageRef image = _session->render(
             modelURL,
             poseJSON,
             appliedBoneCount,
             appliedExpressionCount,
             productionCompatible,
-            &message);
+            &message,
+            errorCode);
     if (!image) {
-        if (error) *error = [NSError errorWithDomain:kRendererErrorDomain code:2 userInfo:@{
+        if (error) *error = [NSError errorWithDomain:BroadcastVrmRendererErrorDomain
+                                                code:errorCode
+                                            userInfo:@{
             NSLocalizedDescriptionKey: message ?: @"VRM render failed"
         }];
         return nil;
