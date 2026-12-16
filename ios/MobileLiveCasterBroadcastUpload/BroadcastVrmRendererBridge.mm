@@ -931,6 +931,9 @@ private:
                     const char *name = uniform.first.c_str();
                     const std::vector<float> &values = uniform.second;
                     switch (values.size()) {
+                        case 1:
+                            if (instance->getMaterial()->hasParameter(name)) instance->setParameter(name, values[0]);
+                            break;
                         case 3: instance->setParameter(name, float3{values[0], values[1], values[2]}); break;
                         case 4:
                             instance->setParameter(name, filament::math::float4{values[0], values[1], values[2], values[3]});

@@ -411,6 +411,13 @@ class AndroidVrmMtoonTest {
                 runtime.apply(weights.keys().asSequence().associate { it to weights.getDouble(it).toFloat() })
                 val phase = "$context frame $frameIndex"
                 assertEquals(phase, frame.getInt("active"), runtime.activeExpressionCount)
+                frame.optJSONObject("resetToStagedMain")?.let { resets ->
+                    for (id in resets.keys()) {
+                        val staged = plan.eligible.getValue(resets.getInt(id)).uniforms.getValue("baseColorUvMatrix")
+                        val reset = writers.single { it.id == id }.writes.single { it.first == "baseColorUvMatrix" }
+                        assertEquals("$phase $id exact staged Main UV reset", staged.toList(), reset.second)
+                    }
+                }
                 assertWrites(phase, frame.getJSONObject("writes"), writers)
             }
         }

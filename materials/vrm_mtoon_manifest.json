@@ -16,53 +16,53 @@
     ]
   },
   "sources": {
-    "materials/vrm_mtoon.glsl": "0b3568c8707baba9c61cbe855fa9115f206f5f152e07d562bfa13391598f9497",
-    "materials/vrm_mtoon_opaque.mat": "1de0c5f4628a30f759ceb07f815704880195c065d96d57d39c474167932a439a",
-    "materials/vrm_mtoon_masked.mat": "6f229029eb54cb0ec448f8e163910d32965eadf4e5b2dd5a4f34541cd5a19b73",
-    "materials/vrm_mtoon_fade.mat": "07018cb5b2e7e88b3d79d0c2e293e6bc7721430d7c34b53a7075d7147a5d44f1"
+    "materials/vrm_mtoon.glsl": "f81183c8b1adf537776664abd2fbca842fa15164a0b18b47afadc008c00e6bb1",
+    "materials/vrm_mtoon_opaque.mat": "1f633ea3991b7c6960c7726cd3716f01045f1e0861658a0252a462821b35d406",
+    "materials/vrm_mtoon_masked.mat": "d4305ab9b8e652f3546e4d69a9d52852c931b4362df4ded7d226eca3e0630ed7",
+    "materials/vrm_mtoon_fade.mat": "e246028e60b4e46eb6a530cc0f5edd3921b4ff0a35aa5e0c7ac887425dcb57f0"
   },
   "outputs": [
     {
       "path": "android/app/src/main/assets/materials/vrm_mtoon_opaque.filamat",
       "variant": "opaque",
       "backend": "opengl",
-      "sizeBytes": 26399,
-      "sha256": "db9e22b588104b25eb8093926b7e209f4a63b1aa2416995124b42eed9c310daf"
+      "sizeBytes": 29303,
+      "sha256": "5c6fcb0540520b5cc399dbbd8f4b71deb34f433dc670d0f8629683b01ab3ba04"
     },
     {
       "path": "android/app/src/main/assets/materials/vrm_mtoon_masked.filamat",
       "variant": "masked",
       "backend": "opengl",
-      "sizeBytes": 24943,
-      "sha256": "03b435ebabfb792c7146a99b12ee5b995eaadf54ca33e3ee508e505574e56f4f"
+      "sizeBytes": 28479,
+      "sha256": "69bea8dda24c66181daef006b90c91301b8568c0e21725d368ffd6214f32b458"
     },
     {
       "path": "android/app/src/main/assets/materials/vrm_mtoon_fade.filamat",
       "variant": "fade",
       "backend": "opengl",
-      "sizeBytes": 26520,
-      "sha256": "874f16760d46b7a73a70321b6216bd2a1e0bbed3dfe5dd0142745ffb530b33c1"
+      "sizeBytes": 29429,
+      "sha256": "a4bda56b0e1b590ab17f9a76faf97868d9555dc86e48514354d2846520c8c441"
     },
     {
       "path": "ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_opaque.filamat",
       "variant": "opaque",
       "backend": "metal",
-      "sizeBytes": 38501,
-      "sha256": "4630fc0ab171dd1bb84f0a254708dcac92c6e942790082eb526f3df53aa8861c"
+      "sizeBytes": 42159,
+      "sha256": "c1680be8123b9f652729271e290bac299ba729f537ec494c23cbac23157107de"
     },
     {
       "path": "ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_masked.filamat",
       "variant": "masked",
       "backend": "metal",
-      "sizeBytes": 39990,
-      "sha256": "8c7fb6a3a83771cf40b8812bb6f5b784e1c6064e09955aba8de80a38fd677cf5"
+      "sizeBytes": 44384,
+      "sha256": "10583e5afb6423fa22e01a6d5214387e5f697095f4040f1c2a2e00061d1fdc15"
     },
     {
       "path": "ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_fade.filamat",
       "variant": "fade",
       "backend": "metal",
-      "sizeBytes": 38688,
-      "sha256": "4b155b17f63ebcc18f2c54c18ba2290ab43d46108e78d1d9bb8cc277de03bab5"
+      "sizeBytes": 42346,
+      "sha256": "265b4194307ed86f1ae89424d6bf608a8dda4b02f3fa3657a06579cb24968933"
     }
   ]
 }

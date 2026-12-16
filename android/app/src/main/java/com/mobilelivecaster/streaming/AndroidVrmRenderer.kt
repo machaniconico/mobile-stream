@@ -702,6 +702,7 @@ private class FilamentSession {
                 swap.instances[index] = instance
                 for ((name, values) in material.uniforms) {
                     when (values.size) {
+                        1 -> if (instance.material.hasParameter(name)) instance.setParameter(name, values[0])
                         3 -> instance.setParameter(name, values[0], values[1], values[2])
                         4 -> instance.setParameter(name, values[0], values[1], values[2], values[3])
                         9 -> instance.setParameter(name, MaterialInstance.FloatElement.MAT3, values, 0, 1)
