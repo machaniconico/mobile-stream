@@ -6,15 +6,16 @@ import android.provider.DocumentsContract
 import java.io.InputStream
 
 /**
- * Device adapter from a SAF document tree to [LayeredRigSourceListing]: the direct children of the tree's root document,
+ * Device adapter from a SAF document tree to [LayeredRigSourceListing]: the direct children of the selected directory,
  * never recursive. All rules live in [LayeredRigListingPackageSource].
  */
 internal class LayeredRigDocumentTreeListing(
     private val contentResolver: ContentResolver,
     private val treeUri: Uri,
+    private val directoryId: String = DocumentsContract.getTreeDocumentId(treeUri),
 ) : LayeredRigSourceListing {
     override fun entries(): List<LayeredRigSourceEntry>? {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, directoryId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,

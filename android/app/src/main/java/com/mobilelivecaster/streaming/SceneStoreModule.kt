@@ -8,6 +8,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.PointF
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.system.Os
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -64,6 +66,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         private const val VRM_MODEL_PICK_REQUEST_CODE = 42072
         private const val LIVE2D_MODEL_PICK_REQUEST_CODE = 42073
         private const val LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE = 42074
+        private const val LAYERED_RIG_ZIP_PICK_REQUEST_CODE = 42075
         private const val LAYERED_RIG_IMPORT_FAILED = "layered_rig_import_failed"
         private const val SCENE_ASSET_STAGING_PREFIX = ".scene-asset-staging-"
         private const val TAG = "SceneStoreModule"
@@ -100,7 +103,8 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
                 requestCode != STILL_IMAGE_PICK_REQUEST_CODE &&
                 requestCode != VRM_MODEL_PICK_REQUEST_CODE &&
                 requestCode != LIVE2D_MODEL_PICK_REQUEST_CODE &&
-                requestCode != LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE
+                requestCode != LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE &&
+                requestCode != LAYERED_RIG_ZIP_PICK_REQUEST_CODE
             ) {
                 return
             }
@@ -112,7 +116,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             val uri = selection.uri
 
             if (assetKind == SceneAssetKind.LAYERED_RIG_PACKAGE) {
-                enqueuePickedLayeredRigPackageImport(selection)
+                enqueuePickedLayeredRigPackageImport(selection, requestCode == LAYERED_RIG_ZIP_PICK_REQUEST_CODE)
                 return
             }
             if (assetKind == SceneAssetKind.LIVE2D_MODEL) {
@@ -147,11 +151,40 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
 
     override fun getName(): String = NAME
 
-    /** Hands a document-tree picker result, whose promise is already registered, to the staging worker. */
-    private fun enqueuePickedLayeredRigPackageImport(selection: PendingSceneAssetSelection) {
-        val treeUri = selection.uri
+    private fun enqueuePickedLayeredRigPackageImport(selection: PendingSceneAssetSelection, zipOnly: Boolean) {
         enqueueLayeredRigPackageImport(selection.retainPackageIds, selection.promise, promiseAlreadyRegistered = true) {
-            LayeredRigListingPackageSource(LayeredRigDocumentTreeListing(reactContext.contentResolver, treeUri))
+            layeredRigContentSource(selection.uri, zipOnly)
+        }
+    }
+
+    /** Runs on the I/O worker. A document under a tree grant can itself be a file. */
+    private fun layeredRigContentSource(rawUri: Uri, zipOnly: Boolean = false): LayeredRigPackageSource {
+        val uri = rawUri.normalizeScheme()
+        val resolver = reactContext.contentResolver
+        fun rejected(code: String) = LayeredRigPackageSource { LayeredRigPackageSourceRead.Rejected(code) }
+
+        return try {
+            val tree = DocumentsContract.isTreeUri(uri)
+            val document = DocumentsContract.isDocumentUri(reactContext, uri)
+            if (uri.scheme != "content" || (!tree && !document)) {
+                return rejected("E_FS_ROOT_INVALID")
+            }
+            if (tree && (!document || DocumentsContract.getDocumentId(uri) == DocumentsContract.getTreeDocumentId(uri))) {
+                if (zipOnly) return rejected("E_FS_ROOT_INVALID")
+                return LayeredRigListingPackageSource(LayeredRigDocumentTreeListing(resolver, uri))
+            }
+            if (resolver.getType(uri) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                if (zipOnly || !tree) return rejected("E_FS_ROOT_INVALID")
+                return LayeredRigListingPackageSource(
+                    LayeredRigDocumentTreeListing(resolver, uri, DocumentsContract.getDocumentId(uri))
+                )
+            }
+            val filename = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            } ?: return rejected(LayeredRigPackageStaging.IO_CODE)
+            LayeredRigZipPackageSource(filename) { resolver.openInputStream(uri) }
+        } catch (_: Exception) {
+            rejected(LayeredRigPackageStaging.IO_CODE)
         }
     }
 
@@ -460,10 +493,10 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             when (val resolution = LayeredRigImportSourcePolicy.resolve(sourceUri, layeredRigAppOwnedRoots())) {
                 is LayeredRigImportSourcePolicy.Resolution.LocalDirectory ->
                     LayeredRigDirectoryPackageSource(resolution.directory)
-                is LayeredRigImportSourcePolicy.Resolution.DocumentTree ->
-                    LayeredRigListingPackageSource(
-                        LayeredRigDocumentTreeListing(reactContext.contentResolver, Uri.parse(resolution.uri))
-                    )
+                is LayeredRigImportSourcePolicy.Resolution.LocalZip ->
+                    LayeredRigZipPackageSource(resolution.file.name) { FileInputStream(resolution.file) }
+                is LayeredRigImportSourcePolicy.Resolution.ContentUri ->
+                    layeredRigContentSource(Uri.parse(resolution.uri))
                 LayeredRigImportSourcePolicy.Resolution.Untrusted -> null
             }
         }
@@ -471,6 +504,15 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun pickLayeredRigPackage(retainPackageIds: ReadableArray, promise: Promise) {
+        pickLayeredRigSource(retainPackageIds, promise, LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE)
+    }
+
+    @ReactMethod
+    fun pickLayeredRigZipPackage(retainPackageIds: ReadableArray, promise: Promise) {
+        pickLayeredRigSource(retainPackageIds, promise, LAYERED_RIG_ZIP_PICK_REQUEST_CODE)
+    }
+
+    private fun pickLayeredRigSource(retainPackageIds: ReadableArray, promise: Promise, requestCode: Int) {
         if (!BuildConfig.LAYERED_RIG_ENABLED) {
             promise.reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build")
             return
@@ -481,22 +523,34 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             promise.reject("scene_asset_picker_unavailable", "No Activity is available to present the layered rig package picker")
             return
         }
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+        val intent = if (requestCode == LAYERED_RIG_ZIP_PICK_REQUEST_CODE) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+                )
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+            }
         }
         if (!registerPendingPicker(
                 promise,
                 "",
                 SceneAssetKind.LAYERED_RIG_PACKAGE,
-                LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE,
+                requestCode,
                 retain
             )) {
             promise.reject("scene_asset_picker_busy", "A scene asset picker is already open or unavailable")
             return
         }
 
-        launchLayeredRigPackagePicker(activity, intent, promise)
+        launchLayeredRigPackagePicker(activity, intent, requestCode, promise)
     }
 
     @ReactMethod
@@ -784,7 +838,8 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         try {
             assetIoExecutor.execute {
                 val outcome = try {
-                    layeredRigImportController.prepare(source(), retainPackageIds) { !moduleInvalidated }
+                    val importSource = if (BuildConfig.LAYERED_RIG_ENABLED) source() else null
+                    layeredRigImportController.prepare(importSource, retainPackageIds) { !moduleInvalidated }
                 } catch (error: Throwable) {
                     LayeredRigPackageImportController.Outcome.Rejected(LAYERED_RIG_IMPORT_FAILED, "Layered rig package import failed")
                 }
@@ -1487,9 +1542,9 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
      * rejects with `scene_asset_picker_unavailable`, unlike the older pickers' `scene_asset_picker_failed`. The
      * pending-picker release happens under [assetPromiseLock] exactly like [rejectPendingPickerStartFailure].
      */
-    private fun launchLayeredRigPackagePicker(host: Activity, intent: Intent, promise: Promise) {
+    private fun launchLayeredRigPackagePicker(host: Activity, intent: Intent, requestCode: Int, promise: Promise) {
         try {
-            host.startActivityForResult(intent, LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE)
+            host.startActivityForResult(intent, requestCode)
         } catch (error: Throwable) {
             synchronized(assetPromiseLock) {
                 if (pendingPicker?.promise === promise) {

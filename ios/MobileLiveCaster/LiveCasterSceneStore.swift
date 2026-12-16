@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import React
 import UIKit
@@ -306,65 +307,15 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         }
         let trimmedURI = sourceURI.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURI.isEmpty, let sourceURL = localSourceURL(trimmedURI) else {
-            reject("layered_rig_source_untrusted", "Layered rig package must be a local folder", nil)
+            reject("layered_rig_source_untrusted", "Layered rig package must use a local file URL", nil)
             return
         }
-        guard let sceneAssetsDirectory = sceneAssetsURL() else {
-            reject("layered_rig_storage_unavailable", "App Group scene asset storage is unavailable", nil)
-            return
-        }
-        let requestedRetainedPackageIDs = Set(
-            retainPackageIds
-                .compactMap { $0 as? String }
-                .filter { BroadcastLayeredRigSourcePayload.isValidPackageID($0) }
+        stageLayeredRigPackage(
+            sourceURL: sourceURL,
+            requestedRetainedPackageIDs: Self.layeredRigRetainIDs(retainPackageIds),
+            resolve: resolve,
+            reject: reject
         )
-        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
-            reject("layered_rig_import_failed", "Layered rig package import is unavailable", nil)
-            return
-        }
-
-        sceneAssetIOQueue.async { [self] in
-            let accessGranted = sourceURL.startAccessingSecurityScopedResource()
-            defer {
-                if accessGranted {
-                    sourceURL.stopAccessingSecurityScopedResource()
-                }
-            }
-            guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
-                completeAssetOperation(operationID) {
-                    reject(
-                        "layered_rig_source_untrusted",
-                        "External layered rig folders must be selected through the system folder picker",
-                        nil
-                    )
-                }
-                return
-            }
-            if !FileManager.default.fileExists(atPath: sceneAssetsDirectory.path) {
-                try? FileManager.default.createDirectory(at: sceneAssetsDirectory, withIntermediateDirectories: true)
-            }
-            do {
-                let staged = try LiveCasterLayeredRigPackageStaging.stage(
-                    sourceDirectory: sourceURL,
-                    sceneAssetsDirectory: sceneAssetsDirectory,
-                    retainPackageIDs: {
-                        requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
-                    },
-                    retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
-                    shouldContinue: { [weak self] in
-                        self?.isAssetOperationActive(operationID) == true
-                    }
-                )
-                completeAssetOperation(operationID) {
-                    resolve(["packageId": staged.packageID, "packageHash": staged.packageHash])
-                }
-            } catch {
-                let failure = Self.layeredRigRejection(for: error)
-                completeAssetOperation(operationID) {
-                    reject(failure.code, failure.message, error)
-                }
-            }
-        }
     }
 
     @objc(discardLayeredRigPackage:resolver:rejecter:)
@@ -403,20 +354,36 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         resolver resolve: @escaping RCTPromiseResolveBlock,
         rejecter reject: @escaping RCTPromiseRejectBlock
     ) {
+        pickLayeredRigSource(retainPackageIds, contentType: .folder, resolve: resolve, reject: reject)
+    }
+
+    @objc(pickLayeredRigZipPackage:resolver:rejecter:)
+    func pickLayeredRigZipPackage(
+        _ retainPackageIds: [Any],
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        pickLayeredRigSource(retainPackageIds, contentType: .zip, resolve: resolve, reject: reject)
+    }
+
+    private func pickLayeredRigSource(
+        _ retainPackageIds: [Any],
+        contentType: UTType,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) {
         guard LiveCasterLayeredRigFeature.isEnabled else {
             reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build", nil)
             return
         }
-        let requestedRetainedPackageIDs = Set(
-            retainPackageIds
-                .compactMap { $0 as? String }
-                .filter { BroadcastLayeredRigSourcePayload.isValidPackageID($0) }
-        )
         presentSceneAssetPicker(
             filenameHint: "layered-rig",
             fallbackFilename: "layered-rig",
-            assetKind: .layeredRigPackage(retainPackageIDs: requestedRetainedPackageIDs),
-            contentTypes: [.folder],
+            assetKind: .layeredRigPackage(
+                retainPackageIDs: Self.layeredRigRetainIDs(retainPackageIds),
+                zipOnly: contentType == .zip
+            ),
+            contentTypes: [contentType],
             busyMessage: "A scene asset picker is already open",
             unavailableMessage: "No view controller is available to present the layered rig package picker",
             resolve: resolve,
@@ -424,12 +391,14 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         )
     }
 
-    /// Stages a folder returned by the system picker (PR 6 SPEC §4). Same path as
-    /// `prepareLayeredRigPackage`: security-scoped access, retain union with the broadcast ledger,
-    /// the shared retention lock and `layeredRigRejection`.
-    private func enqueuePickedLayeredRigPackageStaging(
+    private static func layeredRigRetainIDs(_ raw: [Any]) -> Set<String> {
+        Set(raw.compactMap { $0 as? String }.filter { BroadcastLayeredRigSourcePayload.isValidPackageID($0) })
+    }
+
+    private func stageLayeredRigPackage(
         sourceURL: URL,
         requestedRetainedPackageIDs: Set<String>,
+        zipOnly: Bool = false,
         resolve: @escaping RCTPromiseResolveBlock,
         reject: @escaping RCTPromiseRejectBlock
     ) {
@@ -453,7 +422,7 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                 completeAssetOperation(operationID) {
                     reject(
                         "layered_rig_source_untrusted",
-                        "External layered rig folders must be selected through the system folder picker",
+                        "External layered rig packages must be selected through the system picker",
                         nil
                     )
                 }
@@ -463,17 +432,22 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                 try? FileManager.default.createDirectory(at: sceneAssetsDirectory, withIntermediateDirectories: true)
             }
             do {
-                let staged = try LiveCasterLayeredRigPackageStaging.stage(
-                    sourceDirectory: sourceURL,
-                    sceneAssetsDirectory: sceneAssetsDirectory,
-                    retainPackageIDs: {
-                        requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
-                    },
-                    retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
-                    shouldContinue: { [weak self] in
-                        self?.isAssetOperationActive(operationID) == true
-                    }
-                )
+                let shouldContinue = { [weak self] in self?.isAssetOperationActive(operationID) == true }
+                let staged = try Self.withCoordinatedLayeredRigDirectory(
+                    sourceURL,
+                    zipOnly: zipOnly,
+                    shouldContinue: shouldContinue
+                ) { directory in
+                    try LiveCasterLayeredRigPackageStaging.stage(
+                        sourceDirectory: directory,
+                        sceneAssetsDirectory: sceneAssetsDirectory,
+                        retainPackageIDs: {
+                            requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
+                        },
+                        retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
+                        shouldContinue: shouldContinue
+                    )
+                }
                 completeAssetOperation(operationID) {
                     resolve(["packageId": staged.packageID, "packageHash": staged.packageHash])
                 }
@@ -484,6 +458,41 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                 }
             }
         }
+    }
+
+    private static func withCoordinatedLayeredRigDirectory<T>(
+        _ url: URL,
+        zipOnly: Bool,
+        shouldContinue: () -> Bool,
+        stage: (URL) throws -> T
+    ) throws -> T {
+        typealias Staging = LiveCasterLayeredRigPackageStaging
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var result: Result<T, Error>?
+        coordinator.coordinate(readingItemAt: url, options: [.withoutChanges], error: &coordinationError) { coordinatedURL in
+            result = Result {
+                guard shouldContinue() else { throw Staging.StagingError(code: Staging.cancelledCode) }
+                var info = stat()
+                guard lstat(coordinatedURL.path, &info) == 0 else {
+                    throw Staging.StagingError(code: Staging.ioCode)
+                }
+                switch info.st_mode & mode_t(S_IFMT) {
+                case mode_t(S_IFDIR) where !zipOnly:
+                    return try stage(coordinatedURL)
+                case mode_t(S_IFREG):
+                    return try LiveCasterLayeredRigZipExtractor.withExtractedDirectory(
+                        archiveURL: coordinatedURL,
+                        shouldContinue: shouldContinue,
+                        stage
+                    )
+                default:
+                    throw Staging.StagingError(code: "E_FS_ROOT_INVALID")
+                }
+            }
+        }
+        guard coordinationError == nil, let result else { throw Staging.StagingError(code: Staging.ioCode) }
+        return try result.get()
     }
 
     static func layeredRigRejection(for error: Error) -> (code: String, message: String) {
@@ -537,10 +546,11 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                     resolve: pending.resolve,
                     reject: pending.reject
                 )
-            case .layeredRigPackage(let requestedRetainedPackageIDs):
-                enqueuePickedLayeredRigPackageStaging(
+            case .layeredRigPackage(let requestedRetainedPackageIDs, let zipOnly):
+                stageLayeredRigPackage(
                     sourceURL: sourceURL,
                     requestedRetainedPackageIDs: requestedRetainedPackageIDs,
+                    zipOnly: zipOnly,
                     resolve: pending.resolve,
                     reject: pending.reject
                 )
@@ -1597,7 +1607,7 @@ private enum SceneAssetKind: Equatable {
     case stillImage
     case vrmModel
     case live2DModelPackage
-    case layeredRigPackage(retainPackageIDs: Set<String>)
+    case layeredRigPackage(retainPackageIDs: Set<String>, zipOnly: Bool)
 
     var label: String {
         switch self {

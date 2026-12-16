@@ -17,6 +17,7 @@ class LayeredRigStagingWiringTest {
     private val stagingClassPrefixes = listOf(
         "LayeredRigPackageDigest",
         "LayeredRigPackageSource",
+        "LayeredRigZipPackageSource",
         "LayeredRigDirectoryPackageSource",
         "LayeredRigListingPackageSource",
         "LayeredRigPackageStaging",
@@ -65,11 +66,12 @@ class LayeredRigStagingWiringTest {
     // ---- wiring (AW) --------------------------------------------------------------------------
 
     @Test
-    fun sceneStoreModuleDeclaresTheThreeMethods() {
+    fun sceneStoreModuleDeclaresTheImportMethods() {
         val text = normalized(sourceFile("SceneStoreModule.kt").readText())
         val signatures = listOf(
             "@ReactMethod fun prepareLayeredRigPackage(sourceUri: String, retainPackageIds: ReadableArray, promise: Promise)",
             "@ReactMethod fun pickLayeredRigPackage(retainPackageIds: ReadableArray, promise: Promise)",
+            "@ReactMethod fun pickLayeredRigZipPackage(retainPackageIds: ReadableArray, promise: Promise)",
             "@ReactMethod fun discardLayeredRigPackage(packageId: String, promise: Promise)",
         )
         for (signature in signatures) {
@@ -95,6 +97,9 @@ class LayeredRigStagingWiringTest {
     fun pickerUsesTheDocumentTreeIntentWithItsOwnRequestCode() {
         val text = sourceFile("SceneStoreModule.kt").readText()
         assertTrue(text.contains("42074"))
+        assertTrue(text.contains("42075"))
+        assertTrue(text.contains("Intent(Intent.ACTION_OPEN_DOCUMENT)"))
+        assertTrue(text.contains("OpenableColumns.DISPLAY_NAME"))
         for (existing in listOf("42071", "42072", "42073")) {
             assertTrue("the existing request code $existing must remain", text.contains(existing))
         }
