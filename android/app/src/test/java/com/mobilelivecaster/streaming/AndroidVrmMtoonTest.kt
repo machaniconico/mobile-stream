@@ -3,6 +3,8 @@ package com.mobilelivecaster.streaming
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import kotlin.math.abs
 import org.junit.Test
 
 class AndroidVrmMtoonTest {
@@ -25,7 +27,8 @@ class AndroidVrmMtoonTest {
                 "color" to material.color, "shade" to material.shade, "emission" to material.emission,
                 "matcap" to material.matcap, "rim" to material.rim, "outline" to material.outline,
                 "alphaMode" to material.alphaMode.name, "cutoff" to material.cutoff,
-                "roughness" to material.roughness, "metallic" to material.metallic
+                "roughness" to material.roughness, "metallic" to material.metallic,
+                "lighting" to with(material.lighting) { listOf(shift, toony, gi, rimPower, rimLift, rimMix) }
             )
             val expected = expectedMaterials.getJSONObject(key)
             for (field in expected.keys()) {
@@ -51,6 +54,33 @@ class AndroidVrmMtoonTest {
             }
         }
 
+        val expectedBaselines = vector.optJSONObject("uvBaselines") ?: JSONObject()
+        for (index in expectedBaselines.keys()) {
+            val baselines = descriptor.materials.getValue(index.toInt()).uvBaselines
+            val expected = expectedBaselines.getJSONObject(index)
+            assertEquals(context, expected.keys().asSequence().toSet(), baselines.keys.map { it.parameter }.toSet())
+            for ((slot, baseline) in baselines) {
+                val row = expected.getJSONArray(slot.parameter)
+                val transform = baseline.transform
+                assertEquals(context, row.getString(0), baseline.scope.name)
+                assertVector(context, row, transform.scale + transform.offset + transform.rotation, offset = 1)
+            }
+        }
+
+        val expectedUv = vector.optJSONObject("uvBinds") ?: JSONObject()
+        assertEquals(context, expectedUv.keys().asSequence().toSet(), descriptor.uvExpressions.keys)
+        for ((name, binds) in descriptor.uvExpressions) {
+            val expected = expectedUv.getJSONArray(name)
+            assertEquals("$context UV binds for $name", expected.length(), binds.size)
+            binds.forEachIndexed { index, bind ->
+                val row = expected.getJSONArray(index)
+                assertEquals(context, row.getInt(0), bind.materialIndex)
+                assertEquals(context, row.getString(1), bind.scope.name)
+                assertEquals(context, row.getString(2), bind.axes.name)
+                assertVector(context, row, bind.target.scale + bind.target.offset, offset = 3)
+            }
+        }
+
         val labels = AndroidVrmMtoon.assignLabels(model, descriptor)
         val expectedLabels = vector.getJSONObject("labels")
         assertEquals(context, expectedLabels.keys().asSequence().associate { it.toInt() to expectedLabels.getString(it) }, labels)
@@ -64,13 +94,29 @@ class AndroidVrmMtoonTest {
             }
         }
         val runtime = VrmMaterialRuntime(descriptor, labels, writers)
+        vector.optJSONArray("uvSamples")?.let { samples ->
+            for (index in 0 until samples.length()) {
+                val row = samples.getJSONArray(index)
+                val writer = writers.single { it.id == row.getString(0) }
+                val matrix = writer.writes.single { it.first == row.getString(1) }.second
+                val u = row.getDouble(2)
+                val v = row.getDouble(3)
+                assertEquals(context, row.getDouble(4), u * matrix[0] + v * matrix[1] + matrix[2], 1e-6)
+                assertEquals(context, row.getDouble(5), u * matrix[3] + v * matrix[4] + matrix[5], 1e-6)
+            }
+        }
         assertWrites("$context load", vector.getJSONObject("loadWrites"), writers)
         val frames = vector.getJSONArray("frames")
         for (index in 0 until frames.length()) {
             val frame = frames.getJSONObject(index)
             val weights = frame.getJSONObject("weights")
             runtime.apply(weights.keys().asSequence().associate {
-                normalizeExpressionName(it) to weights.getDouble(it).toFloat()
+                normalizeExpressionName(it) to when (weights.get(it)) {
+                    "NaN" -> Float.NaN
+                    "+Inf" -> Float.POSITIVE_INFINITY
+                    "-Inf" -> Float.NEGATIVE_INFINITY
+                    else -> weights.getDouble(it).toFloat()
+                }
             })
             val phase = "$context frame $index"
             assertEquals(phase, frame.getInt("active"), runtime.activeExpressionCount)
@@ -95,7 +141,8 @@ class AndroidVrmMtoonTest {
     private fun assertVector(context: String, expected: JSONArray, actual: List<*>, offset: Int = 0) {
         assertEquals(context, expected.length() - offset, actual.size)
         actual.forEachIndexed { index, value ->
-            assertEquals(context, expected.getDouble(index + offset), (value as Number).toDouble(), 1e-6)
+            val target = expected.getDouble(index + offset)
+            assertEquals(context, target, (value as Number).toDouble(), maxOf(1e-6, abs(target) * 1e-7))
         }
     }
 
@@ -109,6 +156,10 @@ class AndroidVrmMtoonTest {
         val writes = mutableListOf<Pair<String, List<Float>>>()
 
         override fun hasParameter(name: String): Boolean = name in parameters
+        override fun setMatrix(name: String, values: FloatArray) {
+            assertFalse(values.any { it.toRawBits() == Int.MIN_VALUE })
+            writes.add(name to values.toList())
+        }
         override fun setScalar(name: String, value: Float) { writes.add(name to listOf(value)) }
         override fun setColor(value: List<Float>) { writes.add("baseColorFactor" to value) }
         override fun setEmission(value: List<Float>) { writes.add("emissiveFactor" to value) }

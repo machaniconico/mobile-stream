@@ -148,6 +148,60 @@ class AndroidVrmDescriptorTest {
     }
 
     @Test
+    fun `prepares UV-only GLB material labels without morphs or rig nodes`() {
+        val binary = byteArrayOf(31, 17, 8, 7)
+        val prepared = prepareVrmModelForFilament(
+            glb(
+                """{
+                  "asset":{"version":"2.0"},
+                  "nodes":[{}],
+                  "materials":[
+                    {"name":"atlas","pbrMetallicRoughness":{"baseColorTexture":{"index":0,
+                      "extensions":{"KHR_texture_transform":{"scale":[2,3,4],"offset":[0.75,0.75],"texCoord":1}}
+                    }}},
+                    {"name":"__mlc_vrm_mat_0"}
+                  ],
+                  "textures":[{"source":0}],
+                  "images":[{"bufferView":0,"mimeType":"image/png"}],
+                  "bufferViews":[{"buffer":0,"byteLength":4}],
+                  "buffers":[{"byteLength":4}],
+                  "extensions":{"VRMC_vrm":{"expressions":{"custom":{"atlas":{
+                    "textureTransformBinds":[{"material":0,"offset":[0.25,0.5]}]
+                  }}}}}
+                }""",
+                binary
+            )
+        )
+
+        assertTrue(prepared.nodeLookupNames.isEmpty())
+        assertEquals(mapOf(0 to "__mlc_vrm_mat_0_1"), prepared.materialLookupNames)
+        assertTrue(prepared.descriptor.expressionBinds.values.all { it.isEmpty() })
+        assertTrue(prepared.descriptor.materials.expressions.isEmpty())
+        assertFalse(prepared.descriptor.requiresMtoonFallback)
+        val reparsed = VrmModelDescriptor.parseGlb(prepared.modelData)
+        val bind = reparsed.materials.uvExpressions.getValue("atlas").single()
+        assertEquals(0, bind.materialIndex)
+        assertEquals(listOf(0.25, 0.5), bind.target.offset)
+
+        val bytes = ByteBuffer.wrap(prepared.modelData.bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val jsonLength = bytes.getInt(12)
+        val json = org.json.JSONObject(String(prepared.modelData.bytes, 20, jsonLength, StandardCharsets.UTF_8))
+        val materials = json.getJSONArray("materials")
+        assertEquals("__mlc_vrm_mat_0_1", materials.getJSONObject(0).getString("name"))
+        assertEquals("__mlc_vrm_mat_0", materials.getJSONObject(1).getString("name"))
+        val texture = materials.getJSONObject(0).getJSONObject("pbrMetallicRoughness").getJSONObject("baseColorTexture")
+        val transform = texture.getJSONObject("extensions").getJSONObject("KHR_texture_transform")
+        assertFalse(transform.has("scale"))
+        assertFalse(transform.has("offset"))
+        assertEquals(1, transform.getInt("texCoord"))
+        assertEquals(UvTransform(), prepared.descriptor.materials.materials.getValue(0).uvBaselines.getValue(UvSlot.BASE_COLOR).transform)
+        val binaryChunkOffset = 20 + jsonLength
+        assertEquals(binary.size, bytes.getInt(binaryChunkOffset))
+        assertEquals(0x004E4942, bytes.getInt(binaryChunkOffset + 4))
+        assertArrayEquals(binary, prepared.modelData.bytes.copyOfRange(binaryChunkOffset + 8, prepared.modelData.size))
+    }
+
+    @Test
     fun `rejects an ambiguous prepared entity lookup`() {
         assertThrows(IllegalArgumentException::class.java) {
             VrmNodeEntityResolver.resolve(

@@ -34,6 +34,7 @@
 #include <gltfio/ResourceLoader.h>
 #include <gltfio/TextureProvider.h>
 #include <gltfio/materials/uberarchive.h>
+#include <math/mat3.h>
 #include <math/mat4.h>
 #include <math/vec3.h>
 #include <utils/EntityManager.h>
@@ -402,8 +403,11 @@ static bool parsePose(NSString *poseJSON, VrmPose &pose, NSString **errorMessage
     NSDictionary *expressions = dictionaryValue(root[@"expressions"]);
     [expressions enumerateKeysAndObjectsUsingBlock:^(id rawName, id rawWeight, BOOL *) {
         if (![rawName isKindOfClass:NSString.class] || !numberValue(rawWeight)) return;
-        pose.expressions[normalizeExpressionName((NSString *)rawName)] =
-                std::clamp(((NSNumber *)rawWeight).floatValue, 0.0f, 1.0f);
+        const double weight = ((NSNumber *)rawWeight).doubleValue;
+        if (std::isfinite(weight)) {
+            pose.expressions[normalizeExpressionName((NSString *)rawName)] =
+                    static_cast<float>(std::clamp(weight, 0.0, 1.0));
+        }
     }];
     NSDictionary *rootOffset = dictionaryValue(root[@"rootOffset"]);
     pose.rootX = std::clamp(numberValue(rootOffset[@"x"]).floatValue, -0.25f, 0.25f);
@@ -461,6 +465,13 @@ public:
     bool masked() const override { return _instance->getMaterial()->getBlendingMode() == filament::BlendingMode::MASKED; }
     bool hasParameter(const char *name) const override { return _instance->getMaterial()->hasParameter(name); }
 
+    void setMatrix(const char *name, const mtoon::Matrix &values) override {
+        _instance->setParameter(name, filament::math::mat3f{
+            filament::math::float3{values[0], values[1], values[2]},
+            filament::math::float3{values[3], values[4], values[5]},
+            filament::math::float3{values[6], values[7], values[8]}
+        });
+    }
     void setScalar(const char *name, float value) override { _instance->setParameter(name, value); }
     void setColor(const mtoon::Parameter &value) override {
         _instance->setParameter("baseColorFactor", filament::math::float4{value[0], value[1], value[2], value[3]});
