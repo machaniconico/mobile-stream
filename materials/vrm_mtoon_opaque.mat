@@ -1,0 +1,40 @@
+material {
+    name : vrm_mtoon_opaque,
+    shadingModel : unlit,
+    featureLevel : 1,
+    requires : [ tangents, uv0 ],
+    flipUV : false,
+    doubleSided : true,
+    blending : opaque,
+    parameters : [
+        { type : float4, name : baseColorFactor },
+        { type : float3, name : shadeColorFactor },
+        { type : float3, name : emissiveFactor },
+        { type : float3, name : matcapFactor },
+        { type : float3, name : parametricRimColorFactor },
+        { type : float4, name : shadingParams },
+        { type : float4, name : rimParams },
+        { type : float3, name : lightDirection },
+        { type : float3, name : lightColor },
+        { type : float3, name : ambientSkyColor },
+        { type : float3, name : ambientGroundColor },
+        { type : mat3, name : baseColorUvMatrix },
+        { type : mat3, name : emissiveUvMatrix },
+        { type : sampler2d, name : baseColorMap },
+        { type : sampler2d, name : shadeMultiplyMap },
+        { type : sampler2d, name : shadingShiftMap },
+        { type : sampler2d, name : emissiveMap },
+        { type : sampler2d, name : rimMultiplyMap },
+        { type : sampler2d, name : matcapMap }
+    ]
+}
+
+fragment {
+    #include "vrm_mtoon.glsl"
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 color = evaluateMToon();
+        material.baseColor = vec4(color.rgb, 1.0);
+    }
+}

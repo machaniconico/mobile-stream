@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { cwd, exit } from "node:process";
 import { productionNativeSourcePaths, releaseConfigArtifactPaths } from "./release-artifact-policy.mjs";
+import { verifyVrmMtoonMaterials } from "./verify-vrm-mtoon-materials.mjs";
 import {
   iosArchiveArgs,
   iosExportArgs,
@@ -124,6 +125,9 @@ const iosReleaseConfig = {
 };
 
 const checks = [
+  check("VRM MToon material packages match their declared sources and platforms", () => {
+    verifyVrmMtoonMaterials({ root });
+  }),
   check("Android release signing uses production inputs", () => {
     expectIncludes(files.androidGradle, "MLC_RELEASE_STORE_FILE");
     expectIncludes(files.androidGradle, "MLC_RELEASE_STORE_PASSWORD");

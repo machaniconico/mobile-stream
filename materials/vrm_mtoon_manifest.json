@@ -1,0 +1,68 @@
+{
+  "filamentVersion": "1.71.6",
+  "materialAbiVersion": 71,
+  "matcFlags": {
+    "opengl": [
+      "-p",
+      "mobile",
+      "-a",
+      "opengl"
+    ],
+    "metal": [
+      "-p",
+      "mobile",
+      "-a",
+      "metal"
+    ]
+  },
+  "sources": {
+    "materials/vrm_mtoon.glsl": "0b3568c8707baba9c61cbe855fa9115f206f5f152e07d562bfa13391598f9497",
+    "materials/vrm_mtoon_opaque.mat": "1de0c5f4628a30f759ceb07f815704880195c065d96d57d39c474167932a439a",
+    "materials/vrm_mtoon_masked.mat": "6f229029eb54cb0ec448f8e163910d32965eadf4e5b2dd5a4f34541cd5a19b73",
+    "materials/vrm_mtoon_fade.mat": "07018cb5b2e7e88b3d79d0c2e293e6bc7721430d7c34b53a7075d7147a5d44f1"
+  },
+  "outputs": [
+    {
+      "path": "android/app/src/main/assets/materials/vrm_mtoon_opaque.filamat",
+      "variant": "opaque",
+      "backend": "opengl",
+      "sizeBytes": 26399,
+      "sha256": "db9e22b588104b25eb8093926b7e209f4a63b1aa2416995124b42eed9c310daf"
+    },
+    {
+      "path": "android/app/src/main/assets/materials/vrm_mtoon_masked.filamat",
+      "variant": "masked",
+      "backend": "opengl",
+      "sizeBytes": 24943,
+      "sha256": "03b435ebabfb792c7146a99b12ee5b995eaadf54ca33e3ee508e505574e56f4f"
+    },
+    {
+      "path": "android/app/src/main/assets/materials/vrm_mtoon_fade.filamat",
+      "variant": "fade",
+      "backend": "opengl",
+      "sizeBytes": 26520,
+      "sha256": "874f16760d46b7a73a70321b6216bd2a1e0bbed3dfe5dd0142745ffb530b33c1"
+    },
+    {
+      "path": "ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_opaque.filamat",
+      "variant": "opaque",
+      "backend": "metal",
+      "sizeBytes": 38501,
+      "sha256": "4630fc0ab171dd1bb84f0a254708dcac92c6e942790082eb526f3df53aa8861c"
+    },
+    {
+      "path": "ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_masked.filamat",
+      "variant": "masked",
+      "backend": "metal",
+      "sizeBytes": 39990,
+      "sha256": "8c7fb6a3a83771cf40b8812bb6f5b784e1c6064e09955aba8de80a38fd677cf5"
+    },
+    {
+      "path": "ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_fade.filamat",
+      "variant": "fade",
+      "backend": "metal",
+      "sizeBytes": 38688,
+      "sha256": "4b155b17f63ebcc18f2c54c18ba2290ab43d46108e78d1d9bb8cc277de03bab5"
+    }
+  ]
+}
