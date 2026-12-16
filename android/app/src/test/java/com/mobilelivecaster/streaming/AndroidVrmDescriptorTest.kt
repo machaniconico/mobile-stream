@@ -213,6 +213,33 @@ class AndroidVrmDescriptorTest {
     }
 
     @Test
+    fun `VRM pose expression parsing accepts only finite numeric weights and clamps them`() {
+        val pose = VrmPoseData.parse(
+            """{
+              "schemaVersion":1,
+              "expressions":{
+                "happy":0.5,
+                "angry":2.0,
+                "sad":-0.25,
+                "relaxed":"0.5",
+                "surprised":true,
+                "blink":null,
+                "lookLeft":1e400
+              }
+            }"""
+        )
+
+        assertEquals(3, pose.expressions.size)
+        assertEquals(0.5f, pose.expressions.getValue("happy"), 0f)
+        assertEquals(1f, pose.expressions.getValue("angry"), 0f)
+        assertEquals(0f, pose.expressions.getValue("sad"), 0f)
+        assertFalse(pose.expressions.containsKey("relaxed"))
+        assertFalse(pose.expressions.containsKey("surprised"))
+        assertFalse(pose.expressions.containsKey("blink"))
+        assertFalse(pose.expressions.containsKey("lookLeft"))
+    }
+
+    @Test
     fun `failed model retry ignores pose churn until backoff expires`() {
         assertFalse(
             VrmRenderRetryPolicy.shouldSchedule(

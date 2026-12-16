@@ -535,6 +535,35 @@ describe("native iOS VRM rendering", () => {
     expect(compositor).toContain('"vrmLastRenderFailureCode": vrmPoseSummary.lastRenderFailureCode');
   });
 
+  it("rejects boolean and non-finite VRM pose expression weights without changing numberValue", () => {
+    const weightHelper = bridge.slice(
+      bridge.indexOf("static std::optional<float> expressionWeightValue("),
+      bridge.indexOf("static NSDictionary *dictionaryValue(")
+    );
+    expect(weightHelper).toContain("if (![value isKindOfClass:NSNumber.class]) return std::nullopt;");
+    expect(weightHelper).toContain(
+      "if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return std::nullopt;"
+    );
+    expect(weightHelper).toContain("if (!std::isfinite(weight)) return std::nullopt;");
+    expect(weightHelper).toContain("std::clamp(weight, 0.0, 1.0)");
+    const parsePose = bridge.slice(
+      bridge.indexOf("static bool parsePose("),
+      bridge.indexOf("static mat4f rotationMatrix(")
+    );
+    expect(parsePose).toContain("if (const auto weight = expressionWeightValue(rawWeight))");
+    expect(parsePose).toContain("pose.expressions[normalizeExpressionName((NSString *)rawName)] = *weight;");
+    expect(parsePose).not.toContain("numberValue(rawWeight)");
+    expect(parsePose).not.toContain("((NSNumber *)rawWeight).doubleValue");
+    // Shared numberValue keeps its original semantics for schemaVersion / morphTargetBinds / isBinary callers.
+    expect(bridge).toContain(
+      "static NSNumber *numberValue(id value) {\n    return [value isKindOfClass:NSNumber.class] ? (NSNumber *)value : nil;\n}"
+    );
+    expect(bridge).not.toContain("static bool boolValue(");
+    expect(bridge).toContain('numberValue(expression[@"isBinary"]).boolValue');
+    expect(bridge).toContain('numberValue(group[@"isBinary"]).boolValue');
+    expect(bridge).toContain('numberValue(root[@"schemaVersion"])');
+  });
+
   it("composites the current VRM frame and reports renderer evidence", () => {
     expect(compositor).toContain('let supportedKinds: Set<String> = ["pngtuber", "vrm"');
     expect(compositor).toContain('case "vrm":');

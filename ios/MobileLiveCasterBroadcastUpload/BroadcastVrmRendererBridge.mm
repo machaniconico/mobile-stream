@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -134,6 +135,15 @@ static void writeLittleEndianUInt32(uint8_t *bytes, uint32_t value) {
 
 static NSNumber *numberValue(id value) {
     return [value isKindOfClass:NSNumber.class] ? (NSNumber *)value : nil;
+}
+
+// Pose expression weights only: rejects JSON booleans (CFBoolean) and non-finite values, clamps to [0, 1].
+static std::optional<float> expressionWeightValue(id value) {
+    if (![value isKindOfClass:NSNumber.class]) return std::nullopt;
+    if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return std::nullopt;
+    const double weight = ((NSNumber *)value).doubleValue;
+    if (!std::isfinite(weight)) return std::nullopt;
+    return static_cast<float>(std::clamp(weight, 0.0, 1.0));
 }
 
 static NSDictionary *dictionaryValue(id value) {
@@ -401,11 +411,9 @@ static bool parsePose(NSString *poseJSON, VrmPose &pose, NSString **errorMessage
     }
     NSDictionary *expressions = dictionaryValue(root[@"expressions"]);
     [expressions enumerateKeysAndObjectsUsingBlock:^(id rawName, id rawWeight, BOOL *) {
-        if (![rawName isKindOfClass:NSString.class] || !numberValue(rawWeight)) return;
-        const double weight = ((NSNumber *)rawWeight).doubleValue;
-        if (std::isfinite(weight)) {
-            pose.expressions[normalizeExpressionName((NSString *)rawName)] =
-                    static_cast<float>(std::clamp(weight, 0.0, 1.0));
+        if (![rawName isKindOfClass:NSString.class]) return;
+        if (const auto weight = expressionWeightValue(rawWeight)) {
+            pose.expressions[normalizeExpressionName((NSString *)rawName)] = *weight;
         }
     }];
     NSDictionary *rootOffset = dictionaryValue(root[@"rootOffset"]);

@@ -90,11 +90,18 @@ class AndroidLayeredRigCompositorPathTest {
         install()
         val graph = graph(rigNode(entries = rigEntries("rig-a", pose = arrayOf("headYaw" to 0.5, "mouthOpen" to 0.25))))
 
-        val first = AndroidSceneCompositor.prepareCanvas(context, graph)
-        assertTrue(first.result.skippedKinds.contains("layered-rig"))
-        assertEquals("loading", first.result.layeredRigSummary.status)
-        assertEquals("canvas", first.result.layeredRigSummary.path)
-        awaitTrue("frame-ready notification") { frameReady.get() >= 1 }
+        backend.renderGate = CountDownLatch(1)
+        try {
+            val first = AndroidSceneCompositor.prepareCanvas(context, graph)
+            assertTrue(first.result.skippedKinds.contains("layered-rig"))
+            assertEquals("loading", first.result.layeredRigSummary.status)
+            assertEquals("canvas", first.result.layeredRigSummary.path)
+            backend.renderGate?.countDown()
+            awaitTrue("frame-ready notification") { frameReady.get() >= 1 }
+        } finally {
+            backend.renderGate?.countDown()
+            backend.renderGate = null
+        }
 
         val second = prepareReady(graph)
         val overlays = overlaysOf(second)
@@ -543,9 +550,15 @@ class AndroidLayeredRigCompositorPathTest {
         assertEquals(0, backend.renderCount.get())
         assertFalse(AndroidLayeredRigRuntime.workerEvidence().framePublished)
 
-        val next = AndroidSceneCompositor.prepareCanvas(context, graph)
-        assertTrue(next.result.skippedKinds.contains("layered-rig"))
-        assertEquals("loading", next.result.layeredRigSummary.status)
+        backend.renderGate = CountDownLatch(1)
+        try {
+            val next = AndroidSceneCompositor.prepareCanvas(context, graph)
+            assertTrue(next.result.skippedKinds.contains("layered-rig"))
+            assertEquals("loading", next.result.layeredRigSummary.status)
+        } finally {
+            backend.renderGate?.countDown()
+            backend.renderGate = null
+        }
     }
 
     @Test
@@ -772,7 +785,7 @@ class AndroidLayeredRigCompositorPathTest {
                     renderCount.incrementAndGet()
                     poses.add(pose)
                     renderEntered.countDown()
-                    renderGate?.await(10, TimeUnit.SECONDS)
+                    renderGate?.await()
                     return rigFrame(width, colorFor(directory, pose))
                 }
 
