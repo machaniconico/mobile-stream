@@ -8,6 +8,8 @@ import com.google.android.filament.Camera
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
 import com.google.android.filament.LightManager
+import com.google.android.filament.Material
+import com.google.android.filament.MaterialInstance
 import com.google.android.filament.Renderer
 import com.google.android.filament.SwapChain
 import com.google.android.filament.SwapChainFlags
@@ -502,6 +504,7 @@ private class FilamentSession {
     private var asset: FilamentAsset? = null
     private var loadedModelUri = ""
     private var descriptor = VrmModelDescriptor()
+    private var materialRuntime: VrmMaterialRuntime? = null
     private var entitiesByNodeIndex = emptyMap<Int, Int>()
     private var restTransforms = emptyMap<Int, FloatArray>()
     private var rootEntity = 0
@@ -602,6 +605,13 @@ private class FilamentSession {
                 allowedEntities = nextAsset.instance.entities.toSet(),
                 entitiesForName = nextAsset::getEntitiesByName
             )
+            if (preparedModel.materialLookupNames.isNotEmpty()) {
+                materialRuntime = VrmMaterialRuntime(
+                    nextDescriptor.materials,
+                    preparedModel.materialLookupNames,
+                    nextAsset.instance.materialInstances.map(::FilamentVrmMaterialWriter)
+                )
+            }
             nextAsset.releaseSourceData()
             scene.addEntities(nextAsset.renderableEntities)
             scene.addEntities(nextAsset.lightEntities)
@@ -622,6 +632,7 @@ private class FilamentSession {
     }
 
     private fun destroyModel() {
+        materialRuntime = null
         asset?.let { currentAsset ->
             scene.removeEntities(currentAsset.renderableEntities)
             scene.removeEntities(currentAsset.lightEntities)
@@ -631,6 +642,7 @@ private class FilamentSession {
     }
 
     private fun resetModelState() {
+        materialRuntime = null
         asset = null
         loadedModelUri = ""
         descriptor = VrmModelDescriptor()
@@ -752,6 +764,7 @@ private class FilamentSession {
                 renderableManager.setMorphWeights(instance, weights, 0)
             }
         }
+        materialRuntime?.apply(pose.expressions)
         model.instance.animator.updateBoneMatrices()
         return appliedBoneCount to appliedExpressionCount
     }
@@ -837,11 +850,27 @@ private class FilamentSession {
     }
 }
 
+private class FilamentVrmMaterialWriter(private val instance: MaterialInstance) : VrmMaterialWriter {
+    private val material = instance.material
+    override val label: String = instance.name
+    override val unlit: Boolean = material.shading == Material.Shading.UNLIT
+    override val masked: Boolean = material.blendingMode == Material.BlendingMode.MASKED
+
+    override fun hasParameter(name: String): Boolean = material.hasParameter(name)
+    override fun setScalar(name: String, value: Float) = instance.setParameter(name, value)
+    override fun setColor(value: List<Float>) =
+        instance.setParameter("baseColorFactor", value[0], value[1], value[2], value[3])
+    override fun setEmission(value: List<Float>) =
+        instance.setParameter("emissiveFactor", value[0], value[1], value[2])
+    override fun setMaskThreshold(value: Float) = instance.setMaskThreshold(value)
+}
+
 internal data class VrmModelDescriptor(
     val boneNodeIndices: Map<String, Int> = emptyMap(),
     val expressionBinds: Map<String, List<MorphBind>> = emptyMap(),
     val cameraZSign: Double = 1.0,
-    val requiresMtoonFallback: Boolean = false
+    val requiresMtoonFallback: Boolean = false,
+    val materials: VrmMaterialDescriptor = VrmMaterialDescriptor()
 ) {
     val morphNodeIndices: Set<Int> = expressionBinds.values.flatten().mapTo(linkedSetOf()) { it.nodeIndex }
     val referencedNodeIndices: Set<Int> = (boneNodeIndices.values + morphNodeIndices).toSet()
@@ -858,10 +887,10 @@ internal data class VrmModelDescriptor(
             val extensions = json.optJSONObject("extensions") ?: throw IllegalArgumentException("VRM extension is missing")
             val vrm1 = extensions.optJSONObject("VRMC_vrm")
             if (vrm1 != null) {
-                return parseVrm1(json, vrm1)
+                return parseVrm1(json, vrm1).copy(materials = AndroidVrmMtoon.parse(json))
             }
             val vrm0 = extensions.optJSONObject("VRM") ?: throw IllegalArgumentException("VRM extension is missing")
-            return parseVrm0(json, vrm0)
+            return parseVrm0(json, vrm0).copy(materials = AndroidVrmMtoon.parse(json))
         }
 
         private fun parseVrm1(json: JSONObject, vrm: JSONObject): VrmModelDescriptor {
@@ -1117,7 +1146,8 @@ internal data class VrmModelData(
 internal data class PreparedVrmModel(
     val modelData: VrmModelData,
     val descriptor: VrmModelDescriptor,
-    val nodeLookupNames: Map<Int, String>
+    val nodeLookupNames: Map<Int, String>,
+    val materialLookupNames: Map<Int, String>
 )
 
 internal fun prepareVrmModelForFilament(modelData: VrmModelData): PreparedVrmModel {
@@ -1144,12 +1174,13 @@ internal fun prepareVrmModelForFilament(modelData: VrmModelData): PreparedVrmMod
                 ?: throw IllegalArgumentException("VRM node $nodeIndex is invalid")
             "$namespace$nodeIndex".also { internalName -> node.put("name", internalName) }
         }
-    val preparedData = if (nodeLookupNames.isEmpty()) {
+    val materialLookupNames = AndroidVrmMtoon.assignLabels(json, descriptor.materials)
+    val preparedData = if (nodeLookupNames.isEmpty() && materialLookupNames.isEmpty()) {
         modelData
     } else {
         replaceGlbJsonChunk(modelData, json)
     }
-    return PreparedVrmModel(preparedData, descriptor, nodeLookupNames)
+    return PreparedVrmModel(preparedData, descriptor, nodeLookupNames, materialLookupNames)
 }
 
 private fun replaceGlbJsonChunk(modelData: VrmModelData, json: JSONObject): VrmModelData {
@@ -1239,27 +1270,6 @@ private fun readModelData(input: InputStream): VrmModelData {
         require(total <= MAX_VRM_MODEL_BYTES) { "VRM model exceeds the mobile render limit" }
     }
     return VrmModelData(bytes, total)
-}
-
-private fun normalizeExpressionName(rawName: String): String {
-    return when (rawName.trim().lowercase(Locale.US)) {
-        "neutral" -> "neutral"
-        "a", "aa" -> "aa"
-        "i", "ih" -> "ih"
-        "u", "ou" -> "ou"
-        "e", "ee" -> "ee"
-        "o", "oh" -> "oh"
-        "joy", "happy" -> "happy"
-        "angry" -> "angry"
-        "fun", "surprise", "surprised" -> "surprised"
-        "blink" -> "blink"
-        "lookleft" -> "lookLeft"
-        "lookright" -> "lookRight"
-        "lookup" -> "lookUp"
-        "lookdown" -> "lookDown"
-        "unknown" -> "unknown"
-        else -> rawName.trim()
-    }
 }
 
 private const val RENDERER_BACKEND = "filament-opengl-es"

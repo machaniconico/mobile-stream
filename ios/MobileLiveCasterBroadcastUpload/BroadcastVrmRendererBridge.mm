@@ -1,4 +1,5 @@
 #import "BroadcastVrmRendererBridge.h"
+#import "BroadcastVrmMtoon.h"
 
 #import <CoreFoundation/CoreFoundation.h>
 
@@ -16,6 +17,8 @@
 #include <filament/Camera.h>
 #include <filament/Engine.h>
 #include <filament/LightManager.h>
+#include <filament/Material.h>
+#include <filament/MaterialInstance.h>
 #include <filament/RenderableManager.h>
 #include <filament/Renderer.h>
 #include <filament/Scene.h>
@@ -65,6 +68,9 @@ using utils::NameComponentManager;
 
 namespace {
 
+namespace mtoon = broadcast_vrm_mtoon;
+using mtoon::normalizeExpressionName;
+
 constexpr uint32_t kRenderWidth = 512;
 constexpr uint32_t kRenderHeight = 768;
 constexpr uint64_t kMaximumModelBytes = 80ull * 1024ull * 1024ull;
@@ -91,12 +97,14 @@ struct VrmDescriptor {
     double cameraZSign = 1.0;
     bool requiresMtoonFallback = false;
     bool requiresExpressionFallback = false;
+    mtoon::Descriptor materials;
 };
 
 struct PreparedModel {
     NSData *data = nil;
     VrmDescriptor descriptor;
     std::unordered_map<uint32_t, std::string> lookupNames;
+    mtoon::Labels materialLookupNames;
 };
 
 struct PoseRotation {
@@ -138,26 +146,6 @@ static NSArray *arrayValue(id value) {
 
 static std::string utf8String(NSString *value) {
     return value.length > 0 ? std::string(value.UTF8String ?: "") : std::string();
-}
-
-static std::string normalizeExpressionName(NSString *rawName) {
-    NSString *name = [rawName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *lower = name.lowercaseString;
-    if ([lower isEqualToString:@"neutral"]) return "neutral";
-    if ([lower isEqualToString:@"a"] || [lower isEqualToString:@"aa"]) return "aa";
-    if ([lower isEqualToString:@"i"] || [lower isEqualToString:@"ih"]) return "ih";
-    if ([lower isEqualToString:@"u"] || [lower isEqualToString:@"ou"]) return "ou";
-    if ([lower isEqualToString:@"e"] || [lower isEqualToString:@"ee"]) return "ee";
-    if ([lower isEqualToString:@"o"] || [lower isEqualToString:@"oh"]) return "oh";
-    if ([lower isEqualToString:@"joy"] || [lower isEqualToString:@"happy"]) return "happy";
-    if ([lower isEqualToString:@"angry"]) return "angry";
-    if ([lower isEqualToString:@"fun"] || [lower isEqualToString:@"surprise"] || [lower isEqualToString:@"surprised"]) return "surprised";
-    if ([lower isEqualToString:@"blink"]) return "blink";
-    if ([lower isEqualToString:@"lookleft"]) return "lookLeft";
-    if ([lower isEqualToString:@"lookright"]) return "lookRight";
-    if ([lower isEqualToString:@"lookup"]) return "lookUp";
-    if ([lower isEqualToString:@"lookdown"]) return "lookDown";
-    return utf8String(name);
 }
 
 static bool appendVrm1Binds(
@@ -287,6 +275,7 @@ static bool parseVrmDescriptor(
     NSArray *extensionsUsed = arrayValue(root[@"extensionsUsed"]);
     descriptor.requiresMtoonFallback = [extensionsUsed containsObject:@"VRMC_materials_mtoon"] ||
             arrayValue(vrm0[@"materialProperties"]).count > 0;
+    descriptor.materials = mtoon::parse(root);
     return true;
 }
 
@@ -352,7 +341,8 @@ static bool prepareModel(NSData *source, PreparedModel &prepared, NSString **err
         prepared.lookupNames[nodeIndex] = lookupName;
     }
 
-    if (prepared.lookupNames.empty()) {
+    prepared.materialLookupNames = mtoon::assignLabels(root, prepared.descriptor.materials);
+    if (prepared.lookupNames.empty() && prepared.materialLookupNames.empty()) {
         prepared.data = source;
         return true;
     }
@@ -462,6 +452,28 @@ static CGImageRef createImage(const std::vector<uint8_t> &pixels) {
     return image;
 }
 
+class FilamentVrmMaterialWriter : public mtoon::Writer {
+public:
+    explicit FilamentVrmMaterialWriter(filament::MaterialInstance *instance) : _instance(instance) {}
+
+    std::string label() const override { return _instance->getName(); }
+    bool unlit() const override { return _instance->getMaterial()->getShading() == filament::Shading::UNLIT; }
+    bool masked() const override { return _instance->getMaterial()->getBlendingMode() == filament::BlendingMode::MASKED; }
+    bool hasParameter(const char *name) const override { return _instance->getMaterial()->hasParameter(name); }
+
+    void setScalar(const char *name, float value) override { _instance->setParameter(name, value); }
+    void setColor(const mtoon::Parameter &value) override {
+        _instance->setParameter("baseColorFactor", filament::math::float4{value[0], value[1], value[2], value[3]});
+    }
+    void setEmission(const mtoon::Parameter &value) override {
+        _instance->setParameter("emissiveFactor", float3{value[0], value[1], value[2]});
+    }
+    void setMaskThreshold(float value) override { _instance->setMaskThreshold(value); }
+
+private:
+    filament::MaterialInstance *_instance;
+};
+
 class FilamentSession {
 public:
     FilamentSession() {
@@ -563,7 +575,9 @@ public:
         if (!parsePose(poseJSON, pose, errorMessage)) return nullptr;
         applyPose(pose, appliedBoneCount, appliedExpressionCount);
         productionCompatible = !_descriptor.requiresMtoonFallback && !_descriptor.requiresExpressionFallback;
-        return renderImage(errorMessage);
+        CGImageRef image = renderImage(errorMessage);
+        if (!image) destroyModel();
+        return image;
     }
 
 private:
@@ -628,11 +642,24 @@ private:
         if (_asset->getInstance() && _asset->getInstance()->getAnimator()) {
             _asset->getInstance()->getAnimator()->updateBoneMatrices();
         }
+        if (!prepared.materialLookupNames.empty() && _asset->getInstance()) {
+            auto *instance = _asset->getInstance();
+            auto *materials = instance->getMaterialInstances();
+            std::vector<std::unique_ptr<mtoon::Writer>> writers;
+            const size_t count = instance->getMaterialInstanceCount();
+            writers.reserve(count);
+            for (size_t index = 0; index < count; ++index) {
+                if (materials[index]) writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(materials[index]));
+            }
+            _materialRuntime = std::make_unique<mtoon::Runtime>(
+                    _descriptor.materials, prepared.materialLookupNames, std::move(writers));
+        }
         _asset->releaseSourceData();
         return true;
     }
 
     void destroyModel() {
+        _materialRuntime.reset();
         if (_asset && _scene && _assetLoader) {
             _scene->removeEntities(_asset->getRenderableEntities(), _asset->getRenderableEntityCount());
             _scene->removeEntities(_asset->getLightEntities(), _asset->getLightEntityCount());
@@ -743,6 +770,7 @@ private:
             RenderableManager::Instance instance = renderableManager.getInstance(entity->second);
             if (instance) renderableManager.setMorphWeights(instance, entry.second.data(), entry.second.size(), 0);
         }
+        if (_materialRuntime) _materialRuntime->apply(pose.expressions);
         if (_asset->getInstance() && _asset->getInstance()->getAnimator()) {
             _asset->getInstance()->getAnimator()->updateBoneMatrices();
         }
@@ -812,6 +840,7 @@ private:
     FilamentAsset *_asset = nullptr;
     std::string _loadedModelKey;
     VrmDescriptor _descriptor;
+    std::unique_ptr<mtoon::Runtime> _materialRuntime;
     std::unordered_map<uint32_t, Entity> _entitiesByNode;
     std::unordered_map<uint32_t, mat4f> _restTransforms;
     Entity _rootEntity{};

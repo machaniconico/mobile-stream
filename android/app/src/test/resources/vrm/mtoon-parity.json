@@ -1,0 +1,336 @@
+[
+  {
+    "name": "VRM 1.0 indexed bindings, shared instances and HDR",
+    "model": {
+      "materials": [
+        {
+          "name": "face",
+          "alphaMode": "MASK",
+          "alphaCutoff": 0.35,
+          "pbrMetallicRoughness": {"baseColorFactor":[0.5,0.4,0.2,0.75],"roughnessFactor":0.2,"metallicFactor":0.7},
+          "emissiveFactor": [0.5,0.25,0.125],
+          "extensions": {
+            "KHR_materials_emissive_strength": {"emissiveStrength":4},
+            "VRMC_materials_mtoon": {
+              "shadeColorFactor": [0.5,0,1],
+              "matcapFactor": [0.25,0.5,0.75],
+              "parametricRimColorFactor": [0.1,0.2,0.3],
+              "outlineColorFactor": [0.6,0.7,0.8]
+            }
+          }
+        },
+        {
+          "name": "unlit",
+          "pbrMetallicRoughness": {"baseColorFactor":[0.25,0.5,0.75,0.5]},
+          "extensions": {"KHR_materials_unlit":{},"VRMC_materials_mtoon":{"shadeColorFactor":[0,0,0]}}
+        },
+        {"name":"parsed-only"},
+        {"name":"__mlc_vrm_mat_0"},
+        {"name":"unused-index"},
+        {"name":"no-uniforms","alphaMode":"BLEND","extensions":{"VRMC_materials_mtoon":{}}},
+        {"name":"targeted-pbr","pbrMetallicRoughness":{"baseColorFactor":[0.4,0.3,0.2,1]}},
+        null
+      ],
+      "extensions": {
+        "VRMC_vrm": {
+          "expressions": {
+            "preset": {
+              " Joy ": {
+                "materialColorBinds": [
+                  {"material":0,"type":"color","targetValue":[1,0.9,-0.2,1.5]},
+                  {"material":0,"type":"shadeColor","targetValue":[1,0.5,0,0.9]},
+                  {"material":0,"type":"emissionColor","targetValue":[4,1,1,0.9]}
+                ]
+              },
+              "neutral": {"materialColorBinds":[{"material":0,"type":"color","targetValue":[0,0,0,0]}]}
+            },
+            "custom": {
+              "lower": {
+                "materialColorBinds": [
+                  {"material":0,"type":"color","targetValue":[0,0.9,0.9,-1]},
+                  {"material":0,"type":"shadeColor","targetValue":[-0.5,0.5,0,0]},
+                  {"material":0,"type":"emissiveColor","targetValue":[-4,0,3,0]}
+                ]
+              },
+              "parsed": {
+                "materialColorBinds": [
+                  {"material":0,"type":"matcapColor","targetValue":[1,0,0,0.4]},
+                  {"material":2,"type":"rimColor","targetValue":[0,1,0,0.6]},
+                  {"material":2,"type":"outlineColor","targetValue":[0,0,1,0.8]}
+                ]
+              },
+              "missing": {"materialColorBinds":[{"material":4,"type":"color","targetValue":[0,0,0,1]}]},
+              "noUniform": {
+                "materialColorBinds": [
+                  {"material":5,"type":"color","targetValue":[0,0,0,1]},
+                  {"material":5,"type":"emissionColor","targetValue":[1,1,1,1]}
+                ]
+              },
+              "unlitColor": {"materialColorBinds":[{"material":1,"type":"color","targetValue":[0.5,0.25,0.5,0.25]}]},
+              "unlitEmission": {"materialColorBinds":[{"material":1,"type":"emissionColor","targetValue":[1,1,1,0]}]},
+              "pbr": {"materialColorBinds":[{"material":6,"type":"color","targetValue":[0,0,1,0.5]}]},
+              "same": {"materialColorBinds":[{"material":0,"type":"color","targetValue":[0.5,0.4,0.2,0.75]}]},
+              "sameEmission": {"materialColorBinds":[{"material":0,"type":"emissionColor","targetValue":[0.5,0.25,0.125,0]}]},
+              "invalid": {
+                "materialColorBinds": [
+                  {"material":0.5,"type":"color","targetValue":[0,0,0,1]},
+                  {"material":-1,"type":"color","targetValue":[0,0,0,1]},
+                  {"material":7,"type":"color","targetValue":[0,0,0,1]},
+                  {"material":8,"type":"color","targetValue":[0,0,0,1]},
+                  {"material":true,"type":"color","targetValue":[0,0,0,1]},
+                  {"material":"0","type":"color","targetValue":[0,0,0,1]},
+                  {"material":0,"type":"color","targetValue":[0,0,1]},
+                  {"material":0,"type":"color","targetValue":[0,0,0,1,1]},
+                  {"material":0,"type":"color","targetValue":[0,false,0,1]},
+                  {"material":0,"type":"color","targetValue":[0,"0",0,1]},
+                  {"material":0,"type":"color","targetValue":[0,1e+39,0,1]},
+                  {"material":0,"type":"xyz","targetValue":[1,1,1,1]}
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "materials": {
+      "0": {
+        "mtoon": true,
+        "unlit": false,
+        "color": [0.5,0.4,0.2,0.75],
+        "shade": [0.5,0,1],
+        "emission": [2,1,0.5],
+        "matcap": [0.25,0.5,0.75],
+        "rim": [0.1,0.2,0.3],
+        "outline": [0.6,0.7,0.8],
+        "roughness": 0.2,
+        "metallic": 0.7,
+        "alphaMode": "MASK",
+        "cutoff": 0.35
+      },
+      "1": {"mtoon":true,"unlit":true},
+      "3": {"mtoon":false,"alphaMode":"OPAQUE","cutoff":0.5},
+      "5": {"mtoon":true,"shade":[1,1,1],"alphaMode":"BLEND","cutoff":0.5}
+    },
+    "binds": {
+      "happy": [[0,"COLOR",1,0.9,-0.2,1.5],[0,"SHADE",1,0.5,0],[0,"EMISSION",16,4,4]],
+      "lower": [[0,"COLOR",0,0.9,0.9,-1],[0,"SHADE",-0.5,0.5,0],[0,"EMISSION",0,0,12]],
+      "missing": [[4,"COLOR",0,0,0,1]],
+      "neutral": [[0,"COLOR",0,0,0,0]],
+      "noUniform": [[5,"COLOR",0,0,0,1],[5,"EMISSION",1,1,1]],
+      "parsed": [[0,"MATCAP",1,0,0],[2,"RIM",0,1,0],[2,"OUTLINE",0,0,1]],
+      "pbr": [[6,"COLOR",0,0,1,0.5]],
+      "same": [[0,"COLOR",0.5,0.4,0.2,0.75]],
+      "sameEmission": [[0,"EMISSION",2,1,0.5]],
+      "unlitColor": [[1,"COLOR",0.5,0.25,0.5,0.25]],
+      "unlitEmission": [[1,"EMISSION",1,1,1]]
+    },
+    "labels": {
+      "0": "__mlc_vrm_mat_0_1",
+      "1": "__mlc_vrm_mat_1",
+      "2": "__mlc_vrm_mat_2",
+      "4": "__mlc_vrm_mat_4",
+      "5": "__mlc_vrm_mat_5",
+      "6": "__mlc_vrm_mat_6"
+    },
+    "instances": [
+      {"id":"masked","index":0,"masked":true},
+      {"id":"blended","index":0,"params":["baseColorFactor","emissiveFactor","metallicFactor"]},
+      {"id":"unlit","index":1,"unlit":true,"masked":true},
+      {"id":"parsed","index":2},
+      {"id":"untargeted","index":3},
+      {"id":"noUniform","index":5,"params":[]},
+      {"id":"pbr","index":6}
+    ],
+    "loadWrites": {
+      "masked": [
+        ["roughnessFactor",1],
+        ["metallicFactor",0],
+        ["baseColorFactor",0.45,0.32,0.2,0.75],
+        ["emissiveFactor",2,1,0.5],
+        ["maskThreshold",0.35]
+      ],
+      "blended": [["metallicFactor",0],["baseColorFactor",0.45,0.32,0.2,0.75],["emissiveFactor",2,1,0.5]]
+    },
+    "frames": [
+      {
+        "weights": {"neutral":1,"happy":0.001,"parsed":1,"missing":1,"noUniform":1,"unlitEmission":1,"same":1},
+        "active": 0,
+        "writes": {}
+      },
+      {
+        "weights": {" Joy ":0.5},
+        "active": 1,
+        "writes": {
+          "masked": [["baseColorFactor",0.7125,0.5525,0,1],["emissiveFactor",9,2.5,2.25]],
+          "blended": [["baseColorFactor",0.7125,0.5525,0,1],["emissiveFactor",9,2.5,2.25]]
+        }
+      },
+      {"weights":{"happy":0.5},"active":1,"writes":{}},
+      {
+        "weights": {"lower":1,"happy":1},
+        "active": 2,
+        "writes": {
+          "masked": [["baseColorFactor",0.4,1,0.4,0],["emissiveFactor",14,3,15.5]],
+          "blended": [["baseColorFactor",0.4,1,0.4,0],["emissiveFactor",14,3,15.5]]
+        }
+      },
+      {"weights":{"happy":1,"lower":1},"active":2,"writes":{}},
+      {
+        "weights": {"sameEmission":1},
+        "active": 0,
+        "writes": {
+          "masked": [["baseColorFactor",0.45,0.32,0.2,0.75],["emissiveFactor",2,1,0.5]],
+          "blended": [["baseColorFactor",0.45,0.32,0.2,0.75],["emissiveFactor",2,1,0.5]]
+        }
+      },
+      {
+        "weights": {"unlitColor":1,"unlitEmission":1,"pbr":1},
+        "active": 2,
+        "writes": {"unlit":[["baseColorFactor",0.5,0.25,0.5,0.25]],"pbr":[["baseColorFactor",0,0,1,0.5]]}
+      },
+      {
+        "weights": {},
+        "active": 0,
+        "writes": {"unlit":[["baseColorFactor",0.25,0.5,0.75,0.5]],"pbr":[["baseColorFactor",0.4,0.3,0.2,1]]}
+      },
+      {"weights":{},"active":0,"writes":{}}
+    ]
+  },
+  {
+    "name": "VRM 0.x exact names, linear conversion and indexed fallbacks",
+    "model": {
+      "materials": [
+        {"name":"  face  ","alphaMode":"MASK","alphaCutoff":0.9,"emissiveFactor":[0.5,0,0]},
+        {
+          "alphaMode": "BLEND",
+          "alphaCutoff": 0.7,
+          "pbrMetallicRoughness": {"baseColorFactor":[0.25,0.5,0.75,0.8]},
+          "emissiveFactor": [0.5,0.25,0],
+          "extensions": {"KHR_materials_emissive_strength":{"emissiveStrength":4}}
+        },
+        {"name":"dup"},
+        {},
+        {"name":"glTF-only"}
+      ],
+      "extensions": {
+        "VRM": {
+          "materialProperties": [
+            {
+              "name": "ignored",
+              "shader": "VRM/MToon",
+              "vectorProperties": {
+                "_Color": [0.5,0.04045,0.25,0.6],
+                "_ShadeColor": [0.2,0.4,0.6,1],
+                "_EmissionColor": [3,2,1,1],
+                "_RimColor": [0.2,0.3,0.4,1],
+                "_OutlineColor": [0.7,0.8,0.9,1]
+              },
+              "floatProperties": {"_Cutoff":0.2}
+            },
+            {
+              "name": "indexed",
+              "shader": "VRM/MToon",
+              "vectorProperties": {"_Color":[1,1,1],"_ShadeColor":[true,0,0,1],"_EmissionColor":[1,2]},
+              "floatProperties": {"_Cutoff":"0.1"}
+            },
+            {"name":"ignored"},
+            {"name":"dup"},
+            {"name":"ignored","shader":"VRM/UnlitTexture"}
+          ],
+          "blendShapeMaster": {
+            "blendShapeGroups": [
+              {
+                "presetName": "A",
+                "materialValues": [
+                  {"materialName":"  face  ","propertyName":"_Color","targetValue":[1,0,0.5,0.2]},
+                  {"materialName":"  face  ","propertyName":"_ShadeColor","targetValue":[0.5,0.5,0.5,1]},
+                  {"materialName":"  face  ","propertyName":"_EmissionColor","targetValue":[4,1,0,1]},
+                  {"materialName":"indexed","propertyName":"_Color","targetValue":[1,1,1,0.4]}
+                ]
+              },
+              {
+                "presetName": "unknown",
+                "name": "extras",
+                "materialValues": [
+                  {"materialName":"  face  ","propertyName":"_OutlineColor","targetValue":[1,1,1,1]},
+                  {"materialName":"  face  ","propertyName":"_RimColor","targetValue":[0,0,1,1]}
+                ]
+              },
+              {
+                "presetName": "Joy",
+                "materialValues": [
+                  {"materialName":"face","propertyName":"_Color","targetValue":[1,1,1,1]},
+                  {"materialName":"ignored","propertyName":"_Color","targetValue":[1,1,1,1]},
+                  {"materialName":"dup","propertyName":"_Color","targetValue":[1,1,1,1]},
+                  {"materialName":"absent","propertyName":"_Color","targetValue":[1,1,1,1]},
+                  {"materialName":"indexed","propertyName":"_MainTex_ST","targetValue":[1,1,1,1]},
+                  {"materialName":"indexed","propertyName":"_Color","targetValue":[1,1,1]}
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "materials": {
+      "0": {
+        "mtoon": true,
+        "color": [0.21404114048223255,0.0031308049535603713,0.05087608817155679,0.6],
+        "shade": [0.033104766570885055,0.13286832155381798,0.31854677812509186],
+        "emission": [3,2,1],
+        "rim": [0.2,0.3,0.4],
+        "outline": [0.7,0.8,0.9],
+        "cutoff": 0.2
+      },
+      "1": {"mtoon":true,"color":[0.25,0.5,0.75,0.8],"shade":[1,1,1],"emission":[2,1,0],"cutoff":0.7},
+      "4": {"mtoon":false}
+    },
+    "binds": {
+      "aa": [
+        [0,"COLOR",1,0,0.21404114048223255,0.2],
+        [0,"SHADE",0.21404114048223255,0.21404114048223255,0.21404114048223255],
+        [0,"EMISSION",4,1,0],
+        [1,"COLOR",1,1,1,0.4]
+      ],
+      "extras": [[0,"OUTLINE",1,1,1],[0,"RIM",0,0,1]]
+    },
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1"},
+    "instances": [
+      {"id":"face","index":0,"masked":true},
+      {"id":"unlitVariant","index":0,"unlit":true},
+      {"id":"indexed","index":1},
+      {"id":"untargeted","index":4}
+    ],
+    "loadWrites": {
+      "face": [
+        ["roughnessFactor",1],
+        ["metallicFactor",0],
+        ["baseColorFactor",0.1726500687842321,0.0025878409227066863,0.04394215333137694,0.6],
+        ["emissiveFactor",3,2,1],
+        ["maskThreshold",0.2]
+      ],
+      "indexed": [["roughnessFactor",1],["metallicFactor",0],["baseColorFactor",0.25,0.5,0.75,0.8],["emissiveFactor",2,1,0]]
+    },
+    "frames": [
+      {"weights":{"extras":1,"happy":1},"active":0,"writes":{}},
+      {
+        "weights": {"a":1},
+        "active": 1,
+        "writes": {
+          "face": [["baseColorFactor",0.8428082280964465,0.0,0.180395634349573,0.2],["emissiveFactor",4,1,0]],
+          "unlitVariant": [["baseColorFactor",1,0,0.21404114048223255,0.2]],
+          "indexed": [["baseColorFactor",1,1,1,0.4]]
+        }
+      },
+      {
+        "weights": {},
+        "active": 0,
+        "writes": {
+          "face": [["baseColorFactor",0.1726500687842321,0.0025878409227066863,0.04394215333137694,0.6],["emissiveFactor",3,2,1]],
+          "unlitVariant": [["baseColorFactor",1,1,1,1]],
+          "indexed": [["baseColorFactor",0.25,0.5,0.75,0.8]]
+        }
+      }
+    ]
+  }
+]
