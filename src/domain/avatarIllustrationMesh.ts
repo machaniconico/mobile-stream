@@ -309,3 +309,373 @@ export const createAvatarIllustrationMesh = (
     minimumTriangleAreaRatio: 1
   };
 };
+
+// Certified preview mesh: render-only, additive to mesh-v1. The canonical function above stays the cross-platform contract.
+
+export interface AvatarIllustrationPreviewPoseInput {
+  headYaw?: number;
+  headPitch?: number;
+  blink?: number;
+  leftBlink?: number;
+  rightBlink?: number;
+  mouthOpen?: number;
+  mouthDeform?: number;
+  sway?: number;
+  depthTilt?: number;
+}
+
+export interface AvatarIllustrationPreviewGrid {
+  columns?: number;
+  rows?: number;
+}
+
+export interface AvatarIllustrationPreviewMesh {
+  columns: number;
+  rows: number;
+  identityPositions: Float32Array;
+  positions: Float32Array;
+  indices: Uint16Array;
+  appliedScale: number;
+  maxDisplacement: number;
+  minimumTriangleAreaRatio: number;
+}
+
+interface NormalizedPreviewPose {
+  headYaw: number;
+  headPitch: number;
+  leftBlink: number;
+  rightBlink: number;
+  mouthOpen: number;
+  sway: number;
+  depthTilt: number;
+}
+
+const previewYawAmplitude = 0.022;
+const previewPitchAmplitude = 0.016;
+const previewSwayAmplitude = 0.012;
+// depthTilt only modulates half of the parallax so small tracked angles stay visible.
+const previewDepthBase = 0.5;
+const previewHairGain = 0.8;
+const previewShoulderGain = 0.25;
+const previewUpperLidPull = 0.7;
+const previewLowerLidPull = 0.45;
+const previewJawAngle = 0.45;
+const previewJawProjection = 0.9;
+// Solve slightly above the floor so Float32 quantization cannot push a triangle below it.
+const previewAreaSolveFloor = avatarIllustrationMeshMinimumTriangleAreaRatio + 1e-4;
+const previewBisectionSteps = 18;
+
+const smoothstep = (start: number, end: number, value: number): number => {
+  const t = clamp((value - start) / (end - start), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+const normalizePreviewPose = (pose: Readonly<AvatarIllustrationPreviewPoseInput>): NormalizedPreviewPose => {
+  const sharedBlink = finiteOr(pose.blink, 0);
+  return {
+    headYaw: clamp(finiteOr(pose.headYaw, 0), -1, 1),
+    headPitch: clamp(finiteOr(pose.headPitch, 0), -1, 1),
+    leftBlink: clamp(finiteOr(pose.leftBlink, sharedBlink), 0, 1),
+    rightBlink: clamp(finiteOr(pose.rightBlink, sharedBlink), 0, 1),
+    mouthOpen: clamp(Math.max(finiteOr(pose.mouthOpen, 0), finiteOr(pose.mouthDeform, 0)), 0, 1),
+    sway: clamp(finiteOr(pose.sway, 0), -1, 1),
+    depthTilt: clamp(finiteOr(pose.depthTilt, 0), 0, 1)
+  };
+};
+
+/** Grid columns that separate the two eyes. A half-cell tie pins both neighbours to stay mirror-symmetric. */
+const findEyeSeam = (rig: Readonly<NormalizedRig>): { left: number; right: number } | null => {
+  if (rig.rightEyeX - rig.leftEyeX < 0.04) {
+    return null;
+  }
+  const position = ((rig.leftEyeX + rig.rightEyeX) / 2) * rig.columns;
+  const lower = Math.floor(position);
+  const tie = Math.abs(position - lower - 0.5) < 1e-6;
+  const left = (tie ? lower : Math.round(position)) / rig.columns;
+  const right = (tie ? lower + 1 : Math.round(position)) / rig.columns;
+  return rig.leftEyeX < left - 1e-9 && right < rig.rightEyeX - 1e-9 ? { left, right } : null;
+};
+
+/** Grid row that separates the eye band from the mouth band. */
+const findMouthSeam = (rig: Readonly<NormalizedRig>): number | null => {
+  if (rig.mouthLineY - rig.eyeLineY < 0.06) {
+    return null;
+  }
+  const seam = Math.round(((rig.eyeLineY + rig.mouthLineY) / 2) * rig.rows) / rig.rows;
+  return rig.eyeLineY < seam - 1e-9 && seam < rig.mouthLineY - 1e-9 ? seam : null;
+};
+
+const createPreviewDisplacements = (
+  identity: number[],
+  rig: Readonly<NormalizedRig>,
+  pose: Readonly<NormalizedPreviewPose>
+): number[] => {
+  const displacements = new Array<number>(identity.length).fill(0);
+  const eyeSeam = findEyeSeam(rig);
+  const mouthSeam = findMouthSeam(rig);
+  const eyeSeparation = eyeSeam ? rig.rightEyeX - rig.leftEyeX : clamp(rig.faceRange * 0.6, 0.08, 0.3);
+
+  const shoulderY = Math.max(rig.shoulderLineY, rig.mouthLineY + 0.08);
+  const mouthToShoulder = shoulderY - rig.mouthLineY;
+  const chinY = clamp(
+    rig.mouthLineY + (rig.mouthLineY - rig.eyeLineY) * 0.45,
+    rig.mouthLineY + mouthToShoulder * 0.35,
+    rig.mouthLineY + mouthToShoulder * 0.75
+  );
+  const hairY = Math.min(rig.hairLineY, rig.eyeLineY - 0.04);
+  const faceEndY = Math.max(chinY, rig.eyeLineY);
+  const shoulderStartY = Math.max(shoulderY, faceEndY + 0.04);
+
+  const eyeRadiusX = clamp(eyeSeparation * 0.5, 0.05, 0.14);
+  const upperLidBand = clamp(rig.eyeLineY - rig.hairLineY, 0.035, 0.1);
+  // A lid band thinner than one grid row can miss every movable vertex, which would silently drop the wink.
+  const minimumLidExtent = 1.15 / rig.rows;
+  const upperLidExtent = Math.max(upperLidBand, minimumLidExtent);
+  const lowerLidExtent =
+    mouthSeam === null
+      ? 0
+      : Math.min(Math.max(clamp(upperLidBand * 0.75, 0.03, 0.065), minimumLidExtent), mouthSeam - rig.eyeLineY);
+
+  const jawDepth = Math.min(chinY - rig.mouthLineY, 0.1, (1 - rig.mouthLineY) / 2.5);
+  const jawAngle = previewJawAngle * pose.mouthOpen;
+  const jawStretch = Math.cos(jawAngle) + previewJawProjection * Math.sin(jawAngle) - 1;
+  const mouthCoreX = clamp(eyeSeparation * 0.3, 0.035, 0.09);
+
+  const depth = previewDepthBase + (1 - previewDepthBase) * pose.depthTilt;
+  const yawShift = pose.headYaw * previewYawAmplitude * depth;
+  const pitchShift = pose.headPitch * previewPitchAmplitude * depth;
+  const swayShift = pose.sway * previewSwayAmplitude;
+
+  // Each eye only moves columns strictly on its own side of the seam, so the reach may widen past the seam
+  // without the two lids ever sharing a vertex. A reach narrower than the nearest movable column would drop the wink.
+  const cellWidth = 1 / rig.columns;
+  const lidReachX = (eyeX: number, seamX: number): number => {
+    const base = Math.min(eyeRadiusX, Math.abs(seamX - eyeX));
+    const side = Math.sign(seamX - eyeX);
+    let nearest = Number.POSITIVE_INFINITY;
+    for (let column = 1; column < rig.columns; column += 1) {
+      const columnX = column / rig.columns;
+      if ((seamX - columnX) * side > 1e-9) {
+        nearest = Math.min(nearest, Math.abs(columnX - eyeX));
+      }
+    }
+    return Number.isFinite(nearest) ? Math.max(base, nearest + cellWidth * 0.25) : base;
+  };
+  const leftLidReachX = eyeSeam ? lidReachX(rig.leftEyeX, eyeSeam.left) : 0;
+  const rightLidReachX = eyeSeam ? lidReachX(rig.rightEyeX, eyeSeam.right) : 0;
+
+  const lidDisplacement = (
+    x: number,
+    y: number,
+    eyeX: number,
+    seamX: number,
+    reachX: number,
+    blink: number
+  ): number => {
+    const distance = rig.eyeLineY - y;
+    const extent = distance > 0 ? upperLidExtent : lowerLidExtent;
+    const onEyeSide = (seamX - x) * Math.sign(seamX - eyeX) > 1e-9;
+    if (blink === 0 || !onEyeSide || Math.abs(distance) >= extent || Math.abs(x - eyeX) >= reachX) {
+      return 0;
+    }
+    const weight =
+      (1 - smoothstep(extent * 0.5, extent, Math.abs(distance))) *
+      (1 - smoothstep(reachX * 0.5, reachX, Math.abs(x - eyeX)));
+    return distance * (distance > 0 ? previewUpperLidPull : previewLowerLidPull) * blink * weight;
+  };
+
+  const vertexColumns = rig.columns + 1;
+  for (let row = 1; row < rig.rows; row += 1) {
+    for (let column = 1; column < rig.columns; column += 1) {
+      const offset = (row * vertexColumns + column) * 2;
+      const x = identity[offset];
+      const y = identity[offset + 1];
+      let displacementX = 0;
+      let displacementY = 0;
+
+      if (eyeSeam && mouthSeam !== null && y < mouthSeam - 1e-9) {
+        displacementY += lidDisplacement(x, y, rig.leftEyeX, eyeSeam.left, leftLidReachX, pose.leftBlink);
+        displacementY += lidDisplacement(x, y, rig.rightEyeX, eyeSeam.right, rightLidReachX, pose.rightBlink);
+      }
+
+      const belowLip = y - rig.mouthLineY;
+      if (mouthSeam !== null && jawDepth > 0.005 && belowLip > 0 && jawStretch > 0) {
+        const weight =
+          smoothstep(0, Math.min(0.02, jawDepth / 2), belowLip) *
+          (1 - smoothstep(jawDepth, jawDepth * 2, belowLip)) *
+          (1 - smoothstep(mouthCoreX, mouthCoreX * 2.2, Math.abs(x - rig.mouthCenterX)));
+        displacementY += Math.min(belowLip, jawDepth) * jawStretch * weight;
+      }
+
+      const borderWeight =
+        smoothstep(0, 0.16, x) * smoothstep(0, 0.16, 1 - x) * smoothstep(0, 0.12, y) * smoothstep(0, 0.12, 1 - y);
+      const layerGain =
+        previewHairGain +
+        (1 - previewHairGain) * smoothstep(hairY, rig.eyeLineY, y) -
+        (1 - previewShoulderGain) * smoothstep(faceEndY, shoulderStartY, y);
+      displacementX += yawShift * layerGain * borderWeight;
+      displacementY += pitchShift * layerGain * borderWeight;
+      displacementX += swayShift * (1 - smoothstep(hairY, rig.eyeLineY, y)) * borderWeight;
+
+      const length = Math.hypot(displacementX, displacementY);
+      const cap = length > displacementLimit ? displacementLimit / length : 1;
+      displacements[offset] = displacementX * cap;
+      displacements[offset + 1] = displacementY * cap;
+    }
+  }
+
+  return displacements;
+};
+
+/** Visits both diagonal splits of every cell, so the certificate does not depend on the renderer's choice. */
+const forEachPreviewTriangle = (
+  columns: number,
+  rows: number,
+  visit: (first: number, second: number, third: number) => void
+): void => {
+  const vertexColumns = columns + 1;
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const topLeft = row * vertexColumns + column;
+      const topRight = topLeft + 1;
+      const bottomLeft = topLeft + vertexColumns;
+      const bottomRight = bottomLeft + 1;
+      visit(topLeft, topRight, bottomLeft);
+      visit(topRight, bottomRight, bottomLeft);
+      visit(topLeft, topRight, bottomRight);
+      visit(topLeft, bottomRight, bottomLeft);
+    }
+  }
+};
+
+/** min over t in [0, scale] of area(t) / area(0); each triangle's ratio is a quadratic in t. */
+const minimumAreaRatioUpTo = (
+  identity: number[],
+  displacements: number[],
+  columns: number,
+  rows: number,
+  scale: number
+): number => {
+  let minimum = 1;
+  forEachPreviewTriangle(columns, rows, (first, second, third) => {
+    const a = first * 2;
+    const b = second * 2;
+    const c = third * 2;
+    const ux = identity[b] - identity[a];
+    const uy = identity[b + 1] - identity[a + 1];
+    const vx = identity[c] - identity[a];
+    const vy = identity[c + 1] - identity[a + 1];
+    const dux = displacements[b] - displacements[a];
+    const duy = displacements[b + 1] - displacements[a + 1];
+    const dvx = displacements[c] - displacements[a];
+    const dvy = displacements[c + 1] - displacements[a + 1];
+    const area = ux * vy - uy * vx;
+    const linear = (ux * dvy - uy * dvx + dux * vy - duy * vx) / area;
+    const quadratic = (dux * dvy - duy * dvx) / area;
+    minimum = Math.min(minimum, quadratic * scale * scale + linear * scale + 1);
+    const vertex = quadratic > 0 ? -linear / (2 * quadratic) : -1;
+    if (vertex > 0 && vertex < scale) {
+      minimum = Math.min(minimum, 1 - (linear * linear) / (4 * quadratic));
+    }
+  });
+  return minimum;
+};
+
+const findSafePreviewScale = (identity: number[], displacements: number[], columns: number, rows: number): number => {
+  const isSafe = (scale: number) =>
+    minimumAreaRatioUpTo(identity, displacements, columns, rows, scale) >= previewAreaSolveFloor;
+  if (isSafe(1)) {
+    return 1;
+  }
+  let safe = 0;
+  let unsafe = 1;
+  for (let step = 0; step < previewBisectionSteps; step += 1) {
+    const middle = (safe + unsafe) / 2;
+    if (isSafe(middle)) {
+      safe = middle;
+    } else {
+      unsafe = middle;
+    }
+  }
+  return safe;
+};
+
+const measurePreviewPositions = (
+  identity: Float32Array,
+  positions: Float32Array,
+  columns: number,
+  rows: number
+): { maxDisplacement: number; minimumTriangleAreaRatio: number } => {
+  let maxDisplacement = 0;
+  for (let offset = 0; offset < identity.length; offset += 2) {
+    maxDisplacement = Math.max(
+      maxDisplacement,
+      Math.hypot(positions[offset] - identity[offset], positions[offset + 1] - identity[offset + 1])
+    );
+  }
+  const doubleArea = (vertices: Float32Array, first: number, second: number, third: number) =>
+    (vertices[second * 2] - vertices[first * 2]) * (vertices[third * 2 + 1] - vertices[first * 2 + 1]) -
+    (vertices[second * 2 + 1] - vertices[first * 2 + 1]) * (vertices[third * 2] - vertices[first * 2]);
+  let minimumTriangleAreaRatio = Number.POSITIVE_INFINITY;
+  forEachPreviewTriangle(columns, rows, (first, second, third) => {
+    const ratio = doubleArea(positions, first, second, third) / doubleArea(identity, first, second, third);
+    minimumTriangleAreaRatio = Math.min(minimumTriangleAreaRatio, ratio);
+  });
+  return { maxDisplacement, minimumTriangleAreaRatio };
+};
+
+const createPreviewIndices = (columns: number, rows: number): Uint16Array => {
+  const indices: number[] = [];
+  const vertexColumns = columns + 1;
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const topLeft = row * vertexColumns + column;
+      const bottomLeft = topLeft + vertexColumns;
+      indices.push(topLeft, topLeft + 1, bottomLeft, topLeft + 1, bottomLeft + 1, bottomLeft);
+    }
+  }
+  return Uint16Array.from(indices);
+};
+
+export const createCertifiedAvatarIllustrationPreviewMesh = (
+  inputRig: Readonly<AvatarIllustrationMeshRigInput>,
+  inputPose: Readonly<AvatarIllustrationPreviewPoseInput> = {},
+  grid: Readonly<AvatarIllustrationPreviewGrid> = {}
+): AvatarIllustrationPreviewMesh => {
+  const rig = normalizeRig({
+    ...inputRig,
+    meshColumns: grid.columns ?? inputRig.meshColumns,
+    meshRows: grid.rows ?? inputRig.meshRows
+  });
+  const { columns, rows } = rig;
+  const identity = createIdentityVertices(columns, rows);
+  const displacements = createPreviewDisplacements(identity, rig, normalizePreviewPose(inputPose));
+  const identityPositions = Float32Array.from(identity);
+  const indices = createPreviewIndices(columns, rows);
+  const identityMesh = (appliedScale: number): AvatarIllustrationPreviewMesh => ({
+    columns,
+    rows,
+    identityPositions,
+    positions: identityPositions.slice(),
+    indices,
+    appliedScale,
+    maxDisplacement: 0,
+    minimumTriangleAreaRatio: 1
+  });
+
+  if (displacements.every((value) => value === 0)) {
+    return identityMesh(1);
+  }
+
+  const appliedScale = findSafePreviewScale(identity, displacements, columns, rows);
+  const positions = Float32Array.from(applyDisplacements(identity, displacements, appliedScale));
+  const measured = measurePreviewPositions(identityPositions, positions, columns, rows);
+  const certified =
+    positions.every(Number.isFinite) &&
+    measured.minimumTriangleAreaRatio >= avatarIllustrationMeshMinimumTriangleAreaRatio &&
+    measured.maxDisplacement <= avatarIllustrationMeshMaxDisplacement;
+
+  return certified
+    ? { columns, rows, identityPositions, positions, indices, appliedScale, ...measured }
+    : identityMesh(0);
+};

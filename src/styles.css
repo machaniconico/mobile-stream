@@ -838,6 +838,23 @@ option {
   transform-origin: 50% 78%;
 }
 
+.avatar-visual.still-image {
+  position: relative;
+}
+
+.still-image-mesh-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.still-image-mesh-canvas[data-ready="true"] {
+  visibility: visible;
+}
+
 .avatar-visual.still-image img {
   display: block;
   width: 100%;
