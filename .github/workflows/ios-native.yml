@@ -45,6 +45,9 @@ jobs:
       - name: Run iOS Swift layered-rig package contract tests
         run: node --test scripts/native-ios-layered-rig-package-contract.test.mjs
 
+      - name: Run iOS VRM MToon parity tests
+        run: npx vitest run scripts/native-ios-vrm-mtoon.test.mjs
+
       - name: Install iOS pods
         run: bundle exec pod install --project-directory=ios
 

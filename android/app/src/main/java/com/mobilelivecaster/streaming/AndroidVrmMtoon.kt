@@ -3,15 +3,69 @@ package com.mobilelivecaster.streaming
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
-import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.pow
+import kotlin.math.sin
 
 internal enum class VrmMaterialChannel(val components: Int) {
     COLOR(4), SHADE(3), EMISSION(3), MATCAP(3), RIM(3), OUTLINE(3)
 }
 
 internal enum class VrmAlphaMode { OPAQUE, MASK, BLEND }
+
+internal data class UvTransform(
+    val scale: List<Double> = listOf(1.0, 1.0),
+    val offset: List<Double> = listOf(0.0, 0.0),
+    val rotation: Double = 0.0
+) {
+    fun matrix(): FloatArray {
+        val c = cos(rotation)
+        val s = sin(rotation)
+        // Filament's ubershader multiplies a row vector by this matrix.
+        val values = doubleArrayOf(
+            c * scale[0], -s * scale[1], offset[0],
+            s * scale[0], c * scale[1], offset[1],
+            0.0, 0.0, 1.0
+        )
+        return FloatArray(values.size) { i ->
+            val value = values[i].toFloat()
+            if (value == 0f) 0f else value
+        }
+    }
+}
+
+internal enum class UvSlot(val parameter: String) {
+    BASE_COLOR("baseColorUvMatrix"), EMISSIVE("emissiveUvMatrix"), NORMAL("normalUvMatrix"),
+    METALLIC_ROUGHNESS("metallicRoughnessUvMatrix"), OCCLUSION("occlusionUvMatrix")
+}
+
+internal enum class UvScope { ALL, MAIN, EMISSION }
+internal enum class UvAxes { BOTH, S, T }
+internal data class UvBind(val materialIndex: Int, val scope: UvScope, val target: UvTransform, val axes: UvAxes)
+internal data class UvBaseline(val transform: UvTransform, val scope: UvScope)
+
+internal data class Lighting(
+    val shift: Double, val toony: Double, val gi: Double,
+    val rimPower: Double, val rimLift: Double, val rimMix: Double
+) {
+    fun lit(): Double = (0.5 + (0.05 + shift.coerceIn(-1.0, 1.0)) /
+        (2.0 * maxOf(1.0 - toony.sat(), 1e-5))).sat()
+
+    companion object {
+        val vrm1 = Lighting(0.0, 0.9, 0.9, 5.0, 0.0, 1.0)
+        val vrm0 = legacy(0.0, 0.9, 0.1, 1.0, 0.0, 0.0)
+
+        fun legacy(shift: Double, toony: Double, indirect: Double, power: Double, lift: Double, mix: Double): Lighting {
+            val lo = shift.coerceIn(-1.0, 1.0)
+            val hi = 1.0 + (lo - 1.0) * toony.sat()
+            return Lighting(-(lo + hi) / 2.0, (1.0 - (hi - lo) / 2.0).sat(), (1.0 - indirect).sat(),
+                power, lift, mix)
+        }
+    }
+}
+
+private fun Double.sat(): Double = coerceIn(0.0, 1.0)
 
 internal data class VrmMaterial(
     val mtoon: Boolean,
@@ -28,14 +82,18 @@ internal data class VrmMaterial(
     val cutoff: Double,
     val gltfColor: List<Double>,
     val gltfEmission: List<Double>,
-    val emissiveStrength: Float = 1.0f
+    val emissiveStrength: Float = 1.0f,
+    val lighting: Lighting = Lighting.vrm1,
+    val defaultLighting: Lighting = Lighting.vrm1,
+    val uvBaselines: Map<UvSlot, UvBaseline> = emptyMap()
 )
 
 internal data class VrmMaterialBind(val index: Int, val channel: VrmMaterialChannel, val target: List<Double>)
 
 internal data class VrmMaterialDescriptor(
     val materials: Map<Int, VrmMaterial> = emptyMap(),
-    val expressions: Map<String, List<VrmMaterialBind>> = emptyMap()
+    val expressions: Map<String, List<VrmMaterialBind>> = emptyMap(),
+    val uvExpressions: Map<String, List<UvBind>> = emptyMap()
 )
 
 internal interface VrmMaterialWriter {
@@ -43,6 +101,7 @@ internal interface VrmMaterialWriter {
     val unlit: Boolean
     val masked: Boolean
     fun hasParameter(name: String): Boolean
+    fun setMatrix(name: String, values: FloatArray)
     fun setScalar(name: String, value: Float)
     fun setColor(value: List<Float>)
     fun setEmission(value: List<Float>)
@@ -52,6 +111,7 @@ internal interface VrmMaterialWriter {
 internal object AndroidVrmMtoon {
     private val white = listOf(1.0, 1.0, 1.0)
     private val black = listOf(0.0, 0.0, 0.0)
+    private const val textureTransform = "KHR_texture_transform"
 
     fun parse(root: JSONObject): VrmMaterialDescriptor {
         val extensions = root.optJSONObject("extensions")
@@ -71,19 +131,23 @@ internal object AndroidVrmMtoon {
             descriptors[index] = parseMaterial(material, properties)
         }
         val expressions = linkedMapOf<String, MutableList<VrmMaterialBind>>()
+        val uvExpressions = linkedMapOf<String, MutableList<UvBind>>()
         if (vrm1 != null) {
             val rootExpressions = vrm1.optJSONObject("expressions")
             for (groupName in listOf("preset", "custom")) {
                 val group = rootExpressions?.optJSONObject(groupName) ?: continue
                 for (rawName in group.keys().asSequence().sortedWith(expressionOrder)) {
-                    appendBinds(
-                        normalizeExpressionName(rawName), group.optJSONObject(rawName)?.optJSONArray("materialColorBinds"),
-                        descriptors, expressions, legacy = false
-                    ) { bind ->
-                        val index = number(bind.opt("material")) ?: return@appendBinds null
-                        if (index >= 0 && index < materials.length() && index == floor(index)) {
-                            index.toInt().takeIf(descriptors::containsKey)
-                        } else null
+                    val name = normalizeExpressionName(rawName)
+                    val expression = group.optJSONObject(rawName)
+                    val materialIndex: (JSONObject) -> Int? = { bind ->
+                        number(bind.opt("material"))?.takeIf {
+                            it >= 0 && it < materials.length() && it == floor(it)
+                        }?.toInt()?.takeIf(descriptors::containsKey)
+                    }
+                    appendBinds(name, expression?.optJSONArray("materialColorBinds"), descriptors, expressions,
+                        legacy = false, materialIndex = materialIndex)
+                    appendUvBinds(name, expression?.optJSONArray("textureTransformBinds"), uvExpressions, materialIndex) {
+                        index, bind -> readTransform(bind, includeRotation = false)?.let { UvBind(index, UvScope.ALL, it, UvAxes.BOTH) }
                     }
                 }
             }
@@ -96,12 +160,116 @@ internal object AndroidVrmMtoon {
                     normalizeExpressionName(group.string("name").orEmpty())
                 } else preset
                 if (name == "unknown") continue
-                appendBinds(name, group.optJSONArray("materialValues"), descriptors, expressions, legacy = true) {
-                    names[it.string("materialName")]?.singleOrNull()
-                }
+                val materialIndex: (JSONObject) -> Int? = { names[it.string("materialName")]?.singleOrNull() }
+                val binds = group.optJSONArray("materialValues")
+                appendBinds(name, binds, descriptors, expressions, legacy = true, materialIndex = materialIndex)
+                appendUvBinds(name, binds, uvExpressions, materialIndex, ::legacyUvBind)
             }
         }
-        return VrmMaterialDescriptor(descriptors, expressions)
+
+        val independentEmission = uvExpressions.values.flatten()
+            .filter { it.scope == UvScope.EMISSION }.mapTo(hashSetOf()) { it.materialIndex }
+        for ((index, descriptor) in descriptors) {
+            descriptors[index] = descriptor.copy(uvBaselines = parseUvBaselines(
+                materials.getJSONObject(index), legacy?.optJSONObject(index), index in independentEmission, vrm1 != null
+            ))
+        }
+        val supportedUvExpressions = uvExpressions.mapValues { (_, binds) ->
+            binds.filter { bind ->
+                descriptors.getValue(bind.materialIndex).uvBaselines.values.any { it.scope == bind.scope }
+            }
+        }.filterValues { it.isNotEmpty() }
+        return VrmMaterialDescriptor(descriptors, expressions, supportedUvExpressions)
+    }
+
+    private fun appendUvBinds(
+        name: String,
+        binds: JSONArray?,
+        expressions: MutableMap<String, MutableList<UvBind>>,
+        materialIndex: (JSONObject) -> Int?,
+        parseBind: (Int, JSONObject) -> UvBind?
+    ) {
+        if (name.isEmpty()) return
+        for (i in 0 until (binds?.length() ?: 0)) {
+            val row = binds?.optJSONObject(i) ?: continue
+            val index = materialIndex(row) ?: continue
+            val bind = parseBind(index, row) ?: continue
+            expressions.getOrPut(name) { mutableListOf() }.add(bind)
+        }
+    }
+
+    private fun readTransform(row: JSONObject, includeRotation: Boolean = true): UvTransform? {
+        val scale = if (row.has("scale")) vector(row.optJSONArray("scale"), 2) ?: return null else listOf(1.0, 1.0)
+        val offset = if (row.has("offset")) vector(row.optJSONArray("offset"), 2) ?: return null else listOf(0.0, 0.0)
+        val rotation = if (includeRotation && row.has("rotation")) number(row.opt("rotation")) ?: return null else 0.0
+        return UvTransform(scale, offset, rotation)
+    }
+
+    private fun unityTransform(values: List<Double>, scaleIndex: Int, offsetIndex: Int): UvTransform {
+        val sy = values[scaleIndex + 1]
+        return UvTransform(listOf(values[scaleIndex], sy), listOf(values[offsetIndex], 1.0 - sy - values[offsetIndex + 1]))
+    }
+
+    private fun legacyUvBind(index: Int, row: JSONObject): UvBind? {
+        val property = row.string("propertyName") ?: return null
+        val axes = when {
+            property.endsWith("_S") -> UvAxes.S
+            property.endsWith("_T") -> UvAxes.T
+            else -> UvAxes.BOTH
+        }
+        val scope = when (if (axes == UvAxes.BOTH) property else property.dropLast(2)) {
+            "_MainTex_ST" -> UvScope.MAIN
+            "_EmissionMap_ST" -> UvScope.EMISSION
+            else -> return null
+        }
+        val values = vector(row.optJSONArray("targetValue"), 4) ?: return null
+        return UvBind(index, scope, unityTransform(values, 0, 2), axes)
+    }
+
+    private fun parseUvBaselines(
+        material: JSONObject, legacy: JSONObject?, emissionBound: Boolean, vrm1: Boolean
+    ): Map<UvSlot, UvBaseline> {
+        val pbr = material.optJSONObject("pbrMetallicRoughness")
+        val specular = material.optJSONObject("extensions")?.optJSONObject("KHR_materials_pbrSpecularGlossiness")
+        fun JSONObject?.texture(key: String): JSONObject? = this?.optJSONObject(key)?.takeIf {
+            number(it.opt("index"))?.let { index -> index >= 0 && index == floor(index) } == true
+        }
+        val textures = mapOf(
+            UvSlot.BASE_COLOR to (specular.texture("diffuseTexture") ?: pbr.texture("baseColorTexture")),
+            UvSlot.EMISSIVE to material.texture("emissiveTexture"),
+            UvSlot.NORMAL to material.texture("normalTexture"),
+            UvSlot.METALLIC_ROUGHNESS to if (specular == null) pbr.texture("metallicRoughnessTexture")
+                else specular.texture("specularGlossinessTexture"),
+            UvSlot.OCCLUSION to material.texture("occlusionTexture")
+        )
+        val legacyMtoon = legacy.string("shader") == "VRM/MToon"
+        val vectors = if (legacyMtoon) legacy?.optJSONObject("vectorProperties") else null
+        fun staticTransform(name: String): UvTransform? =
+            vector(vectors?.optJSONArray("${name}_ST"), 4)?.let { unityTransform(it, 0, 2) }
+                ?.takeIf { it.offset[1].toFloat().isFinite() }
+                ?: vector(vectors?.optJSONArray(name), 4)?.let { unityTransform(it, 2, 0) }
+                    ?.takeIf { it.offset[1].toFloat().isFinite() }
+        val main = staticTransform("_MainTex")
+        val emission = staticTransform("_EmissionMap")
+        val shareEmission = legacyMtoon && emission == null && !emissionBound
+        return buildMap {
+            for ((slot, texture) in textures) {
+                if (texture == null) continue
+                val scope = when {
+                    vrm1 -> UvScope.ALL
+                    slot == UvSlot.BASE_COLOR || (legacyMtoon && slot == UvSlot.NORMAL) -> UvScope.MAIN
+                    slot == UvSlot.EMISSIVE -> if (shareEmission) UvScope.MAIN else UvScope.EMISSION
+                    else -> UvScope.ALL
+                }
+                val khr = texture.optJSONObject("extensions")?.optJSONObject(textureTransform)
+                    ?.let(::readTransform)
+                put(slot, UvBaseline(khr ?: when (scope) {
+                    UvScope.MAIN -> main
+                    UvScope.EMISSION -> emission
+                    UvScope.ALL -> null
+                } ?: UvTransform(), scope))
+            }
+        }
     }
 
     private fun parseMaterial(material: JSONObject, legacy: JSONObject?): VrmMaterial {
@@ -117,6 +285,18 @@ internal object AndroidVrmMtoon {
         val strength = (number(extensions?.optJSONObject("KHR_materials_emissive_strength")?.opt("emissiveStrength"))
             ?.takeIf { it >= 0 } ?: 1.0).toFloat()
         val gltfEmission = scaleEmission(vector(material.optJSONArray("emissiveFactor"), 3) ?: black, strength)
+        val floats = legacy?.optJSONObject("floatProperties")
+        fun legacyFloat(key: String, default: Double) = number(floats?.opt(key)) ?: default
+        fun modernFloat(key: String, default: Double) = number(mtoon?.opt(key)) ?: default
+        val lighting = if (legacyMtoon) Lighting.legacy(
+            legacyFloat("_ShadeShift", 0.0), legacyFloat("_ShadeToony", 0.9),
+            legacyFloat("_IndirectLightIntensity", 0.1), legacyFloat("_RimFresnelPower", 1.0),
+            legacyFloat("_RimLift", 0.0), legacyFloat("_RimLightingMix", 0.0)
+        ) else Lighting(
+            modernFloat("shadingShiftFactor", 0.0), modernFloat("shadingToonyFactor", 0.9),
+            modernFloat("giEqualizationFactor", 0.9), modernFloat("parametricRimFresnelPowerFactor", 5.0),
+            modernFloat("parametricRimLiftFactor", 0.0), modernFloat("rimLightingMixFactor", 1.0)
+        )
         return VrmMaterial(
             mtoon = legacyMtoon || mtoon != null,
             unlit = extensions?.optJSONObject("KHR_materials_unlit") != null,
@@ -140,7 +320,9 @@ internal object AndroidVrmMtoon {
                 ?: number(material.opt("alphaCutoff")) ?: 0.5,
             gltfColor = loaderColor,
             gltfEmission = gltfEmission,
-            emissiveStrength = strength
+            emissiveStrength = strength,
+            lighting = lighting,
+            defaultLighting = if (legacyMtoon) Lighting.vrm0 else Lighting.vrm1
         )
     }
 
@@ -187,14 +369,41 @@ internal object AndroidVrmMtoon {
             materials.optJSONObject(it).string("name")?.substringBefore('\u0000')
         }
         val affected = descriptor.materials.filterValues { it.mtoon }.keys +
-            descriptor.expressions.values.flatten().map { it.index }
+            descriptor.expressions.values.flatten().map { it.index } +
+            descriptor.uvExpressions.values.flatten().map { it.materialIndex }
         return affected.sorted().associateWith { index ->
             val stem = "__mlc_vrm_mat_$index"
             var label = stem
             var suffix = 0
             while (!used.add(label)) label = "${stem}_${++suffix}"
-            materials.getJSONObject(index).put("name", label)
+            val material = materials.getJSONObject(index)
+            material.put("name", label)
+            clearInvalidUvTransforms(material)
             label
+        }
+    }
+
+    private fun clearInvalidUvTransforms(material: JSONObject) {
+        val pbr = material.optJSONObject("pbrMetallicRoughness")
+        val specular = material.optJSONObject("extensions")?.optJSONObject("KHR_materials_pbrSpecularGlossiness")
+        val textureInfos = listOf(
+            pbr?.optJSONObject("baseColorTexture"), pbr?.optJSONObject("metallicRoughnessTexture"),
+            specular?.optJSONObject("diffuseTexture"), specular?.optJSONObject("specularGlossinessTexture"),
+            material.optJSONObject("normalTexture"), material.optJSONObject("emissiveTexture"),
+            material.optJSONObject("occlusionTexture")
+        )
+        for (info in textureInfos) {
+            val extensions = info?.optJSONObject("extensions") ?: continue
+            if (!extensions.has(textureTransform)) continue
+            val authored = extensions.optJSONObject(textureTransform)
+            // The descriptor already holds the fallback. Keep malformed numeric fields away from gltfio.
+            if (authored == null) {
+                extensions.remove(textureTransform)
+            } else if (readTransform(authored) == null) {
+                authored.remove("scale")
+                authored.remove("offset")
+                authored.remove("rotation")
+            }
         }
     }
 
@@ -222,7 +431,7 @@ internal object AndroidVrmMtoon {
 
     private fun JSONObject?.string(key: String): String? = this?.opt(key) as? String
     private fun number(value: Any?): Double? =
-        (value as? Number)?.toDouble()?.takeIf { abs(it) <= Float.MAX_VALUE }
+        (value as? Number)?.toDouble()?.takeIf { it.toFloat().isFinite() }
 
     // Match std::string's UTF-8 ordering for expression names on iOS.
     internal val expressionOrder = Comparator<String> { first, second ->
@@ -244,15 +453,88 @@ internal class VrmMaterialRuntime(
 ) {
     private data class Delta(val expression: String, val channel: VrmMaterialChannel, val components: List<Double>)
 
+    private data class UvDelta(val expression: String, val scale: List<Double>, val offset: List<Double>)
+
+    private class UvState(val slot: UvSlot, val baseline: UvTransform, val anchor: UvTransform, val instances: List<Instance>) {
+        val neutral = baseline.matrix()
+        val deltas = mutableListOf<UvDelta>()
+
+        fun add(name: String, bind: UvBind) {
+            val scale = List(2) { axis ->
+                if (bind.axes.includes(axis)) bind.target.scale[axis] - anchor.scale[axis] else 0.0
+            }
+            val offset = List(2) { axis ->
+                if (bind.axes.includes(axis)) bind.target.offset[axis] - anchor.offset[axis] else 0.0
+            }
+            if (scale.any { it != 0.0 } || offset.any { it != 0.0 }) deltas.add(UvDelta(name, scale, offset))
+        }
+
+        fun apply(weights: Map<String, Float>, active: MutableSet<String>) {
+            if (deltas.isEmpty()) return
+            val scale = DoubleArray(2)
+            val offset = DoubleArray(2)
+            var animated = false
+            for ((name, deltaScale, deltaOffset) in deltas) {
+                val weight = expressionWeight(weights, name) ?: continue
+                for (axis in 0..1) {
+                    scale[axis] += weight * deltaScale[axis]
+                    offset[axis] += weight * deltaOffset[axis]
+                }
+                active.add(name)
+                animated = true
+            }
+            val matrix = if (animated) baseline.copy(
+                scale = List(2) { axis ->
+                    val start = baseline.scale[axis]
+                    val reference = anchor.scale[axis]
+                    if (reference == 0.0) start + scale[axis] else start * (1.0 + scale[axis] / reference)
+                },
+                offset = List(2) { baseline.offset[it] + offset[it] }
+            ).matrix().takeIf { it.all(Float::isFinite) } ?: neutral else neutral
+            for (instance in instances) instance.writeMatrix(slot, matrix)
+        }
+
+        private fun UvAxes.includes(axis: Int): Boolean = this == UvAxes.BOTH || (this == UvAxes.S) == (axis == 0)
+    }
+
     private class Instance(val writer: VrmMaterialWriter, val color: Boolean, val emission: Boolean) {
         var lastColor: List<Float>? = null
         var lastEmission: List<Float>? = null
+        private val lastMatrices = mutableMapOf<UvSlot, FloatArray>()
+
+        fun writeMatrix(slot: UvSlot, matrix: FloatArray) {
+            if (!matrix.contentEquals(lastMatrices[slot])) {
+                writer.setMatrix(slot.parameter, matrix)
+                lastMatrices[slot] = matrix
+            }
+        }
     }
 
     private class Group(val material: VrmMaterial, val toon: Boolean, val instances: List<Instance>) {
         val color = if (toon) material.color else material.gltfColor
         val emission = if (toon) material.emission else material.gltfEmission
         val shade = material.shade
+        val rim = material.rim
+        val uv = material.uvBaselines.mapNotNull { (slot, baseline) ->
+            val matches = instances.filter {
+                (!material.unlit && !it.writer.unlit || slot == UvSlot.BASE_COLOR) &&
+                    it.writer.hasParameter(slot.parameter)
+            }
+            if (matches.isEmpty()) null else {
+                val anchor = if (baseline.scope == UvScope.MAIN && UvSlot.BASE_COLOR !in material.uvBaselines) {
+                    material.uvBaselines[UvSlot.NORMAL]?.takeIf { it.scope == UvScope.MAIN }
+                } else null
+                val reference = anchor ?: material.uvBaselines.values.first { it.scope == baseline.scope }
+                baseline.scope to UvState(slot, baseline.transform, reference.transform, matches)
+            }
+        }
+        val shadeMix = with(material.lighting) {
+            (0.2 + 0.4 * (material.defaultLighting.lit() - lit()) * (1.0 - 0.5 * gi.sat()) +
+                0.1 * (0.9 - gi.sat())).coerceIn(0.0, 0.4)
+        }
+        val rimGain = with(material.lighting) {
+            0.15 * (0.5 + rimLift).sat().pow(rimPower.coerceIn(1e-5, 100.0)) * (1.0 - 0.5 * rimMix.sat())
+        }
         val writesColor = instances.any { it.color }
         val writesEmission = instances.any { it.emission }
         val deltas = mutableListOf<Delta>()
@@ -261,19 +543,20 @@ internal class VrmMaterialRuntime(
             VrmMaterialChannel.COLOR -> color.takeIf { writesColor }
             VrmMaterialChannel.SHADE -> shade.takeIf { toon && writesColor }
             VrmMaterialChannel.EMISSION -> emission.takeIf { writesEmission }
+            VrmMaterialChannel.RIM -> rim.takeIf { toon && writesColor }
             else -> null
         }
 
-        fun colorParameter(color: List<Double>, shade: List<Double>): List<Float> {
-            if (!toon) return color.map { it.coerceIn(0.0, 1.0).toFloat() }
-            return color.mapIndexed { index, value ->
-                val tint = if (index < 3) 0.8 + 0.2 * shade[index].coerceIn(0.0, 1.0) else 1.0
-                (value.coerceIn(0.0, 1.0) * tint).toFloat()
+        fun colorParameter(color: List<Double>, shade: List<Double>, rim: List<Double>): List<Float> =
+            color.mapIndexed { index, value ->
+                val clamped = value.sat()
+                if (toon && index < 3) {
+                    (clamped * (1.0 - shadeMix * (1.0 - shade[index].sat())) + rimGain * rim[index].sat()).sat().toFloat()
+                } else clamped.toFloat()
             }
-        }
 
         fun initialize() {
-            val baseColor = if (toon) colorParameter(color, shade) else color.map(Double::toFloat)
+            val baseColor = if (toon) colorParameter(color, shade, rim) else color.map(Double::toFloat)
             val baseEmission = emissionParameter(emission)
             for (instance in instances) {
                 if (instance.color) instance.lastColor = baseColor
@@ -285,6 +568,9 @@ internal class VrmMaterialRuntime(
                 if (instance.color) writer.setColor(baseColor)
                 if (instance.emission) writer.setEmission(baseEmission)
                 if (writer.masked) writer.setMaskThreshold(material.cutoff.coerceIn(0.0, 1.0).toFloat())
+            }
+            for ((_, state) in uv) {
+                for (instance in state.instances) instance.writeMatrix(state.slot, state.neutral)
             }
         }
     }
@@ -319,7 +605,17 @@ internal class VrmMaterialRuntime(
                 }
             }
         }
-        groups = byIndex.values.flatten().filter { it.deltas.isNotEmpty() }
+        for ((name, binds) in descriptor.uvExpressions.toSortedMap(AndroidVrmMtoon.expressionOrder)) {
+            if (name == "neutral") continue
+            for (bind in binds) {
+                for (group in byIndex[bind.materialIndex].orEmpty()) {
+                    for ((scope, state) in group.uv) if (scope == bind.scope) state.add(name, bind)
+                }
+            }
+        }
+        groups = byIndex.values.flatten().filter { group ->
+            group.deltas.isNotEmpty() || group.uv.any { (_, state) -> state.deltas.isNotEmpty() }
+        }
     }
 
     fun apply(weights: Map<String, Float>) {
@@ -328,20 +624,21 @@ internal class VrmMaterialRuntime(
             var color: MutableList<Double>? = null
             var shade: MutableList<Double>? = null
             var emission: MutableList<Double>? = null
+            var rim: MutableList<Double>? = null
             for ((name, channel, delta) in group.deltas) {
-                val weight = weights[name] ?: continue
-                if (!weight.isFinite() || weight <= 0.001f) continue
+                val weight = expressionWeight(weights, name) ?: continue
                 val sum = when (channel) {
                     VrmMaterialChannel.COLOR -> color ?: group.color.toMutableList().also { color = it }
                     VrmMaterialChannel.SHADE -> shade ?: group.shade.toMutableList().also { shade = it }
                     VrmMaterialChannel.EMISSION -> emission ?: group.emission.toMutableList().also { emission = it }
+                    VrmMaterialChannel.RIM -> rim ?: group.rim.toMutableList().also { rim = it }
                     else -> continue
                 }
                 for (index in sum.indices) sum[index] += weight.toDouble() * delta[index]
                 active.add(name)
             }
             val base = if (color != null || shade != null || group.toon) {
-                group.colorParameter(color ?: group.color, shade ?: group.shade)
+                group.colorParameter(color ?: group.color, shade ?: group.shade, rim ?: group.rim)
             } else group.color.map(Double::toFloat)
             val glow = emissionParameter(emission ?: group.emission)
             for (instance in group.instances) {
@@ -354,11 +651,15 @@ internal class VrmMaterialRuntime(
                     instance.lastEmission = glow
                 }
             }
+            for ((_, state) in group.uv) state.apply(weights, active)
         }
         activeExpressionCount = active.size
     }
 
     private companion object {
+        fun expressionWeight(weights: Map<String, Float>, name: String): Double? =
+            weights[name]?.takeIf { it.isFinite() && it > 0.001f }?.coerceAtMost(1f)?.toDouble()
+
         fun emissionParameter(value: List<Double>): List<Float> =
             value.map { it.coerceIn(0.0, Float.MAX_VALUE.toDouble()).toFloat() }
     }

@@ -98,6 +98,7 @@
         "unlit": false,
         "color": [0.5,0.4,0.2,0.75],
         "shade": [0.5,0,1],
+        "lighting": [0,0.9,0.9,5,0,1],
         "emission": [2,1,0.5],
         "matcap": [0.25,0.5,0.75],
         "rim": [0.1,0.2,0.3],
@@ -145,11 +146,11 @@
       "masked": [
         ["roughnessFactor",1],
         ["metallicFactor",0],
-        ["baseColorFactor",0.45,0.32,0.2,0.75],
+        ["baseColorFactor",0.450234375,0.32046875,0.200703125,0.75],
         ["emissiveFactor",2,1,0.5],
         ["maskThreshold",0.35]
       ],
-      "blended": [["metallicFactor",0],["baseColorFactor",0.45,0.32,0.2,0.75],["emissiveFactor",2,1,0.5]]
+      "blended": [["metallicFactor",0],["baseColorFactor",0.450234375,0.32046875,0.200703125,0.75],["emissiveFactor",2,1,0.5]]
     },
     "frames": [
       {
@@ -161,8 +162,8 @@
         "weights": {" Joy ":0.5},
         "active": 1,
         "writes": {
-          "masked": [["baseColorFactor",0.7125,0.5525,0,1],["emissiveFactor",9,2.5,2.25]],
-          "blended": [["baseColorFactor",0.7125,0.5525,0,1],["emissiveFactor",9,2.5,2.25]]
+          "masked": [["baseColorFactor",0.712734375,0.55296875,0.000703125,1],["emissiveFactor",9,2.5,2.25]],
+          "blended": [["baseColorFactor",0.712734375,0.55296875,0.000703125,1],["emissiveFactor",9,2.5,2.25]]
         }
       },
       {"weights":{"happy":0.5},"active":1,"writes":{}},
@@ -170,8 +171,8 @@
         "weights": {"lower":1,"happy":1},
         "active": 2,
         "writes": {
-          "masked": [["baseColorFactor",0.4,1,0.4,0],["emissiveFactor",14,3,15.5]],
-          "blended": [["baseColorFactor",0.4,1,0.4,0],["emissiveFactor",14,3,15.5]]
+          "masked": [["baseColorFactor",0.40023437500000003,1,0.40070312500000005,0],["emissiveFactor",14,3,15.5]],
+          "blended": [["baseColorFactor",0.40023437500000003,1,0.40070312500000005,0],["emissiveFactor",14,3,15.5]]
         }
       },
       {"weights":{"happy":1,"lower":1},"active":2,"writes":{}},
@@ -179,8 +180,8 @@
         "weights": {"sameEmission":1},
         "active": 0,
         "writes": {
-          "masked": [["baseColorFactor",0.45,0.32,0.2,0.75],["emissiveFactor",2,1,0.5]],
-          "blended": [["baseColorFactor",0.45,0.32,0.2,0.75],["emissiveFactor",2,1,0.5]]
+          "masked": [["baseColorFactor",0.450234375,0.32046875,0.200703125,0.75],["emissiveFactor",2,1,0.5]],
+          "blended": [["baseColorFactor",0.450234375,0.32046875,0.200703125,0.75],["emissiveFactor",2,1,0.5]]
         }
       },
       {
@@ -305,19 +306,20 @@
       "face": [
         ["roughnessFactor",1],
         ["metallicFactor",0],
-        ["baseColorFactor",0.1726500687842321,0.0025878409227066863,0.04394215333137694,0.6],
+        ["baseColorFactor",0.18765006878423213,0.025087840922706686,0.07394215333137694,0.6],
         ["emissiveFactor",3,2,1],
         ["maskThreshold",0.2]
       ],
       "indexed": [["roughnessFactor",1],["metallicFactor",0],["baseColorFactor",0.25,0.5,0.75,0.8],["emissiveFactor",2,1,0]]
     },
     "frames": [
-      {"weights":{"extras":1,"happy":1},"active":0,"writes":{}},
+      {"weights":{"extras":1,"happy":1},"active": 1,
+        "writes": {"face":[["baseColorFactor",0.1726500687842321,0.0025878409227066863,0.11894215333137693,0.6]]}},
       {
         "weights": {"a":1},
         "active": 1,
         "writes": {
-          "face": [["baseColorFactor",0.8428082280964465,0.0,0.180395634349573,0.2],["emissiveFactor",4,1,0]],
+          "face": [["baseColorFactor",0.8578082280964465,0.0225,0.210395634349573,0.2],["emissiveFactor",4,1,0]],
           "unlitVariant": [["baseColorFactor",1,0,0.21404114048223255,0.2]],
           "indexed": [["baseColorFactor",1,1,1,0.4]]
         }
@@ -326,11 +328,792 @@
         "weights": {},
         "active": 0,
         "writes": {
-          "face": [["baseColorFactor",0.1726500687842321,0.0025878409227066863,0.04394215333137694,0.6],["emissiveFactor",3,2,1]],
+          "face": [["baseColorFactor",0.18765006878423213,0.025087840922706686,0.07394215333137694,0.6],["emissiveFactor",3,2,1]],
           "unlitVariant": [["baseColorFactor",1,1,1,1]],
           "indexed": [["baseColorFactor",0.25,0.5,0.75,0.8]]
         }
       }
     ]
+  },
+  {
+    "name": "VRM 1.0 transposed rotation, five slots, UV-only labels and ordered multi-bind caching",
+    "model": {
+      "materials": [
+        {
+          "name": "atlas",
+          "pbrMetallicRoughness": {
+            "baseColorTexture": {
+              "index": 0,
+              "extensions": {"KHR_texture_transform":{"scale":[2,3],"offset":[0.25,0.5],"rotation":1.5707963267948966}}
+            },
+            "metallicRoughnessTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,2],"offset":[0,0.125]}}}
+          },
+          "emissiveTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[4,6],"offset":[0.125,0.25]}}},
+          "normalTexture": {"index":0},
+          "occlusionTexture": {"index":0}
+        },
+        {"name":"__mlc_vrm_mat_0"},
+        {"name":"textureless"},
+        {
+          "name": "unlit",
+          "pbrMetallicRoughness": {"baseColorTexture":{"index":0}},
+          "normalTexture": {"index":0},
+          "extensions": {"KHR_materials_unlit":{}}
+        }
+      ],
+      "extensions": {
+        "VRMC_vrm": {
+          "expressions": {
+            "custom": {
+              "second": {
+                "textureTransformBinds": [{"material":0,"scale":[1,4],"offset":[0.75,0.5]},{"material":3,"offset":[0.25,0.5]}]
+              },
+              "first": {
+                "textureTransformBinds": [{"material":0,"scale":[4,2],"offset":[0.25,1]},{"material":0,"scale":[3,2],"offset":[0.25,0.5]}]
+              },
+              "neutral": {"textureTransformBinds":[{"material":0,"scale":[9,9]}]},
+              "ignored": {
+                "textureTransformBinds": [
+                  {"material":2,"scale":[2,2]},
+                  {"material":-1},
+                  {"material":7},
+                  {"material":0.5},
+                  {"material":true},
+                  {"material":"0"},
+                  {"material":null},
+                  {"material":0,"scale":null},
+                  {"material":0,"scale":[1]},
+                  {"material":0,"offset":[1,2,3]},
+                  {"material":0,"scale":[true,1]},
+                  {"material":0,"offset":["1",0]},
+                  {"material":0,"scale":[null,1]},
+                  {"material":0,"scale":[1e+39,1]},
+                  null
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "materials": {},
+    "binds": {},
+    "labels": {"0":"__mlc_vrm_mat_0_1","3":"__mlc_vrm_mat_3"},
+    "instances": [
+      {
+        "id": "atlas",
+        "index": 0,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "sibling",
+        "index": 0,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "missingBase",
+        "index": 0,
+        "params": ["emissiveUvMatrix","normalUvMatrix","metallicRoughnessUvMatrix","occlusionUvMatrix"]
+      },
+      {
+        "id": "unlitVariant",
+        "index": 0,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ],
+        "unlit": true
+      },
+      {
+        "id": "textureless",
+        "index": 2,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "unlit",
+        "index": 3,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      }
+    ],
+    "loadWrites": {
+      "atlas": [
+        ["baseColorUvMatrix",0,-3,0.25,2,0,0.5,0,0,1],
+        ["emissiveUvMatrix",4,0,0.125,0,6,0.25,0,0,1],
+        ["normalUvMatrix",1,0,0,0,1,0,0,0,1],
+        ["metallicRoughnessUvMatrix",1,0,0,0,2,0.125,0,0,1],
+        ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+      ],
+      "sibling": [
+        ["baseColorUvMatrix",0,-3,0.25,2,0,0.5,0,0,1],
+        ["emissiveUvMatrix",4,0,0.125,0,6,0.25,0,0,1],
+        ["normalUvMatrix",1,0,0,0,1,0,0,0,1],
+        ["metallicRoughnessUvMatrix",1,0,0,0,2,0.125,0,0,1],
+        ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+      ],
+      "missingBase": [
+        ["emissiveUvMatrix",4,0,0.125,0,6,0.25,0,0,1],
+        ["normalUvMatrix",1,0,0,0,1,0,0,0,1],
+        ["metallicRoughnessUvMatrix",1,0,0,0,2,0.125,0,0,1],
+        ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+      ],
+      "unlitVariant": [["baseColorUvMatrix",0,-3,0.25,2,0,0.5,0,0,1]],
+      "unlit": [["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]
+    },
+    "frames": [
+      {"weights":{"neutral":1,"first":0.001,"second":-0.8},"active":0,"writes":{}},
+      {
+        "weights": {"second":0.25,"first":0.5},
+        "active": 2,
+        "writes": {
+          "atlas": [
+            ["baseColorUvMatrix",0,-2.25,0.375,3.25,0,0.75,0,0,1],
+            ["emissiveUvMatrix",6.5,0,0.25,0,4.5,0.5,0,0,1],
+            ["normalUvMatrix",1.625,0,0.125,0,0.75,0.25,0,0,1],
+            ["metallicRoughnessUvMatrix",1.625,0,0.125,0,1.5,0.375,0,0,1],
+            ["occlusionUvMatrix",1.625,0,0.125,0,0.75,0.25,0,0,1]
+          ],
+          "sibling": [
+            ["baseColorUvMatrix",0,-2.25,0.375,3.25,0,0.75,0,0,1],
+            ["emissiveUvMatrix",6.5,0,0.25,0,4.5,0.5,0,0,1],
+            ["normalUvMatrix",1.625,0,0.125,0,0.75,0.25,0,0,1],
+            ["metallicRoughnessUvMatrix",1.625,0,0.125,0,1.5,0.375,0,0,1],
+            ["occlusionUvMatrix",1.625,0,0.125,0,0.75,0.25,0,0,1]
+          ],
+          "missingBase": [
+            ["emissiveUvMatrix",6.5,0,0.25,0,4.5,0.5,0,0,1],
+            ["normalUvMatrix",1.625,0,0.125,0,0.75,0.25,0,0,1],
+            ["metallicRoughnessUvMatrix",1.625,0,0.125,0,1.5,0.375,0,0,1],
+            ["occlusionUvMatrix",1.625,0,0.125,0,0.75,0.25,0,0,1]
+          ],
+          "unlitVariant": [["baseColorUvMatrix",0,-2.25,0.375,3.25,0,0.75,0,0,1]],
+          "unlit": [["baseColorUvMatrix",1,0,0.0625,0,1,0.125,0,0,1]]
+        }
+      },
+      {"weights":{"first":0.5,"second":0.25},"active":2,"writes":{}},
+      {
+        "weights": {"first":"NaN","second":"+Inf","neutral":"-Inf"},
+        "active": 0,
+        "writes": {
+          "atlas": [
+            ["baseColorUvMatrix",0,-3,0.25,2,0,0.5,0,0,1],
+            ["emissiveUvMatrix",4,0,0.125,0,6,0.25,0,0,1],
+            ["normalUvMatrix",1,0,0,0,1,0,0,0,1],
+            ["metallicRoughnessUvMatrix",1,0,0,0,2,0.125,0,0,1],
+            ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+          ],
+          "sibling": [
+            ["baseColorUvMatrix",0,-3,0.25,2,0,0.5,0,0,1],
+            ["emissiveUvMatrix",4,0,0.125,0,6,0.25,0,0,1],
+            ["normalUvMatrix",1,0,0,0,1,0,0,0,1],
+            ["metallicRoughnessUvMatrix",1,0,0,0,2,0.125,0,0,1],
+            ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+          ],
+          "missingBase": [
+            ["emissiveUvMatrix",4,0,0.125,0,6,0.25,0,0,1],
+            ["normalUvMatrix",1,0,0,0,1,0,0,0,1],
+            ["metallicRoughnessUvMatrix",1,0,0,0,2,0.125,0,0,1],
+            ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+          ],
+          "unlitVariant": [["baseColorUvMatrix",0,-3,0.25,2,0,0.5,0,0,1]],
+          "unlit": [["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]
+        }
+      },
+      {"weights":{},"active":0,"writes":{}},
+      {"weights":{"first":"+Inf","second":"-Inf"},"active":0,"writes":{}}
+    ],
+    "uvBinds": {
+      "first": [[0,"ALL","BOTH",4,2,0.25,1],[0,"ALL","BOTH",3,2,0.25,0.5]],
+      "second": [[0,"ALL","BOTH",1,4,0.75,0.5],[3,"ALL","BOTH",1,1,0.25,0.5]],
+      "neutral": [[0,"ALL","BOTH",9,9,0,0]]
+    },
+    "uvBaselines": {
+      "0": {
+        "baseColorUvMatrix": ["ALL",2,3,0.25,0.5,1.5707963267948966],
+        "emissiveUvMatrix": ["ALL",4,6,0.125,0.25,0],
+        "normalUvMatrix": ["ALL",1,1,0,0,0],
+        "metallicRoughnessUvMatrix": ["ALL",1,2,0,0.125,0],
+        "occlusionUvMatrix": ["ALL",1,1,0,0,0]
+      }
+    },
+    "uvSamples": [["atlas","baseColorUvMatrix",1,0,0.25,2.5]]
+  },
+  {
+    "name": "VRM 0.x indexed ST, Unity offsets, axis masks, KHR precedence and independent emission",
+    "model": {
+      "materials": [
+        {
+          "name": "shared",
+          "pbrMetallicRoughness": {"baseColorTexture":{"index":0}},
+          "emissiveTexture": {"index":0},
+          "normalTexture": {"index":0}
+        },
+        {
+          "name": "separate",
+          "pbrMetallicRoughness": {
+            "baseColorTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,4],"offset":[0.125,0.5]}}}
+          },
+          "emissiveTexture": {"index":0},
+          "normalTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":["bad",4],"offset":[0.125,0.5]}}}
+        },
+        {
+          "name": "dup",
+          "pbrMetallicRoughness": {"baseColorTexture":{"index":0}},
+          "emissiveTexture": {"index":0},
+          "normalTexture": {"index":0}
+        },
+        {
+          "name": "dup",
+          "pbrMetallicRoughness": {"baseColorTexture":{"index":0}},
+          "emissiveTexture": {"index":0},
+          "normalTexture": {"index":0}
+        },
+        {
+          "name": "emissionST",
+          "pbrMetallicRoughness": {"baseColorTexture":{"index":0}},
+          "emissiveTexture": {"index":0},
+          "normalTexture": {"index":0}
+        },
+        {"name":"empty"}
+      ],
+      "extensions": {
+        "VRM": {
+          "materialProperties": [
+            {"shader":"VRM/MToon","vectorProperties":{"_MainTex_ST":[2,3,0.25,-2.5]}},
+            {"shader":"VRM/MToon","vectorProperties":{"_MainTex_ST":[3,3e+38,0,3e+38],"_MainTex":[0,-1,3,2]}},
+            {},
+            {},
+            {
+              "shader": "VRM/MToon",
+              "vectorProperties": {"_MainTex_ST":[2,3,0.25,-2.5],"_EmissionMap":[0.75,-1.25,5,2]}
+            },
+            {"shader":"VRM/MToon","vectorProperties":{"_MainTex_ST":[2,3,0.25,-2.5]}}
+          ],
+          "blendShapeMaster": {
+            "blendShapeGroups": [
+              {
+                "name": "atlas",
+                "presetName": "unknown",
+                "materialValues": [
+                  {"materialName":"shared","propertyName":"_MainTex_ST","targetValue":[4,2,0.625,-1.25]},
+                  {"materialName":"separate","propertyName":"_MainTex_ST","targetValue":[4,2,0.625,-1.25]},
+                  {"materialName":"emissionST","propertyName":"_MainTex_ST","targetValue":[4,2,0.625,-1.25]}
+                ]
+              },
+              {
+                "name": "horizontal",
+                "presetName": "unknown",
+                "materialValues": [{"materialName":"shared","propertyName":"_MainTex_ST_S","targetValue":[4,99,0.625,20]}]
+              },
+              {
+                "name": "vertical",
+                "presetName": "unknown",
+                "materialValues": [{"materialName":"shared","propertyName":"_MainTex_ST_T","targetValue":[99,2,20,-1.25]}]
+              },
+              {
+                "name": "glow",
+                "presetName": "unknown",
+                "materialValues": [{"materialName":"separate","propertyName":"_EmissionMap_ST","targetValue":[-1,2,0.25,-1.5]}]
+              },
+              {
+                "name": "ignored",
+                "presetName": "unknown",
+                "materialValues": [
+                  {"materialName":"dup","propertyName":"_MainTex_ST","targetValue":[9,9,0,0]},
+                  {"materialName":"empty","propertyName":"_MainTex_ST","targetValue":[9,9,0,0]},
+                  {"materialName":"shared","propertyName":"_MainTex_ST","targetValue":[1e+39,1,0,0]},
+                  {"materialName":"shared","propertyName":"_MainTex_ST","targetValue":[1,true,0,0]},
+                  {"materialName":"shared","propertyName":"_MainTex_ST","targetValue":[1,2,3]},
+                  {"materialName":"shared","propertyName":"_MainTex_ST_T","targetValue":[1,2,"3",0]}
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "materials": {},
+    "binds": {},
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5"},
+    "instances": [
+      {
+        "id": "shared",
+        "index": 0,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "separate",
+        "index": 1,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "staticEmission",
+        "index": 4,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "duplicate",
+        "index": 2,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "empty",
+        "index": 5,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      }
+    ],
+    "loadWrites": {
+      "shared": [
+        ["baseColorUvMatrix",2,0,0.25,0,3,0.5,0,0,1],
+        ["emissiveUvMatrix",2,0,0.25,0,3,0.5,0,0,1],
+        ["normalUvMatrix",2,0,0.25,0,3,0.5,0,0,1]
+      ],
+      "separate": [
+        ["baseColorUvMatrix",2,0,0.125,0,4,0.5,0,0,1],
+        ["emissiveUvMatrix",1,0,0,0,1,0,0,0,1],
+        ["normalUvMatrix",3,0,0,0,2,0,0,0,1]
+      ],
+      "staticEmission": [
+        ["baseColorUvMatrix",2,0,0.25,0,3,0.5,0,0,1],
+        ["emissiveUvMatrix",5,0,0.75,0,2,0.25,0,0,1],
+        ["normalUvMatrix",2,0,0.25,0,3,0.5,0,0,1]
+      ]
+    },
+    "frames": [
+      {"weights":{"ignored":1},"active":0,"writes":{}},
+      {
+        "weights": {"atlas":1},
+        "active": 1,
+        "writes": {
+          "shared": [
+            ["baseColorUvMatrix",4,0,0.625,0,2,0.25,0,0,1],
+            ["emissiveUvMatrix",4,0,0.625,0,2,0.25,0,0,1],
+            ["normalUvMatrix",4,0,0.625,0,2,0.25,0,0,1]
+          ],
+          "separate": [["baseColorUvMatrix",4,0,0.625,0,2,0.25,0,0,1],["normalUvMatrix",6,0,0.5,0,1,-0.25,0,0,1]],
+          "staticEmission": [["baseColorUvMatrix",4,0,0.625,0,2,0.25,0,0,1],["normalUvMatrix",4,0,0.625,0,2,0.25,0,0,1]]
+        }
+      },
+      {
+        "weights": {"horizontal":1,"vertical":1},
+        "active": 2,
+        "writes": {
+          "separate": [["baseColorUvMatrix",2,0,0.125,0,4,0.5,0,0,1],["normalUvMatrix",3,0,0,0,2,0,0,0,1]],
+          "staticEmission": [["baseColorUvMatrix",2,0,0.25,0,3,0.5,0,0,1],["normalUvMatrix",2,0,0.25,0,3,0.5,0,0,1]]
+        }
+      },
+      {
+        "weights": {"glow":1},
+        "active": 1,
+        "writes": {
+          "shared": [
+            ["baseColorUvMatrix",2,0,0.25,0,3,0.5,0,0,1],
+            ["emissiveUvMatrix",2,0,0.25,0,3,0.5,0,0,1],
+            ["normalUvMatrix",2,0,0.25,0,3,0.5,0,0,1]
+          ],
+          "separate": [["emissiveUvMatrix",-1,0,0.25,0,2,0.5,0,0,1]]
+        }
+      },
+      {"weights":{},"active":0,"writes":{"separate":[["emissiveUvMatrix",1,0,0,0,1,0,0,0,1]]}},
+      {"weights":{},"active":0,"writes":{}}
+    ],
+    "uvBaselines": {
+      "1": {
+        "baseColorUvMatrix": ["MAIN",2,4,0.125,0.5,0],
+        "emissiveUvMatrix": ["EMISSION",1,1,0,0,0],
+        "normalUvMatrix": ["MAIN",3,2,0,0,0]
+      }
+    },
+    "uvBinds": {
+      "atlas": [[0,"MAIN","BOTH",4,2,0.625,0.25],[1,"MAIN","BOTH",4,2,0.625,0.25],[4,"MAIN","BOTH",4,2,0.625,0.25]],
+      "horizontal": [[0,"MAIN","S",4,99,0.625,-118]],
+      "vertical": [[0,"MAIN","T",99,2,20,0.25]],
+      "glow": [[1,"EMISSION","BOTH",-1,2,0.25,0.5]]
+    }
+  },
+  {
+    "name": "VRM 1.0 equivalent legacy atlas target, fallback anchor and specular-glossiness texture selection",
+    "model": {
+      "materials": [
+        {
+          "name": "atlas",
+          "pbrMetallicRoughness": {
+            "baseColorTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,3],"offset":[0.25,0.5]}}}
+          }
+        },
+        {
+          "name": "specular",
+          "pbrMetallicRoughness": {
+            "baseColorTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[8,9]}}},
+            "metallicRoughnessTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[5,6]}}}
+          },
+          "extensions": {
+            "KHR_materials_pbrSpecularGlossiness": {
+              "diffuseTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,3],"offset":[0.25,0.5]}}},
+              "specularGlossinessTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[4,6]}}}
+            }
+          }
+        },
+        {
+          "name": "first-emissive",
+          "emissiveTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,3],"offset":[0.25,0.5]}}},
+          "normalTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[4,6]}}}
+        }
+      ],
+      "extensions": {
+        "VRMC_vrm": {
+          "expressions": {
+            "custom": {
+              "atlas": {
+                "textureTransformBinds": [
+                  {"material":0,"scale":[4,2],"offset":[0.625,0.25]},
+                  {"material":1,"scale":[4,2],"offset":[0.625,0.25]},
+                  {"material":2,"scale":[4,2],"offset":[0.625,0.25]}
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "materials": {},
+    "binds": {},
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2"},
+    "instances": [
+      {
+        "id": "atlas",
+        "index": 0,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "specular",
+        "index": 1,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "emissive",
+        "index": 2,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      },
+      {
+        "id": "unlitNoBase",
+        "index": 2,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ],
+        "unlit": true
+      }
+    ],
+    "loadWrites": {
+      "atlas": [["baseColorUvMatrix",2,0,0.25,0,3,0.5,0,0,1]],
+      "specular": [["baseColorUvMatrix",2,0,0.25,0,3,0.5,0,0,1],["metallicRoughnessUvMatrix",4,0,0,0,6,0,0,0,1]],
+      "emissive": [["emissiveUvMatrix",2,0,0.25,0,3,0.5,0,0,1],["normalUvMatrix",4,0,0,0,6,0,0,0,1]]
+    },
+    "frames": [
+      {
+        "weights": {"atlas":2},
+        "active": 1,
+        "writes": {
+          "atlas": [["baseColorUvMatrix",4,0,0.625,0,2,0.25,0,0,1]],
+          "specular": [
+            ["baseColorUvMatrix",4,0,0.625,0,2,0.25,0,0,1],
+            ["metallicRoughnessUvMatrix",8,0,0.375,0,4,-0.25,0,0,1]
+          ],
+          "emissive": [["emissiveUvMatrix",4,0,0.625,0,2,0.25,0,0,1],["normalUvMatrix",8,0,0.375,0,4,-0.25,0,0,1]]
+        }
+      }
+    ],
+    "uvBinds": {
+      "atlas": [[0,"ALL","BOTH",4,2,0.625,0.25],[1,"ALL","BOTH",4,2,0.625,0.25],[2,"ALL","BOTH",4,2,0.625,0.25]]
+    }
+  },
+  {
+    "name": "VRM 1.0 zero anchor recovery, signed scales, scale-only bind and overflow fallback",
+    "model": {
+      "materials": [
+        {
+          "name": "zero",
+          "pbrMetallicRoughness": {"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[-0.0,-2]}}}},
+          "normalTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,-4]}}},
+          "occlusionTexture": {"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,true]}}}
+        }
+      ],
+      "extensions": {
+        "VRMC_vrm": {
+          "expressions": {
+            "custom": {
+              "scale": {"textureTransformBinds":[{"material":0,"scale":[2,-4]}]},
+              "overflow": {"textureTransformBinds":[{"material":0,"scale":[3e+38,2]},{"material":0,"scale":[3e+38,2]}]},
+              "partialOverflow": {"textureTransformBinds":[{"material":0,"scale":[2e+38,2e+38]}]}
+            }
+          }
+        }
+      }
+    },
+    "materials": {},
+    "binds": {},
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "instances": [
+      {
+        "id": "zero",
+        "index": 0,
+        "params": [
+          "baseColorUvMatrix",
+          "emissiveUvMatrix",
+          "normalUvMatrix",
+          "metallicRoughnessUvMatrix",
+          "occlusionUvMatrix"
+        ]
+      }
+    ],
+    "loadWrites": {
+      "zero": [
+        ["baseColorUvMatrix",0,0,0,0,-2,0,0,0,1],
+        ["normalUvMatrix",1,0,0,0,-4,0,0,0,1],
+        ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+      ]
+    },
+    "frames": [
+      {
+        "weights": {"scale":1},
+        "active": 1,
+        "writes": {
+          "zero": [
+            ["baseColorUvMatrix",2,0,0,0,-4,0,0,0,1],
+            ["normalUvMatrix",3,0,0,0,-8,0,0,0,1],
+            ["occlusionUvMatrix",3,0,0,0,2,0,0,0,1]
+          ]
+        }
+      },
+      {
+        "weights": {"overflow":1},
+        "active": 1,
+        "writes": {
+          "zero": [
+            ["baseColorUvMatrix",0,0,0,0,-2,0,0,0,1],
+            ["normalUvMatrix",1,0,0,0,-4,0,0,0,1],
+            ["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]
+          ]
+        }
+      },
+      {"weights":{"overflow":1},"active":1,"writes":{}},
+      {"weights":{},"active":0,"writes":{}},
+      {
+        "weights": {"partialOverflow":1},
+        "active": 1,
+        "writes": {
+          "zero": [["baseColorUvMatrix",2e+38,0,0,0,2e+38,0,0,0,1],["occlusionUvMatrix",2e+38,0,0,0,-1e+38,0,0,0,1]]
+        }
+      },
+      {
+        "weights": {},
+        "active": 0,
+        "writes": {"zero":[["baseColorUvMatrix",0,0,0,0,-2,0,0,0,1],["occlusionUvMatrix",1,0,0,0,1,0,0,0,1]]}
+      }
+    ],
+    "uvBinds": {
+      "scale": [[0,"ALL","BOTH",2,-4,0,0]],
+      "overflow": [[0,"ALL","BOTH",3e+38,2,0,0],[0,"ALL","BOTH",3e+38,2,0,0]],
+      "partialOverflow": [[0,"ALL","BOTH",2e+38,2e+38,0,0]]
+    }
+  },
+  {
+    "name": "VRM 1.0 bounded shade and rim, overlapping color binds, HDR and invalid weights",
+    "model": {
+      "materials": [
+        {
+          "name": "shade",
+          "pbrMetallicRoughness": {"baseColorFactor":[0.5,0.5,0.5,0.5]},
+          "emissiveFactor": [1,0.5,0.25],
+          "extensions": {
+            "VRMC_materials_mtoon": {
+              "shadeColorFactor": [0,0.5,1],
+              "parametricRimColorFactor": [0,0.25,2],
+              "shadingShiftFactor": -99,
+              "shadingToonyFactor": 99,
+              "giEqualizationFactor": -99,
+              "parametricRimFresnelPowerFactor": 0,
+              "parametricRimLiftFactor": -0.4999,
+              "rimLightingMixFactor": -99
+            },
+            "KHR_materials_emissive_strength": {"emissiveStrength":4}
+          }
+        },
+        {
+          "name": "gi",
+          "pbrMetallicRoughness": {"baseColorFactor":[0.5,0.5,0.5,0.5]},
+          "extensions": {
+            "VRMC_materials_mtoon": {
+              "shadeColorFactor": [0,0.5,1],
+              "parametricRimColorFactor": [1,1,1],
+              "shadingShiftFactor": 50,
+              "shadingToonyFactor": -50,
+              "giEqualizationFactor": 50,
+              "parametricRimFresnelPowerFactor": 999,
+              "parametricRimLiftFactor": -99,
+              "rimLightingMixFactor": 50
+            }
+          }
+        }
+      ],
+      "extensions": {
+        "VRMC_vrm": {
+          "expressions": {
+            "custom": {
+              "both": {
+                "materialColorBinds": [
+                  {"material":0,"type":"color","targetValue":[2,0.25,0,-1]},
+                  {"material":0,"type":"rimColor","targetValue":[2,-1,0.5,1]},
+                  {"material":0,"type":"emissionColor","targetValue":[2,1,0.5,1]}
+                ]
+              },
+              "neutral": {"materialColorBinds":[{"material":0,"type":"rimColor","targetValue":[1,1,1,1]}]}
+            }
+          }
+        }
+      }
+    },
+    "materials": {"0":{"lighting":[-99,99,-99,0,-0.4999,-99]},"1":{"lighting":[50,-50,50,999,-99,50]}},
+    "binds": {
+      "both": [[0,"COLOR",2,0.25,0,-1],[0,"RIM",2,-1,0.5],[0,"EMISSION",8,4,2]],
+      "neutral": [[0,"RIM",1,1,1]]
+    },
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1"},
+    "instances": [
+      {"id":"shade","index":0,"params":["baseColorFactor","emissiveFactor"]},
+      {"id":"gi","index":1,"params":["baseColorFactor"]}
+    ],
+    "loadWrites": {
+      "shade": [["baseColorFactor",0.3,0.4374965462814126,0.6499861851256503,0.5],["emissiveFactor",4,2,1]],
+      "gi": [["baseColorFactor",0.43,0.465,0.5,0.5]]
+    },
+    "frames": [
+      {
+        "weights": {"both":1},
+        "active": 1,
+        "writes": {
+          "shade": [["baseColorFactor",0.7499861851256503,0.2,0.07499309256282514,0],["emissiveFactor",8,4,2]]
+        }
+      },
+      {"weights":{"both":2,"neutral":1},"active":1,"writes":{}},
+      {
+        "weights": {"both":"+Inf"},
+        "active": 0,
+        "writes": {
+          "shade": [["baseColorFactor",0.3,0.4374965462814126,0.6499861851256503,0.5],["emissiveFactor",4,2,1]]
+        }
+      },
+      {"weights":{"both":"NaN"},"active":0,"writes":{}},
+      {"weights":{"both":"-Inf"},"active":0,"writes":{}},
+      {"weights":{"both":0},"active":0,"writes":{}}
+    ]
+  },
+  {
+    "name": "VRM 0.x mapped lighting, finite defaults and bounded rim",
+    "model": {
+      "materials": [{"name":"shade","pbrMetallicRoughness":{"baseColorFactor":[0.5,0.5,0.5,0.5]}}],
+      "extensions": {
+        "VRM": {
+          "materialProperties": [
+            {
+              "shader": "VRM/MToon",
+              "vectorProperties": {"_ShadeColor":[0,0,0,1],"_RimColor":[1,0.5,0,1]},
+              "floatProperties": {
+                "_ShadeShift": -99,
+                "_ShadeToony": 99,
+                "_IndirectLightIntensity": -10,
+                "_RimFresnelPower": 0,
+                "_RimLift": "1",
+                "_RimLightingMix": 4
+              }
+            }
+          ]
+        }
+      }
+    },
+    "materials": {"0":{"lighting":[1,1,1,0,0,4]}},
+    "binds": {},
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "instances": [{"id":"shade","index":0,"params":["baseColorFactor"]}],
+    "loadWrites": {"shade":[["baseColorFactor",0.5299994801414163,0.4924997400707082,0.455,0.5]]},
+    "frames": []
   }
 ]

@@ -99,6 +99,20 @@ describe("native Android VRM rendering", () => {
     expect(compositor).toContain("vrmMetadataCache.clear()");
   });
 
+  it("prepares UV-only materials and keeps render evidence tied to morphs and compatibility", () => {
+    expect(renderer).toContain("AndroidVrmMtoon.assignLabels(json, descriptor.materials)");
+    expect(renderer).toContain("nodeLookupNames.isEmpty() && materialLookupNames.isEmpty()");
+    expect(renderer).toContain("MaterialInstance.FloatElement.MAT3, values, 0, 1");
+    expect(renderer).toContain("descriptor.expressionBinds[expression].orEmpty().forEach");
+    expect(renderer).toMatch(/if \(applied\) \{\s+appliedExpressionCount \+= 1/);
+    expect(renderer).toContain("materialRuntime?.apply(pose.expressions)");
+    expect(renderer).toContain("return appliedBoneCount to appliedExpressionCount");
+    expect(renderer).not.toContain("activeExpressionCount");
+    expect(renderer).toContain("!descriptor.requiresMtoonFallback");
+    expect(renderer).toContain("requiresMtoonFallback = usesMtoonMaterials(json, vrm)");
+    expect(renderer).toContain('requiresMtoonFallback = vrm.optJSONArray("materialProperties")');
+  });
+
   it("coalesces pose work and refreshes both active Android compositor paths", () => {
     const frameFor = renderer.slice(
       renderer.indexOf("fun frameFor("),
@@ -445,6 +459,20 @@ describe("native iOS VRM rendering", () => {
     expect(bridge).toContain("getAnimator()->updateBoneMatrices()");
     expect(bridge).toContain("kMaximumModelBytes");
     expect(bridge).toContain("kMaximumPoseBytes");
+  });
+
+  it("prepares UV-only materials and retains morph-only counting and fallback predicates", () => {
+    expect(bridge).toContain("mtoon::assignLabels(root, prepared.descriptor.materials)");
+    expect(bridge).toContain("prepared.lookupNames.empty() && prepared.materialLookupNames.empty()");
+    expect(bridge).toContain("_instance->setParameter(name, filament::math::mat3f{");
+    expect(bridge).toContain("_descriptor.expressions.find(poseExpression.first)");
+    expect(bridge).toContain("if (applied) ++expressionCount;");
+    expect(bridge).toContain("_materialRuntime->apply(pose.expressions)");
+    expect(bridge).not.toContain("activeExpressionCount");
+    expect(bridge).toContain("!_descriptor.requiresMtoonFallback && !_descriptor.requiresExpressionFallback");
+    expect(bridge).toContain('arrayValue(expression[@"textureTransformBinds"]).count > 0');
+    expect(bridge).toContain('arrayValue(group[@"materialValues"]).count > 0');
+    expect(bridge).toContain('[extensionsUsed containsObject:@"VRMC_materials_mtoon"]');
   });
 
   it("coalesces pose work, survives pressure, and avoids render-queue self waits", () => {

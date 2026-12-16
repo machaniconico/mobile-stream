@@ -857,6 +857,8 @@ private class FilamentVrmMaterialWriter(private val instance: MaterialInstance) 
     override val masked: Boolean = material.blendingMode == Material.BlendingMode.MASKED
 
     override fun hasParameter(name: String): Boolean = material.hasParameter(name)
+    override fun setMatrix(name: String, values: FloatArray) =
+        instance.setParameter(name, MaterialInstance.FloatElement.MAT3, values, 0, 1)
     override fun setScalar(name: String, value: Float) = instance.setParameter(name, value)
     override fun setColor(value: List<Float>) =
         instance.setParameter("baseColorFactor", value[0], value[1], value[2], value[3])
@@ -1069,10 +1071,8 @@ private data class VrmPoseData(
             val expressions = linkedMapOf<String, Float>()
             json.optJSONObject("expressions")?.let { expressionObject ->
                 expressionObject.keys().forEach { rawName ->
-                    expressions[normalizeExpressionName(rawName)] = expressionObject
-                        .optDouble(rawName, 0.0)
-                        .toFloat()
-                        .coerceIn(0f, 1f)
+                    val weight = expressionObject.optDouble(rawName, 0.0)
+                    if (weight.isFinite()) expressions[normalizeExpressionName(rawName)] = weight.coerceIn(0.0, 1.0).toFloat()
                 }
             }
             val root = json.optJSONObject("rootOffset")
