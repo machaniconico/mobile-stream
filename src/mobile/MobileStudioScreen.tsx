@@ -112,6 +112,7 @@ import {
   updateTransform,
   type AvatarIllustrationRig,
   type AvatarIllustrationRigInferenceInput,
+  type AvatarMotion,
   type CaptionOverlayCue,
   type ManualTextOverlayPresetId,
   type QuickTextOverlayPresetAction,
@@ -226,6 +227,15 @@ import {
   pickLayeredRigZipPackage
 } from "./layeredRigPackageStore";
 import { LayeredRigImportPanel } from "./LayeredRigImportPanel";
+import { MobileStillImageAvatarPreview, MobileStillImageRecoveryList } from "./MobileStillImageAvatarPreview";
+import {
+  hasMobileStillImageSourceFailed,
+  reportMobileStillImageSourceLoad,
+  retryMobileStillImageSourceLoad,
+  type MobileStillImageLoadPhase,
+  type MobileStillImageSourceLoads
+} from "./mobileStillImageMeshPreview";
+import { MobileStillImageRigMapCard } from "./MobileStillImageRigMapCard";
 import { isMobileVoicePitchSignalsmithEnabled } from "./voicePitchEngineNative";
 import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
 import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
@@ -2677,7 +2687,12 @@ export const MobileStudioScreen = ({
                 disabled={setupLocked || assetPrepareStatus?.kind === "pending"}
                 onPress={autoRigSelectedAvatar}
               />
-              <MobileAvatarRigQualityPanel rig={selectedSource.illustrationRig} />
+              <MobileAvatarRigQualityPanel
+                rig={selectedSource.illustrationRig}
+                motion={selectedSource.motion}
+                blink={selectedSource.blink}
+                mouthOpen={selectedSource.mouthOpen}
+              />
               <View style={styles.grid2}>
                 <ActionButton
                   label="メッシュ"
@@ -4153,7 +4168,17 @@ export const MobileStudioScreen = ({
   );
 };
 
-const MobileAvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) => {
+const MobileAvatarRigQualityPanel = ({
+  rig,
+  motion = defaultAvatarMotion(),
+  blink,
+  mouthOpen
+}: {
+  rig: AvatarIllustrationRig;
+  motion?: AvatarMotion;
+  blink: number;
+  mouthOpen: number;
+}) => {
   const summary = createAvatarIllustrationRigTuningSummary(rig);
   const primaryIssue = summary.issues[0] ?? "保存済み証跡として利用できます。";
   return (
@@ -4167,6 +4192,7 @@ const MobileAvatarRigQualityPanel = ({ rig }: { rig: AvatarIllustrationRig }) =>
           {summary.highFidelityScore}/100
         </Text>
       </View>
+      <MobileStillImageRigMapCard rig={rig} motion={motion} blink={blink} mouthOpen={mouthOpen} />
       <View style={styles.rigQualityRows}>
         <MobileRigScoreRow label="パーツ分離" score={summary.partSeparationScore} />
         <MobileRigScoreRow label="奥行き" score={summary.depthContinuityScore} />
@@ -5377,36 +5403,51 @@ const ProgramPreview = ({
 }) => {
   const transitionOpacity = useSceneTransitionOpacity(transitionPreview);
   const portrait = quality.height > quality.width;
+  const [imageLoads, setImageLoads] = useState<MobileStillImageSourceLoads>({});
+  const failedImages = scene.sources.filter(
+    (source) =>
+      source.kind === "pngtuber" && source.visible && hasMobileStillImageSourceFailed(imageLoads, source.id, source.imageUri)
+  );
   return (
-    <View
-      accessibilityLabel={`プログラム出力プレビュー ${quality.width}×${quality.height} ${portrait ? "縦向き" : "横向き"}`}
-      style={[
-        styles.previewStage,
-        { aspectRatio: quality.width / quality.height },
-        portrait && styles.previewStagePortrait
-      ]}
-    >
-      <ScenePreviewLayer
-        scene={scene}
-        selectedSourceId={selectedSourceId}
-        chatMessages={chatMessages}
-        captions={captions}
-        captionsEnabled={captionsEnabled}
-        nowMs={nowMs}
-        onSelectSource={onSelectSource}
+    <>
+      <View
+        accessibilityLabel={`プログラム出力プレビュー ${quality.width}×${quality.height} ${portrait ? "縦向き" : "横向き"}`}
+        style={[
+          styles.previewStage,
+          { aspectRatio: quality.width / quality.height },
+          portrait && styles.previewStagePortrait
+        ]}
+      >
+        <ScenePreviewLayer
+          scene={scene}
+          selectedSourceId={selectedSourceId}
+          chatMessages={chatMessages}
+          captions={captions}
+          captionsEnabled={captionsEnabled}
+          nowMs={nowMs}
+          onSelectSource={onSelectSource}
+          imageLoads={imageLoads}
+          onImageLoadStatusChange={(sourceId, imageUri, status) =>
+            setImageLoads((loads) => reportMobileStillImageSourceLoad(loads, sourceId, imageUri, status))
+          }
+        />
+        {transitionPreview && transitionOpacity > 0 ? (
+          <View style={[styles.previewTransitionLayer, { opacity: transitionOpacity }]} pointerEvents="none">
+            <ScenePreviewLayer
+              scene={transitionPreview.scene}
+              chatMessages={chatMessages}
+              captions={captions}
+              captionsEnabled={captionsEnabled}
+              nowMs={nowMs}
+            />
+          </View>
+        ) : null}
+      </View>
+      <MobileStillImageRecoveryList
+        failures={failedImages}
+        onRetry={(sourceId) => setImageLoads((loads) => retryMobileStillImageSourceLoad(loads, sourceId))}
       />
-      {transitionPreview && transitionOpacity > 0 ? (
-        <View style={[styles.previewTransitionLayer, { opacity: transitionOpacity }]} pointerEvents="none">
-          <ScenePreviewLayer
-            scene={transitionPreview.scene}
-            chatMessages={chatMessages}
-            captions={captions}
-            captionsEnabled={captionsEnabled}
-            nowMs={nowMs}
-          />
-        </View>
-      ) : null}
-    </View>
+    </>
   );
 };
 
@@ -5417,7 +5458,9 @@ const ScenePreviewLayer = ({
   captions,
   captionsEnabled,
   nowMs,
-  onSelectSource
+  onSelectSource,
+  imageLoads = {},
+  onImageLoadStatusChange
 }: {
   scene: SceneDocument;
   selectedSourceId?: string;
@@ -5426,6 +5469,8 @@ const ScenePreviewLayer = ({
   captionsEnabled: boolean;
   nowMs: number;
   onSelectSource?(sourceId: string): void;
+  imageLoads?: MobileStillImageSourceLoads;
+  onImageLoadStatusChange?(sourceId: string, imageUri: string, status: MobileStillImageLoadPhase): void;
 }) => (
   <>
     {toRenderGraph(scene, { chatMessages, captions, captionsEnabled, nowMs }).map((node) => {
@@ -5436,7 +5481,16 @@ const ScenePreviewLayer = ({
       const interactive = Boolean(onSelectSource);
 
       const content = (
-        <SourceVisual source={source} node={node} />
+        <SourceVisual
+          source={source}
+          node={node}
+          imageRetryCount={imageLoads[source.id]?.retryCount}
+          onImageLoadStatusChange={
+            source.kind === "pngtuber" && onImageLoadStatusChange
+              ? (status) => onImageLoadStatusChange(source.id, source.imageUri, status)
+              : undefined
+          }
+        />
       );
       return interactive ? (
         <Pressable
@@ -5500,7 +5554,17 @@ const useSceneTransitionOpacity = (transitionPreview: SceneTransitionPreview | n
   return opacity;
 };
 
-const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode }) => {
+const SourceVisual = ({
+  source,
+  node,
+  imageRetryCount = 0,
+  onImageLoadStatusChange
+}: {
+  source: SceneSource;
+  node?: RenderNode;
+  imageRetryCount?: number;
+  onImageLoadStatusChange?(status: MobileStillImageLoadPhase): void;
+}) => {
   if (source.kind === "screen") {
     return (
       <View style={styles.screenVisual}>
@@ -5518,24 +5582,15 @@ const SourceVisual = ({ source, node }: { source: SceneSource; node?: RenderNode
 
     if (source.kind === "pngtuber" && source.imageUri.trim()) {
       return (
-        <View
-          style={[
-            styles.avatarVisual,
-            {
-              transform: [
-                { translateX: motion.headX * 72 + motion.shoulderSway * shoulderTravel },
-                { translateY: (-motion.bodyBounce + motion.breathing + motion.headY) * 72 },
-                { rotate: `${motion.bodyLean * 10 + motion.headRoll * 18}deg` },
-                { skewX: `${motion.meshWarp * (3.5 + rig.faceRange * 3)}deg` },
-                { skewY: `${motion.hairSway * (2.4 - rig.hairLineY)}deg` },
-                { scaleX: Math.max(0.84, 1 - Math.abs(motion.headYaw) * 0.08 - motion.depthTilt * 0.045) },
-                { scaleY: Math.max(0.9, 1 - Math.abs(motion.headPitch) * 0.04 + mouthLevel * 0.018) }
-              ]
-            }
-          ]}
-        >
-          <Image source={{ uri: source.imageUri }} style={styles.avatarStillImage} resizeMode="contain" />
-        </View>
+        <MobileStillImageAvatarPreview
+          imageUri={source.imageUri}
+          rig={rig}
+          motion={motion}
+          blink={source.blink}
+          mouthOpen={source.mouthOpen}
+          retryCount={imageRetryCount}
+          onLoadStatusChange={onImageLoadStatusChange}
+        />
       );
     }
 
@@ -6863,10 +6918,6 @@ const styles = StyleSheet.create({
     height: "100%",
     alignItems: "center",
     justifyContent: "center"
-  },
-  avatarStillImage: {
-    width: "100%",
-    height: "100%"
   },
   avatarBody: {
     position: "absolute",
