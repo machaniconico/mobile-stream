@@ -24,6 +24,7 @@
     "verify:live2d-sdk-not-committed": "node scripts/verify-live2d-sdk-not-committed.mjs --report-json=.artifacts/live2d-sdk-commit-guard.json",
     "verify:web-bundle-size": "node scripts/verify-web-bundle-size.mjs",
     "verify:release-config": "node scripts/verify-release-config.mjs",
+    "verify:vrm-mtoon-materials": "node scripts/verify-vrm-mtoon-materials.mjs",
     "verify:live2d-native-sdk": "node scripts/verify-live2d-native-sdk.mjs",
     "verify:live2d-native-sdk:release": "node scripts/verify-live2d-native-sdk.mjs --release",
     "configure:live2d-native-sdk": "node scripts/configure-live2d-native-sdk.mjs",

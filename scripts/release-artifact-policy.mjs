@@ -24,6 +24,9 @@ const staticReleaseConfigArtifactPaths = [
   "scripts/verify-android-native.mjs",
   "scripts/verify-ios-native.mjs",
   "scripts/verify-release-config.mjs",
+  "scripts/build-vrm-mtoon-materials.mjs",
+  "scripts/verify-vrm-mtoon-materials.mjs",
+  "materials/vrm_mtoon_manifest.json",
   "scripts/verify-source-secrets.mjs",
   "scripts/verify-commercial-release-bundle.mjs",
   "scripts/verify-physical-devices.mjs",
@@ -56,7 +59,11 @@ export const productionNativeSourcePaths = [
   ...collectReleaseSourceFiles("ios/MobileLiveCasterBroadcastUpload", [".swift", ".m", ".mm"])
 ].sort((left, right) => left.localeCompare(right));
 
-export const releaseConfigArtifactPaths = [...new Set([...staticReleaseConfigArtifactPaths, ...productionNativeSourcePaths])].sort(
+export const releaseConfigArtifactPaths = [...new Set([
+  ...staticReleaseConfigArtifactPaths,
+  ...productionNativeSourcePaths,
+  ...collectReleaseSourceFiles("materials", [".mat", ".glsl"])
+])].sort(
   (left, right) => left.localeCompare(right)
 );
 

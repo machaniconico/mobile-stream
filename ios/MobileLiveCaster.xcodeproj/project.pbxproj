@@ -89,6 +89,9 @@
 		F61000000000000000000001 /* LiveCasterLive2DModelPackage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F61000000000000000000011 /* LiveCasterLive2DModelPackage.swift */; };
 		F68000000000000000000001 /* LiveCasterLive2DRendererEvidencePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */; };
 		F62000000000000000000001 /* LiveCasterSceneAssetFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */; };
+		F47100000000000000000001 /* vrm_mtoon_opaque.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000001 /* vrm_mtoon_opaque.filamat */; };
+		F47100000000000000000002 /* vrm_mtoon_masked.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000002 /* vrm_mtoon_masked.filamat */; };
+		F47100000000000000000003 /* vrm_mtoon_fade.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000003 /* vrm_mtoon_fade.filamat */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -207,6 +210,9 @@
 		F62000000000000000000011 /* LiveCasterSceneAssetFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSceneAssetFile.swift; path = MobileLiveCaster/LiveCasterSceneAssetFile.swift; sourceTree = "<group>"; };
 		E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MobileLiveCasterBroadcastUpload.debug.xcconfig; sourceTree = "<group>"; };
 		E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MobileLiveCasterBroadcastUpload.release.xcconfig; sourceTree = "<group>"; };
+		F47200000000000000000001 /* vrm_mtoon_opaque.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_opaque.filamat; path = Materials/vrm_mtoon_opaque.filamat; sourceTree = "<group>"; };
+		F47200000000000000000002 /* vrm_mtoon_masked.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_masked.filamat; path = Materials/vrm_mtoon_masked.filamat; sourceTree = "<group>"; };
+		F47200000000000000000003 /* vrm_mtoon_fade.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_fade.filamat; path = Materials/vrm_mtoon_fade.filamat; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -311,6 +317,9 @@
 		B10000000000000000000006 /* MobileLiveCasterBroadcastUpload */ = {
 			isa = PBXGroup;
 			children = (
+				F47200000000000000000001 /* vrm_mtoon_opaque.filamat */,
+				F47200000000000000000002 /* vrm_mtoon_masked.filamat */,
+				F47200000000000000000003 /* vrm_mtoon_fade.filamat */,
 				E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */,
 				E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */,
 				B10000000000000000000003 /* SampleHandler.swift */,
@@ -473,6 +482,9 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F47100000000000000000001 /* vrm_mtoon_opaque.filamat in Resources */,
+				F47100000000000000000002 /* vrm_mtoon_masked.filamat in Resources */,
+				F47100000000000000000003 /* vrm_mtoon_fade.filamat in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
