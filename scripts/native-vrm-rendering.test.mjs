@@ -277,11 +277,9 @@ describe("native iOS VRM rendering", () => {
     expect(bridgeHeader).toContain("BroadcastVrmRendererErrorInvalidURL = 1");
     expect(bridgeHeader).toContain("BroadcastVrmRendererErrorSessionFailure = 2");
     expect(bridgeHeader).toContain("BroadcastVrmRendererErrorTransientFrame = 3");
-    expect(bridge).toContain('NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";');
-    expect(bridge.indexOf('NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";')).toBeGreaterThanOrEqual(0);
-    expect(bridge.indexOf('NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";')).toBeLessThan(
-      bridge.indexOf("namespace {")
-    );
+    expect(bridgeHeader).toContain('#define BroadcastVrmRendererErrorDomain @"com.mobilelivecaster.vrm-renderer"');
+    expect(bridgeHeader).not.toContain("extern NSString *const BroadcastVrmRendererErrorDomain");
+    expect(bridge).not.toContain("NSString *const BroadcastVrmRendererErrorDomain");
     expect(bridge).toContain("errorCode = BroadcastVrmRendererErrorTransientFrame");
     expect(bridge).toContain("errorCode = BroadcastVrmRendererErrorSessionFailure");
     expect(bridge).toContain(

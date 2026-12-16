@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-extern NSString *const BroadcastVrmRendererErrorDomain;
+#define BroadcastVrmRendererErrorDomain @"com.mobilelivecaster.vrm-renderer"
 
 typedef NS_ENUM(NSInteger, BroadcastVrmRendererErrorCode) {
     BroadcastVrmRendererErrorInvalidURL = 1,

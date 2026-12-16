@@ -66,8 +66,6 @@ using utils::Entity;
 using utils::EntityManager;
 using utils::NameComponentManager;
 
-NSString *const BroadcastVrmRendererErrorDomain = @"com.mobilelivecaster.vrm-renderer";
-
 namespace {
 
 namespace mtoon = broadcast_vrm_mtoon;
