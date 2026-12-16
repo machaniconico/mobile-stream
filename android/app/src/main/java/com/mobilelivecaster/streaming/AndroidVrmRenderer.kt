@@ -2,6 +2,7 @@ package com.mobilelivecaster.streaming
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
 import com.google.android.filament.Camera
@@ -14,6 +15,7 @@ import com.google.android.filament.Renderer
 import com.google.android.filament.SwapChain
 import com.google.android.filament.SwapChainFlags
 import com.google.android.filament.Texture
+import com.google.android.filament.TextureSampler
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
 import com.google.android.filament.gltfio.AssetLoader
@@ -505,6 +507,9 @@ private class FilamentSession {
     private var loadedModelUri = ""
     private var descriptor = VrmModelDescriptor()
     private var materialRuntime: VrmMaterialRuntime? = null
+    private var customSwap: CustomMtoonSwap? = null
+    private val customMaterials = mutableMapOf<MtoonVariant, Material>()
+    private var customWhiteTexture: Texture? = null
     private var entitiesByNodeIndex = emptyMap<Int, Int>()
     private var restTransforms = emptyMap<Int, FloatArray>()
     private var rootEntity = 0
@@ -563,6 +568,7 @@ private class FilamentSession {
     fun destroy() {
         requireOwnerThread()
         destroyModel()
+        destroyCustomMaterials()
         engine.flushAndWait()
         engine.destroySwapChain(swapChain)
         resourceLoader.destroy()
@@ -596,6 +602,7 @@ private class FilamentSession {
         val modelBuffer = preparedModel.modelData.asBuffer()
         val nextAsset = assetLoader.createAsset(modelBuffer)
             ?: throw IllegalArgumentException("Filament could not create the VRM asset")
+        var nextSwap: CustomMtoonSwap? = null
         try {
             require(nextAsset.resourceUris.isEmpty()) { "VRM assets must embed external resources" }
             resourceLoader.loadResources(nextAsset)
@@ -606,10 +613,30 @@ private class FilamentSession {
                 entitiesForName = nextAsset::getEntitiesByName
             )
             if (preparedModel.materialLookupNames.isNotEmpty()) {
-                materialRuntime = VrmMaterialRuntime(
+                // Optional custom MToon swap: staged first, committed atomically, never fails the model load.
+                nextSwap = stageCustomMtoon(context, preparedModel, nextAsset)
+                val originals = nextAsset.instance.materialInstances
+                val candidate = nextSwap?.let { swap ->
+                    try {
+                        val runtime = VrmMaterialRuntime(
+                            nextDescriptor.materials,
+                            preparedModel.materialLookupNames,
+                            originals.filter { it.name !in swap.labels }.map { FilamentVrmMaterialWriter(it) } +
+                                swap.instances.values.map { FilamentVrmMaterialWriter(it, VrmWriterMode.CUSTOM_MTOON) },
+                            swap.materials
+                        )
+                        commitCustomMtoon(swap)
+                        runtime
+                    } catch (error: Throwable) {
+                        // If a restore failed, keep the swap model-owned so teardown frees it after destroyAsset.
+                        if (rollbackCustomMtoon(swap)) nextSwap = null
+                        null
+                    }
+                }
+                materialRuntime = candidate ?: VrmMaterialRuntime(
                     nextDescriptor.materials,
                     preparedModel.materialLookupNames,
-                    nextAsset.instance.materialInstances.map(::FilamentVrmMaterialWriter)
+                    originals.map { FilamentVrmMaterialWriter(it) }
                 )
             }
             nextAsset.releaseSourceData()
@@ -621,11 +648,14 @@ private class FilamentSession {
             configureCamera(nextAsset)
             nextAsset.instance.animator.updateBoneMatrices()
             asset = nextAsset
+            customSwap = nextSwap
             loadedModelUri = modelUri
         } catch (error: Throwable) {
+            materialRuntime = null
             scene.removeEntities(nextAsset.renderableEntities)
             scene.removeEntities(nextAsset.lightEntities)
             assetLoader.destroyAsset(nextAsset)
+            nextSwap?.let(::destroyCustomResources)
             resetModelState()
             throw error
         }
@@ -638,11 +668,195 @@ private class FilamentSession {
             scene.removeEntities(currentAsset.lightEntities)
             assetLoader.destroyAsset(currentAsset)
         }
+        customSwap?.let(::destroyCustomResources)
         resetModelState()
     }
 
+    /**
+     * Plans and stages replacement instances, textures, samplers, and uniforms without touching any
+     * renderable. Returns null (after freeing anything it created) whenever the swap cannot be staged.
+     */
+    private fun stageCustomMtoon(context: Context, prepared: PreparedVrmModel, model: FilamentAsset): CustomMtoonSwap? {
+        val swap = CustomMtoonSwap()
+        return try {
+            val bin = AndroidVrmMtoonSwap.locateGlbBin(prepared.modelData.bytes, prepared.modelData.size)
+            val plan = AndroidVrmMtoonSwap.plan(prepared.gltf, prepared.descriptor.materials, prepared.materialLookupNames, bin)
+            if (plan.eligible.isEmpty()) return null
+            val renderableManager = engine.renderableManager
+            val live = buildList {
+                for (entity in model.renderableEntities) {
+                    val instance = renderableManager.getInstance(entity)
+                    if (instance == 0) continue
+                    for (primitive in 0 until renderableManager.getPrimitiveCount(instance)) {
+                        add(MtoonLivePrimitive(instance, primitive, renderableManager.getMaterialInstanceAt(instance, primitive).name))
+                    }
+                }
+            }
+            val matches = AndroidVrmMtoonSwap.matchLivePrimitives(live, plan)
+            if (matches.isEmpty()) return null
+            val materials = plan.eligible.filterKeys(matches::containsKey)
+            val textures = stageCustomTextures(plan, materials.values, swap)
+            val white = whiteTexture()
+            for ((index, material) in materials) {
+                val instance = customMaterial(context, material.variant).createInstance(material.label)
+                swap.instances[index] = instance
+                for ((name, values) in material.uniforms) {
+                    when (values.size) {
+                        3 -> instance.setParameter(name, values[0], values[1], values[2])
+                        4 -> instance.setParameter(name, values[0], values[1], values[2], values[3])
+                        9 -> instance.setParameter(name, MaterialInstance.FloatElement.MAT3, values, 0, 1)
+                        else -> error("Unsupported custom MToon uniform $name")
+                    }
+                }
+                for (slot in MtoonTextureSlot.entries) {
+                    val binding = material.textures.firstOrNull { it.slot == slot }
+                    if (binding == null) {
+                        instance.setParameter(slot.parameter, white, TextureSampler())
+                    } else {
+                        instance.setParameter(slot.parameter, textures.getValue(binding.key), binding.sampler.toFilament())
+                    }
+                }
+                material.maskThreshold?.let(instance::setMaskThreshold)
+                instance.setDoubleSided(material.doubleSided)
+                instance.setCullingMode(if (material.doubleSided) Material.CullingMode.NONE else Material.CullingMode.BACK)
+                swap.labels += material.label
+                swap.materials[index] = material
+            }
+            for ((index, primitives) in matches) {
+                val replacement = swap.instances.getValue(index)
+                for (primitive in primitives) {
+                    swap.bindings += CustomMtoonBinding(
+                        primitive.renderable,
+                        primitive.primitive,
+                        renderableManager.getMaterialInstanceAt(primitive.renderable, primitive.primitive),
+                        replacement
+                    )
+                }
+            }
+            swap
+        } catch (error: Throwable) {
+            destroyCustomResources(swap)
+            null
+        }
+    }
+
+    private fun stageCustomTextures(
+        plan: MtoonSwapPlan,
+        materials: Collection<MtoonCustomMaterial>,
+        swap: CustomMtoonSwap
+    ): Map<MtoonTextureKey, Texture> {
+        val requests = plan.textureRequests(materials)
+        var budget = 0L
+        val maxTextureSize = Texture.getMaxTextureSize(engine, Texture.Sampler.SAMPLER_2D)
+        val levels = requests.mapValues { (key, mipmapped) ->
+            val image = plan.images.getValue(key.image)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(image.bytes, image.offset, image.length, bounds)
+            check(AndroidVrmMtoonSwap.textureDimensionsSupported(bounds.outWidth, bounds.outHeight, maxTextureSize)) {
+                "Custom MToon texture bounds are invalid"
+            }
+            val count = if (mipmapped) AndroidVrmMtoonSwap.mipLevels(bounds.outWidth, bounds.outHeight) else 1
+            budget += AndroidVrmMtoonSwap.textureBytes(bounds.outWidth, bounds.outHeight, count)
+            check(budget <= AndroidVrmMtoonSwap.TEXTURE_BUDGET_BYTES) { "Custom MToon textures exceed the budget" }
+            count
+        }
+        return levels.mapValues { (key, count) ->
+            val image = plan.images.getValue(key.image)
+            val options = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inScaled = false
+                inPremultiplied = false
+            }
+            val bitmap = BitmapFactory.decodeByteArray(image.bytes, image.offset, image.length, options)
+                ?: throw IllegalStateException("Custom MToon texture could not be decoded")
+            try {
+                check(bitmap.config == Bitmap.Config.ARGB_8888) { "Custom MToon texture decoded to an unexpected format" }
+                val pixels = ByteBuffer.allocateDirect(bitmap.width * bitmap.height * 4)
+                bitmap.copyPixelsToBuffer(pixels)
+                pixels.rewind()
+                val texture = Texture.Builder()
+                    .width(bitmap.width)
+                    .height(bitmap.height)
+                    .levels(count)
+                    .sampler(Texture.Sampler.SAMPLER_2D)
+                    .format(if (key.srgb) Texture.InternalFormat.SRGB8_A8 else Texture.InternalFormat.RGBA8)
+                    .usage(if (count > 1) Texture.Usage.DEFAULT or Texture.Usage.GEN_MIPMAPPABLE else Texture.Usage.DEFAULT)
+                    .build(engine)
+                swap.textures += texture
+                texture.setImage(engine, 0, Texture.PixelBufferDescriptor(pixels, Texture.Format.RGBA, Texture.Type.UBYTE))
+                if (count > 1) texture.generateMipmaps(engine)
+                texture
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    private fun commitCustomMtoon(swap: CustomMtoonSwap) {
+        val renderableManager = engine.renderableManager
+        for (binding in swap.bindings) {
+            renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement)
+        }
+    }
+
+    // Restores the original bindings before any replacement instance or texture is freed. Returns false (freeing
+    // nothing) when a restore failed, since a replacement may still be bound to a live renderable.
+    private fun rollbackCustomMtoon(swap: CustomMtoonSwap): Boolean {
+        val renderableManager = engine.renderableManager
+        return AndroidVrmMtoonSwap.rollback(
+            swap.bindings,
+            { binding ->
+                renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.original)
+                val restored = renderableManager.getMaterialInstanceAt(binding.renderable, binding.primitive)
+                // Filament can return a new Java wrapper for the same native material instance.
+                restored === binding.original || restored.nativeObject == binding.original.nativeObject
+            },
+            { destroyCustomResources(swap) }
+        )
+    }
+
+    private fun destroyCustomResources(swap: CustomMtoonSwap) {
+        swap.instances.values.forEach(engine::destroyMaterialInstance)
+        swap.textures.forEach(engine::destroyTexture)
+        swap.instances.clear()
+        swap.textures.clear()
+        swap.bindings.clear()
+        if (customSwap === swap) customSwap = null
+    }
+
+    private fun destroyCustomMaterials() {
+        customMaterials.values.forEach(engine::destroyMaterial)
+        customMaterials.clear()
+        customWhiteTexture?.let(engine::destroyTexture)
+        customWhiteTexture = null
+    }
+
+    private fun customMaterial(context: Context, variant: MtoonVariant): Material = customMaterials.getOrPut(variant) {
+        val bytes = context.assets.open(variant.asset).use { it.readBytes() }
+        val payload = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        payload.put(bytes)
+        payload.rewind()
+        Material.Builder().payload(payload, bytes.size).build(engine)
+    }
+
+    private fun whiteTexture(): Texture = customWhiteTexture ?: Texture.Builder()
+        .width(1)
+        .height(1)
+        .levels(1)
+        .sampler(Texture.Sampler.SAMPLER_2D)
+        .format(Texture.InternalFormat.RGBA8)
+        .build(engine)
+        .also { texture ->
+            customWhiteTexture = texture
+            val pixels = ByteBuffer.allocateDirect(4)
+            pixels.put(byteArrayOf(-1, -1, -1, -1))
+            pixels.rewind()
+            texture.setImage(engine, 0, Texture.PixelBufferDescriptor(pixels, Texture.Format.RGBA, Texture.Type.UBYTE))
+        }
+
     private fun resetModelState() {
         materialRuntime = null
+        customSwap = null
         asset = null
         loadedModelUri = ""
         descriptor = VrmModelDescriptor()
@@ -850,7 +1064,33 @@ private class FilamentSession {
     }
 }
 
-private class FilamentVrmMaterialWriter(private val instance: MaterialInstance) : VrmMaterialWriter {
+private class CustomMtoonBinding(
+    val renderable: Int,
+    val primitive: Int,
+    val original: MaterialInstance,
+    val replacement: MaterialInstance
+)
+
+private class CustomMtoonSwap {
+    val instances = linkedMapOf<Int, MaterialInstance>()
+    val materials = linkedMapOf<Int, MtoonCustomMaterial>()
+    val labels = hashSetOf<String>()
+    val textures = mutableListOf<Texture>()
+    val bindings = mutableListOf<CustomMtoonBinding>()
+}
+
+private fun MtoonSampler.toFilament(): TextureSampler = TextureSampler(
+    TextureSampler.MinFilter.valueOf(minFilter.name),
+    TextureSampler.MagFilter.valueOf(magFilter.name),
+    TextureSampler.WrapMode.valueOf(wrapS.name),
+    TextureSampler.WrapMode.valueOf(wrapT.name),
+    TextureSampler.WrapMode.REPEAT
+)
+
+private class FilamentVrmMaterialWriter(
+    private val instance: MaterialInstance,
+    override val mode: VrmWriterMode = VrmWriterMode.UBERSHADER
+) : VrmMaterialWriter {
     private val material = instance.material
     override val label: String = instance.name
     override val unlit: Boolean = material.shading == Material.Shading.UNLIT
@@ -864,6 +1104,11 @@ private class FilamentVrmMaterialWriter(private val instance: MaterialInstance) 
         instance.setParameter("baseColorFactor", value[0], value[1], value[2], value[3])
     override fun setEmission(value: List<Float>) =
         instance.setParameter("emissiveFactor", value[0], value[1], value[2])
+    override fun setVector(name: String, value: List<Float>) = when (value.size) {
+        3 -> instance.setParameter(name, value[0], value[1], value[2])
+        4 -> instance.setParameter(name, value[0], value[1], value[2], value[3])
+        else -> throw IllegalArgumentException("Unsupported VRM material vector $name")
+    }
     override fun setMaskThreshold(value: Float) = instance.setMaskThreshold(value)
 }
 
@@ -1150,7 +1395,8 @@ internal data class PreparedVrmModel(
     val modelData: VrmModelData,
     val descriptor: VrmModelDescriptor,
     val nodeLookupNames: Map<Int, String>,
-    val materialLookupNames: Map<Int, String>
+    val materialLookupNames: Map<Int, String>,
+    val gltf: JSONObject = JSONObject()
 )
 
 internal fun prepareVrmModelForFilament(modelData: VrmModelData): PreparedVrmModel {
@@ -1178,12 +1424,13 @@ internal fun prepareVrmModelForFilament(modelData: VrmModelData): PreparedVrmMod
             "$namespace$nodeIndex".also { internalName -> node.put("name", internalName) }
         }
     val materialLookupNames = AndroidVrmMtoon.assignLabels(json, descriptor.materials)
+    val customSwapSource = AndroidVrmMtoon.sourceForCustomSwap(json, materialLookupNames)
     val preparedData = if (nodeLookupNames.isEmpty() && materialLookupNames.isEmpty()) {
         modelData
     } else {
         replaceGlbJsonChunk(modelData, json)
     }
-    return PreparedVrmModel(preparedData, descriptor, nodeLookupNames, materialLookupNames)
+    return PreparedVrmModel(preparedData, descriptor, nodeLookupNames, materialLookupNames, customSwapSource)
 }
 
 private fun replaceGlbJsonChunk(modelData: VrmModelData, json: JSONObject): VrmModelData {

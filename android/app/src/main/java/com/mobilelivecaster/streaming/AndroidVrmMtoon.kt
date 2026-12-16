@@ -3,6 +3,7 @@ package com.mobilelivecaster.streaming
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.pow
@@ -19,15 +20,37 @@ internal data class UvTransform(
     val offset: List<Double> = listOf(0.0, 0.0),
     val rotation: Double = 0.0
 ) {
-    fun matrix(): FloatArray {
+    fun matrix(): FloatArray = checkNotNull(matrixOrNull())
+
+    fun matrixOrNull(): FloatArray? {
         val c = cos(rotation)
         val s = sin(rotation)
         // Filament's ubershader multiplies a row vector by this matrix.
-        val values = doubleArrayOf(
+        return floats(doubleArrayOf(
             c * scale[0], -s * scale[1], offset[0],
             s * scale[0], c * scale[1], offset[1],
             0.0, 0.0, 1.0
-        )
+        ))
+    }
+
+    // Custom MToon multiplies this column-major matrix by a column vector (matrix * vec3(uv, 1)).
+    fun customMatrix(): FloatArray = checkNotNull(customMatrixOrNull())
+
+    fun customMatrixOrNull(): FloatArray? {
+        val c = cos(rotation)
+        val s = sin(rotation)
+        return floats(doubleArrayOf(
+            c * scale[0], s * scale[0], 0.0,
+            -s * scale[1], c * scale[1], 0.0,
+            offset[0], offset[1], 1.0
+        ))
+    }
+
+    fun componentsFitFloat(): Boolean =
+        scale.all(Double::isFiniteFloat) && offset.all(Double::isFiniteFloat) && rotation.isFiniteFloat()
+
+    private fun floats(values: DoubleArray): FloatArray? {
+        if (!values.all(Double::isFiniteFloat)) return null
         return FloatArray(values.size) { i ->
             val value = values[i].toFloat()
             if (value == 0f) 0f else value
@@ -67,6 +90,9 @@ internal data class Lighting(
 
 private fun Double.sat(): Double = coerceIn(0.0, 1.0)
 
+/** A finite JSON number that fits a float without rounding to infinity or saturating (matches iOS isFiniteFloat). */
+internal fun Double.isFiniteFloat(): Boolean = isFinite() && abs(this) <= Float.MAX_VALUE.toDouble()
+
 internal data class VrmMaterial(
     val mtoon: Boolean,
     val unlit: Boolean,
@@ -96,15 +122,20 @@ internal data class VrmMaterialDescriptor(
     val uvExpressions: Map<String, List<UvBind>> = emptyMap()
 )
 
+internal enum class VrmWriterMode { UBERSHADER, CUSTOM_MTOON }
+
 internal interface VrmMaterialWriter {
     val label: String
     val unlit: Boolean
     val masked: Boolean
+    // Custom MToon instances report UNLIT, so the writer mode is explicit instead of inferred.
+    val mode: VrmWriterMode get() = VrmWriterMode.UBERSHADER
     fun hasParameter(name: String): Boolean
     fun setMatrix(name: String, values: FloatArray)
     fun setScalar(name: String, value: Float)
     fun setColor(value: List<Float>)
     fun setEmission(value: List<Float>)
+    fun setVector(name: String, value: List<Float>)
     fun setMaskThreshold(value: Float)
 }
 
@@ -198,11 +229,30 @@ internal object AndroidVrmMtoon {
         }
     }
 
-    private fun readTransform(row: JSONObject, includeRotation: Boolean = true): UvTransform? {
+    fun readTransform(row: JSONObject, includeRotation: Boolean = true): UvTransform? {
         val scale = if (row.has("scale")) vector(row.optJSONArray("scale"), 2) ?: return null else listOf(1.0, 1.0)
         val offset = if (row.has("offset")) vector(row.optJSONArray("offset"), 2) ?: return null else listOf(0.0, 0.0)
         val rotation = if (includeRotation && row.has("rotation")) number(row.opt("rotation")) ?: return null else 0.0
         return UvTransform(scale, offset, rotation)
+    }
+
+    fun rawVrm1UvBoundMaterials(root: JSONObject, materialCount: Int): Set<Int> = buildSet {
+        val expressions = root.optJSONObject("extensions")?.optJSONObject("VRMC_vrm")?.optJSONObject("expressions")
+        for (groupName in listOf("preset", "custom")) {
+            val group = expressions?.optJSONObject(groupName) ?: continue
+            for (rawName in group.keys()) {
+                val name = normalizeExpressionName(rawName)
+                if (name.isEmpty() || name == "neutral") continue
+                val binds = group.optJSONObject(rawName)?.optJSONArray("textureTransformBinds") ?: continue
+                for (i in 0 until binds.length()) {
+                    val bind = binds.optJSONObject(i) ?: continue
+                    val index = number(bind.opt("material")) ?: continue
+                    if (index >= 0 && index < materialCount && index == floor(index) &&
+                        readTransform(bind, includeRotation = false) != null
+                    ) add(index.toInt())
+                }
+            }
+        }
     }
 
     private fun unityTransform(values: List<Double>, scaleIndex: Int, offsetIndex: Int): UvTransform {
@@ -246,9 +296,9 @@ internal object AndroidVrmMtoon {
         val vectors = if (legacyMtoon) legacy?.optJSONObject("vectorProperties") else null
         fun staticTransform(name: String): UvTransform? =
             vector(vectors?.optJSONArray("${name}_ST"), 4)?.let { unityTransform(it, 0, 2) }
-                ?.takeIf { it.offset[1].toFloat().isFinite() }
+                ?.takeIf { it.offset[1].isFiniteFloat() }
                 ?: vector(vectors?.optJSONArray(name), 4)?.let { unityTransform(it, 2, 0) }
-                    ?.takeIf { it.offset[1].toFloat().isFinite() }
+                    ?.takeIf { it.offset[1].isFiniteFloat() }
         val main = staticTransform("_MainTex")
         val emission = staticTransform("_EmissionMap")
         val shareEmission = legacyMtoon && emission == null && !emissionBound
@@ -359,7 +409,7 @@ internal object AndroidVrmMtoon {
     }
 
     // Use the loader's float multiplication for both the baseline and VRM 1.0 targets.
-    private fun scaleEmission(value: List<Double>, strength: Float): List<Double> =
+    fun scaleEmission(value: List<Double>, strength: Float): List<Double> =
         value.map { (it.toFloat() * strength).coerceIn(0f, Float.MAX_VALUE).toDouble() }
 
     fun assignLabels(root: JSONObject, descriptor: VrmMaterialDescriptor): Map<Int, String> {
@@ -378,12 +428,43 @@ internal object AndroidVrmMtoon {
             while (!used.add(label)) label = "${stem}_${++suffix}"
             val material = materials.getJSONObject(index)
             material.put("name", label)
-            clearInvalidUvTransforms(material)
             label
         }
     }
 
-    private fun clearInvalidUvTransforms(material: JSONObject) {
+    // Keep the authored material data for planning, and sanitize only the tree passed to Filament.
+    fun sourceForCustomSwap(root: JSONObject, labels: Map<Int, String>): JSONObject {
+        val materials = root.optJSONArray("materials") ?: return root
+        var authoredMaterials: JSONArray? = null
+        for (index in labels.keys) {
+            val material = materials.getJSONObject(index)
+            val invalid = invalidUvTransforms(material)
+            if (invalid.isEmpty()) continue
+            val authored = authoredMaterials ?: JSONArray().also { copy ->
+                for (i in 0 until materials.length()) copy.put(materials.get(i))
+                authoredMaterials = copy
+            }
+            authored.put(index, JSONObject(material.toString()))
+            for (extensions in invalid) {
+                val transform = extensions.optJSONObject(textureTransform)
+                if (transform == null) {
+                    extensions.remove(textureTransform)
+                } else {
+                    transform.remove("scale")
+                    transform.remove("offset")
+                    transform.remove("rotation")
+                }
+            }
+        }
+        return authoredMaterials?.let { authored ->
+            JSONObject().also { copy ->
+                for (key in root.keys()) copy.put(key, root.get(key))
+                copy.put("materials", authored)
+            }
+        } ?: root
+    }
+
+    private fun invalidUvTransforms(material: JSONObject): List<JSONObject> {
         val pbr = material.optJSONObject("pbrMetallicRoughness")
         val specular = material.optJSONObject("extensions")?.optJSONObject("KHR_materials_pbrSpecularGlossiness")
         val textureInfos = listOf(
@@ -392,17 +473,10 @@ internal object AndroidVrmMtoon {
             material.optJSONObject("normalTexture"), material.optJSONObject("emissiveTexture"),
             material.optJSONObject("occlusionTexture")
         )
-        for (info in textureInfos) {
-            val extensions = info?.optJSONObject("extensions") ?: continue
-            if (!extensions.has(textureTransform)) continue
-            val authored = extensions.optJSONObject(textureTransform)
-            // The descriptor already holds the fallback. Keep malformed numeric fields away from gltfio.
-            if (authored == null) {
-                extensions.remove(textureTransform)
-            } else if (readTransform(authored) == null) {
-                authored.remove("scale")
-                authored.remove("offset")
-                authored.remove("rotation")
+        return textureInfos.mapNotNull { info ->
+            info?.optJSONObject("extensions")?.takeIf { extensions ->
+                extensions.has(textureTransform) &&
+                    extensions.optJSONObject(textureTransform)?.let(::readTransform) == null
             }
         }
     }
@@ -431,7 +505,7 @@ internal object AndroidVrmMtoon {
 
     private fun JSONObject?.string(key: String): String? = this?.opt(key) as? String
     private fun number(value: Any?): Double? =
-        (value as? Number)?.toDouble()?.takeIf { it.toFloat().isFinite() }
+        (value as? Number)?.toDouble()?.takeIf { it.isFiniteFloat() }
 
     // Match std::string's UTF-8 ordering for expression names on iOS.
     internal val expressionOrder = Comparator<String> { first, second ->
@@ -449,7 +523,8 @@ internal object AndroidVrmMtoon {
 internal class VrmMaterialRuntime(
     descriptor: VrmMaterialDescriptor,
     labels: Map<Int, String>,
-    writers: Iterable<VrmMaterialWriter>
+    writers: Iterable<VrmMaterialWriter>,
+    customMaterials: Map<Int, MtoonCustomMaterial> = emptyMap()
 ) {
     private data class Delta(val expression: String, val channel: VrmMaterialChannel, val components: List<Double>)
 
@@ -457,6 +532,7 @@ internal class VrmMaterialRuntime(
 
     private class UvState(val slot: UvSlot, val baseline: UvTransform, val anchor: UvTransform, val instances: List<Instance>) {
         val neutral = baseline.matrix()
+        val customNeutral = baseline.customMatrix()
         val deltas = mutableListOf<UvDelta>()
 
         fun add(name: String, bind: UvBind) {
@@ -483,30 +559,79 @@ internal class VrmMaterialRuntime(
                 active.add(name)
                 animated = true
             }
-            val matrix = if (animated) baseline.copy(
+            val transform = if (animated) baseline.copy(
                 scale = List(2) { axis ->
                     val start = baseline.scale[axis]
                     val reference = anchor.scale[axis]
                     if (reference == 0.0) start + scale[axis] else start * (1.0 + scale[axis] / reference)
                 },
                 offset = List(2) { baseline.offset[it] + offset[it] }
-            ).matrix().takeIf { it.all(Float::isFinite) } ?: neutral else neutral
-            for (instance in instances) instance.writeMatrix(slot, matrix)
+            ) else null
+            val validTransform = transform?.takeIf(UvTransform::componentsFitFloat)
+            val matrix = validTransform?.matrixOrNull() ?: neutral
+            val customMatrix = validTransform?.customMatrixOrNull() ?: customNeutral
+            for (instance in instances) instance.writeMatrix(slot, if (instance.custom) customMatrix else matrix)
         }
 
         private fun UvAxes.includes(axis: Int): Boolean = this == UvAxes.BOTH || (this == UvAxes.S) == (axis == 0)
     }
 
     private class Instance(val writer: VrmMaterialWriter, val color: Boolean, val emission: Boolean) {
+        val custom = writer.mode == VrmWriterMode.CUSTOM_MTOON
         var lastColor: List<Float>? = null
         var lastEmission: List<Float>? = null
-        private val lastMatrices = mutableMapOf<UvSlot, FloatArray>()
+        val lastVectors = mutableMapOf<String, List<Float>>()
+        val lastMatrices = mutableMapOf<UvSlot, FloatArray>()
 
         fun writeMatrix(slot: UvSlot, matrix: FloatArray) {
             if (!matrix.contentEquals(lastMatrices[slot])) {
                 writer.setMatrix(slot.parameter, matrix)
                 lastMatrices[slot] = matrix
             }
+        }
+
+        fun writeVector(name: String, value: List<Float>) {
+            if (lastVectors[name] != value) {
+                writer.setVector(name, value)
+                lastVectors[name] = value
+            }
+        }
+    }
+
+    // Custom MToon writes expression channels straight into the shader uniforms that the swap staged.
+    private class CustomGroup(material: VrmMaterial, custom: MtoonCustomMaterial, val instances: List<Instance>) {
+        val bases: Map<VrmMaterialChannel, List<Double>> = customChannels.associateWith { channel ->
+            custom.uniforms.getValue(customParameter(channel)).map(Float::toDouble)
+        }
+        val uv = material.uvBaselines.mapNotNull { (slot, baseline) ->
+            val matches = instances.filter { it.writer.hasParameter(slot.parameter) }
+            if (matches.isEmpty()) null else baseline.scope to
+                UvState(slot, baseline.transform, uvAnchor(material, baseline).transform, matches)
+        }
+        val deltas = mutableListOf<Delta>()
+
+        fun seed() {
+            for (instance in instances) {
+                for ((channel, base) in bases) instance.lastVectors[customParameter(channel)] = clampCustom(channel, base)
+            }
+            for ((_, state) in uv) {
+                for (instance in state.instances) instance.lastMatrices[state.slot] = state.customNeutral
+            }
+        }
+
+        fun apply(weights: Map<String, Float>, active: MutableSet<String>) {
+            val sums = mutableMapOf<VrmMaterialChannel, MutableList<Double>>()
+            for ((name, channel, delta) in deltas) {
+                val weight = expressionWeight(weights, name) ?: continue
+                val sum = sums.getOrPut(channel) { bases.getValue(channel).toMutableList() }
+                for (index in sum.indices) sum[index] += weight * delta[index]
+                active.add(name)
+            }
+            for (channel in customChannels) {
+                val value = clampCustom(channel, sums[channel] ?: bases.getValue(channel))
+                for (instance in instances) instance.writeVector(customParameter(channel), value)
+            }
+            for ((_, state) in uv) state.apply(weights, active)
         }
     }
 
@@ -521,11 +646,7 @@ internal class VrmMaterialRuntime(
                     it.writer.hasParameter(slot.parameter)
             }
             if (matches.isEmpty()) null else {
-                val anchor = if (baseline.scope == UvScope.MAIN && UvSlot.BASE_COLOR !in material.uvBaselines) {
-                    material.uvBaselines[UvSlot.NORMAL]?.takeIf { it.scope == UvScope.MAIN }
-                } else null
-                val reference = anchor ?: material.uvBaselines.values.first { it.scope == baseline.scope }
-                baseline.scope to UvState(slot, baseline.transform, reference.transform, matches)
+                baseline.scope to UvState(slot, baseline.transform, uvAnchor(material, baseline).transform, matches)
             }
         }
         val shadeMix = with(material.lighting) {
@@ -576,12 +697,22 @@ internal class VrmMaterialRuntime(
     }
 
     private val groups: List<Group>
+    private val customGroups: List<CustomGroup>
 
     var activeExpressionCount: Int = 0
         private set
 
     init {
-        val byLabel = writers.groupBy { it.label }
+        val (customWriters, uberWriters) = writers.partition { it.mode == VrmWriterMode.CUSTOM_MTOON }
+        val byLabel = uberWriters.groupBy { it.label }
+        val customByLabel = customWriters.groupBy { it.label }
+        val customByIndex = labels.mapNotNull { (index, label) ->
+            val custom = customMaterials[index]?.takeIf { it.label == label } ?: return@mapNotNull null
+            val matches = customByLabel[label].orEmpty().map { Instance(it, color = false, emission = false) }
+            if (matches.isEmpty()) null else index to listOf(
+                CustomGroup(descriptor.materials.getValue(index), custom, matches).also(CustomGroup::seed)
+            )
+        }.toMap()
         val byIndex = labels.mapValues { (index, label) ->
             val material = descriptor.materials.getValue(index)
             byLabel[label].orEmpty().groupBy { material.mtoon && !material.unlit && !it.unlit }
@@ -603,6 +734,11 @@ internal class VrmMaterialRuntime(
                     val delta = base.mapIndexed { index, value -> bind.target[index] - value }
                     if (delta.any { it != 0.0 }) group.deltas.add(Delta(name, bind.channel, delta))
                 }
+                for (group in customByIndex[bind.index].orEmpty()) {
+                    val base = group.bases[bind.channel] ?: continue
+                    val delta = base.mapIndexed { index, value -> bind.target[index] - value }
+                    if (delta.any { it != 0.0 }) group.deltas.add(Delta(name, bind.channel, delta))
+                }
             }
         }
         for ((name, binds) in descriptor.uvExpressions.toSortedMap(AndroidVrmMtoon.expressionOrder)) {
@@ -611,9 +747,15 @@ internal class VrmMaterialRuntime(
                 for (group in byIndex[bind.materialIndex].orEmpty()) {
                     for ((scope, state) in group.uv) if (scope == bind.scope) state.add(name, bind)
                 }
+                for (group in customByIndex[bind.materialIndex].orEmpty()) {
+                    for ((scope, state) in group.uv) if (scope == bind.scope) state.add(name, bind)
+                }
             }
         }
         groups = byIndex.values.flatten().filter { group ->
+            group.deltas.isNotEmpty() || group.uv.any { (_, state) -> state.deltas.isNotEmpty() }
+        }
+        customGroups = customByIndex.values.flatten().filter { group ->
             group.deltas.isNotEmpty() || group.uv.any { (_, state) -> state.deltas.isNotEmpty() }
         }
     }
@@ -653,10 +795,37 @@ internal class VrmMaterialRuntime(
             }
             for ((_, state) in group.uv) state.apply(weights, active)
         }
+        for (group in customGroups) group.apply(weights, active)
         activeExpressionCount = active.size
     }
 
     private companion object {
+        // outlineColor is intentionally absent: custom MToon renders without outlines.
+        val customChannels = listOf(
+            VrmMaterialChannel.COLOR, VrmMaterialChannel.SHADE, VrmMaterialChannel.EMISSION,
+            VrmMaterialChannel.RIM, VrmMaterialChannel.MATCAP
+        )
+
+        fun customParameter(channel: VrmMaterialChannel): String = when (channel) {
+            VrmMaterialChannel.COLOR -> "baseColorFactor"
+            VrmMaterialChannel.SHADE -> "shadeColorFactor"
+            VrmMaterialChannel.EMISSION -> "emissiveFactor"
+            VrmMaterialChannel.RIM -> "parametricRimColorFactor"
+            VrmMaterialChannel.MATCAP -> "matcapFactor"
+            VrmMaterialChannel.OUTLINE -> error("Custom MToon has no outline parameter")
+        }
+
+        fun clampCustom(channel: VrmMaterialChannel, value: List<Double>): List<Float> =
+            if (channel == VrmMaterialChannel.EMISSION) emissionParameter(value)
+            else value.map { it.coerceIn(0.0, 1.0).toFloat() }
+
+        fun uvAnchor(material: VrmMaterial, baseline: UvBaseline): UvBaseline {
+            val anchor = if (baseline.scope == UvScope.MAIN && UvSlot.BASE_COLOR !in material.uvBaselines) {
+                material.uvBaselines[UvSlot.NORMAL]?.takeIf { it.scope == UvScope.MAIN }
+            } else null
+            return anchor ?: material.uvBaselines.values.first { it.scope == baseline.scope }
+        }
+
         fun expressionWeight(weights: Map<String, Float>, name: String): Double? =
             weights[name]?.takeIf { it.isFinite() && it > 0.001f }?.coerceAtMost(1f)?.toDouble()
 
@@ -683,5 +852,508 @@ internal fun normalizeExpressionName(rawName: String): String {
         "lookdown" -> "lookDown"
         "unknown" -> "unknown"
         else -> rawName.trim()
+    }
+}
+
+internal enum class MtoonVariant(val asset: String) {
+    OPAQUE("materials/vrm_mtoon_opaque.filamat"),
+    MASKED("materials/vrm_mtoon_masked.filamat"),
+    FADE("materials/vrm_mtoon_fade.filamat")
+}
+
+internal enum class MtoonTextureSlot(val parameter: String, val srgb: Boolean) {
+    BASE_COLOR("baseColorMap", true),
+    SHADE_MULTIPLY("shadeMultiplyMap", true),
+    SHADING_SHIFT("shadingShiftMap", false),
+    EMISSIVE("emissiveMap", true),
+    RIM_MULTIPLY("rimMultiplyMap", true),
+    MATCAP("matcapMap", true)
+}
+
+// Names intentionally match Filament's TextureSampler enums.
+internal enum class MtoonWrap(val gl: Int) { REPEAT(10497), CLAMP_TO_EDGE(33071), MIRRORED_REPEAT(33648) }
+internal enum class MtoonMagFilter(val gl: Int) { NEAREST(9728), LINEAR(9729) }
+internal enum class MtoonMinFilter(val gl: Int, val mipmapped: Boolean) {
+    NEAREST(9728, false), LINEAR(9729, false),
+    NEAREST_MIPMAP_NEAREST(9984, true), LINEAR_MIPMAP_NEAREST(9985, true),
+    NEAREST_MIPMAP_LINEAR(9986, true), LINEAR_MIPMAP_LINEAR(9987, true)
+}
+
+internal data class MtoonSampler(
+    val wrapS: MtoonWrap = MtoonWrap.REPEAT,
+    val wrapT: MtoonWrap = MtoonWrap.REPEAT,
+    val magFilter: MtoonMagFilter = MtoonMagFilter.LINEAR,
+    val minFilter: MtoonMinFilter = MtoonMinFilter.LINEAR_MIPMAP_LINEAR
+)
+
+internal data class MtoonTextureKey(val image: Int, val srgb: Boolean)
+
+internal data class MtoonTextureBinding(val slot: MtoonTextureSlot, val image: Int, val sampler: MtoonSampler) {
+    val key: MtoonTextureKey get() = MtoonTextureKey(image, slot.srgb)
+}
+
+internal class MtoonImageBytes(
+    val bytes: ByteArray, val offset: Int, val length: Int, val mimeType: String, val source: String
+)
+
+internal class GlbBin(val bytes: ByteArray, val offset: Int, val length: Int)
+
+internal class MtoonCustomMaterial(
+    val materialIndex: Int,
+    val label: String,
+    val variant: MtoonVariant,
+    val maskThreshold: Float?,
+    val doubleSided: Boolean,
+    val uniforms: Map<String, FloatArray>,
+    val textures: List<MtoonTextureBinding>
+)
+
+internal class MtoonSwapPlan(
+    val eligible: Map<Int, MtoonCustomMaterial>,
+    val rejected: Map<Int, String>,
+    val images: Map<Int, MtoonImageBytes>
+) {
+    /** Unique GPU textures keyed by (image, sRGB); the value is whether any use samples mipmaps. */
+    fun textureRequests(materials: Collection<MtoonCustomMaterial> = eligible.values): Map<MtoonTextureKey, Boolean> {
+        val requests = sortedMapOf<MtoonTextureKey, Boolean>(compareBy({ it.image }, { it.srgb }))
+        for (binding in materials.flatMap { it.textures }) {
+            requests[binding.key] = requests[binding.key] == true || binding.sampler.minFilter.mipmapped
+        }
+        return requests
+    }
+}
+
+internal data class MtoonLivePrimitive<T>(val renderable: T, val primitive: Int, val name: String)
+
+/**
+ * Pure eligibility, uniform, texture-source, and GLB bounds logic for the custom MToon swap.
+ * Every rejection is a stable reason code shared with iOS through vrm/mtoon-custom-swap.json.
+ */
+internal object AndroidVrmMtoonSwap {
+    const val TEXTURE_BUDGET_BYTES = 32L * 1024L * 1024L
+    val lightDirection: FloatArray = run {
+        val length = kotlin.math.sqrt(0.35 * 0.35 + 0.85 * 0.85 + 0.45 * 0.45)
+        floatArrayOf((0.35 / length).toFloat(), (0.85 / length).toFloat(), (0.45 / length).toFloat())
+    }
+    val lightColor = floatArrayOf(1f, 1f, 1f)
+    val ambientSkyColor = FloatArray(3) { (28_000.0 / 75_000.0).toFloat() }
+    val ambientGroundColor = floatArrayOf(0f, 0f, 0f)
+
+    private const val GLB_MAGIC = 0x46546C67
+    private const val GLB_JSON = 0x4E4F534A
+    private const val GLB_BIN = 0x004E4942
+    private const val MAX_EXACT_INTEGER = 9_007_199_254_740_991.0
+    private val allowedMaterialExtensions = setOf(
+        "VRMC_materials_mtoon", "KHR_materials_unlit", "KHR_materials_emissive_strength"
+    )
+    private val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    private val jpegMagic = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())
+    private val dataUri = Regex("^data:(image/png|image/jpeg);base64,([A-Za-z0-9+/=]*)$")
+    private const val TRANSFORM = "KHR_texture_transform"
+
+    private class Rejection(val reason: String) : RuntimeException(reason, null, false, false)
+
+    private fun reject(reason: String): Nothing = throw Rejection(reason)
+
+    /** Matches iOS: positive, within the 16-bit image-size cap and the device's 2D texture limit. */
+    const val MAX_TEXTURE_DIMENSION = 65_535
+
+    fun textureDimensionsSupported(width: Int, height: Int, maxTextureSize: Int): Boolean {
+        val limit = minOf(maxTextureSize, MAX_TEXTURE_DIMENSION)
+        return width > 0 && height > 0 && width <= limit && height <= limit
+    }
+
+    /**
+     * Restores every original binding (newest first) and frees custom resources only if all restores succeeded.
+     * On any failure a replacement may still be bound to a live renderable, so nothing is freed and the caller
+     * must keep the swap owned by the model until after destroyAsset. Returns whether resources were freed.
+     */
+    fun <B> rollback(bindings: List<B>, restore: (B) -> Boolean, free: () -> Unit): Boolean {
+        var restored = true
+        for (binding in bindings.asReversed()) {
+            if (!runCatching { restore(binding) }.getOrDefault(false)) restored = false
+        }
+        if (restored) free()
+        return restored
+    }
+
+    fun mipLevels(width: Int, height: Int): Int = 32 - Integer.numberOfLeadingZeros(maxOf(width, height, 1))
+
+    fun textureBytes(width: Int, height: Int, levels: Int): Long {
+        var total = 0L
+        for (level in 0 until levels) {
+            total += maxOf(1L, width.toLong() shr level) * maxOf(1L, height.toLong() shr level) * 4L
+        }
+        return total
+    }
+
+    /** Locates the GLB BIN chunk with unsigned, overflow-free bounds checks. */
+    fun locateGlbBin(bytes: ByteArray, size: Int): GlbBin? {
+        if (size < 20 || size > bytes.size) return null
+        val header = java.nio.ByteBuffer.wrap(bytes, 0, size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        if (header.getInt(0) != GLB_MAGIC || header.getInt(4) != 2) return null
+        val declared = header.getInt(8).toLong() and 0xFFFF_FFFFL
+        if (declared < 20 || declared > size) return null
+        if (header.getInt(16) != GLB_JSON) return null
+        val binHeader = 20L + (header.getInt(12).toLong() and 0xFFFF_FFFFL)
+        if (binHeader + 8 > declared) return null
+        if (header.getInt((binHeader + 4).toInt()) != GLB_BIN) return null
+        val binLength = header.getInt(binHeader.toInt()).toLong() and 0xFFFF_FFFFL
+        if (binHeader + 8 + binLength > declared) return null
+        return GlbBin(bytes, (binHeader + 8).toInt(), binLength.toInt())
+    }
+
+    /** Groups live renderable primitives by eligible material, matching original instance names exactly. */
+    fun <T> matchLivePrimitives(
+        live: List<MtoonLivePrimitive<T>>, plan: MtoonSwapPlan
+    ): Map<Int, List<MtoonLivePrimitive<T>>> {
+        val indexByLabel = plan.eligible.values.associate { it.label to it.materialIndex }
+        return live.mapNotNull { primitive -> indexByLabel[primitive.name]?.let { it to primitive } }
+            .groupBy({ it.first }, { it.second }).toSortedMap()
+    }
+
+    fun plan(
+        root: JSONObject, descriptor: VrmMaterialDescriptor, labels: Map<Int, String>, bin: GlbBin?
+    ): MtoonSwapPlan {
+        val materials = root.optJSONArray("materials") ?: JSONArray()
+        val modelReason = modelRejection(root)
+        val uvBound = AndroidVrmMtoon.rawVrm1UvBoundMaterials(root, materials.length())
+        val eligible = linkedMapOf<Int, MtoonCustomMaterial>()
+        val rejected = linkedMapOf<Int, String>()
+        val images = linkedMapOf<Int, MtoonImageBytes>()
+        for (index in 0 until materials.length()) {
+            try {
+                if (modelReason != null) reject(modelReason)
+                val material = materials.opt(index) as? JSONObject ?: reject("malformed-material")
+                val resolved = linkedMapOf<Int, MtoonImageBytes>()
+                eligible[index] = planMaterial(
+                    root, index, material, labels[index], descriptor.materials[index], index in uvBound, bin, resolved
+                )
+                images.putAll(resolved)
+            } catch (rejection: Rejection) {
+                rejected[index] = rejection.reason
+            }
+        }
+        return MtoonSwapPlan(eligible, rejected, images)
+    }
+
+    private fun modelRejection(root: JSONObject): String? {
+        val extensions = root.opt("extensions") as? JSONObject ?: return "vrm-spec-version"
+        if ((extensions.opt("VRMC_vrm") as? JSONObject)?.opt("specVersion") != "1.0") return "vrm-spec-version"
+        val meshes = root.optJSONArray("meshes")
+        val primitives = (0 until (meshes?.length() ?: 0)).flatMap { mesh ->
+            val list = meshes?.optJSONObject(mesh)?.optJSONArray("primitives")
+            (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
+        }
+        if (extensions.has("KHR_materials_variants") ||
+            primitives.any { it.optJSONObject("extensions")?.has("KHR_materials_variants") == true }
+        ) return "material-variants"
+        val nodes = root.optJSONArray("nodes")
+        if (extensions.has("KHR_lights_punctual") ||
+            (0 until (nodes?.length() ?: 0)).any {
+                nodes?.optJSONObject(it)?.optJSONObject("extensions")?.has("KHR_lights_punctual") == true
+            }
+        ) return "lights-punctual"
+        return null
+    }
+
+    private fun planMaterial(
+        root: JSONObject,
+        index: Int,
+        material: JSONObject,
+        label: String?,
+        descriptor: VrmMaterial?,
+        uvBound: Boolean,
+        bin: GlbBin?,
+        images: MutableMap<Int, MtoonImageBytes>
+    ): MtoonCustomMaterial {
+        val extensions = optionalObject(material, "extensions") ?: reject("not-mtoon")
+        val mtoon = extensions.opt("VRMC_materials_mtoon") as? JSONObject ?: reject("not-mtoon")
+        if (mtoon.opt("specVersion") != "1.0") reject("mtoon-spec-version")
+        if (label == null || descriptor == null) reject("unlabeled")
+        val variant = when (material.opt("alphaMode")) {
+            null, "OPAQUE" -> MtoonVariant.OPAQUE
+            "MASK" -> MtoonVariant.MASKED
+            "BLEND" -> MtoonVariant.FADE
+            else -> reject("alpha-mode")
+        }
+        val pbr = optionalObject(material, "pbrMetallicRoughness")
+        if (material.has("normalTexture")) reject("normal-texture")
+        if (material.has("occlusionTexture")) reject("occlusion-texture")
+        if (pbr?.has("metallicRoughnessTexture") == true) reject("metallic-roughness-texture")
+        if (extensions.keys().asSequence().any { it !in allowedMaterialExtensions }) reject("material-extension")
+        when (val mode = mtoon.opt("outlineWidthMode")) {
+            null, "none" -> Unit
+            is String -> reject("outline")
+            else -> reject("malformed-material")
+        }
+        if (mtoon.has("uvAnimationMaskTexture")) reject("uv-animation")
+        for (key in listOf(
+            "uvAnimationScrollXSpeedFactor", "uvAnimationScrollYSpeedFactor", "uvAnimationRotationSpeedFactor"
+        )) {
+            if (scalar(mtoon, key, 0.0) != 0.0) reject("uv-animation")
+        }
+        if (variant == MtoonVariant.FADE) {
+            when (mtoon.opt("transparentWithZWrite")) {
+                null, false -> Unit
+                true -> reject("blend-zwrite")
+                else -> reject("malformed-material")
+            }
+            if (scalar(mtoon, "renderQueueOffsetNumber", 0.0) != 0.0) reject("render-queue")
+        }
+
+        val doubleSided = when (val value = material.opt("doubleSided")) {
+            null -> false
+            is Boolean -> value
+            else -> reject("malformed-material")
+        }
+        val cutoff = scalar(material, "alphaCutoff", 0.5).also { if (it < 0.0) reject("malformed-material") }
+        val strength = (optionalObject(extensions, "KHR_materials_emissive_strength")
+            ?.let { scalar(it, "emissiveStrength", 1.0) } ?: 1.0)
+            .also { if (it < 0.0) reject("malformed-material") }.toFloat()
+        val color = factor(pbr, "baseColorFactor", listOf(1.0, 1.0, 1.0, 1.0)).map { it.coerceIn(0.0, 1.0) }
+        val emission = AndroidVrmMtoon.scaleEmission(factor(material, "emissiveFactor", listOf(0.0, 0.0, 0.0)), strength)
+        val shade = factor(mtoon, "shadeColorFactor", listOf(0.0, 0.0, 0.0)).map { it.coerceIn(0.0, 1.0) }
+        val matcap = factor(mtoon, "matcapFactor", listOf(1.0, 1.0, 1.0)).map { it.coerceIn(0.0, 1.0) }
+        val rim = factor(mtoon, "parametricRimColorFactor", listOf(0.0, 0.0, 0.0)).map { it.coerceIn(0.0, 1.0) }
+
+        val infos = linkedMapOf(
+            MtoonTextureSlot.BASE_COLOR to textureInfo(pbr, "baseColorTexture"),
+            MtoonTextureSlot.SHADE_MULTIPLY to textureInfo(mtoon, "shadeMultiplyTexture"),
+            MtoonTextureSlot.SHADING_SHIFT to textureInfo(mtoon, "shadingShiftTexture"),
+            MtoonTextureSlot.EMISSIVE to textureInfo(material, "emissiveTexture"),
+            MtoonTextureSlot.RIM_MULTIPLY to textureInfo(mtoon, "rimMultiplyTexture"),
+            MtoonTextureSlot.MATCAP to textureInfo(mtoon, "matcapTexture")
+        )
+        val transformable = setOf(MtoonTextureSlot.BASE_COLOR, MtoonTextureSlot.EMISSIVE)
+        for ((slot, info) in infos) {
+            if (info != null) checkTextureInfo(info, slot in transformable)
+        }
+        textureInfo(mtoon, "outlineWidthMultiplyTexture")?.let { checkTextureInfo(it, transformable = false) }
+        if (uvBound && listOf(
+                MtoonTextureSlot.SHADE_MULTIPLY, MtoonTextureSlot.SHADING_SHIFT, MtoonTextureSlot.RIM_MULTIPLY
+            ).any { infos[it] != null }
+        ) reject("uv-bind-conflict")
+        val bindings = infos.mapNotNull { (slot, info) ->
+            info?.let { resolveTexture(root, slot, it, bin, images) }
+        }
+        checkGeometry(root, index, pinned = infos[MtoonTextureSlot.BASE_COLOR] != null ||
+            infos[MtoonTextureSlot.EMISSIVE] != null)
+
+        val shiftScale = infos[MtoonTextureSlot.SHADING_SHIFT]?.let { scalar(it, "scale", 1.0) } ?: 0.0
+        val uv = descriptor.uvBaselines
+        val uniforms = linkedMapOf(
+            "baseColorFactor" to floats(color),
+            "shadeColorFactor" to floats(shade),
+            "emissiveFactor" to floats(emission),
+            "matcapFactor" to floats(matcap),
+            "parametricRimColorFactor" to floats(rim),
+            "shadingParams" to floats(listOf(
+                scalar(mtoon, "shadingShiftFactor", 0.0), scalar(mtoon, "shadingToonyFactor", 0.9),
+                shiftScale, scalar(mtoon, "giEqualizationFactor", 0.9)
+            )),
+            "rimParams" to floats(listOf(
+                scalar(mtoon, "parametricRimFresnelPowerFactor", 5.0), scalar(mtoon, "parametricRimLiftFactor", 0.0),
+                scalar(mtoon, "rimLightingMixFactor", 1.0), if (infos[MtoonTextureSlot.MATCAP] != null) 1.0 else 0.0
+            )),
+            "lightDirection" to lightDirection.copyOf(),
+            "lightColor" to lightColor.copyOf(),
+            "ambientSkyColor" to ambientSkyColor.copyOf(),
+            "ambientGroundColor" to ambientGroundColor.copyOf(),
+            "baseColorUvMatrix" to (uv[UvSlot.BASE_COLOR]?.transform ?: UvTransform()).customMatrix(),
+            "emissiveUvMatrix" to (uv[UvSlot.EMISSIVE]?.transform ?: UvTransform()).customMatrix()
+        )
+        return MtoonCustomMaterial(
+            materialIndex = index,
+            label = label,
+            variant = variant,
+            maskThreshold = if (variant == MtoonVariant.MASKED) cutoff.coerceIn(0.0, 1.0).toFloat() else null,
+            doubleSided = doubleSided,
+            uniforms = uniforms,
+            textures = bindings
+        )
+    }
+
+    private fun checkTextureInfo(info: JSONObject, transformable: Boolean) {
+        if (integer(info, "texCoord", 0) != 0) reject("tex-coord")
+        val extensions = optionalObject(info, "extensions") ?: return
+        for (key in extensions.keys()) {
+            if (key != TRANSFORM) reject("texture-extension")
+        }
+        val transform = optionalObject(extensions, TRANSFORM) ?: return
+        if (integer(transform, "texCoord", 0) != 0) reject("tex-coord")
+        val values = AndroidVrmMtoon.readTransform(transform) ?: reject("malformed-material")
+        if (!transformable && (values.scale.any { it != 1.0 } || values.offset.any { it != 0.0 } ||
+            values.rotation != 0.0)
+        ) reject("texture-transform")
+    }
+
+    private fun resolveTexture(
+        root: JSONObject, slot: MtoonTextureSlot, info: JSONObject, bin: GlbBin?, images: MutableMap<Int, MtoonImageBytes>
+    ): MtoonTextureBinding {
+        val textures = root.optJSONArray("textures")
+        val texture = index(info.opt("index"), textures?.length() ?: 0)?.let { textures?.opt(it) as? JSONObject }
+            ?: reject("invalid-texture")
+        if ((texture.opt("extensions") as? JSONObject)?.length()?.let { it > 0 } == true ||
+            (texture.has("extensions") && texture.opt("extensions") !is JSONObject)
+        ) reject("texture-extension")
+        val imageCount = root.optJSONArray("images")?.length() ?: 0
+        val image = index(texture.opt("source"), imageCount) ?: reject("invalid-texture")
+        val sampler = if (!texture.has("sampler")) MtoonSampler() else {
+            val samplers = root.optJSONArray("samplers")
+            val row = index(texture.opt("sampler"), samplers?.length() ?: 0)
+                ?.let { samplers?.opt(it) as? JSONObject } ?: reject("invalid-sampler")
+            fun <E> code(key: String, values: Array<E>, gl: (E) -> Int, default: E): E {
+                if (!row.has(key)) return default
+                val value = index(row.opt(key), Int.MAX_VALUE) ?: reject("invalid-sampler")
+                return values.firstOrNull { gl(it) == value } ?: reject("invalid-sampler")
+            }
+            MtoonSampler(
+                code("wrapS", MtoonWrap.values(), MtoonWrap::gl, MtoonWrap.REPEAT),
+                code("wrapT", MtoonWrap.values(), MtoonWrap::gl, MtoonWrap.REPEAT),
+                code("magFilter", MtoonMagFilter.values(), MtoonMagFilter::gl, MtoonMagFilter.LINEAR),
+                code("minFilter", MtoonMinFilter.values(), MtoonMinFilter::gl, MtoonMinFilter.LINEAR_MIPMAP_LINEAR)
+            )
+        }
+        if (image !in images) images[image] = resolveImage(root, image, bin)
+        return MtoonTextureBinding(slot, image, sampler)
+    }
+
+    fun resolveImage(root: JSONObject, imageIndex: Int, bin: GlbBin?): MtoonImageBytes {
+        val image = root.optJSONArray("images")?.opt(imageIndex) as? JSONObject ?: reject("invalid-image")
+        val uri = image.opt("uri")
+        val hasView = image.has("bufferView")
+        if ((uri == null) == !hasView) reject("invalid-image")
+        val declaredMime = image.opt("mimeType")
+        val resolved = if (uri != null) {
+            if (uri !is String) reject("invalid-image")
+            if (!uri.startsWith("data:")) reject("image-uri")
+            val match = dataUri.matchEntire(uri) ?: reject("image-data-uri")
+            val bytes = decodeBase64(match.groupValues[2]) ?: reject("image-data-uri")
+            if (declaredMime != null && declaredMime != match.groupValues[1]) reject("image-mime")
+            MtoonImageBytes(bytes, 0, bytes.size, match.groupValues[1], "data-uri")
+        } else {
+            if (declaredMime != "image/png" && declaredMime != "image/jpeg") reject("image-mime")
+            val views = root.optJSONArray("bufferViews")
+            val view = index(image.opt("bufferView"), views?.length() ?: 0)
+                ?.let { views?.opt(it) as? JSONObject } ?: reject("buffer-bounds")
+            if (index(view.opt("buffer"), Int.MAX_VALUE) != 0) reject("buffer-bounds")
+            val buffer = root.optJSONArray("buffers")?.opt(0) as? JSONObject ?: reject("buffer-bounds")
+            if (buffer.has("uri") || bin == null) reject("buffer-bounds")
+            val bufferLength = size(buffer.opt("byteLength")) ?: reject("buffer-bounds")
+            val offset = if (view.has("byteOffset")) size(view.opt("byteOffset")) ?: reject("buffer-bounds") else 0L
+            val length = size(view.opt("byteLength")) ?: reject("buffer-bounds")
+            if (bufferLength > bin.length || length == 0L || offset + length > bufferLength) reject("buffer-bounds")
+            MtoonImageBytes(bin.bytes, bin.offset + offset.toInt(), length.toInt(), declaredMime as String, "bufferView")
+        }
+        val magic = if (resolved.mimeType == "image/png") pngMagic else jpegMagic
+        if (resolved.length < magic.size ||
+            magic.indices.any { resolved.bytes[resolved.offset + it] != magic[it] }
+        ) reject("image-signature")
+        return resolved
+    }
+
+    private fun checkGeometry(root: JSONObject, materialIndex: Int, pinned: Boolean) {
+        val meshes = root.optJSONArray("meshes")
+        val accessors = root.optJSONArray("accessors")
+        val accessorCount = accessors?.length() ?: 0
+        var referenced = false
+        for (mesh in 0 until (meshes?.length() ?: 0)) {
+            val primitives = meshes?.optJSONObject(mesh)?.optJSONArray("primitives") ?: continue
+            for (p in 0 until primitives.length()) {
+                val primitive = primitives.optJSONObject(p) ?: continue
+                if (!primitive.has("material") || index(primitive.opt("material"), Int.MAX_VALUE) != materialIndex) {
+                    continue
+                }
+                referenced = true
+                if (primitive.has("mode") && index(primitive.opt("mode"), Int.MAX_VALUE) != 4) reject("primitive-mode")
+                val attributes = primitive.opt("attributes") as? JSONObject ?: reject("missing-attribute")
+                val position = index(attributes.opt("POSITION"), accessorCount) ?: reject("missing-attribute")
+                val normal = index(attributes.opt("NORMAL"), accessorCount) ?: reject("missing-attribute")
+                val uv = index(attributes.opt("TEXCOORD_0"), accessorCount) ?: reject("missing-attribute")
+                if (position == normal || position == uv || normal == uv) reject("invalid-attribute")
+                for ((accessor, type) in listOf(position to "VEC3", normal to "VEC3", uv to "VEC2")) {
+                    if ((accessors?.opt(accessor) as? JSONObject)?.opt("type") != type) reject("invalid-attribute")
+                }
+                if (!pinned && attributes.keys().asSequence().any { it.startsWith("TEXCOORD_") && it != "TEXCOORD_0" }) {
+                    reject("extra-uv-set")
+                }
+            }
+        }
+        if (!referenced) reject("unreferenced")
+    }
+
+    private fun textureInfo(owner: JSONObject?, key: String): JSONObject? {
+        if (owner == null || !owner.has(key)) return null
+        return owner.opt(key) as? JSONObject ?: reject("invalid-texture")
+    }
+
+    private fun optionalObject(owner: JSONObject?, key: String): JSONObject? {
+        if (owner == null || !owner.has(key)) return null
+        return owner.opt(key) as? JSONObject ?: reject("malformed-material")
+    }
+
+    private fun scalar(owner: JSONObject, key: String, default: Double): Double {
+        if (!owner.has(key)) return default
+        return (owner.opt(key) as? Number)?.toDouble()?.takeIf { it.isFiniteFloat() } ?: reject("malformed-material")
+    }
+
+    private fun integer(owner: JSONObject, key: String, default: Int): Int {
+        if (!owner.has(key)) return default
+        return index(owner.opt(key), Int.MAX_VALUE) ?: reject("malformed-material")
+    }
+
+    private fun factor(owner: JSONObject?, key: String, default: List<Double>): List<Double> {
+        if (owner == null || !owner.has(key)) return default
+        val values = owner.opt(key) as? JSONArray ?: reject("malformed-material")
+        if (values.length() != default.size) reject("malformed-material")
+        return List(default.size) {
+            (values.opt(it) as? Number)?.toDouble()?.takeIf { value -> value.isFiniteFloat() }
+                ?: reject("malformed-material")
+        }
+    }
+
+    private fun floats(values: List<Double>): FloatArray = FloatArray(values.size) { values[it].toFloat() }
+
+    /** A non-negative integral JSON number below [limit]. */
+    private fun index(value: Any?, limit: Int): Int? {
+        val number = (value as? Number)?.toDouble() ?: return null
+        if (!number.isFinite() || number < 0 || number != floor(number) || number >= limit) return null
+        return number.toInt()
+    }
+
+    /** A non-negative integral byte count/offset that fits a JVM array. */
+    private fun size(value: Any?): Long? {
+        val number = (value as? Number)?.toDouble() ?: return null
+        if (!number.isFinite() || number < 0 || number != floor(number) || number > MAX_EXACT_INTEGER) return null
+        return number.toLong().takeIf { it <= Int.MAX_VALUE }
+    }
+
+    private const val BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+    /** Strict canonical RFC 4648 base64 (padding required, no whitespace). */
+    fun decodeBase64(text: String): ByteArray? {
+        if (text.isEmpty() || text.length % 4 != 0) return null
+        val padding = when {
+            text.endsWith("==") -> 2
+            text.endsWith("=") -> 1
+            else -> 0
+        }
+        val output = ByteArray(text.length / 4 * 3 - padding)
+        var buffer = 0
+        var bits = 0
+        var written = 0
+        for (i in 0 until text.length - padding) {
+            val value = BASE64.indexOf(text[i])
+            if (value < 0) return null
+            buffer = (buffer shl 6) or value
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                output[written++] = (buffer shr bits).toByte()
+                buffer = buffer and ((1 shl bits) - 1)
+            }
+        }
+        return if (buffer == 0 && written == output.size) output else null
     }
 }

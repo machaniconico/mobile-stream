@@ -2,12 +2,17 @@
 #import "BroadcastVrmMtoon.h"
 
 #import <CoreFoundation/CoreFoundation.h>
+#import <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +29,8 @@
 #include <filament/Renderer.h>
 #include <filament/Scene.h>
 #include <filament/SwapChain.h>
+#include <filament/Texture.h>
+#include <filament/TextureSampler.h>
 #include <filament/TransformManager.h>
 #include <filament/View.h>
 #include <filament/Viewport.h>
@@ -106,6 +113,7 @@ struct PreparedModel {
     VrmDescriptor descriptor;
     std::unordered_map<uint32_t, std::string> lookupNames;
     mtoon::Labels materialLookupNames;
+    NSDictionary *gltf = nil;
 };
 
 struct PoseRotation {
@@ -352,6 +360,7 @@ static bool prepareModel(NSData *source, PreparedModel &prepared, NSString **err
     }
 
     prepared.materialLookupNames = mtoon::assignLabels(root, prepared.descriptor.materials);
+    prepared.gltf = mtoon::sourceForCustomSwap(root, prepared.materialLookupNames);
     if (prepared.lookupNames.empty() && prepared.materialLookupNames.empty()) {
         prepared.data = source;
         return true;
@@ -465,8 +474,11 @@ static CGImageRef createImage(const std::vector<uint8_t> &pixels) {
 
 class FilamentVrmMaterialWriter : public mtoon::Writer {
 public:
-    explicit FilamentVrmMaterialWriter(filament::MaterialInstance *instance) : _instance(instance) {}
+    explicit FilamentVrmMaterialWriter(
+            filament::MaterialInstance *instance, mtoon::WriterMode mode = mtoon::WriterMode::Ubershader)
+        : _instance(instance), _mode(mode) {}
 
+    mtoon::WriterMode mode() const override { return _mode; }
     std::string label() const override { return _instance->getName(); }
     bool unlit() const override { return _instance->getMaterial()->getShading() == filament::Shading::UNLIT; }
     bool masked() const override { return _instance->getMaterial()->getBlendingMode() == filament::BlendingMode::MASKED; }
@@ -486,11 +498,154 @@ public:
     void setEmission(const mtoon::Parameter &value) override {
         _instance->setParameter("emissiveFactor", float3{value[0], value[1], value[2]});
     }
+    void setVector(const char *name, const mtoon::Parameter &value, size_t count) override {
+        if (count == 4) {
+            _instance->setParameter(name, filament::math::float4{value[0], value[1], value[2], value[3]});
+        } else {
+            _instance->setParameter(name, float3{value[0], value[1], value[2]});
+        }
+    }
     void setMaskThreshold(float value) override { _instance->setMaskThreshold(value); }
 
 private:
     filament::MaterialInstance *_instance;
+    mtoon::WriterMode _mode;
 };
+
+struct CustomMtoonBinding {
+    RenderableManager::Instance renderable;
+    size_t primitive = 0;
+    filament::MaterialInstance *original = nullptr;
+    filament::MaterialInstance *replacement = nullptr;
+};
+
+// Per-model resources owned by the optional custom MToon swap (the asset owns the originals).
+struct CustomMtoonSwap {
+    std::map<NSUInteger, filament::MaterialInstance *> instances;
+    std::map<NSUInteger, mtoon::CustomMaterial> materials;
+    std::unordered_set<std::string> labels;
+    std::vector<filament::Texture *> textures;
+    std::vector<CustomMtoonBinding> bindings;
+};
+
+static filament::TextureSampler::WrapMode filamentWrap(mtoon::Wrap wrap) {
+    switch (wrap) {
+        case mtoon::Wrap::ClampToEdge: return filament::TextureSampler::WrapMode::CLAMP_TO_EDGE;
+        case mtoon::Wrap::MirroredRepeat: return filament::TextureSampler::WrapMode::MIRRORED_REPEAT;
+        case mtoon::Wrap::Repeat: break;
+    }
+    return filament::TextureSampler::WrapMode::REPEAT;
+}
+
+static filament::TextureSampler filamentSampler(const mtoon::Sampler &sampler) {
+    // mtoon::MinFilter / MagFilter enumerators share Filament's ordinal values.
+    return filament::TextureSampler(
+            static_cast<filament::TextureSampler::MinFilter>(sampler.minFilter),
+            static_cast<filament::TextureSampler::MagFilter>(sampler.magFilter),
+            filamentWrap(sampler.wrapS),
+            filamentWrap(sampler.wrapT),
+            filament::TextureSampler::WrapMode::REPEAT);
+}
+
+// The CGImageSource borrows the plan's bytes; callers release it before the plan goes away.
+static CGImageSourceRef createImageSource(const mtoon::ImageBytes &image) {
+    NSData *bytes = [NSData dataWithBytesNoCopy:const_cast<uint8_t *>(image.bytes())
+                                         length:image.length
+                                   freeWhenDone:NO];
+    NSString *hint = image.mimeType == "image/png" ? @"public.png" : @"public.jpeg";
+    CGImageSourceRef source = CGImageSourceCreateWithData(
+            (__bridge CFDataRef)bytes,
+            (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageSourceTypeIdentifierHint: hint});
+    if (source && (!CGImageSourceGetType(source) ||
+            ![(__bridge NSString *)CGImageSourceGetType(source) isEqualToString:hint])) {
+        CFRelease(source);
+        return nullptr;
+    }
+    return source;
+}
+
+// Reads pixel bounds from the container header only (no full decode).
+static bool imageBounds(const mtoon::ImageBytes &image, uint32_t &width, uint32_t &height) {
+    CGImageSourceRef source = createImageSource(image);
+    if (!source) return false;
+    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(
+            source, 0, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageSourceShouldCache: @NO}));
+    CFRelease(source);
+    NSNumber *pixelWidth = numberValue(properties[(__bridge NSString *)kCGImagePropertyPixelWidth]);
+    NSNumber *pixelHeight = numberValue(properties[(__bridge NSString *)kCGImagePropertyPixelHeight]);
+    if (!pixelWidth || !pixelHeight || pixelWidth.longLongValue <= 0 || pixelHeight.longLongValue <= 0 ||
+            pixelWidth.longLongValue > UINT16_MAX || pixelHeight.longLongValue > UINT16_MAX) {
+        return false;
+    }
+    width = static_cast<uint32_t>(pixelWidth.unsignedIntValue);
+    height = static_cast<uint32_t>(pixelHeight.unsignedIntValue);
+    return true;
+}
+
+// Decodes to straight (non-premultiplied) RGBA8, top row first, matching glTF/Android upload layout.
+// 8-bit RGBA/RGBX images with unassociated alpha (the usual PNG/JPEG decode) are copied verbatim.
+// Anything else is rasterized through CGBitmapContext, which only supports premultiplied 8-bit RGBA,
+// and then un-premultiplied: exact for opaque texels, rounding-limited for translucent ones.
+static bool decodeStraightRgba(const mtoon::ImageBytes &image, uint32_t width, uint32_t height, uint8_t *pixels) {
+    CGImageSourceRef source = createImageSource(image);
+    if (!source) return false;
+    CGImageRef decoded = CGImageSourceCreateImageAtIndex(
+            source, 0, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES});
+    CFRelease(source);
+    if (!decoded) return false;
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    bool ok = CGImageGetWidth(decoded) == width && CGImageGetHeight(decoded) == height;
+    CGColorSpaceRef space = CGImageGetColorSpace(decoded);
+    const bool rgb = space && CGColorSpaceGetModel(space) == kCGColorSpaceModelRGB;
+    const CGBitmapInfo info = CGImageGetBitmapInfo(decoded);
+    const uint32_t byteOrder = static_cast<uint32_t>(info) & static_cast<uint32_t>(kCGBitmapByteOrderMask);
+    const CGImageAlphaInfo alpha = CGImageGetAlphaInfo(decoded);
+    const bool straight = alpha == kCGImageAlphaLast || alpha == kCGImageAlphaNoneSkipLast;
+    if (ok && rgb && straight && CGImageGetBitsPerComponent(decoded) == 8 && CGImageGetBitsPerPixel(decoded) == 32 &&
+            !(static_cast<uint32_t>(info) & static_cast<uint32_t>(kCGBitmapFloatComponents)) &&
+            (byteOrder == static_cast<uint32_t>(kCGBitmapByteOrderDefault) ||
+             byteOrder == static_cast<uint32_t>(kCGBitmapByteOrder32Big))) {
+        CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(decoded));
+        const size_t sourceRowBytes = CGImageGetBytesPerRow(decoded);
+        ok = data && sourceRowBytes >= rowBytes &&
+                static_cast<size_t>(CFDataGetLength(data)) >= sourceRowBytes * (height - 1) + rowBytes;
+        if (ok) {
+            const uint8_t *bytes = CFDataGetBytePtr(data);
+            for (uint32_t row = 0; row < height; ++row) {
+                memcpy(pixels + row * rowBytes, bytes + row * sourceRowBytes, rowBytes);
+            }
+            if (alpha == kCGImageAlphaNoneSkipLast) {
+                for (size_t index = 3; index < rowBytes * height; index += 4) pixels[index] = 255;
+            }
+        }
+        if (data) CFRelease(data);
+        CGImageRelease(decoded);
+        return ok;
+    }
+    if (ok) {
+        CGColorSpaceRef target = rgb ? CGColorSpaceRetain(space) : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context = CGBitmapContextCreate(
+                pixels, width, height, 8, rowBytes, target,
+                static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+        CGColorSpaceRelease(target);
+        ok = context != nullptr;
+        if (context) {
+            CGContextSetBlendMode(context, kCGBlendModeCopy);
+            CGContextDrawImage(context, CGRectMake(0, 0, width, height), decoded);
+            CGContextRelease(context);
+            for (size_t index = 0; index < rowBytes * height; index += 4) {
+                const uint32_t a = pixels[index + 3];
+                if (a == 0 || a == 255) continue;
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    pixels[index + channel] = static_cast<uint8_t>(
+                            std::min<uint32_t>(255, (pixels[index + channel] * 255u + a / 2) / a));
+                }
+            }
+        }
+    }
+    CGImageRelease(decoded);
+    return ok;
+}
 
 class FilamentSession {
 public:
@@ -547,6 +702,7 @@ public:
     ~FilamentSession() {
         destroyModel();
         if (!_engine) return;
+        destroyCustomMaterials();
         _engine->flushAndWait();
         if (_resourceLoader) delete _resourceLoader;
         if (_assetLoader) AssetLoader::destroy(&_assetLoader);
@@ -658,28 +814,59 @@ private:
             resolvedEntities[entry.first] = entity;
         }
 
+        std::unique_ptr<CustomMtoonSwap> nextSwap;
+        std::unique_ptr<mtoon::Runtime> nextRuntime;
+        if (!prepared.materialLookupNames.empty() && nextAsset->getInstance()) {
+            auto *instance = nextAsset->getInstance();
+            auto *originals = instance->getMaterialInstances();
+            const size_t count = instance->getMaterialInstanceCount();
+            // Optional custom MToon swap: staged first, committed atomically, never fails the model load.
+            nextSwap = stageCustomMtoon(prepared, nextAsset);
+            if (nextSwap) {
+                try {
+                    std::vector<std::unique_ptr<mtoon::Writer>> writers;
+                    for (size_t index = 0; index < count; ++index) {
+                        if (originals[index] && nextSwap->labels.count(originals[index]->getName()) == 0) {
+                            writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(originals[index]));
+                        }
+                    }
+                    for (const auto &entry : nextSwap->instances) {
+                        writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(
+                                entry.second, mtoon::WriterMode::CustomMtoon));
+                    }
+                    nextRuntime = std::make_unique<mtoon::Runtime>(
+                            prepared.descriptor.materials, prepared.materialLookupNames, std::move(writers),
+                            nextSwap->materials);
+                    commitCustomMtoon(*nextSwap);
+                } catch (...) {
+                    nextRuntime.reset();
+                    // If a restore failed, keep the swap model-owned so destroyModel frees it after destroyAsset.
+                    if (rollbackCustomMtoon(*nextSwap)) nextSwap.reset();
+                }
+            }
+            if (!nextRuntime) {
+                std::vector<std::unique_ptr<mtoon::Writer>> writers;
+                writers.reserve(count);
+                for (size_t index = 0; index < count; ++index) {
+                    if (originals[index]) writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(originals[index]));
+                }
+                nextRuntime = std::make_unique<mtoon::Runtime>(
+                        prepared.descriptor.materials, prepared.materialLookupNames, std::move(writers));
+            }
+        }
+
         _scene->addEntities(nextAsset->getRenderableEntities(), nextAsset->getRenderableEntityCount());
         _scene->addEntities(nextAsset->getLightEntities(), nextAsset->getLightEntityCount());
         _descriptor = std::move(prepared.descriptor);
         _entitiesByNode = std::move(resolvedEntities);
         _asset = nextAsset;
+        _materialRuntime = std::move(nextRuntime);
+        _customSwap = std::move(nextSwap);
         _loadedModelKey = utf8String(modelURL.path);
         cacheRestTransforms();
         configureCamera();
         if (_asset->getInstance() && _asset->getInstance()->getAnimator()) {
             _asset->getInstance()->getAnimator()->updateBoneMatrices();
-        }
-        if (!prepared.materialLookupNames.empty() && _asset->getInstance()) {
-            auto *instance = _asset->getInstance();
-            auto *materials = instance->getMaterialInstances();
-            std::vector<std::unique_ptr<mtoon::Writer>> writers;
-            const size_t count = instance->getMaterialInstanceCount();
-            writers.reserve(count);
-            for (size_t index = 0; index < count; ++index) {
-                if (materials[index]) writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(materials[index]));
-            }
-            _materialRuntime = std::make_unique<mtoon::Runtime>(
-                    _descriptor.materials, prepared.materialLookupNames, std::move(writers));
         }
         _asset->releaseSourceData();
         return true;
@@ -692,6 +879,8 @@ private:
             _scene->removeEntities(_asset->getLightEntities(), _asset->getLightEntityCount());
             _assetLoader->destroyAsset(_asset);
         }
+        if (_customSwap) destroyCustomResources(*_customSwap);
+        _customSwap.reset();
         _asset = nullptr;
         _loadedModelKey.clear();
         _descriptor = {};
@@ -700,6 +889,218 @@ private:
         _rootEntity = {};
         _rootRestTransform = {};
         _modelHeight = 1.0f;
+    }
+
+    // Plans and stages replacement instances, textures, samplers, and uniforms without touching any
+    // renderable. Returns null (after freeing anything it created) whenever the swap cannot be staged.
+    std::unique_ptr<CustomMtoonSwap> stageCustomMtoon(const PreparedModel &prepared, FilamentAsset *model) {
+        auto swap = std::make_unique<CustomMtoonSwap>();
+        try {
+            const auto bin = mtoon::locateGlbBin(prepared.data);
+            const mtoon::SwapPlan plan = mtoon::planCustomSwap(
+                    prepared.gltf, prepared.descriptor.materials, prepared.materialLookupNames, bin);
+            if (plan.eligible.empty()) return nullptr;
+            RenderableManager &renderableManager = _engine->getRenderableManager();
+            std::vector<mtoon::LivePrimitive<RenderableManager::Instance>> live;
+            const Entity *entities = model->getRenderableEntities();
+            for (size_t entity = 0; entity < model->getRenderableEntityCount(); ++entity) {
+                const RenderableManager::Instance instance = renderableManager.getInstance(entities[entity]);
+                if (!instance) continue;
+                for (size_t primitive = 0; primitive < renderableManager.getPrimitiveCount(instance); ++primitive) {
+                    filament::MaterialInstance *original = renderableManager.getMaterialInstanceAt(instance, primitive);
+                    if (original) live.push_back({instance, primitive, original->getName()});
+                }
+            }
+            const auto matches = mtoon::matchLivePrimitives(live, plan);
+            if (matches.empty()) return nullptr;
+            std::map<NSUInteger, mtoon::CustomMaterial> materials;
+            for (const auto &entry : plan.eligible) {
+                if (matches.count(entry.first) > 0) materials.insert(entry);
+            }
+            const auto textures = stageCustomTextures(plan, materials, *swap);
+            filament::Texture *white = whiteTexture();
+            if (!white) return discardCustomSwap(*swap);
+            for (const auto &entry : materials) {
+                const mtoon::CustomMaterial &material = entry.second;
+                filament::Material *shader = customMaterial(material.variant);
+                if (!shader) return discardCustomSwap(*swap);
+                filament::MaterialInstance *instance = shader->createInstance(material.label.c_str());
+                if (!instance) return discardCustomSwap(*swap);
+                swap->instances[entry.first] = instance;
+                for (const auto &uniform : material.uniforms) {
+                    const char *name = uniform.first.c_str();
+                    const std::vector<float> &values = uniform.second;
+                    switch (values.size()) {
+                        case 3: instance->setParameter(name, float3{values[0], values[1], values[2]}); break;
+                        case 4:
+                            instance->setParameter(name, filament::math::float4{values[0], values[1], values[2], values[3]});
+                            break;
+                        case 9:
+                            instance->setParameter(name, filament::math::mat3f{
+                                    float3{values[0], values[1], values[2]},
+                                    float3{values[3], values[4], values[5]},
+                                    float3{values[6], values[7], values[8]}});
+                            break;
+                        default: return discardCustomSwap(*swap);
+                    }
+                }
+                for (size_t slot = 0; slot < mtoon::textureSlotParameters.size(); ++slot) {
+                    const char *parameter = mtoon::textureSlotParameters[slot];
+                    const auto binding = std::find_if(material.textures.begin(), material.textures.end(),
+                            [slot](const mtoon::TextureBinding &row) { return static_cast<size_t>(row.slot) == slot; });
+                    if (binding == material.textures.end()) {
+                        instance->setParameter(parameter, white, filament::TextureSampler{});
+                    } else {
+                        instance->setParameter(parameter, textures.at(binding->key()), filamentSampler(binding->sampler));
+                    }
+                }
+                if (material.maskThreshold) instance->setMaskThreshold(*material.maskThreshold);
+                instance->setDoubleSided(material.doubleSided);
+                instance->setCullingMode(material.doubleSided
+                        ? filament::MaterialInstance::CullingMode::NONE
+                        : filament::MaterialInstance::CullingMode::BACK);
+                swap->labels.insert(material.label);
+                swap->materials.emplace(entry.first, material);
+            }
+            for (const auto &entry : matches) {
+                filament::MaterialInstance *replacement = swap->instances.at(entry.first);
+                for (const auto &primitive : entry.second) {
+                    swap->bindings.push_back({
+                            primitive.renderable,
+                            primitive.primitive,
+                            renderableManager.getMaterialInstanceAt(primitive.renderable, primitive.primitive),
+                            replacement});
+                }
+            }
+            return swap;
+        } catch (...) {
+            return discardCustomSwap(*swap);
+        }
+    }
+
+    // Preflights every texture's bounds against the per-model budget before any full decode.
+    std::map<mtoon::TextureKey, filament::Texture *> stageCustomTextures(
+            const mtoon::SwapPlan &plan,
+            const std::map<NSUInteger, mtoon::CustomMaterial> &materials,
+            CustomMtoonSwap &swap) {
+        struct Request {
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t levels = 1;
+        };
+        const size_t maximumSize = filament::Texture::getMaxTextureSize(*_engine, filament::Texture::Sampler::SAMPLER_2D);
+        std::map<mtoon::TextureKey, Request> requests;
+        uint64_t budget = 0;
+        for (const auto &entry : mtoon::SwapPlan::textureRequests(materials)) {
+            Request request;
+            if (!imageBounds(plan.images.at(entry.first.image), request.width, request.height) ||
+                    request.width > maximumSize || request.height > maximumSize) {
+                throw std::runtime_error("Custom MToon texture bounds are invalid");
+            }
+            request.levels = entry.second ? mtoon::mipLevels(request.width, request.height) : 1;
+            budget += mtoon::textureBytes(request.width, request.height, request.levels);
+            if (budget > mtoon::textureBudgetBytes) throw std::runtime_error("Custom MToon textures exceed the budget");
+            requests.emplace(entry.first, request);
+        }
+        std::map<mtoon::TextureKey, filament::Texture *> textures;
+        for (const auto &entry : requests) {
+            const Request &request = entry.second;
+            const size_t size = static_cast<size_t>(request.width) * request.height * 4;
+            std::unique_ptr<uint8_t, decltype(&free)> pixels(static_cast<uint8_t *>(malloc(size)), &free);
+            if (!pixels || !decodeStraightRgba(plan.images.at(entry.first.image), request.width, request.height, pixels.get())) {
+                throw std::runtime_error("Custom MToon texture could not be decoded");
+            }
+            filament::Texture *texture = filament::Texture::Builder()
+                    .width(request.width)
+                    .height(request.height)
+                    .levels(static_cast<uint8_t>(request.levels))
+                    .sampler(filament::Texture::Sampler::SAMPLER_2D)
+                    .format(entry.first.srgb ? filament::Texture::InternalFormat::SRGB8_A8
+                                             : filament::Texture::InternalFormat::RGBA8)
+                    .usage(request.levels > 1
+                            ? filament::Texture::Usage::DEFAULT | filament::Texture::Usage::GEN_MIPMAPPABLE
+                            : filament::Texture::Usage::DEFAULT)
+                    .build(*_engine);
+            if (!texture) throw std::runtime_error("Custom MToon texture could not be created");
+            swap.textures.push_back(texture);
+            texture->setImage(*_engine, 0, PixelBufferDescriptor(
+                    pixels.release(), size, PixelDataFormat::RGBA, PixelDataType::UBYTE,
+                    [](void *buffer, size_t, void *) { free(buffer); }));
+            if (request.levels > 1) texture->generateMipmaps(*_engine);
+            textures.emplace(entry.first, texture);
+        }
+        return textures;
+    }
+
+    void commitCustomMtoon(const CustomMtoonSwap &swap) {
+        RenderableManager &renderableManager = _engine->getRenderableManager();
+        for (const CustomMtoonBinding &binding : swap.bindings) {
+            renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement);
+        }
+    }
+
+    // Restores the original bindings before any replacement instance or texture is freed. Returns false (freeing
+    // nothing) when a restore failed, since a replacement may still be bound to a live renderable.
+    bool rollbackCustomMtoon(CustomMtoonSwap &swap) {
+        RenderableManager &renderableManager = _engine->getRenderableManager();
+        return mtoon::rollbackCustomBindings(swap.bindings, [&renderableManager](const CustomMtoonBinding &binding) {
+            if (!binding.renderable.isValid() || !binding.original) return false;
+            renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.original);
+            return renderableManager.getMaterialInstanceAt(binding.renderable, binding.primitive) == binding.original;
+        }, [this, &swap] { destroyCustomResources(swap); });
+    }
+
+    std::unique_ptr<CustomMtoonSwap> discardCustomSwap(CustomMtoonSwap &swap) {
+        destroyCustomResources(swap);
+        return nullptr;
+    }
+
+    void destroyCustomResources(CustomMtoonSwap &swap) {
+        for (const auto &entry : swap.instances) _engine->destroy(entry.second);
+        for (filament::Texture *texture : swap.textures) _engine->destroy(texture);
+        swap.instances.clear();
+        swap.materials.clear();
+        swap.labels.clear();
+        swap.textures.clear();
+        swap.bindings.clear();
+    }
+
+    void destroyCustomMaterials() {
+        for (filament::Material *&material : _customMaterials) {
+            if (material) _engine->destroy(material);
+            material = nullptr;
+        }
+        if (_customWhiteTexture) _engine->destroy(_customWhiteTexture);
+        _customWhiteTexture = nullptr;
+    }
+
+    filament::Material *customMaterial(mtoon::Variant variant) {
+        filament::Material *&cached = _customMaterials[static_cast<size_t>(variant)];
+        if (cached) return cached;
+        NSString *name = [NSString stringWithFormat:@"vrm_mtoon_%s", mtoon::variantNames[static_cast<size_t>(variant)]];
+        NSURL *url = [[NSBundle bundleForClass:BroadcastVrmRendererBridge.class] URLForResource:name
+                                                                                withExtension:@"filamat"];
+        NSData *payload = url ? [NSData dataWithContentsOfURL:url options:0 error:nil] : nil;
+        if (payload.length == 0) return nullptr;
+        cached = filament::Material::Builder().package(payload.bytes, payload.length).build(*_engine);
+        return cached;
+    }
+
+    filament::Texture *whiteTexture() {
+        if (_customWhiteTexture) return _customWhiteTexture;
+        _customWhiteTexture = filament::Texture::Builder()
+                .width(1)
+                .height(1)
+                .levels(1)
+                .sampler(filament::Texture::Sampler::SAMPLER_2D)
+                .format(filament::Texture::InternalFormat::RGBA8)
+                .build(*_engine);
+        if (_customWhiteTexture) {
+            static const uint8_t white[4] = {255, 255, 255, 255};
+            _customWhiteTexture->setImage(*_engine, 0, PixelBufferDescriptor(
+                    white, sizeof(white), PixelDataFormat::RGBA, PixelDataType::UBYTE));
+        }
+        return _customWhiteTexture;
     }
 
     void cacheRestTransforms() {
@@ -875,6 +1276,9 @@ private:
     std::string _loadedModelKey;
     VrmDescriptor _descriptor;
     std::unique_ptr<mtoon::Runtime> _materialRuntime;
+    std::unique_ptr<CustomMtoonSwap> _customSwap;
+    std::array<filament::Material *, 3> _customMaterials{};
+    filament::Texture *_customWhiteTexture = nullptr;
     std::unordered_map<uint32_t, Entity> _entitiesByNode;
     std::unordered_map<uint32_t, mat4f> _restTransforms;
     Entity _rootEntity{};
