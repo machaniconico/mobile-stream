@@ -1276,6 +1276,20 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                 outputRightEye = NativeRigPoint(x: refinedRight.x, y: rightEye.y, confidence: confidence)
             }
         }
+        var outputMouthCenter = mouthCenter
+        if let leftSeed = outputLeftEye, let rightSeed = outputRightEye,
+           let refined = LiveCasterStillImageAnchorRefiner.refine(
+               pixels: pixels, width: width, height: height,
+               leftEye: .init(x: leftSeed.x, y: leftSeed.y),
+               rightEye: .init(x: rightSeed.x, y: rightSeed.y),
+               mouthCenter: .init(x: mouthCenter.x, y: mouthCenter.y),
+               foregroundBoundsHeight: bounds?.height,
+               premultipliedAlpha: true
+           ) {
+            outputLeftEye = NativeRigPoint(x: refined.leftEye.x, y: refined.leftEye.y, confidence: confidence)
+            outputRightEye = NativeRigPoint(x: refined.rightEye.x, y: refined.rightEye.y, confidence: confidence)
+            outputMouthCenter = NativeRigPoint(x: refined.mouthCenter.x, y: refined.mouthCenter.y, confidence: confidence)
+        }
         return [
             "confidence": confidence,
             "source": "pixel-features",
@@ -1286,7 +1300,7 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
             ).dictionary(),
             "leftEye": outputLeftEye?.withConfidence(confidence).dictionary() ?? NSNull(),
             "rightEye": outputRightEye?.withConfidence(confidence).dictionary() ?? NSNull(),
-            "mouthCenter": mouthCenter.withConfidence(confidence).dictionary(),
+            "mouthCenter": outputMouthCenter.withConfidence(confidence).dictionary(),
             "hairLineY": clamp01(max(activeBounds.top, eyeLine.y - eyeMouthGap * 0.85)),
             "shoulderLineY": clamp01(min(activeBounds.bottom, mouthLine.y + eyeMouthGap * 1.45))
         ]

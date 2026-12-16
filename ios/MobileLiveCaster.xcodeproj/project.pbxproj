@@ -77,6 +77,7 @@
 		C20100000000000000000024 /* BroadcastLayeredRigMetalBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */; };
 		C20100000000000000000026 /* LiveCasterLayeredRigPackageStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */; };
 		C20100000000000000000030 /* LiveCasterLayeredRigZipExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000031 /* LiveCasterLayeredRigZipExtractor.swift */; };
+		C20100000000000000000032 /* LiveCasterStillImageAnchorRefiner.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000033 /* LiveCasterStillImageAnchorRefiner.swift */; };
 		C20100000000000000000028 /* LiveCasterLayeredRigBroadcastHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */; };
 		D7A000000000000000000006 /* LiveCasterVoicePitchFeature.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A000000000000000000007 /* LiveCasterVoicePitchFeature.swift */; };
 		C30000000000000000000001 /* BroadcastSampleIngressBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */; };
@@ -192,6 +193,7 @@
 		C20100000000000000000025 /* BroadcastLayeredRigMetalBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigMetalBackend.swift; sourceTree = "<group>"; };
 		C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigPackageStaging.swift; path = MobileLiveCaster/LiveCasterLayeredRigPackageStaging.swift; sourceTree = "<group>"; };
 		C20100000000000000000031 /* LiveCasterLayeredRigZipExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigZipExtractor.swift; path = MobileLiveCaster/LiveCasterLayeredRigZipExtractor.swift; sourceTree = "<group>"; };
+		C20100000000000000000033 /* LiveCasterStillImageAnchorRefiner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterStillImageAnchorRefiner.swift; path = MobileLiveCaster/LiveCasterStillImageAnchorRefiner.swift; sourceTree = "<group>"; };
 		C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterLayeredRigBroadcastHandoff.swift; path = MobileLiveCaster/LiveCasterLayeredRigBroadcastHandoff.swift; sourceTree = "<group>"; };
 		D7A000000000000000000007 /* LiveCasterVoicePitchFeature.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterVoicePitchFeature.swift; path = MobileLiveCaster/LiveCasterVoicePitchFeature.swift; sourceTree = "<group>"; };
 		C30000000000000000000003 /* BroadcastSampleIngressBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastSampleIngressBuffer.swift; sourceTree = "<group>"; };
@@ -256,6 +258,7 @@
 				F68000000000000000000011 /* LiveCasterLive2DRendererEvidencePolicy.swift */,
 				C20100000000000000000027 /* LiveCasterLayeredRigPackageStaging.swift */,
 				C20100000000000000000031 /* LiveCasterLayeredRigZipExtractor.swift */,
+				C20100000000000000000033 /* LiveCasterStillImageAnchorRefiner.swift */,
 				C20100000000000000000029 /* LiveCasterLayeredRigBroadcastHandoff.swift */,
 				D7A000000000000000000007 /* LiveCasterVoicePitchFeature.swift */,
 				A10000000000000000000021 /* LiveCasterSceneStoreBridge.m */,
@@ -628,6 +631,7 @@
 				C20100000000000000000019 /* BroadcastLayeredRigPoseChannel.swift in Sources */,
 				C20100000000000000000026 /* LiveCasterLayeredRigPackageStaging.swift in Sources */,
 				C20100000000000000000030 /* LiveCasterLayeredRigZipExtractor.swift in Sources */,
+				C20100000000000000000032 /* LiveCasterStillImageAnchorRefiner.swift in Sources */,
 				C20100000000000000000028 /* LiveCasterLayeredRigBroadcastHandoff.swift in Sources */,
 				D7A000000000000000000006 /* LiveCasterVoicePitchFeature.swift in Sources */,
 				A10000000000000000000010 /* LiveCasterSceneStoreBridge.m in Sources */,
