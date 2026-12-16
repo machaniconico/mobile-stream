@@ -397,6 +397,44 @@ static Planned planFor(NSDictionary *vector) {
     NSMutableDictionary *model = vector[@"gltf"];
     Planned result;
     result.descriptor = parse(model);
+    if (NSDictionary *expectedRawOnly = vector[@"rawOnlyLegacyUv"]) {
+        const std::string context = text(vector[@"name"]) + " raw legacy UV binds";
+        check(result.descriptor.legacyUvExpressions.has_value(), context + " missing");
+        std::map<std::string, std::vector<UvBind>> rawOnly;
+        for (const auto &[name, raw] : *result.descriptor.legacyUvExpressions) {
+            const auto filtered = result.descriptor.uvExpressions.find(name);
+            for (const auto &bind : raw) {
+                if (filtered != result.descriptor.uvExpressions.end() &&
+                    std::any_of(filtered->second.begin(), filtered->second.end(), [&](const UvBind &kept) {
+                        return kept.materialIndex == bind.materialIndex && kept.scope == bind.scope && kept.axes == bind.axes &&
+                            kept.target.scale == bind.target.scale && kept.target.offset == bind.target.offset &&
+                            kept.target.rotation == bind.target.rotation;
+                    })) continue;
+                rawOnly[name].push_back(bind);
+            }
+        }
+        check(rawOnly.size() == expectedRawOnly.count, context + " expression names");
+        constexpr std::array scopes{"ALL", "MAIN", "EMISSION"};
+        constexpr std::array axes{"BOTH", "S", "T"};
+        for (NSString *key in expectedRawOnly) {
+            NSArray *expectedBinds = expectedRawOnly[key];
+            const auto found = rawOnly.find(text(key));
+            const std::string path = context + " " + text(key);
+            check(found != rawOnly.end() && found->second.size() == expectedBinds.count, path + " bind count");
+            for (size_t index = 0; index < found->second.size(); ++index) {
+                const auto &bind = found->second[index];
+                NSDictionary *expected = expectedBinds[index];
+                NSDictionary *target = expected[@"target"];
+                NSArray *scale = target[@"scale"], *offset = target[@"offset"];
+                check(bind.materialIndex == [expected[@"materialIndex"] unsignedIntegerValue], path + " material index");
+                check(scopes[static_cast<size_t>(bind.scope)] == text(expected[@"scope"]), path + " scope");
+                check(axes[static_cast<size_t>(bind.axes)] == text(expected[@"axes"]), path + " axes");
+                check(bind.target.scale == (Vec2{[scale[0] doubleValue], [scale[1] doubleValue]}) &&
+                      bind.target.offset == (Vec2{[offset[0] doubleValue], [offset[1] doubleValue]}) &&
+                      bind.target.rotation == [target[@"rotation"] doubleValue], path + " target");
+            }
+        }
+    }
     result.labels = assignLabels(model, result.descriptor);
     NSDictionary *source = sourceForCustomSwap(model, result.labels);
     NSDictionary *expected = vector[@"sanitizedBaseColorTransforms"];

@@ -729,6 +729,46 @@ describe("native Android VRM custom MToon shader swap", () => {
     expect(mtoonTest).toContain("drives mixed uber and custom writers from the shared runtime vectors");
   });
 
+  it("routes legacy materials through the existing staging path with pre-filter UV binds", () => {
+    const planner = functionBody(mtoon, "fun plan(");
+    expect(planner).toContain("planLegacyMaterial(root, index, material, row");
+    const legacy = functionBody(mtoon, "private fun planLegacyMaterial(");
+    inOrder(legacy, 'reject("uv-bind-conflict")', "resolveTexture(", "checkGeometry(", "MtoonCustomMaterial(");
+    expect(mtoon).toContain("descriptor.legacyUvExpressions ?: descriptor.uvExpressions");
+    expect(renderer).toContain("AndroidVrmMtoonSwap.plan(");
+
+    const legacyCases = fixture.cases.filter((row) => row.gltf.extensions.VRM && !row.gltf.extensions.VRMC_vrm);
+    const outcomes = legacyCases.flatMap((row) => Object.values(row.expected.materials));
+    for (const reason of [
+      "cull-mode", "shading-grade-texture", "light-color-attenuation", "normal-texture", "outline",
+      "uv-bind-conflict", "uv-animation", "blend-zwrite", "render-queue", "texture-transform", "extra-uv-set",
+    ]) {
+      expect(outcomes.some((row) => row.reason === reason), reason).toBe(true);
+    }
+    expect([...new Set(outcomes.filter((row) => row.eligible).map((row) => row.variant))].sort()).toEqual(
+      ["fade", "masked", "opaque"]
+    );
+    const legacyRuntime = fixture.runtimeCases.filter((row) => row.gltf.extensions.VRM);
+    const mixedWriters = legacyRuntime.filter((row) => row.instances.some((instance) => !instance.mode));
+    expect(mixedWriters).toHaveLength(2);
+    for (const row of mixedWriters) {
+      expect(row.instances.map((instance) => instance.mode ?? "uber")).toEqual(["custom", "uber"]);
+      expect(row.frames.some((frame) => frame.active > 0 && !Object.keys(frame.writes).length)).toBe(true);
+    }
+
+    const sharedEmission = legacyRuntime.find((row) => row.name.includes("bare identity emission"));
+    expect(sharedEmission.gltf.extensions.VRM.materialProperties[0]).toMatchObject({
+      vectorProperties: { _MainTex: [0, 0, 2, 2], _EmissionMap: [0, 0, 1, 1] },
+      textureProperties: { _MainTex: 0, _EmissionMap: 2 }
+    });
+    for (const frame of sharedEmission.frames.filter((frame) => frame.writes.raw)) {
+      const [[base, ...baseMatrix], [emission, ...emissionMatrix]] = frame.writes.raw;
+      expect([base, emission]).toEqual(["baseColorUvMatrix", "emissiveUvMatrix"]);
+      expect(emissionMatrix).toEqual(baseMatrix);
+      expect(frame.writes.gltf.map(([parameter]) => parameter)).toEqual(["baseColorUvMatrix"]);
+    }
+  });
+
   it("ships a platform-neutral shared fixture covering every fallback rule", () => {
     expect(Array.isArray(fixture.schema)).toBe(true);
     expect(fixture.uvParity.expected).toEqual([-0.95, 0.275]);
@@ -910,6 +950,15 @@ describe("native iOS VRM custom MToon shader swap", () => {
       "_engine->destroy(material)",
       "_engine->destroy(_customWhiteTexture)"
     );
+  });
+
+  it("plans legacy eligibility before the existing iOS staging transaction", () => {
+    const plan = methodBody(mtoonHeader, "inline SwapPlan planCustomSwap(");
+    expect(plan).toContain("swap_detail::planLegacyMaterial(");
+    const legacy = methodBody(mtoonHeader, "inline CustomMaterial planLegacyMaterial(");
+    inOrder(legacy, 'reject("uv-bind-conflict")', "resolveTexture(", "checkGeometry(", "return {materialIndex");
+    expect(mtoonHeader).toContain("*descriptor.legacyUvExpressions : descriptor.uvExpressions");
+    expect(bridge).toContain("mtoon::planCustomSwap(");
   });
 
   it("keeps appliedExpressionCount morph-only and custom writers explicit", () => {

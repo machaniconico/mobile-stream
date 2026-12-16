@@ -6,6 +6,7 @@
   "expected.images?: {imageIndex: {source: bufferView|data-uri, mimeType, byteLength}} for images used by eligible materials. expected.textureRequests?: [[image, srgb, mipmapped]] sorted by image then srgb (false first); one GPU texture per (image, srgb).",
   "live?: [[renderable, primitive, materialInstanceName]] simulating loaded renderables; expected.commit: {materialIndex: [[renderable, primitive]]} exact-name matches staged for setMaterialInstanceAt.",
   "Reason codes (first failing rule wins; model-level codes apply to every material): vrm-spec-version, material-variants, lights-punctual, not-mtoon, mtoon-spec-version, unlabeled, alpha-mode, normal-texture, occlusion-texture, metallic-roughness-texture, material-extension, outline, uv-animation, blend-zwrite, render-queue, malformed-material, tex-coord, texture-extension, texture-transform, uv-bind-conflict, invalid-texture, invalid-sampler, invalid-image, image-uri, image-data-uri, image-mime, image-signature, buffer-bounds, primitive-mode, missing-attribute, invalid-attribute, extra-uv-set, unreferenced.",
+  "rawOnlyLegacyUv?: {expression: [{materialIndex, scope, axes, target: {scale, offset, rotation}}]} describes the legacy Custom MToon UV binds absent from the Ubershader descriptor.",
   "uvParity: both conventions must map input to expected. uber: (u*m[0] + v*m[1] + m[2], u*m[3] + v*m[4] + m[5]); custom: (u*m[0] + v*m[3] + m[6], u*m[1] + v*m[4] + m[7]).",
   "glbCases[]: build a zero-filled buffer of fileBytes; write 'glTF', version 2, declaredLength at 8, jsonChunkLength at 12, 'JSON' at 16; when 20 + jsonChunkLength + 8 <= fileBytes write binChunkLength and binChunkType (default 'BIN\\0' = 0x004E4942) at 20 + jsonChunkLength. expected bin: [payloadOffset, payloadLength] or null (all uint32 math must be overflow-free).",
   "textureSizes[]: [width, height, mipmapped, levels, bytes] for RGBA8 uploads; textureBudgetBytes caps per-model incremental custom texture memory.",
@@ -6193,6 +6194,912 @@
      "2": {"eligible": false, "reason": "uv-bind-conflict"}
     }
    }
+  },
+  {
+   "name": "VRM 0.x variants, cutoff clamping, culling, and fade queue edges",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"mode-0","renderQueue":2000,"floatProperties":{"_BlendMode":0}},
+      {"shader":"VRM/MToon","name":"mode-1","renderQueue":2450,"floatProperties":{"_BlendMode":1}},
+      {"shader":"VRM/MToon","name":"mode-2","renderQueue":2450,"floatProperties":{"_BlendMode":1,"_Cutoff":-0.25,"_CullMode":0}},
+      {"shader":"VRM/MToon","name":"mode-3","renderQueue":-1,"floatProperties":{"_BlendMode":1,"_Cutoff":4}},
+      {"shader":"VRM/MToon","name":"mode-4","renderQueue":3000,"floatProperties":{"_BlendMode":2,"_ZWrite":0}},
+      {"shader":"VRM/MToon","name":"mode-5","floatProperties":{"_BlendMode":2,"_CullMode":0}},
+      {"shader":"VRM/MToon","name":"mode-6","renderQueue":2999,"floatProperties":{"_BlendMode":2}},
+      {"shader":"VRM/MToon","name":"mode-7","renderQueue":3001,"floatProperties":{"_BlendMode":2}},
+      {"shader":"VRM/MToon","name":"mode-8","renderQueue":-1,"floatProperties":{"_BlendMode":2}},
+      {"shader":"VRM/MToon","name":"mode-9","renderQueue":3001,"floatProperties":{"_BlendMode":2,"_ZWrite":-1}},
+      {"shader":"VRM/MToon","name":"mode-10","renderQueue":0,"floatProperties":{"_BlendMode":3}},
+      {"shader":"VRM/MToon","name":"mode-11","renderQueue":2000,"floatProperties":{"_BlendMode":4}},
+      {"shader":"VRM/MToon","name":"mode-12","renderQueue":2000,"floatProperties":{"_BlendMode":0.5}}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":9},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":10},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":11},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":12}]}],
+    "materials": [
+     {"name":"mode-0"},
+     {"name":"mode-1"},
+     {"name":"mode-2"},
+     {"name":"mode-3"},
+     {"name":"mode-4"},
+     {"name":"mode-5"},
+     {"name":"mode-6"},
+     {"name":"mode-7"},
+     {"name":"mode-8"},
+     {"name":"mode-9"},
+     {"name":"mode-10"},
+     {"name":"mode-11"},
+     {"name":"mode-12"}
+    ]
+   },
+   "live": [["mesh-a",0,"__mlc_vrm_mat_4"],["mesh-a",1,"__mlc_vrm_mat_6"],["mesh-b",0,"__mlc_vrm_mat_5"],["mesh-b",1,"mode-4"],["mesh-b",2,"__mlc_vrm_mat_4"]],
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11","12":"__mlc_vrm_mat_12"},
+    "commit": {"4":[["mesh-a",0],["mesh-b",2]],"5":[["mesh-b",0]]},
+    "materials": {
+     "0": {"eligible":true,"label":"__mlc_vrm_mat_0","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "1": {"eligible":true,"label":"__mlc_vrm_mat_1","variant":"masked","maskThreshold":0.5,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "2": {"eligible":true,"label":"__mlc_vrm_mat_2","variant":"masked","maskThreshold":0,"doubleSided":true,"culling":"NONE","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "3": {"eligible":true,"label":"__mlc_vrm_mat_3","variant":"masked","maskThreshold":1,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "4": {"eligible":true,"label":"__mlc_vrm_mat_4","variant":"fade","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "5": {"eligible":true,"label":"__mlc_vrm_mat_5","variant":"fade","maskThreshold":null,"doubleSided":true,"culling":"NONE","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "6": {"eligible":false,"reason":"render-queue"},
+     "7": {"eligible":false,"reason":"render-queue"},
+     "8": {"eligible":false,"reason":"render-queue"},
+     "9": {"eligible":false,"reason":"blend-zwrite"},
+     "10": {"eligible":false,"reason":"blend-zwrite"},
+     "11": {"eligible":false,"reason":"alpha-mode"},
+     "12": {"eligible":false,"reason":"alpha-mode"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x legacy and inherited feature rejection codes",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM_USE_GLTFSHADER","name":"gate-0"},
+      {"shader":"vrm/mtoon","name":"gate-1"},
+      {"shader":"VRM/MToon","name":"gate-2","floatProperties":{"_CullMode":1}},
+      {"shader":"VRM/MToon","name":"gate-3","floatProperties":{"_CullMode":9}},
+      {"shader":"VRM/MToon","name":"gate-4","textureProperties":{"_BumpMap":0}},
+      {"shader":"VRM/MToon","name":"gate-5"},
+      {"shader":"VRM/MToon","name":"gate-6"},
+      {"shader":"VRM/MToon","name":"gate-7"},
+      {"shader":"VRM/MToon","name":"gate-8"},
+      {"shader":"VRM/MToon","name":"gate-9","floatProperties":{"_OutlineWidthMode":1}},
+      {"shader":"VRM/MToon","name":"gate-10","keywordMap":{"MTOON_OUTLINE_WIDTH_WORLD":true}},
+      {"shader":"VRM/MToon","name":"gate-11","keywordMap":{"MTOON_OUTLINE_WIDTH_SCREEN":true}},
+      {"shader":"VRM/MToon","name":"gate-12","floatProperties":{"_OutlineWidth":3,"_OutlineWidthMode":0},"keywordMap":{"MTOON_OUTLINE_WIDTH_WORLD":false}},
+      {"shader":"VRM/MToon","name":"gate-13","textureProperties":{"_UvAnimMaskTexture":0}},
+      {"shader":"VRM/MToon","name":"gate-14","floatProperties":{"_UvAnimScrollX":0.01}},
+      {"shader":"VRM/MToon","name":"gate-15","floatProperties":{"_UvAnimScrollY":-0.01}},
+      {"shader":"VRM/MToon","name":"gate-16","floatProperties":{"_UvAnimRotation":1}},
+      {"shader":"VRM/MToon","name":"gate-17","textureProperties":{"_ShadingGradeTexture":0}},
+      {"shader":"VRM/MToon","name":"gate-18","floatProperties":{"_LightColorAttenuation":0.1}},
+      {"shader":"VRM/MToon","name":"gate-19","floatProperties":{"_RimFresnelPower":3.4028234663852886e+38}}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":9},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":10},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":11},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":12},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":13},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":14},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":15},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":16},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":17},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":18},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":19}]}],
+    "materials": [
+     {"name":"gate-0"},
+     {"name":"gate-1"},
+     {"name":"gate-2"},
+     {"name":"gate-3"},
+     {"name":"gate-4"},
+     {"name":"gate-5","normalTexture":{"index":0}},
+     {"name":"gate-6","occlusionTexture":{"index":0}},
+     {"name":"gate-7","pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}}},
+     {"name":"gate-8","extensions":{"KHR_materials_clearcoat":{}}},
+     {"name":"gate-9"},
+     {"name":"gate-10"},
+     {"name":"gate-11"},
+     {"name":"gate-12"},
+     {"name":"gate-13"},
+     {"name":"gate-14"},
+     {"name":"gate-15"},
+     {"name":"gate-16"},
+     {"name":"gate-17"},
+     {"name":"gate-18"},
+     {"name":"gate-19"}
+    ]
+   },
+   "expected": {
+    "labels": {"2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11","12":"__mlc_vrm_mat_12","13":"__mlc_vrm_mat_13","14":"__mlc_vrm_mat_14","15":"__mlc_vrm_mat_15","16":"__mlc_vrm_mat_16","17":"__mlc_vrm_mat_17","18":"__mlc_vrm_mat_18","19":"__mlc_vrm_mat_19"},
+    "materials": {
+     "0": {"eligible":false,"reason":"not-mtoon"},
+     "1": {"eligible":false,"reason":"not-mtoon"},
+     "2": {"eligible":false,"reason":"cull-mode"},
+     "3": {"eligible":false,"reason":"cull-mode"},
+     "4": {"eligible":false,"reason":"normal-texture"},
+     "5": {"eligible":false,"reason":"normal-texture"},
+     "6": {"eligible":false,"reason":"occlusion-texture"},
+     "7": {"eligible":false,"reason":"metallic-roughness-texture"},
+     "8": {"eligible":false,"reason":"material-extension"},
+     "9": {"eligible":false,"reason":"outline"},
+     "10": {"eligible":false,"reason":"outline"},
+     "11": {"eligible":false,"reason":"outline"},
+     "12": {"eligible":true,"label":"__mlc_vrm_mat_12","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "13": {"eligible":false,"reason":"uv-animation"},
+     "14": {"eligible":false,"reason":"uv-animation"},
+     "15": {"eligible":false,"reason":"uv-animation"},
+     "16": {"eligible":false,"reason":"uv-animation"},
+     "17": {"eligible":false,"reason":"shading-grade-texture"},
+     "18": {"eligible":false,"reason":"light-color-attenuation"},
+     "19": {"eligible":true,"label":"__mlc_vrm_mat_19","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[3.4028234663852886e+38,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x strict JSON and Float32 checks isolate malformed indexed rows",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      null,
+      [],
+      {"shader":1,"name":"bad-2"},
+      {"shader":"VRM/MToon","name":"bad-3","floatProperties":[]},
+      {"shader":"VRM/MToon","name":"bad-4","floatProperties":{"_BlendMode":"0"}},
+      {"shader":"VRM/MToon","name":"bad-5","floatProperties":{"_RimLift":true}},
+      {"shader":"VRM/MToon","name":"bad-6","floatProperties":{"_Cutoff":3.402823466385289e+38}},
+      {"shader":"VRM/MToon","name":"bad-7","floatProperties":{"_ShadeShift":-3.5e+38}},
+      {"shader":"VRM/MToon","name":"bad-8","floatProperties":{"_RimFresnelPower":null}},
+      {"shader":"VRM/MToon","name":"bad-9","vectorProperties":null},
+      {"shader":"VRM/MToon","name":"bad-10","vectorProperties":{"_Color":[0,1,2]}},
+      {"shader":"VRM/MToon","name":"bad-11","vectorProperties":{"_ShadeColor":[0,"1",2,1]}},
+      {"shader":"VRM/MToon","name":"bad-12","vectorProperties":{"_RimColor":[0,false,2,1]}},
+      {"shader":"VRM/MToon","name":"bad-13","vectorProperties":{"_EmissionColor":[0,1e+20,2,1]}},
+      {"shader":"VRM/MToon","name":"bad-14","vectorProperties":{"_MainTex_ST":[1,3e+38,0,3e+38]}},
+      {"shader":"VRM/MToon","name":"bad-15","textureProperties":[]},
+      {"shader":"VRM/MToon","name":"bad-16","textureProperties":{"_MainTex":"0"}},
+      {"shader":"VRM/MToon","name":"bad-17","textureProperties":{"_MainTex":true}},
+      {"shader":"VRM/MToon","name":"bad-18","keywordMap":{"MTOON_OUTLINE_WIDTH_WORLD":1}},
+      {"shader":"VRM/MToon","name":"bad-19","keywordMap":[]},
+      {"shader":"VRM/MToon","name":"bad-20","renderQueue":3000.5},
+      {"shader":"VRM/MToon","name":"bad-21","renderQueue":"3000"},
+      {"shader":"VRM/MToon","name":"bad-22","renderQueue":null},
+      {"shader":"VRM/MToon","name":"valid-following-rows"}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":9},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":10},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":11},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":12},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":13},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":14},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":15},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":16},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":17},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":18},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":19},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":20},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":21},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":22},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":23}]}],
+    "materials": [
+     {"name":"bad-0"},
+     {"name":"bad-1"},
+     {"name":"bad-2"},
+     {"name":"bad-3"},
+     {"name":"bad-4"},
+     {"name":"bad-5"},
+     {"name":"bad-6"},
+     {"name":"bad-7"},
+     {"name":"bad-8"},
+     {"name":"bad-9"},
+     {"name":"bad-10"},
+     {"name":"bad-11"},
+     {"name":"bad-12"},
+     {"name":"bad-13"},
+     {"name":"bad-14"},
+     {"name":"bad-15"},
+     {"name":"bad-16"},
+     {"name":"bad-17"},
+     {"name":"bad-18"},
+     {"name":"bad-19"},
+     {"name":"bad-20"},
+     {"name":"bad-21"},
+     {"name":"bad-22"},
+     {"name":"bad-23"}
+    ]
+   },
+   "expected": {
+    "labels": {"3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11","12":"__mlc_vrm_mat_12","13":"__mlc_vrm_mat_13","14":"__mlc_vrm_mat_14","15":"__mlc_vrm_mat_15","16":"__mlc_vrm_mat_16","17":"__mlc_vrm_mat_17","18":"__mlc_vrm_mat_18","19":"__mlc_vrm_mat_19","20":"__mlc_vrm_mat_20","21":"__mlc_vrm_mat_21","22":"__mlc_vrm_mat_22","23":"__mlc_vrm_mat_23"},
+    "materials": {
+     "0": {"eligible":false,"reason":"malformed-material"},
+     "1": {"eligible":false,"reason":"malformed-material"},
+     "2": {"eligible":false,"reason":"malformed-material"},
+     "3": {"eligible":false,"reason":"malformed-material"},
+     "4": {"eligible":false,"reason":"malformed-material"},
+     "5": {"eligible":false,"reason":"malformed-material"},
+     "6": {"eligible":false,"reason":"malformed-material"},
+     "7": {"eligible":false,"reason":"malformed-material"},
+     "8": {"eligible":false,"reason":"malformed-material"},
+     "9": {"eligible":false,"reason":"malformed-material"},
+     "10": {"eligible":false,"reason":"malformed-material"},
+     "11": {"eligible":false,"reason":"malformed-material"},
+     "12": {"eligible":false,"reason":"malformed-material"},
+     "13": {"eligible":false,"reason":"malformed-material"},
+     "14": {"eligible":false,"reason":"malformed-material"},
+     "15": {"eligible":false,"reason":"malformed-material"},
+     "16": {"eligible":false,"reason":"malformed-material"},
+     "17": {"eligible":false,"reason":"malformed-material"},
+     "18": {"eligible":false,"reason":"malformed-material"},
+     "19": {"eligible":false,"reason":"malformed-material"},
+     "20": {"eligible":false,"reason":"malformed-material"},
+     "21": {"eligible":false,"reason":"malformed-material"},
+     "22": {"eligible":false,"reason":"malformed-material"},
+     "23": {"eligible":true,"label":"__mlc_vrm_mat_23","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x misaligned materialProperties rejects all candidates",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"a"}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1}]}],
+    "materials": [
+     {"name":"a"},
+     {"name":"b"}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":false,"reason":"malformed-material"},
+     "1": {"eligible":false,"reason":"malformed-material"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x missing materialProperties rejects all candidates",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"a"}
+    ]
+   },
+   "expected": {
+    "labels": {},
+    "materials": {
+     "0": {"eligible":false,"reason":"malformed-material"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x wrongly typed materialProperties rejects all candidates",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": {}
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"a"}
+    ]
+   },
+   "expected": {
+    "labels": {},
+    "materials": {
+     "0": {"eligible":false,"reason":"malformed-material"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x null VRMC_vrm retains VRM 1.0 precedence",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"legacy"}
+     ]
+     },
+     "VRMC_vrm": null
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"modern","extensions":{"VRMC_materials_mtoon":{"specVersion":"1.0"}}}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":false,"reason":"vrm-spec-version"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x unsupported VRMC_vrm retains VRM 1.0 precedence",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"legacy"}
+     ]
+     },
+     "VRMC_vrm": {"specVersion":"2.0"}
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"modern","extensions":{"VRMC_materials_mtoon":{"specVersion":"1.0"}}}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":false,"reason":"vrm-spec-version"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x coauthored valid VRMC_vrm uses modern eligibility",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"legacy"}
+     ]
+     },
+     "VRMC_vrm": {"specVersion":"1.0"}
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"modern","extensions":{"VRMC_materials_mtoon":{"specVersion":"1.0"}}}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":true,"label":"__mlc_vrm_mat_0","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[0,0,0],"emissiveFactor":[0,0,0],"matcapFactor":[1,1,1],"parametricRimColorFactor":[0,0,0],"shadingParams":[0,0.9,0,0.9],"rimParams":[5,0,1,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x punctual lights gate still precedes material staging",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"a"}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0,"extensions":{"KHR_lights_punctual":{"light":0}}}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"a"}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":false,"reason":"lights-punctual"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x primitive material variants retain original bindings",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"a"}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0,"extensions":{"KHR_materials_variants":{}}}]}],
+    "materials": [
+     {"name":"a"}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":false,"reason":"material-variants"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x exact factors, lighting, samplers, selected transforms, and UV0 pinning",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"legacy all maps","vectorProperties":{"_Color":[0.5,0.04045,2,0.75],"_ShadeColor":[0,0.5,1,1],"_EmissionColor":[3,0.5,-1,0.2],"_RimColor":[0.04045,-0.25,2,1]},"floatProperties":{"_ShadeShift":-0.4,"_ShadeToony":0.5,"_IndirectLightIntensity":0.35,"_RimFresnelPower":3,"_RimLift":0.2,"_RimLightingMix":0.4},"textureProperties":{"_MainTex":0,"_ShadeTexture":1,"_EmissionMap":2,"_RimTexture":4,"_SphereAdd":3}},
+      {"shader":"VRM/MToon","name":"gltf fallbacks","vectorProperties":{"_MainTex_ST":[9,9,1,1],"_EmissionMap_ST":[9,9,1,1]}},
+      {"shader":"VRM/MToon","name":"alternate legacy texture index","textureProperties":{"_MainTex":2},"vectorProperties":{"_MainTex_ST":[2,3,0.25,0.125]}},
+      {"shader":"VRM/MToon","name":"matching legacy texture index","textureProperties":{"_MainTex":0},"vectorProperties":{"_MainTex_ST":[2,3,0.25,0.125]}},
+      {"shader":"VRM/MToon","name":"legacy only","textureProperties":{"_MainTex":0}},
+      {"shader":"VRM/MToon","name":"bad index","textureProperties":{"_MainTex":99}},
+      {"shader":"VRM/MToon","name":"bare","textureProperties":{"_MainTex":0,"_EmissionMap":2},"vectorProperties":{"_MainTex":[0.25,0.125,2,3],"_EmissionMap":[-0.125,0.75,1.5,2]}},
+      {"shader":"VRM/MToon","name":"shade","textureProperties":{"_ShadeTexture":1},"vectorProperties":{"_MainTex_ST":[2,1,0,0]}},
+      {"shader":"VRM/MToon","name":"rim","textureProperties":{"_RimTexture":4},"vectorProperties":{"_MainTex":[0,0.25,1,1]}},
+      {"shader":"VRM/MToon","name":"neutral","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"emission pin","textureProperties":{"_MainTex":0}},
+      {"shader":"VRM/MToon","name":"clamp","floatProperties":{"_ShadeShift":-3,"_ShadeToony":1.5,"_IndirectLightIntensity":-1}}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":1},{"source":0},{"source":1}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "samplers": [{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729},{}],
+    "bufferViews": [{"buffer":0,"byteOffset":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":9},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"material":10},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":11}]}],
+    "materials": [
+     {"name":"legacy all maps","emissiveFactor":[0.5,0.25,0.125],"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":4}}},
+     {"name":"gltf fallbacks","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[2,3],"offset":[0.25,-0.125]}}}},"emissiveTexture":{"index":2,"extensions":{"KHR_texture_transform":{"scale":[4,5],"offset":[0.125,0.25]}}},"emissiveFactor":[0.5,0.25,0.125],"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":4}}},
+     {"name":"alternate legacy texture index","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[8,8],"offset":[0.75,0.75]}}}}},
+     {"name":"matching legacy texture index","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[8,6],"offset":[0.75,-0.25]}}}}},
+     {"name":"only legacy texture cannot pin"},
+     {"name":"invalid authored legacy index","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+     {"name":"bare Unity transforms"},
+     {"name":"static shade conflict"},
+     {"name":"static rim conflict"},
+     {"name":"neutral signed zero with shade","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,1],"offset":[-0.0,0],"rotation":-0.0}}}}},
+     {"name":"pinned by gltf emission","emissiveTexture":{"index":2}},
+     {"name":"cutoff and indirect defaults clamp","pbrMetallicRoughness":{"baseColorFactor":[0.1,0.2,0.3,0.75]}}
+    ]
+   },
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11"},
+    "images": {"0":{"source":"bufferView","mimeType":"image/png","byteLength":70},"1":{"source":"data-uri","mimeType":"image/jpeg","byteLength":12}},
+    "textureRequests": [[0,true,true],[1,true,true]],
+    "materials": {
+     "0": {"eligible":true,"label":"__mlc_vrm_mat_0","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[0.21404114048223255,0.0031308049535603713,1,0.75],"shadeColorFactor":[0,0.21404114048223255,1],"emissiveFactor":[12.829833250108948,0.21404114048223255,0.0],"matcapFactor":[1,1,1],"parametricRimColorFactor":[0.0031308049535603713,0.0,4.953845751592042],"shadingParams":[0.05,0.65,0,0.65],"rimParams":[3,0.2,0.4,1],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"},"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"},"emissiveMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"},"rimMultiplyMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"},"matcapMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "1": {"eligible":true,"label":"__mlc_vrm_mat_1","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[2,1,0.5],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[2,0,0,0,3,0,0.25,-0.125,1],"emissiveUvMatrix":[4,0,0,0,5,0,0.125,0.25,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"},"emissiveMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "2": {"eligible":true,"label":"__mlc_vrm_mat_2","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[2,0,0,0,3,0,0.25,-2.125,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "3": {"eligible":true,"label":"__mlc_vrm_mat_3","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[8,0,0,0,6,0,0.75,-0.25,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"}}},
+     "4": {"eligible":false,"reason":"extra-uv-set"},
+     "5": {"eligible":false,"reason":"invalid-texture"},
+     "6": {"eligible":true,"label":"__mlc_vrm_mat_6","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[2,0,0,0,3,0,0.25,-2.125,1],"emissiveUvMatrix":[2,0,0,0,3,0,0.25,-2.125,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"},"emissiveMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "7": {"eligible":false,"reason":"texture-transform"},
+     "8": {"eligible":false,"reason":"texture-transform"},
+     "9": {"eligible":true,"label":"__mlc_vrm_mat_9","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"},"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "10": {"eligible":true,"label":"__mlc_vrm_mat_10","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"},"emissiveMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "11": {"eligible":true,"label":"__mlc_vrm_mat_11","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[0.1,0.2,0.3,0.75],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[1,1,0,1],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x pre-filter binds, ambiguity, neutral groups, and invalid bind targets",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"raw-main","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"raw-emission","textureProperties":{"_RimTexture":4}},
+      {"shader":"VRM/MToon","name":"duplicate-a","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"duplicate-b","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"neutral","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"invalid","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"legacy-only-alias","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"signed zero","textureProperties":{"_ShadeTexture":1},"vectorProperties":{"_MainTex_ST":[1,1,-0.0,0]}},
+      {"shader":"VRM/MToon","name":"shared","textureProperties":{"_MainTex":0},"vectorProperties":{"_MainTex_ST":[2,3,0.25,0.125]}}
+     ],
+     "blendShapeMaster": {"blendShapeGroups":[{"presetName":"happy","materialValues":[{"materialName":"raw-main","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]},{"materialName":"raw-emission","propertyName":"_EmissionMap_ST","targetValue":[1,2,0,0.25]},{"materialName":"duplicate","propertyName":"_MainTex_ST","targetValue":[2,2,0,0]},{"materialName":"invalid","propertyName":"_MainTex_ST","targetValue":[2,3.4e+38,0,3.4e+38]},{"materialName":"invalid","propertyName":"_MainTex_ST","targetValue":[2,"3",0,0]},{"materialName":"legacy-only-alias","propertyName":"_MainTex_ST","targetValue":[2,2,0,0]}]},{"presetName":"neutral","materialValues":[{"materialName":"neutral","propertyName":"_MainTex_ST","targetValue":[2,2,0,0]}]}]}
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":1},{"source":0},{"source":1}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "samplers": [{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729},{}],
+    "bufferViews": [{"buffer":0,"byteOffset":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8}]}],
+    "materials": [
+     {"name":"raw-main"},
+     {"name":"raw-emission"},
+     {"name":"duplicate"},
+     {"name":"duplicate"},
+     {"name":"neutral"},
+     {"name":"invalid"},
+     {"name":"ignored legacy name"},
+     {"name":"negative offset is neutral"},
+     {"name":"emission shares Main","emissiveTexture":{"index":2}}
+    ]
+   },
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "rawOnlyLegacyUv": {"happy":[{"materialIndex":0,"scope":"MAIN","axes":"S","target":{"scale":[2,1],"offset":[0.25,0],"rotation":0}},{"materialIndex":1,"scope":"EMISSION","axes":"BOTH","target":{"scale":[1,2],"offset":[0,-1.25],"rotation":0}}]},
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8"},
+    "images": {"0":{"source":"bufferView","mimeType":"image/png","byteLength":70},"1":{"source":"data-uri","mimeType":"image/jpeg","byteLength":12}},
+    "textureRequests": [[0,true,true],[1,true,true]],
+    "materials": {
+     "0": {"eligible":false,"reason":"uv-bind-conflict"},
+     "1": {"eligible":false,"reason":"uv-bind-conflict"},
+     "2": {"eligible":true,"label":"__mlc_vrm_mat_2","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "3": {"eligible":true,"label":"__mlc_vrm_mat_3","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "4": {"eligible":true,"label":"__mlc_vrm_mat_4","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "5": {"eligible":true,"label":"__mlc_vrm_mat_5","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "6": {"eligible":true,"label":"__mlc_vrm_mat_6","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "7": {"eligible":true,"label":"__mlc_vrm_mat_7","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "8": {"eligible":true,"label":"__mlc_vrm_mat_8","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[2,0,0,0,3,0,0.25,-2.125,1],"emissiveUvMatrix":[2,0,0,0,3,0,0.25,-2.125,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"CLAMP_TO_EDGE","wrapT":"MIRRORED_REPEAT","magFilter":"NEAREST","minFilter":"LINEAR"},"emissiveMap":{"image":1,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x unknown, neutral, and embedded NUL expression names resolve consistently",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"group-0","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-1","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-2","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-3","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-4","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-5","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-6","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-7","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-8","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-9","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-10","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-11","textureProperties":{"_ShadeTexture":1}},
+      {"shader":"VRM/MToon","name":"group-12","textureProperties":{"_ShadeTexture":1}}
+     ],
+     "blendShapeMaster": {"blendShapeGroups":[{"presetName":"unknown","name":"happy","materialValues":[{"materialName":"group-0","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"UNKNOWN","materialValues":[{"materialName":"group-1","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"neutral\u0000x","materialValues":[{"materialName":"group-2","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"neutral","materialValues":[{"materialName":"group-3","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"UNKNOWN","name":"happy","materialValues":[{"materialName":"group-4","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"neutral\u0000x","name":"joy","materialValues":[{"materialName":"group-5","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"UNKNOWN","name":"UNKNOWN","materialValues":[{"materialName":"group-6","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"joy","materialValues":[{"materialName":"group-7","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"\u0085neutral","materialValues":[{"materialName":"group-8","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"\u001cneutral","materialValues":[{"materialName":"group-9","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"\u200bneutral","materialValues":[{"materialName":"group-10","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"unknown","name":"\u001fUNKNOWN\u0085","materialValues":[{"materialName":"group-11","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]},{"presetName":"\u0085UNKNOWN\u001d","name":"\u001ejoy\u200b","materialValues":[{"materialName":"group-12","propertyName":"_MainTex_ST_S","targetValue":[2,1,0.25,0]}]}]}
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":1},{"source":0},{"source":1}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "samplers": [{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729},{}],
+    "bufferViews": [{"buffer":0,"byteOffset":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":9},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":10},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":11},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":12}]}],
+    "materials": [
+     {"name":"group-0"},
+     {"name":"group-1"},
+     {"name":"group-2"},
+     {"name":"group-3"},
+     {"name":"group-4"},
+     {"name":"group-5"},
+     {"name":"group-6"},
+     {"name":"","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+     {"name":"group-8"},
+     {"name":"group-9"},
+     {"name":"group-10"},
+     {"name":"group-11"},
+     {"name":"group-12"}
+    ]
+   },
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "rawOnlyLegacyUv": {"happy":[{"materialIndex":0,"scope":"MAIN","axes":"S","target":{"scale":[2,1],"offset":[0.25,0],"rotation":0}},{"materialIndex":4,"scope":"MAIN","axes":"S","target":{"scale":[2,1],"offset":[0.25,0],"rotation":0}},{"materialIndex":7,"scope":"MAIN","axes":"S","target":{"scale":[2,1],"offset":[0.25,0],"rotation":0}},{"materialIndex":12,"scope":"MAIN","axes":"S","target":{"scale":[2,1],"offset":[0.25,0],"rotation":0}}]},
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11","12":"__mlc_vrm_mat_12"},
+    "images": {"0":{"source":"bufferView","mimeType":"image/png","byteLength":70}},
+    "textureRequests": [[0,true,true]],
+    "materials": {
+     "0": {"eligible":false,"reason":"uv-bind-conflict"},
+     "1": {"eligible":true,"label":"__mlc_vrm_mat_1","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "2": {"eligible":true,"label":"__mlc_vrm_mat_2","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "3": {"eligible":true,"label":"__mlc_vrm_mat_3","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "4": {"eligible":false,"reason":"uv-bind-conflict"},
+     "5": {"eligible":true,"label":"__mlc_vrm_mat_5","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "6": {"eligible":true,"label":"__mlc_vrm_mat_6","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "7": {"eligible":false,"reason":"uv-bind-conflict"},
+     "8": {"eligible":true,"label":"__mlc_vrm_mat_8","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "9": {"eligible":true,"label":"__mlc_vrm_mat_9","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "10": {"eligible":true,"label":"__mlc_vrm_mat_10","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "11": {"eligible":true,"label":"__mlc_vrm_mat_11","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"shadeMultiplyMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "12": {"eligible":false,"reason":"uv-bind-conflict"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x malformed modern key leaves the PR 2 legacy fallback descriptor available",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"legacy"}
+     ]
+     },
+     "VRMC_vrm": null
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0}]}],
+    "materials": [
+     {"name":"legacy"}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0"},
+    "materials": {
+     "0": {"eligible":false,"reason":"vrm-spec-version"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x legacy indices reuse texture, sampler, and image validation",
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA/9j/4AAQSkZJRgAB",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"index","textureProperties":{"_MainTex":99}},
+      {"shader":"VRM/MToon","name":"no-source","textureProperties":{"_MainTex":1}},
+      {"shader":"VRM/MToon","name":"sampler-index","textureProperties":{"_MainTex":2}},
+      {"shader":"VRM/MToon","name":"sampler-code","textureProperties":{"_MainTex":3}},
+      {"shader":"VRM/MToon","name":"external","textureProperties":{"_MainTex":4}},
+      {"shader":"VRM/MToon","name":"https","textureProperties":{"_MainTex":5}},
+      {"shader":"VRM/MToon","name":"gif","textureProperties":{"_MainTex":6}},
+      {"shader":"VRM/MToon","name":"not-base64","textureProperties":{"_MainTex":7}},
+      {"shader":"VRM/MToon","name":"bad-base64","textureProperties":{"_MainTex":8}},
+      {"shader":"VRM/MToon","name":"uri-magic","textureProperties":{"_MainTex":9}},
+      {"shader":"VRM/MToon","name":"view-magic","textureProperties":{"_MainTex":10}},
+      {"shader":"VRM/MToon","name":"webp","textureProperties":{"_MainTex":11}},
+      {"shader":"VRM/MToon","name":"no-mime","textureProperties":{"_MainTex":12}},
+      {"shader":"VRM/MToon","name":"uri-mime","textureProperties":{"_MainTex":13}},
+      {"shader":"VRM/MToon","name":"empty-image","textureProperties":{"_MainTex":14}},
+      {"shader":"VRM/MToon","name":"both-sources","textureProperties":{"_MainTex":15}},
+      {"shader":"VRM/MToon","name":"good-png","textureProperties":{"_MainTex":16}},
+      {"shader":"VRM/MToon","name":"good-jpeg","textureProperties":{"_EmissionMap":17}}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "samplers": [{"wrapS":1234}],
+    "textures": [{"source":0},{"sampler":0},{"source":0,"sampler":7},{"source":0,"sampler":0},{"source":1},{"source":2},{"source":3},{"source":4},{"source":5},{"source":6},{"source":8},{"source":9},{"source":10},{"source":11},{"source":12},{"source":13},{"source":0},{"source":7}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"textures/body.png"},{"uri":"https://example.com/body.png"},{"uri":"data:image/gif;base64,R0lGODlhAQABAAAAACw="},{"uri":"data:image/png,89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63fccfc0500f000485018084a98c210000000049454e44ae426082"},{"uri":"data:image/png;base64,iVBORw0KGgo@"},{"uri":"data:image/png;base64,/9j/4AAQSkZJRgAB"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"},{"bufferView":1,"mimeType":"image/png"},{"bufferView":0,"mimeType":"image/webp"},{"bufferView":0},{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","mimeType":"image/jpeg"},{"name":"nothing"},{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","bufferView":0,"mimeType":"image/png"}],
+    "bufferViews": [{"buffer":0,"byteLength":70},{"buffer":0,"byteOffset":72,"byteLength":12}],
+    "buffers": [{"byteLength":84}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":9},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":10},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":11},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":12},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":13},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":14},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":15},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":16},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":17}]}],
+    "materials": [
+     {"name":"index","pbrMetallicRoughness":{}},
+     {"name":"no-source","pbrMetallicRoughness":{}},
+     {"name":"sampler-index","pbrMetallicRoughness":{}},
+     {"name":"sampler-code","pbrMetallicRoughness":{}},
+     {"name":"external","pbrMetallicRoughness":{}},
+     {"name":"https","pbrMetallicRoughness":{}},
+     {"name":"gif","pbrMetallicRoughness":{}},
+     {"name":"not-base64","pbrMetallicRoughness":{}},
+     {"name":"bad-base64","pbrMetallicRoughness":{}},
+     {"name":"uri-magic","pbrMetallicRoughness":{}},
+     {"name":"view-magic","pbrMetallicRoughness":{}},
+     {"name":"webp","pbrMetallicRoughness":{}},
+     {"name":"no-mime","pbrMetallicRoughness":{}},
+     {"name":"uri-mime","pbrMetallicRoughness":{}},
+     {"name":"empty-image","pbrMetallicRoughness":{}},
+     {"name":"both-sources","pbrMetallicRoughness":{}},
+     {"name":"good-png","pbrMetallicRoughness":{}},
+     {"name":"good-jpeg"}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11","12":"__mlc_vrm_mat_12","13":"__mlc_vrm_mat_13","14":"__mlc_vrm_mat_14","15":"__mlc_vrm_mat_15","16":"__mlc_vrm_mat_16","17":"__mlc_vrm_mat_17"},
+    "images": {"0":{"source":"bufferView","mimeType":"image/png","byteLength":70},"7":{"source":"data-uri","mimeType":"image/jpeg","byteLength":12}},
+    "textureRequests": [[0,true,true],[7,true,true]],
+    "materials": {
+     "0": {"eligible":false,"reason":"invalid-texture"},
+     "1": {"eligible":false,"reason":"invalid-texture"},
+     "2": {"eligible":false,"reason":"invalid-sampler"},
+     "3": {"eligible":false,"reason":"invalid-sampler"},
+     "4": {"eligible":false,"reason":"image-uri"},
+     "5": {"eligible":false,"reason":"image-uri"},
+     "6": {"eligible":false,"reason":"image-data-uri"},
+     "7": {"eligible":false,"reason":"image-data-uri"},
+     "8": {"eligible":false,"reason":"image-data-uri"},
+     "9": {"eligible":false,"reason":"image-signature"},
+     "10": {"eligible":false,"reason":"image-signature"},
+     "11": {"eligible":false,"reason":"image-mime"},
+     "12": {"eligible":false,"reason":"image-mime"},
+     "13": {"eligible":false,"reason":"image-mime"},
+     "14": {"eligible":false,"reason":"invalid-image"},
+     "15": {"eligible":false,"reason":"invalid-image"},
+     "16": {"eligible":true,"label":"__mlc_vrm_mat_16","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "17": {"eligible":true,"label":"__mlc_vrm_mat_17","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"emissiveMap":{"image":7,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x legacy indices reuse BIN bounds validation",
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"m0","textureProperties":{"_MainTex":0}},
+      {"shader":"VRM/MToon","name":"m1","textureProperties":{"_MainTex":1}},
+      {"shader":"VRM/MToon","name":"m2","textureProperties":{"_MainTex":2}},
+      {"shader":"VRM/MToon","name":"m3","textureProperties":{"_MainTex":3}},
+      {"shader":"VRM/MToon","name":"m4","textureProperties":{"_MainTex":4}},
+      {"shader":"VRM/MToon","name":"m5","textureProperties":{"_MainTex":5}},
+      {"shader":"VRM/MToon","name":"m6","textureProperties":{"_MainTex":6}},
+      {"shader":"VRM/MToon","name":"m7","textureProperties":{"_MainTex":7}},
+      {"shader":"VRM/MToon","name":"m8","textureProperties":{"_MainTex":8}}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0},{"source":1},{"source":2},{"source":3},{"source":4},{"source":5},{"source":6},{"source":7},{"source":8}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"bufferView":1,"mimeType":"image/png"},{"bufferView":2,"mimeType":"image/png"},{"bufferView":3,"mimeType":"image/png"},{"bufferView":4,"mimeType":"image/png"},{"bufferView":5,"mimeType":"image/png"},{"bufferView":6,"mimeType":"image/png"},{"bufferView":7,"mimeType":"image/png"},{"bufferView":8,"mimeType":"image/png"}],
+    "bufferViews": [{"buffer":0,"byteOffset":4,"byteLength":70},{"buffer":0,"byteOffset":4294967295,"byteLength":4294967295},{"buffer":0,"byteOffset":9007199254740992,"byteLength":8},{"buffer":0,"byteOffset":-4,"byteLength":8},{"buffer":0,"byteLength":3.5},{"buffer":1,"byteLength":70},{"buffer":0,"byteLength":0},{"byteLength":70},{"buffer":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":5},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":8}]}],
+    "materials": [
+     {"name":"m0","pbrMetallicRoughness":{}},
+     {"name":"m1","pbrMetallicRoughness":{}},
+     {"name":"m2","pbrMetallicRoughness":{}},
+     {"name":"m3","pbrMetallicRoughness":{}},
+     {"name":"m4","pbrMetallicRoughness":{}},
+     {"name":"m5","pbrMetallicRoughness":{}},
+     {"name":"m6","pbrMetallicRoughness":{}},
+     {"name":"m7","pbrMetallicRoughness":{}},
+     {"name":"m8","pbrMetallicRoughness":{}}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8"},
+    "images": {"8":{"source":"bufferView","mimeType":"image/png","byteLength":70}},
+    "textureRequests": [[8,true,true]],
+    "materials": {
+     "0": {"eligible":false,"reason":"buffer-bounds"},
+     "1": {"eligible":false,"reason":"buffer-bounds"},
+     "2": {"eligible":false,"reason":"buffer-bounds"},
+     "3": {"eligible":false,"reason":"buffer-bounds"},
+     "4": {"eligible":false,"reason":"buffer-bounds"},
+     "5": {"eligible":false,"reason":"buffer-bounds"},
+     "6": {"eligible":false,"reason":"buffer-bounds"},
+     "7": {"eligible":false,"reason":"buffer-bounds"},
+     "8": {"eligible":true,"label":"__mlc_vrm_mat_8","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":8,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x legacy primitives reuse geometry validation",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"lines"},
+      {"shader":"VRM/MToon","name":"no-normal"},
+      {"shader":"VRM/MToon","name":"bad-uv"},
+      {"shader":"VRM/MToon","name":"extra-uv"},
+      {"shader":"VRM/MToon","name":"pinned"},
+      {"shader":"VRM/MToon","name":"unused"},
+      {"shader":"VRM/MToon","name":"strip"},
+      {"shader":"VRM/MToon","name":"explicit-triangles"},
+      {"shader":"VRM/MToon","name":"no-position"},
+      {"shader":"VRM/MToon","name":"normal-uv-shared"},
+      {"shader":"VRM/MToon","name":"position-normal-shared"},
+      {"shader":"VRM/MToon","name":"uv-vec3"}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC3"}],
+    "nodes": [{"mesh":0},{"mesh":1},{"mesh":2},{"mesh":3},{"mesh":4},{"mesh":5},{"mesh":6},{"mesh":7},{"mesh":8},{"mesh":9},{"mesh":10}],
+    "textures": [{"source":0}],
+    "images": [{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0,"mode":1}]},{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":2},"material":1}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":99},"material":2}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"material":3}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TEXCOORD_1":3},"material":4}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":6,"mode":5}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":7,"mode":4}]},{"primitives":[{"attributes":{"NORMAL":1,"TEXCOORD_0":2},"material":8}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":1},"material":9}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":0,"TEXCOORD_0":2},"material":10}]},{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":4},"material":11}]}],
+    "materials": [
+     {"name":"lines"},
+     {"name":"no-normal"},
+     {"name":"bad-uv"},
+     {"name":"extra-uv"},
+     {"name":"pinned","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+     {"name":"unused"},
+     {"name":"strip"},
+     {"name":"explicit-triangles"},
+     {"name":"no-position"},
+     {"name":"normal-uv-shared"},
+     {"name":"position-normal-shared"},
+     {"name":"uv-vec3"}
+    ]
+   },
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4","5":"__mlc_vrm_mat_5","6":"__mlc_vrm_mat_6","7":"__mlc_vrm_mat_7","8":"__mlc_vrm_mat_8","9":"__mlc_vrm_mat_9","10":"__mlc_vrm_mat_10","11":"__mlc_vrm_mat_11"},
+    "images": {"0":{"source":"data-uri","mimeType":"image/png","byteLength":70}},
+    "textureRequests": [[0,true,true]],
+    "materials": {
+     "0": {"eligible":false,"reason":"primitive-mode"},
+     "1": {"eligible":false,"reason":"missing-attribute"},
+     "2": {"eligible":false,"reason":"missing-attribute"},
+     "3": {"eligible":false,"reason":"extra-uv-set"},
+     "4": {"eligible":true,"label":"__mlc_vrm_mat_4","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{"baseColorMap":{"image":0,"srgb":true,"wrapS":"REPEAT","wrapT":"REPEAT","magFilter":"LINEAR","minFilter":"LINEAR_MIPMAP_LINEAR"}}},
+     "5": {"eligible":false,"reason":"unreferenced"},
+     "6": {"eligible":false,"reason":"primitive-mode"},
+     "7": {"eligible":true,"label":"__mlc_vrm_mat_7","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
+     "8": {"eligible":false,"reason":"missing-attribute"},
+     "9": {"eligible":false,"reason":"invalid-attribute"},
+     "10": {"eligible":false,"reason":"invalid-attribute"},
+     "11": {"eligible":false,"reason":"invalid-attribute"}
+    }
+   }
+  },
+  {
+   "name": "VRM 0.x strict original glTF UV0 and transform validation",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"uv-0"},
+      {"shader":"VRM/MToon","name":"uv-1"},
+      {"shader":"VRM/MToon","name":"uv-2"},
+      {"shader":"VRM/MToon","name":"uv-3"},
+      {"shader":"VRM/MToon","name":"uv-4"}
+     ]
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":1},{"source":0},{"source":1}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "samplers": [{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729},{}],
+    "bufferViews": [{"buffer":0,"byteOffset":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":4}]}],
+    "materials": [
+     {"name":"uv-0","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}},
+     {"name":"uv-1","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,1],"offset":[0,0],"texCoord":1}}}}},
+     {"name":"uv-2","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"EXT_texture_webp":{}}}}},
+     {"name":"uv-3","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,3.5e+38],"offset":[0,0]}}}}},
+     {"name":"uv-4","pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[1,1],"offset":[0,0],"rotation":"0"}}}}}
+    ]
+   },
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "expected": {
+    "labels": {"0":"__mlc_vrm_mat_0","1":"__mlc_vrm_mat_1","2":"__mlc_vrm_mat_2","3":"__mlc_vrm_mat_3","4":"__mlc_vrm_mat_4"},
+    "materials": {
+     "0": {"eligible":false,"reason":"tex-coord"},
+     "1": {"eligible":false,"reason":"tex-coord"},
+     "2": {"eligible":false,"reason":"texture-extension"},
+     "3": {"eligible":false,"reason":"malformed-material"},
+     "4": {"eligible":false,"reason":"malformed-material"}
+    }
+   }
   }
  ],
  "runtimeCases": [
@@ -6750,6 +7657,128 @@
      }
     },
     {"weights": {}, "active": 0, "writes": {}}
+   ]
+  },
+  {
+   "name": "VRM 0.x mixed custom and uber absolute binds, axes, reset and write suppression",
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"Face","textureProperties":{"_MainTex":0,"_EmissionMap":2},"vectorProperties":{"_Color":[0.5,0,1,0.6],"_ShadeColor":[0.5,0.5,0.5,1],"_EmissionColor":[2,0.5,0,1],"_RimColor":[0.25,0.5,0,1],"_MainTex_ST":[2,4,0.25,0.5],"_EmissionMap":[0,0,1,1]}},
+      {"shader":"VRM/MToon","name":"IgnoredHairAlias"}
+     ],
+     "blendShapeMaster": {"blendShapeGroups":[{"presetName":"happy","materialValues":[{"materialName":"Face","propertyName":"_Color","targetValue":[1,0.5,0,0.2]},{"materialName":"Face","propertyName":"_ShadeColor","targetValue":[0,1,0.5,1]},{"materialName":"Face","propertyName":"_EmissionColor","targetValue":[4,0.25,1,1]},{"materialName":"Face","propertyName":"_RimColor","targetValue":[0.5,-0.25,3,1]},{"materialName":"Face","propertyName":"_MainTex_ST_S","targetValue":[4,99,0.75,99]},{"materialName":"Face","propertyName":"_MainTex_ST_T","targetValue":[99,6,99,0.25]},{"materialName":"Face","propertyName":"_EmissionMap_ST","targetValue":[2.5,3,0.625,0.125]},{"materialName":"Hair","propertyName":"_Color","targetValue":[1,0,0,1]},{"materialName":"IgnoredHairAlias","propertyName":"_Color","targetValue":[0,1,1,1]},{"materialName":"Hair","propertyName":"_MainTex_ST","targetValue":[2,2,0.5,0]}]},{"presetName":"unknown","name":"invalidColors","materialValues":[{"materialName":"Face","propertyName":"_RimColor","targetValue":[1e+20,0.5,0.25,1]},{"materialName":"Face","propertyName":"_EmissionColor","targetValue":[1e+20,0.5,0.25,1]}]},{"presetName":"angry","materialValues":[{"materialName":"Face","propertyName":"_MainTex_ST","targetValue":[3,6,0.5,0.125]}]},{"presetName":"unknown","materialValues":[{"materialName":"Face","propertyName":"_Color","targetValue":[0,1,1,1]}],"name":"UNKNOWN"},{"presetName":"unknown","materialValues":[{"materialName":"Face","propertyName":"_Color","targetValue":[0,1,1,1]}],"name":"quiet\u0000x"},{"presetName":"unknown","materialValues":[{"materialName":"Face","propertyName":"_RimColor","targetValue":[0.25,1,0.5,1]},{"materialName":"Face","propertyName":"_MainTex_ST_S","targetValue":[5,1,0.875,0]}],"name":"\u0085glimmer\u001c"}]}
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":1},{"source":0},{"source":1}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "samplers": [{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729},{}],
+    "bufferViews": [{"buffer":0,"byteOffset":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1}]}],
+    "materials": [
+     {"name":"","extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":4}}},
+     {"name":"Hair","pbrMetallicRoughness":{"baseColorFactor":[0.8,0.6,0.4,1],"baseColorTexture":{"index":0}},"normalTexture":{"index":0},"extensions":{"KHR_materials_unlit":{}}}
+    ]
+   },
+   "eligibility": {"0":true,"1":"normal-texture"},
+   "instances": [{"id":"face-custom","index":0,"mode":"custom","unlit":true,"params":["baseColorFactor","shadeColorFactor","emissiveFactor","matcapFactor","parametricRimColorFactor","baseColorUvMatrix","emissiveUvMatrix"]},{"id":"hair-uber","index":1,"unlit":true,"params":["baseColorFactor","baseColorUvMatrix"]}],
+   "rawOnlyLegacyUv": {"happy":[{"materialIndex":0,"scope":"MAIN","axes":"S","target":{"scale":[4,99],"offset":[0.75,-197],"rotation":0}},{"materialIndex":0,"scope":"MAIN","axes":"T","target":{"scale":[99,6],"offset":[99,-5.25],"rotation":0}},{"materialIndex":0,"scope":"EMISSION","axes":"BOTH","target":{"scale":[2.5,3],"offset":[0.625,-2.125],"rotation":0}}],"angry":[{"materialIndex":0,"scope":"MAIN","axes":"BOTH","target":{"scale":[3,6],"offset":[0.5,-5.125],"rotation":0}}],"glimmer":[{"materialIndex":0,"scope":"MAIN","axes":"S","target":{"scale":[5,1],"offset":[0.875,0],"rotation":0}}]},
+   "loadWrites": {"hair-uber":[["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]},
+   "frames": [
+    {"weights":{"happy":0},"active":0,"writes":{}},
+    {"weights":{"UNKNOWN":1,"quiet":1,"invalidColors":1},"active":0,"writes":{}},
+    {"weights":{"happy":0.5},"active":1,"writes":{"face-custom":[["baseColorFactor",0.6070205718278885,0.10702057024111628,0.5,0.40000001192092893],["shadeColorFactor",0.10702057182788849,0.6070205718278885,0.21404114206900476],["emissiveFactor",15.13425458421953,0.13245861432689465,0.5],["parametricRimColorFactor",0.13245861432689468,0.10702057024111628,6.414916625054474],["baseColorUvMatrix",3,0,0,0,5,0,0.5,-4.375,1],["emissiveUvMatrix",1.75,0,0,0,2,0,0.3125,-1.0625,1]],"hair-uber":[["baseColorFactor",0.9,0.3,0.2,1],["baseColorUvMatrix",1.5,0,0.25,0,1.5,-0.5,0,0,1]]}},
+    {"weights":{"happy":1},"active":1,"writes":{"face-custom":[["baseColorFactor",1,0.21404114048223255,0,0.2],["shadeColorFactor",0,1,0.21404114048223255],["emissiveFactor",25.31466341684702,0.05087608817155679,1.0],["parametricRimColorFactor",0.21404114048223255,0.0,12.829833250108948],["baseColorUvMatrix",4,0,0,0,6,0,0.75,-5.25,1],["emissiveUvMatrix",2.5,0,0,0,3,0,0.625,-2.125,1]],"hair-uber":[["baseColorFactor",1,0,0,1],["baseColorUvMatrix",2,0,0.5,0,2,-1,0,0,1]]}},
+    {"weights":{"happy":1},"active":1,"writes":{}},
+    {"weights":{"happy":0},"active":0,"writes":{"face-custom":[["baseColorFactor",0.21404114048223255,0,1,0.6],["shadeColorFactor",0.21404114048223255,0.21404114048223255,0.21404114048223255],["emissiveFactor",4.953845751592042,0.21404114048223255,0.0],["parametricRimColorFactor",0.05087608817155679,0.21404114048223255,0.0],["baseColorUvMatrix",2,0,0,0,4,0,0.25,-3.5,1],["emissiveUvMatrix",1,0,0,0,1,0,0,0,1]],"hair-uber":[["baseColorFactor",0.8,0.6,0.4,1],["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]}},
+    {"weights":{"happy":0},"active":0,"writes":{}},
+    {"weights":{"angry":1},"active":1,"writes":{"face-custom":[["baseColorUvMatrix",3,0,0,0,6,0,0.5,-5.125,1]]}},
+    {"weights":{"angry":1},"active":1,"writes":{}},
+    {"weights":{"\u001cglimmer\u200b":0.5},"active":1,"writes":{"face-custom":[["parametricRimColorFactor",0.05087608817155679,0.6070205702411162,0.10702057024111628],["baseColorUvMatrix",3.5,0,0,0,4,0,0.5625,-3.5,1]]}},
+    {"weights":{"glimmer":0.5},"active":1,"writes":{}},
+    {"weights":{"glimmer":0},"active":0,"writes":{"face-custom":[["parametricRimColorFactor",0.05087608817155679,0.21404114048223255,0.0],["baseColorUvMatrix",2,0,0,0,4,0,0.25,-3.5,1]]}}
+   ]
+  },
+  {
+   "name": "VRM 0.x bare identity emission shares animated MainTex while explicit transforms remain independent",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+      "materialProperties": [
+       {"shader":"VRM/MToon","name":"raw","vectorProperties":{"_MainTex":[0,0,2,2],"_EmissionMap":[0,0,1,1]},"textureProperties":{"_MainTex":0,"_EmissionMap":2}},
+       {"shader":"VRM/MToon","name":"gltf transform","vectorProperties":{"_MainTex_ST":[2,2,0,0]},"textureProperties":{"_MainTex":0}},
+       {"shader":"VRM/MToon","name":"explicit ST","vectorProperties":{"_MainTex_ST":[2,2,0,0],"_EmissionMap_ST":[1,1,0,0]},"textureProperties":{"_MainTex":0,"_EmissionMap":0}},
+       {"shader":"VRM/MToon","name":"authored map","vectorProperties":{"_MainTex_ST":[2,2,0,0],"_EmissionMap":[0,0,1,1]},"textureProperties":{"_MainTex":0,"_EmissionMap":0}}
+      ],
+      "blendShapeMaster": {"blendShapeGroups":[{"presetName":"happy","materialValues":[{"materialName":"raw","propertyName":"_MainTex_ST","targetValue":[3,4,0.25,0.5]},{"materialName":"gltf transform","propertyName":"_MainTex_ST","targetValue":[3,4,0.25,0.5]},{"materialName":"explicit ST","propertyName":"_MainTex_ST","targetValue":[3,4,0.25,0.5]},{"materialName":"authored map","propertyName":"_MainTex_ST","targetValue":[3,4,0.25,0.5]}]},{"presetName":"neutral","materialValues":[{"materialName":"raw","propertyName":"_EmissionMap_ST","targetValue":[8,8,0,0]}]}]}
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0},{"source":0},{"source":0}],
+    "images": [{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":2},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":3}]}],
+    "materials": [
+     {"name":"raw"},
+     {"name":"gltf transform","emissiveTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[5,6],"offset":[0.125,0.375]}}}},
+     {"name":"explicit ST"},
+     {"name":"authored map","emissiveTexture":{"index":0,"extensions":{"KHR_texture_transform":{"scale":[5,6],"offset":[0.125,0.375]}}}}
+    ]
+   },
+   "eligibility": {"0":true,"1":true,"2":true,"3":true},
+   "instances": [{"id":"raw","index":0,"mode":"custom","params":["baseColorUvMatrix","emissiveUvMatrix"]},{"id":"gltf","index":1,"mode":"custom","params":["baseColorUvMatrix","emissiveUvMatrix"]},{"id":"explicit","index":2,"mode":"custom","params":["baseColorUvMatrix","emissiveUvMatrix"]},{"id":"authored","index":3,"mode":"custom","params":["baseColorUvMatrix","emissiveUvMatrix"]}],
+   "loadWrites": {},
+   "frames": [
+    {"weights":{"happy":0},"active":0,"writes":{}},
+    {"weights":{"happy":1},"active":1,"writes":{"raw":[["baseColorUvMatrix",3,0,0,0,4,0,0.25,-3.5,1],["emissiveUvMatrix",3,0,0,0,4,0,0.25,-3.5,1]],"gltf":[["baseColorUvMatrix",3,0,0,0,4,0,0.25,-3.5,1]],"explicit":[["baseColorUvMatrix",3,0,0,0,4,0,0.25,-3.5,1]],"authored":[["baseColorUvMatrix",3,0,0,0,4,0,0.25,-3.5,1],["emissiveUvMatrix",3,0,0,0,4,0,0.25,-3.5,1]]}},
+    {"weights":{"happy":0},"active":0,"writes":{"raw":[["baseColorUvMatrix",2,0,0,0,2,0,0,-1,1],["emissiveUvMatrix",2,0,0,0,2,0,0,-1,1]],"gltf":[["baseColorUvMatrix",2,0,0,0,2,0,0,-1,1]],"explicit":[["baseColorUvMatrix",2,0,0,0,2,0,0,-1,1]],"authored":[["baseColorUvMatrix",2,0,0,0,2,0,0,-1,1],["emissiveUvMatrix",2,0,0,0,2,0,0,-1,1]]}}
+   ]
+  },
+  {
+   "name": "VRM 0.x legacy-only and original-glTF writers restore staged baselines on composed Float32 overflow",
+   "binBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJgggAA",
+   "gltf": {
+    "extensions": {
+     "VRM": {
+     "materialProperties": [
+      {"shader":"VRM/MToon","name":"Face","textureProperties":{"_MainTex":0,"_EmissionMap":2},"vectorProperties":{"_MainTex_ST":[2,4,0.25,0.5]}},
+      {"shader":"VRM/MToon","name":"Hair"}
+     ],
+     "blendShapeMaster": {"blendShapeGroups":[{"presetName":"happy","materialValues":[{"materialName":"Face","propertyName":"_MainTex_ST_S","targetValue":[2e+38,1,2e+38,0]},{"materialName":"Hair","propertyName":"_MainTex_ST_S","targetValue":[2e+38,1,2e+38,0]}]},{"presetName":"angry","materialValues":[{"materialName":"Face","propertyName":"_MainTex_ST_S","targetValue":[2e+38,1,2e+38,0]},{"materialName":"Hair","propertyName":"_MainTex_ST_S","targetValue":[2e+38,1,2e+38,0]}]}]}
+     }
+    },
+    "asset": {"version":"2.0"},
+    "accessors": [{"count":3,"type":"VEC3"},{"count":3,"type":"VEC3"},{"count":3,"type":"VEC2"},{"count":3,"type":"VEC2"}],
+    "nodes": [{"mesh":0}],
+    "textures": [{"source":0,"sampler":0},{"source":0,"sampler":1},{"source":1},{"source":0},{"source":1}],
+    "images": [{"bufferView":0,"mimeType":"image/png"},{"uri":"data:image/jpeg;base64,/9j/4AAQSkZJRgAB"}],
+    "samplers": [{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729},{}],
+    "bufferViews": [{"buffer":0,"byteOffset":0,"byteLength":70}],
+    "buffers": [{"byteLength":72}],
+    "meshes": [{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":0},{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"material":1}]}],
+    "materials": [
+     {"name":"Face"},
+     {"name":"Hair","pbrMetallicRoughness":{"baseColorFactor":[0.8,0.6,0.4,1],"baseColorTexture":{"index":0}},"normalTexture":{"index":0},"extensions":{"KHR_materials_unlit":{}}}
+    ]
+   },
+   "eligibility": {"0":true,"1":"normal-texture"},
+   "instances": [{"id":"face-custom","index":0,"mode":"custom","unlit":true,"params":["baseColorFactor","shadeColorFactor","emissiveFactor","matcapFactor","parametricRimColorFactor","baseColorUvMatrix","emissiveUvMatrix"]},{"id":"hair-uber","index":1,"unlit":true,"params":["baseColorFactor","baseColorUvMatrix"]}],
+   "loadWrites": {"hair-uber":[["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]},
+   "frames": [
+    {"weights":{"happy":0.5},"active":1,"writes":{"face-custom":[["baseColorUvMatrix",1e+38,0,0,0,4,0,1e+38,-3.5,1],["emissiveUvMatrix",1e+38,0,0,0,4,0,1e+38,-3.5,1]],"hair-uber":[["baseColorUvMatrix",1e+38,0,1e+38,0,1,0,0,0,1]]}},
+    {"weights":{"happy":1,"angry":1},"active":2,"writes":{"face-custom":[["baseColorUvMatrix",2,0,0,0,4,0,0.25,-3.5,1],["emissiveUvMatrix",2,0,0,0,4,0,0.25,-3.5,1]],"hair-uber":[["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]}},
+    {"weights":{"happy":1,"angry":1},"active":2,"writes":{}},
+    {"weights":{},"active":0,"writes":{}},
+    {"weights":{"angry":0.5},"active":1,"writes":{"face-custom":[["baseColorUvMatrix",1e+38,0,0,0,4,0,1e+38,-3.5,1],["emissiveUvMatrix",1e+38,0,0,0,4,0,1e+38,-3.5,1]],"hair-uber":[["baseColorUvMatrix",1e+38,0,1e+38,0,1,0,0,0,1]]}},
+    {"weights":{"angry":0},"active":0,"writes":{"face-custom":[["baseColorUvMatrix",2,0,0,0,4,0,0.25,-3.5,1],["emissiveUvMatrix",2,0,0,0,4,0,0.25,-3.5,1]],"hair-uber":[["baseColorUvMatrix",1,0,0,0,1,0,0,0,1]]}},
+    {"weights":{"angry":0},"active":0,"writes":{}}
    ]
   }
  ]
