@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { normalizeNativeLayeredRigComposition, type NativeLayeredRigComposition } from "../domain/layeredRigRuntime";
 import { createSource, type LayeredRigSource, type SourceKind } from "../domain/scene";
 import { createLayeredRigImportError, type LayeredRigImportErrorKind } from "./layeredRigAssetWorkflow";
@@ -446,5 +446,267 @@ describe("layered-rig import ui", () => {
     expect(source).not.toContain("getAddableSourceKinds");
     expect(source).toContain('const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "layered-rig", "chat", "text", "image", "solid"];');
     expect(source).toContain("webLayeredRigPsdImporter");
+  });
+
+  // ---- zip import ---------------------------------------------------------------------------
+
+  const zipModel = (overrides: Partial<LayeredRigImportPanelInput> = {}) => model({ zipImportSupported: true, ...overrides });
+  const ids = (result: LayeredRigImportPanelModel) => result.actions.map((entry) => entry.id);
+  const busyIds = (result: LayeredRigImportPanelModel) =>
+    result.actions.filter((entry) => entry.accessibilityState.busy).map((entry) => entry.id);
+  const zipFailed = (kind: LayeredRigImportErrorKind): LayeredRigImportOperation => ({ ...failed(kind), method: "zip" });
+  const folderFailed = (kind: LayeredRigImportErrorKind): LayeredRigImportOperation => ({ ...failed(kind), method: "folder" });
+
+  const ZIP_IMPORT_ACTION = {
+    ...action("import", "ZIP から取り込む", "ZIP ファイル選択画面を開き、Web Studio などで作成した Layered Rig v1 ZIP を選びます。", "primary"),
+    id: "import-zip"
+  };
+  const ZIP_REPLACE_ACTION = {
+    ...action("replace", "ZIP で差し替える", "別の Layered Rig v1 ZIP を選び、現在のパッケージと入れ替えます。", "default"),
+    id: "replace-zip"
+  };
+  const FOLDER_IMPORT_ACTION = action("import", "フォルダから取り込む", IMPORT_ACTION.accessibilityHint, "default");
+  const FOLDER_REPLACE_ACTION = action("replace", "フォルダで差し替える", REPLACE_ACTION.accessibilityHint, "default");
+
+  it("treats an omitted zip flag the same as false", () => {
+    for (const overrides of [
+      {},
+      { source: withPackage() },
+      { operation: importing, assetOperationPending: true },
+      { source: withPackage(), operation: zipFailed("package-structure") }
+    ]) {
+      expect(model({ ...overrides, zipImportSupported: false })).toEqual(model(overrides));
+    }
+  });
+
+  it("is unavailable only when the flag is off or neither picker exists", () => {
+    expect(zipModel({ featureEnabled: false }).state).toBe("unavailable");
+    expect(model({ importSupported: false, zipImportSupported: false }).state).toBe("unavailable");
+    expect(zipModel({ featureEnabled: false }).actions).toEqual([]);
+    expect(zipModel({ importSupported: false }).state).toBe("empty");
+  });
+
+  it("offers zip first and folder second in the empty and ready states", () => {
+    const empty = zipModel();
+    expect(empty.state).toBe("empty");
+    expect(empty.statusText).toBe("パッケージが未設定です。v1 ZIP または rig.json と 20 枚の PNG が入ったフォルダを取り込んでください。");
+    expect(empty.actions).toEqual([ZIP_IMPORT_ACTION, FOLDER_IMPORT_ACTION]);
+
+    const ready = zipModel({ source: withPackage() });
+    expect(ready.state).toBe("ready");
+    expect(ready.actions).toEqual([ZIP_REPLACE_ACTION, FOLDER_REPLACE_ACTION, REMOVE_ACTION]);
+
+    expect(ids(zipModel({ importSupported: false }))).toEqual(["import-zip"]);
+    expect(ids(zipModel({ source: withPackage(), importSupported: false }))).toEqual(["replace-zip", "remove"]);
+  });
+
+  it("marks only the running method busy and disables everything while importing", () => {
+    const rows: Array<[Partial<LayeredRigImportPanelInput>, "folder" | "zip" | undefined, string[], string]> = [
+      [{}, "zip", ["import-zip", "import"], "import-zip"],
+      [{ source: withPackage() }, "zip", ["replace-zip", "replace", "remove"], "replace-zip"],
+      [{}, "folder", ["import-zip", "import"], "import"],
+      [{ source: withPackage() }, "folder", ["replace-zip", "replace", "remove"], "replace"],
+      [{}, undefined, ["import-zip", "import"], "import"],
+      [{ importSupported: false }, "zip", ["import-zip"], "import-zip"]
+    ];
+    for (const [overrides, method, expectedIds, busy] of rows) {
+      const result = zipModel({ ...overrides, operation: { ...importing, method } as LayeredRigImportOperation, assetOperationPending: true });
+
+      expect(result.state).toBe("importing");
+      expect(ids(result)).toEqual(expectedIds);
+      expect(busyIds(result)).toEqual([busy]);
+      expect(result.actions.every((entry) => entry.disabled && entry.accessibilityState.disabled)).toBe(true);
+    }
+  });
+
+  it("retries a failed zip import with zip and keeps the folder route secondary", () => {
+    const empty = zipModel({ operation: zipFailed("package-structure") });
+    expect(empty.state).toBe("error");
+    expect(empty.statusRole).toBe("alert");
+    expect(empty.actions.map((entry) => [entry.id, entry.label, entry.variant])).toEqual([
+      ["retry-zip", "別の ZIP を選ぶ", "primary"],
+      ["import", "フォルダから取り込む", "default"]
+    ]);
+    expect(empty.actions[0]?.accessibilityHint).toBe("ZIP ファイル選択画面を開きます。");
+
+    const replacing = zipModel({ source: withPackage(), operation: zipFailed("io") });
+    expect(ids(replacing)).toEqual(["retry-zip", "replace", "remove"]);
+    expect(replacing.actions[0]?.label).toBe("ZIP をもう一度取り込む");
+    expect(replacing.statusText.endsWith("現在のパッケージは引き続き使用されます。")).toBe(true);
+  });
+
+  it("retries a failed folder import with the folder and keeps the zip route secondary", () => {
+    const empty = zipModel({ operation: folderFailed("package-structure") });
+    expect(empty.statusText).toBe(createLayeredRigImportError("package-structure").message);
+    expect(empty.actions.map((entry) => [entry.id, entry.label, entry.variant])).toEqual([
+      ["retry", "別のフォルダを選ぶ", "primary"],
+      ["import-zip", "ZIP から取り込む", "default"]
+    ]);
+
+    expect(ids(zipModel({ source: withPackage(), operation: folderFailed("io") }))).toEqual(["retry", "replace-zip", "remove"]);
+    expect(ids(zipModel({ importSupported: false, operation: failed("io") }))).toEqual(["retry-zip"]);
+  });
+
+  it("offers no retry route when recovery is impossible", () => {
+    for (const operation of [zipFailed("feature-disabled"), folderFailed("feature-disabled")]) {
+      expect(ids(zipModel({ operation }))).toEqual([]);
+      expect(ids(zipModel({ source: withPackage(), operation }))).toEqual(["remove"]);
+    }
+  });
+
+  it("never tells a zip user to pick a folder", () => {
+    const kinds: LayeredRigImportErrorKind[] = [
+      "picker-unavailable",
+      "source-untrusted",
+      "package-structure",
+      "source-changed",
+      "source-inside-storage"
+    ];
+    for (const kind of kinds) {
+      const result = zipModel({ operation: zipFailed(kind) });
+      expect(result.statusText, kind).toContain("ZIP");
+      expect(result.statusText, kind).not.toContain("フォルダ");
+    }
+  });
+
+  it("keeps the accessibility contract and setup lock for every zip state", () => {
+    const states: Array<Partial<LayeredRigImportPanelInput>> = [
+      {},
+      { source: withPackage() },
+      { operation: importing, assetOperationPending: true },
+      { source: withPackage(), operation: zipFailed("io") },
+      { source: withPackage(), operation: folderFailed("io") }
+    ];
+    for (const overrides of states) {
+      for (const entry of zipModel(overrides).actions) {
+        expect(entry.accessibilityRole).toBe("button");
+        expect(entry.accessibilityLabel).toBe(entry.label);
+        expect(entry.accessibilityHint.length).toBeGreaterThan(0);
+        expect(entry.accessibilityState.disabled).toBe(entry.disabled);
+      }
+      expect(zipModel({ ...overrides, setupLocked: true }).actions.every((entry) => entry.disabled)).toBe(true);
+    }
+  });
+
+  it("uses no dashes in the copy, keeps 44dp targets and wraps the action row", () => {
+    for (const file of ["./layeredRigImportUi.ts", "./LayeredRigImportPanel.tsx"]) {
+      expect(readSource(file), file).not.toMatch(/[\u2013\u2014]/);
+    }
+    const panel = readSource("./LayeredRigImportPanel.tsx");
+    for (const match of panel.matchAll(/min(?:Height|Width): (\d+)/g)) {
+      expect(Number(match[1])).toBeGreaterThanOrEqual(LAYERED_RIG_PANEL_MIN_TOUCH_SIZE);
+    }
+    for (const expected of ['flexWrap: "wrap"', 'maxWidth: "100%"', "flexShrink: 1"]) {
+      expect(panel, expected).toContain(expected);
+    }
+  });
+
+  it("wires the zip picker through the panel and the screen", () => {
+    const panel = readSource("./LayeredRigImportPanel.tsx");
+    expect(panel).toContain("onImportZip?.()");
+
+    const screen = readSource("./MobileStudioScreen.tsx");
+    for (const expected of [
+      "isLayeredRigZipImportSupported()",
+      "zipImportSupported: layeredRigZipImportSupported",
+      'method === "zip" ? pickLayeredRigZipPackage : pickLayeredRigPackage',
+      'onImport={() => void importSelectedLayeredRigPackage("folder")}',
+      'onImportZip={() => void importSelectedLayeredRigPackage("zip")}'
+    ]) {
+      expect(screen, expected).toContain(expected);
+    }
+  });
+
+  // ---- zip-only builds ----------------------------------------------------------------------
+
+  const zipOnlyModel = (overrides: Partial<LayeredRigImportPanelInput> = {}) => zipModel({ importSupported: false, ...overrides });
+
+  it("asks only for a zip in the empty state of a zip-only build", () => {
+    const result = zipOnlyModel({ source: makeRig({ packageId: "" }) });
+
+    expect(result.state).toBe("empty");
+    expect(result.statusText).toBe("パッケージが未設定です。Layered Rig v1 ZIP ファイルを取り込んでください。");
+    expect(result.statusText).toContain("ZIP");
+    expect(result.statusText).not.toContain("フォルダ");
+    expect(ids(result)).toEqual(["import-zip"]);
+  });
+
+  it("marks the sole zip action busy when a zip-only import omits the method", () => {
+    const result = zipOnlyModel({ operation: importing, assetOperationPending: true });
+
+    expect(result.state).toBe("importing");
+    expect(ids(result)).toEqual(["import-zip"]);
+    expect(result.actions[0]?.accessibilityState.busy).toBe(true);
+  });
+
+  it("keeps the error copy and retry action on zip for a zip-only build", () => {
+    for (const operation of [folderFailed("package-structure"), failed("package-structure")]) {
+      const result = zipOnlyModel({ operation });
+
+      expect(result.statusText).toContain("ZIP");
+      expect(result.statusText).not.toContain("フォルダ");
+      expect(ids(result)).toEqual(["retry-zip"]);
+    }
+  });
+
+  it("never routes a zip action to the folder picker", async () => {
+    vi.doMock("react-native", () => ({
+      ActivityIndicator: "ActivityIndicator",
+      Pressable: "Pressable",
+      StyleSheet: { create: <T>(styles: T) => styles },
+      Text: "Text",
+      View: "View"
+    }));
+    try {
+      const { LayeredRigImportPanel } = await import("./LayeredRigImportPanel");
+      type Node = { props?: { action?: { id: string }; onPress?: () => void; children?: unknown } } | null | undefined;
+      const collectHandlers = (node: unknown, found: Map<string, () => void>): Map<string, () => void> => {
+        if (Array.isArray(node)) {
+          node.forEach((child) => collectHandlers(child, found));
+          return found;
+        }
+        const props = (node as Node)?.props;
+        if (props?.action && props.onPress) {
+          found.set(props.action.id, props.onPress);
+        }
+        if (props?.children) {
+          collectHandlers(props.children, found);
+        }
+        return found;
+      };
+
+      const zipModels = [
+        zipModel(),
+        zipModel({ source: withPackage() }),
+        zipModel({ operation: zipFailed("io") })
+      ];
+      for (const onImportZip of [vi.fn(), undefined]) {
+        const onImport = vi.fn();
+        const pressed: string[] = [];
+        for (const panelModel of zipModels) {
+          const tree = LayeredRigImportPanel({
+            model: panelModel,
+            onImport,
+            onImportZip,
+            onRemove: vi.fn(),
+            onBreathingChange: vi.fn()
+          });
+          for (const [id, press] of collectHandlers(tree, new Map())) {
+            if (id.endsWith("-zip")) {
+              press();
+              pressed.push(id);
+            }
+          }
+        }
+
+        expect(pressed).toEqual(["import-zip", "replace-zip", "retry-zip"]);
+        expect(onImport).not.toHaveBeenCalled();
+        if (onImportZip) {
+          expect(onImportZip).toHaveBeenCalledTimes(3);
+        }
+      }
+    } finally {
+      vi.doUnmock("react-native");
+    }
   });
 });

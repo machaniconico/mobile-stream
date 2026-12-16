@@ -14,6 +14,7 @@ import {
 interface LayeredRigImportPanelProps {
   model: LayeredRigImportPanelModel;
   onImport(): void;
+  onImportZip?(): void;
   onRemove(): void;
   onBreathingChange(value: number): void;
 }
@@ -68,8 +69,18 @@ const RuntimeBadge = ({ badge }: { badge: LayeredRigRuntimeBadge }) => (
   </View>
 );
 
-export const LayeredRigImportPanel = ({ model, onImport, onRemove, onBreathingChange }: LayeredRigImportPanelProps) => {
+export const LayeredRigImportPanel = ({ model, onImport, onImportZip, onRemove, onBreathingChange }: LayeredRigImportPanelProps) => {
   const { breathing } = model;
+  const pressHandlerFor = (id: LayeredRigImportPanelAction["id"]): (() => void) => {
+    if (id === "remove") {
+      return onRemove;
+    }
+    if (id === "import-zip" || id === "replace-zip" || id === "retry-zip") {
+      // Never fall back to onImport: a ZIP button must not open the folder picker.
+      return () => onImportZip?.();
+    }
+    return onImport;
+  };
   const changeBreathing = (direction: -1 | 1) => {
     if (breathing.disabled) {
       return;
@@ -124,7 +135,7 @@ export const LayeredRigImportPanel = ({ model, onImport, onRemove, onBreathingCh
       {model.actions.length > 0 ? (
         <View style={styles.actions}>
           {model.actions.map((action) => (
-            <PanelButton key={action.id} action={action} onPress={action.id === "remove" ? onRemove : onImport} />
+            <PanelButton key={action.id} action={action} onPress={pressHandlerFor(action.id)} />
           ))}
         </View>
       ) : null}
@@ -263,7 +274,9 @@ const styles = StyleSheet.create({
   button: {
     minHeight: 46,
     minWidth: 44,
+    maxWidth: "100%",
     flexGrow: 1,
+    flexShrink: 1,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -290,6 +303,7 @@ const styles = StyleSheet.create({
     marginRight: 2
   },
   buttonText: {
+    flexShrink: 1,
     color: "#f8fafc",
     fontWeight: "800",
     textAlign: "center"

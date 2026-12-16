@@ -1,6 +1,6 @@
 import type { NativeLayeredRigComposition } from "../domain/layeredRigRuntime";
 import type { LayeredRigSource, SourceKind } from "../domain/scene";
-import type { LayeredRigImportError } from "./layeredRigAssetWorkflow";
+import type { LayeredRigImportError, LayeredRigImportErrorKind } from "./layeredRigAssetWorkflow";
 
 // View model for the layered-rig import panel (PR 6 SPEC §6). Five explicit states
 // (unavailable / empty / importing / ready / error), every action carries its accessibility
@@ -22,15 +22,18 @@ export const getAddableSourceKinds = (baseKinds: readonly SourceKind[], layeredR
 
 export type LayeredRigImportPanelState = "unavailable" | "empty" | "importing" | "ready" | "error";
 
+export type LayeredRigImportMethod = "folder" | "zip";
+
 export type LayeredRigImportOperation =
-  | { phase: "importing"; sourceId: string }
+  | { phase: "importing"; sourceId: string; method?: LayeredRigImportMethod }
   | { phase: "succeeded"; sourceId: string }
-  | { phase: "failed"; sourceId: string; error: LayeredRigImportError };
+  | { phase: "failed"; sourceId: string; error: LayeredRigImportError; method?: LayeredRigImportMethod };
 
 export interface LayeredRigImportPanelInput {
   source: LayeredRigSource;
   featureEnabled: boolean;
   importSupported: boolean;
+  zipImportSupported?: boolean;
   setupLocked: boolean;
   assetOperationPending: boolean;
   operation: LayeredRigImportOperation | null;
@@ -38,7 +41,16 @@ export interface LayeredRigImportPanelInput {
   runtime: NativeLayeredRigComposition | undefined;
 }
 
-export type LayeredRigImportPanelActionId = "import" | "replace" | "retry" | "remove";
+export type LayeredRigImportPanelActionId =
+  | "import"
+  | "replace"
+  | "retry"
+  | "remove"
+  | "import-zip"
+  | "replace-zip"
+  | "retry-zip";
+
+type FixedActionId = Exclude<LayeredRigImportPanelActionId, "retry" | "retry-zip">;
 
 export interface LayeredRigImportPanelAction {
   id: LayeredRigImportPanelActionId;
@@ -94,10 +106,18 @@ const COPY = {
   imported: "パッケージを取り込みました。配信に使用できます。",
   ready: "準備完了。配信に使用できます。",
   empty: "パッケージが未設定です。rig.json と 20 枚の PNG が入ったフォルダを取り込んでください。",
+  emptyWithZip: "パッケージが未設定です。v1 ZIP または rig.json と 20 枚の PNG が入ったフォルダを取り込んでください。",
+  emptyZipOnly: "パッケージが未設定です。Layered Rig v1 ZIP ファイルを取り込んでください。",
   locked: "配信の準備中・配信中は変更できません。"
 } as const;
 
-const ACTION_COPY: Record<Exclude<LayeredRigImportPanelActionId, "retry">, { label: string; hint: string; variant: LayeredRigImportPanelAction["variant"] }> = {
+interface ActionCopy {
+  label: string;
+  hint: string;
+  variant: LayeredRigImportPanelAction["variant"];
+}
+
+const ACTION_COPY: Record<FixedActionId, ActionCopy> = {
   import: {
     label: "パッケージを取り込む",
     hint: "フォルダ選択画面を開き、Layered Rig パッケージのフォルダを選びます。",
@@ -112,7 +132,23 @@ const ACTION_COPY: Record<Exclude<LayeredRigImportPanelActionId, "retry">, { lab
     label: "パッケージを削除",
     hint: "このソースからパッケージを外します。ソース自体は残ります。",
     variant: "danger"
+  },
+  "import-zip": {
+    label: "ZIP から取り込む",
+    hint: "ZIP ファイル選択画面を開き、Web Studio などで作成した Layered Rig v1 ZIP を選びます。",
+    variant: "primary"
+  },
+  "replace-zip": {
+    label: "ZIP で差し替える",
+    hint: "別の Layered Rig v1 ZIP を選び、現在のパッケージと入れ替えます。",
+    variant: "default"
   }
+};
+
+// Folder actions are relabelled when they sit next to the ZIP actions, so the two sources stay distinguishable.
+const FOLDER_BESIDE_ZIP_COPY: Record<"import" | "replace", ActionCopy> = {
+  import: { label: "フォルダから取り込む", hint: ACTION_COPY.import.hint, variant: "default" },
+  replace: { label: "フォルダで差し替える", hint: ACTION_COPY.replace.hint, variant: "default" }
 };
 
 const RETRY_COPY = {
@@ -120,6 +156,22 @@ const RETRY_COPY = {
   retry: "もう一度取り込む",
   hint: "フォルダ選択画面を開きます。"
 } as const;
+
+const ZIP_RETRY_COPY = {
+  pickAnother: "別の ZIP を選ぶ",
+  retry: "ZIP をもう一度取り込む",
+  hint: "ZIP ファイル選択画面を開きます。"
+} as const;
+
+// The workflow's messages talk about folders for these kinds; a failed ZIP import needs its own next step.
+const ZIP_ERROR_MESSAGES: Partial<Record<LayeredRigImportErrorKind, string>> = {
+  "picker-unavailable": "ZIP ファイル選択画面を開けませんでした。アプリを前面に表示してから、もう一度取り込んでください。",
+  "source-untrusted": "この ZIP はアプリから読み取れません。ファイル選択画面から ZIP を選び直してください。",
+  "package-structure":
+    "ZIP を読み取れないか、中身が Layered Rig パッケージの形式と一致しません。rig.json と 20 枚の PNG をまとめた v1 ZIP を選んでください。",
+  "source-changed": "取り込み中に ZIP の内容が変わりました。ダウンロードや同期が終わってから、もう一度取り込んでください。",
+  "source-inside-storage": "アプリの保存領域内の ZIP は取り込み元に指定できません。書き出した元の ZIP を選んでください。"
+};
 
 const BREATHING_COPY = {
   label: "呼吸の大きさ",
@@ -152,9 +204,43 @@ const createAction = (
   variant
 });
 
-const fixedAction = (id: Exclude<LayeredRigImportPanelActionId, "retry">, disabled: boolean, busy = false): LayeredRigImportPanelAction => {
+const fixedAction = (id: FixedActionId, disabled: boolean, busy = false): LayeredRigImportPanelAction => {
   const copy = ACTION_COPY[id];
   return createAction(id, copy.label, copy.hint, copy.variant, disabled, busy);
+};
+
+const zipAction = (
+  hasPackage: boolean,
+  variant: LayeredRigImportPanelAction["variant"],
+  disabled: boolean,
+  busy = false
+): LayeredRigImportPanelAction => {
+  const id = hasPackage ? "replace-zip" : "import-zip";
+  const copy = ACTION_COPY[id];
+  return createAction(id, copy.label, copy.hint, variant, disabled, busy);
+};
+
+const folderActionBesideZip = (hasPackage: boolean, disabled: boolean, busy = false): LayeredRigImportPanelAction => {
+  const id = hasPackage ? "replace" : "import";
+  const copy = FOLDER_BESIDE_ZIP_COPY[id];
+  return createAction(id, copy.label, copy.hint, copy.variant, disabled, busy);
+};
+
+// Action row of the empty / importing / ready states once ZIP import is available.
+const zipCapableActions = (
+  hasPackage: boolean,
+  folderSupported: boolean,
+  disabled: boolean,
+  busyMethod: LayeredRigImportMethod | null = null
+): LayeredRigImportPanelAction[] => {
+  const actions = [zipAction(hasPackage, hasPackage ? "default" : "primary", disabled, busyMethod === "zip")];
+  if (folderSupported) {
+    actions.push(folderActionBesideZip(hasPackage, disabled, busyMethod === "folder"));
+  }
+  if (hasPackage) {
+    actions.push(fixedAction("remove", disabled));
+  }
+  return actions;
 };
 
 const splitPackageId = (packageId: string): { head: string; tail: string } | null => {
@@ -234,6 +320,11 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
   const operation = input.operation && input.operation.sourceId === source.id ? input.operation : null;
   const hasPackage = source.packageId !== "";
   const locked = input.setupLocked || input.assetOperationPending;
+  const zipSupported = input.zipImportSupported === true;
+  // The method this build can actually run; busy state, error copy and retry action must all agree on it.
+  const requestedMethod = operation && operation.phase !== "succeeded" ? operation.method : undefined;
+  const effectiveMethod: LayeredRigImportMethod =
+    !input.importSupported && zipSupported ? "zip" : !zipSupported ? "folder" : (requestedMethod ?? "folder");
 
   let state: LayeredRigImportPanelState;
   let statusText: string;
@@ -242,7 +333,7 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
   let errorCode: string | null = null;
   let actions: LayeredRigImportPanelAction[];
 
-  if (!input.featureEnabled || !input.importSupported) {
+  if (!input.featureEnabled || (!input.importSupported && !zipSupported)) {
     state = "unavailable";
     statusText = COPY.unavailable;
     statusTone = "neutral";
@@ -251,21 +342,35 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
     state = "importing";
     statusText = COPY.importing;
     statusTone = "pending";
-    actions = [fixedAction(hasPackage ? "replace" : "import", true, true)];
-    if (hasPackage) {
-      actions.push(fixedAction("remove", true));
+    if (zipSupported) {
+      actions = zipCapableActions(hasPackage, input.importSupported, true, effectiveMethod);
+    } else {
+      actions = [fixedAction(hasPackage ? "replace" : "import", true, true)];
+      if (hasPackage) {
+        actions.push(fixedAction("remove", true));
+      }
     }
   } else if (operation?.phase === "failed") {
     const { error } = operation;
+    const retryZip = effectiveMethod === "zip";
+    const message = (retryZip ? ZIP_ERROR_MESSAGES[error.kind] : undefined) ?? error.message;
     state = "error";
-    statusText = hasPackage ? `${error.message}${COPY.keepsCurrent}` : error.message;
+    statusText = hasPackage ? `${message}${COPY.keepsCurrent}` : message;
     statusTone = "error";
     statusRole = "alert";
     errorCode = error.code;
     actions = [];
     if (error.recovery !== "none") {
-      const label = error.recovery === "pick-another" ? RETRY_COPY.pickAnother : RETRY_COPY.retry;
-      actions.push(createAction("retry", label, RETRY_COPY.hint, "primary", locked));
+      const copy = retryZip ? ZIP_RETRY_COPY : RETRY_COPY;
+      const label = error.recovery === "pick-another" ? copy.pickAnother : copy.retry;
+      actions.push(createAction(retryZip ? "retry-zip" : "retry", label, copy.hint, "primary", locked));
+      if (zipSupported) {
+        if (!retryZip) {
+          actions.push(zipAction(hasPackage, "default", locked));
+        } else if (input.importSupported) {
+          actions.push(folderActionBesideZip(hasPackage, locked));
+        }
+      }
     }
     if (hasPackage) {
       actions.push(fixedAction("remove", locked));
@@ -274,12 +379,14 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
     state = "ready";
     statusText = operation?.phase === "succeeded" ? COPY.imported : COPY.ready;
     statusTone = "success";
-    actions = [fixedAction("replace", locked), fixedAction("remove", locked)];
+    actions = zipSupported
+      ? zipCapableActions(true, input.importSupported, locked)
+      : [fixedAction("replace", locked), fixedAction("remove", locked)];
   } else {
     state = "empty";
-    statusText = COPY.empty;
+    statusText = !zipSupported ? COPY.empty : input.importSupported ? COPY.emptyWithZip : COPY.emptyZipOnly;
     statusTone = "neutral";
-    actions = [fixedAction("import", locked)];
+    actions = zipSupported ? zipCapableActions(false, input.importSupported, locked) : [fixedAction("import", locked)];
   }
 
   const breathingValue = source.breathingAmplitude;

@@ -13,6 +13,7 @@ export interface PreparedLayeredRigPackage {
 
 interface LayeredRigSceneStoreModule {
   pickLayeredRigPackage?(retainPackageIds: string[]): Promise<unknown>;
+  pickLayeredRigZipPackage?(retainPackageIds: string[]): Promise<unknown>;
   prepareLayeredRigPackage?(sourceUri: string, retainPackageIds: string[]): Promise<unknown>;
   discardLayeredRigPackage?(packageId: string): Promise<unknown>;
 }
@@ -52,12 +53,28 @@ export const isLayeredRigImportSupported = (): boolean => {
   return typeof store?.pickLayeredRigPackage === "function" && typeof store.discardLayeredRigPackage === "function";
 };
 
+export const isLayeredRigZipImportSupported = (): boolean => {
+  if (!isMobileLayeredRigEnabled()) {
+    return false;
+  }
+  const store = sceneStoreModule();
+  return typeof store?.pickLayeredRigZipPackage === "function" && typeof store.discardLayeredRigPackage === "function";
+};
+
 export const pickLayeredRigPackage = async (retainPackageIds: readonly string[]): Promise<unknown> => {
   const store = sceneStoreModule();
   if (typeof store?.pickLayeredRigPackage !== "function") {
     throw unavailableError();
   }
   return store.pickLayeredRigPackage(sanitizeRetainPackageIds(retainPackageIds));
+};
+
+export const pickLayeredRigZipPackage = async (retainPackageIds: readonly string[]): Promise<unknown> => {
+  const store = sceneStoreModule();
+  if (typeof store?.pickLayeredRigZipPackage !== "function") {
+    throw unavailableError();
+  }
+  return store.pickLayeredRigZipPackage(sanitizeRetainPackageIds(retainPackageIds));
 };
 
 export const prepareLayeredRigPackage = async (sourceUri: string, retainPackageIds: readonly string[]): Promise<unknown> => {
