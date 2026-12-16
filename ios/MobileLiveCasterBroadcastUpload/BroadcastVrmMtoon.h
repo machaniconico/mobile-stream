@@ -29,6 +29,17 @@ inline constexpr Color black{};
 inline constexpr Color whiteRGBA{1.0, 1.0, 1.0, 1.0};
 inline constexpr float maxFloat = std::numeric_limits<float>::max();
 
+inline bool isFiniteFloat(double value) {
+    return std::isfinite(value) && std::abs(value) <= static_cast<double>(std::numeric_limits<float>::max());
+}
+
+inline float boundedFloat(double value) {
+    if (std::isnan(value)) return 0.0f;
+    if (value > static_cast<double>(maxFloat)) return maxFloat;
+    if (value < -static_cast<double>(maxFloat)) return -maxFloat;
+    return static_cast<float>(value);
+}
+
 using Vec2 = std::array<double, 2>;
 using Matrix = std::array<float, 9>;
 enum class UvSlot { BaseColor, Emissive, Normal, MetallicRoughness, Occlusion };
@@ -45,11 +56,14 @@ struct UvTransform {
     Vec2 offset{};
     double rotation = 0.0;
 
-    Matrix matrix() const {
+    std::optional<Matrix> matrix() const {
         const double c = std::cos(rotation), s = std::sin(rotation);
         // Filament's ubershader multiplies a row vector by this matrix.
         const std::array values{c * scale[0], -s * scale[1], offset[0],
             s * scale[0], c * scale[1], offset[1], 0.0, 0.0, 1.0};
+        for (double value : values) {
+            if (!isFiniteFloat(value)) return std::nullopt;
+        }
         Matrix result;
         for (size_t i = 0; i < result.size(); ++i) {
             const float value = static_cast<float>(values[i]);
@@ -181,7 +195,7 @@ inline std::optional<double> number(id value) {
         return std::nullopt;
     }
     const double result = ((NSNumber *)value).doubleValue;
-    return std::isfinite(static_cast<float>(result)) ? std::optional<double>(result) : std::nullopt;
+    return isFiniteFloat(result) ? std::optional<double>(result) : std::nullopt;
 }
 
 inline std::optional<Color> vectorValue(NSArray *values, NSUInteger size) {
@@ -273,11 +287,11 @@ inline std::map<UvSlot, UvBaseline> parseUvBaselines(NSDictionary *material, NSD
     const auto staticTransform = [vectors](NSString *name) -> std::optional<UvTransform> {
         if (auto st = vectorValue(array(vectors[[name stringByAppendingString:@"_ST"]]), 4)) {
             auto transform = unityTransform(*st, 0, 2);
-            if (std::isfinite(static_cast<float>(transform.offset[1]))) return transform;
+            if (isFiniteFloat(transform.offset[1])) return transform;
         }
         if (auto st = vectorValue(array(vectors[name]), 4)) {
             auto transform = unityTransform(*st, 2, 0);
-            if (std::isfinite(static_cast<float>(transform.offset[1]))) return transform;
+            if (isFiniteFloat(transform.offset[1])) return transform;
         }
         return std::nullopt;
     };
@@ -304,7 +318,12 @@ inline std::map<UvSlot, UvBaseline> parseUvBaselines(NSDictionary *material, NSD
 // Use the loader's float multiplication for both the baseline and VRM 1.0 targets.
 inline void scaleEmission(Color &value, float strength) {
     for (NSUInteger i = 0; i < 3; ++i) {
-        value[i] = std::clamp(static_cast<float>(value[i]) * strength, 0.0f, maxFloat);
+        const float base = isFiniteFloat(value[i])
+                ? static_cast<float>(value[i])
+                : (value[i] < 0.0 ? 0.0f : maxFloat);
+        const float scaled = base * strength;
+        value[i] = std::isfinite(scaled) ? std::clamp(scaled, 0.0f, maxFloat)
+                : (scaled < 0.0f ? 0.0f : maxFloat);
     }
 }
 
@@ -319,7 +338,7 @@ inline Material parseMaterial(NSDictionary *material, NSDictionary *legacy) {
     const double strength = number(dictionary(extensions[@"KHR_materials_emissive_strength"])[@"emissiveStrength"]).value_or(1.0);
 
     Material result;
-    if (strength >= 0.0) result.emissiveStrength = static_cast<float>(strength);
+    if (strength >= 0.0 && isFiniteFloat(strength)) result.emissiveStrength = static_cast<float>(strength);
     result.mtoon = legacyMtoon || mtoon != nil;
     result.unlit = dictionary(extensions[@"KHR_materials_unlit"]) != nil;
     result.gltfColor = specularGlossiness
@@ -617,10 +636,7 @@ class Runtime {
                         : baseline.scale[axis] * (1.0 + scale[axis] / reference);
                     transform.offset[axis] += offset[axis];
                 }
-                auto composed = transform.matrix();
-                if (std::all_of(composed.begin(), composed.end(), [](float value) { return std::isfinite(value); })) {
-                    matrix = composed;
-                }
+                if (const auto composed = transform.matrix()) matrix = *composed;
             }
             for (size_t index : matches) instances[index].writeMatrix(slot, matrix);
         }
@@ -654,7 +670,7 @@ class Runtime {
             for (NSUInteger i = 0; i < 4; ++i) {
                 double component = clampColor ? sat(value[i]) : value[i];
                 if (toon && i < 3) component = sat(component * (1.0 - shadeMix * (1.0 - sat(shade[i]))) + rimGain * sat(rim[i]));
-                result[i] = static_cast<float>(component);
+                result[i] = boundedFloat(component);
             }
             return result;
         }
@@ -687,8 +703,9 @@ class Runtime {
                     const auto normal = material.uvBaselines.find(UvSlot::Normal);
                     if (normal != material.uvBaselines.end() && normal->second.scope == UvScope::Main) anchor = normal;
                 }
+                const Matrix neutral{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
                 UvState state{slot, baseline.scope, baseline.transform, anchor->second.transform,
-                    baseline.transform.matrix(), {}, {}};
+                    baseline.transform.matrix().value_or(neutral), {}, {}};
                 for (size_t i = 0; i < instances.size(); ++i) {
                     auto &instance = instances[i];
                     if ((material.unlit || instance.writer->unlit()) && slot != UvSlot::BaseColor) continue;
@@ -724,7 +741,7 @@ public:
                 }
                 const bool color = writer->hasParameter("baseColorFactor");
                 const bool emission = !unlit && writer->hasParameter("emissiveFactor");
-                group->instances.push_back({writer, color, emission});
+                group->instances.push_back({writer, color, emission, {}, {}, {}});
                 group->writesColor |= color;
                 group->writesEmission |= emission;
             }

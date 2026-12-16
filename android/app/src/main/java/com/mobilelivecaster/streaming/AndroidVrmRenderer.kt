@@ -1029,13 +1029,13 @@ internal data class MorphBind(
     val weight: Float
 )
 
-private data class BoneRotation(
+internal data class BoneRotation(
     val x: Float,
     val y: Float,
     val z: Float
 )
 
-private data class VrmPoseData(
+internal data class VrmPoseData(
     val rotations: Map<String, BoneRotation> = emptyMap(),
     val expressions: Map<String, Float> = emptyMap(),
     val rootOffsetX: Float = 0f,
@@ -1071,8 +1071,11 @@ private data class VrmPoseData(
             val expressions = linkedMapOf<String, Float>()
             json.optJSONObject("expressions")?.let { expressionObject ->
                 expressionObject.keys().forEach { rawName ->
-                    val weight = expressionObject.optDouble(rawName, 0.0)
-                    if (weight.isFinite()) expressions[normalizeExpressionName(rawName)] = weight.coerceIn(0.0, 1.0).toFloat()
+                    val raw = expressionObject.opt(rawName)
+                    if (raw is Number) {
+                        val weight = raw.toDouble()
+                        if (weight.isFinite()) expressions[normalizeExpressionName(rawName)] = weight.coerceIn(0.0, 1.0).toFloat()
+                    }
                 }
             }
             val root = json.optJSONObject("rootOffset")
