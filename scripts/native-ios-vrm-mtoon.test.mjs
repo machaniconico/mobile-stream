@@ -636,6 +636,18 @@ static void exerciseRuntime(NSDictionary *vector) {
         runtime.apply(weights);
         const std::string path = context + " frame " + std::to_string(frameIndex++);
         check(runtime.activeExpressionCount() == [frame[@"active"] unsignedIntegerValue], path + " active expression count");
+        NSDictionary *resets = frame[@"resetToStagedMain"];
+        for (NSString *id in resets) {
+            const auto writer = std::find_if(recordings.begin(), recordings.end(),
+                [&](const RecordingWriter *candidate) { return candidate->id == text(id); });
+            check(writer != recordings.end(), path + " missing reset writer");
+            const auto &writes = (*writer)->writes;
+            const auto reset = std::find_if(writes.begin(), writes.end(),
+                [](const RecordingWriter::Write &write) { return write.parameter == "baseColorUvMatrix"; });
+            const auto &staged = planned.plan.eligible.at([resets[id] unsignedIntegerValue]).uniforms.at("baseColorUvMatrix");
+            check(reset != writes.end() && reset->count == staged.size() &&
+                  std::equal(staged.begin(), staged.end(), reset->values.begin()), path + " exact staged Main UV reset");
+        }
         checkWrites(frame[@"writes"], recordings, path);
     }
 }

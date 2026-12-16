@@ -733,15 +733,15 @@ describe("native Android VRM custom MToon shader swap", () => {
     const planner = functionBody(mtoon, "fun plan(");
     expect(planner).toContain("planLegacyMaterial(root, index, material, row");
     const legacy = functionBody(mtoon, "private fun planLegacyMaterial(");
-    inOrder(legacy, 'reject("uv-bind-conflict")', "resolveTexture(", "checkGeometry(", "MtoonCustomMaterial(");
-    expect(mtoon).toContain("descriptor.legacyUvExpressions ?: descriptor.uvExpressions");
+    inOrder(legacy, "checkNormalUv(main, UvScope.MAIN, uvBinds)", "resolveTexture(", "checkGeometry(", "MtoonCustomMaterial(");
+    expect(mtoon).toContain("descriptor.legacyUvExpressions ?: descriptor.vrm1UvExpressions");
     expect(renderer).toContain("AndroidVrmMtoonSwap.plan(");
 
     const legacyCases = fixture.cases.filter((row) => row.gltf.extensions.VRM && !row.gltf.extensions.VRMC_vrm);
     const outcomes = legacyCases.flatMap((row) => Object.values(row.expected.materials));
     for (const reason of [
       "cull-mode", "shading-grade-texture", "light-color-attenuation", "occlusion-texture", "outline",
-      "uv-bind-conflict", "uv-animation", "blend-zwrite", "render-queue", "texture-transform", "extra-uv-set",
+      "uv-animation", "blend-zwrite", "render-queue", "texture-transform", "extra-uv-set",
     ]) {
       expect(outcomes.some((row) => row.reason === reason), reason).toBe(true);
     }
@@ -777,8 +777,8 @@ describe("native Android VRM custom MToon shader swap", () => {
     inOrder(
       modern,
       'MtoonTextureSlot.NORMAL to textureInfo(material, "normalTexture")',
-      "MtoonTextureSlot.NORMAL",
-      'reject("uv-bind-conflict")',
+      '!transform.matches(main)) reject("texture-transform")',
+      "checkNormalUv(main, UvScope.ALL, uvBinds)",
       "infos[MtoonTextureSlot.NORMAL] != null)",
       'infos[MtoonTextureSlot.NORMAL]?.let { scalar(it, "scale", 1.0) } ?: 0.0'
     );
@@ -788,9 +788,7 @@ describe("native Android VRM custom MToon shader swap", () => {
       'val gltfNormal = textureInfo(material, "normalTexture")',
       'MtoonTextureSlot.NORMAL to selected("_BumpMap", gltfNormal)',
       "checkTextureInfo(it, transformable = false)",
-      "infos[MtoonTextureSlot.NORMAL] != null",
-      'reject("texture-transform")',
-      'reject("uv-bind-conflict")',
+      "checkNormalUv(main, UvScope.MAIN, uvBinds)",
       "listOfNotNull(gltfBase, gltfEmission, gltfNormal)",
       'scalar(floats, "_BumpScale", 1.0) else coreNormalScale ?: 0.0'
     );
@@ -825,10 +823,30 @@ describe("native Android VRM custom MToon shader swap", () => {
       const cases = fixture.cases.filter((vector) => vector.name.includes("normal maps") && vector.gltf.extensions[version]);
       expect(cases, version).toHaveLength(1);
       const reasons = Object.values(cases[0].expected.materials).map((row) => row.reason).filter(Boolean);
-      for (const reason of ["malformed-material", "invalid-texture", "tex-coord", "texture-transform", "uv-bind-conflict"]) {
+      for (const reason of ["malformed-material", "invalid-texture", "tex-coord", "texture-transform"]) {
         expect(reasons, `${version} ${reason}`).toContain(reason);
       }
     }
+  });
+
+  it("samples Main UV across the shared slots and guards composed normal UV scales", () => {
+    const shader = readFileSync("materials/vrm_mtoon.glsl", "utf8");
+    expect(shader).toContain("materialParams.baseColorUvMatrix * vec3(uv, 1.0)");
+    for (const sampler of ["baseColorMap", "shadeMultiplyMap", "shadingShiftMap", "rimMultiplyMap", "normalMap"]) {
+      expect(shader).toContain(`texture(materialParams_${sampler}, baseUv)`);
+    }
+    expect(shader).toContain("texture(materialParams_emissiveMap, emissiveUv)");
+    expect(shader).toContain("texture(materialParams_matcapMap, matcapUv)");
+    const normal = shader.slice(shader.indexOf("mtoonTangentNormal()"), shader.indexOf("evaluateMToon()"));
+    inOrder(
+      normal,
+      "materialParams.baseColorUvMatrix[0][0] <= 0.0",
+      "materialParams.baseColorUvMatrix[1][1] <= 0.0",
+      "return vec3(0.0, 0.0, 1.0)",
+      "texture(materialParams_normalMap, baseUv)"
+    );
+    const composed = fixture.runtimeCases.find((row) => row.name.includes("composed normal guard"));
+    expect(composed.frames.some((frame) => frame.writes["custom-0"]?.[0]?.[1] < 0)).toBe(true);
   });
 
   it("ships a platform-neutral shared fixture covering every fallback rule", () => {
@@ -841,7 +859,7 @@ describe("native Android VRM custom MToon shader swap", () => {
       "vrm-spec-version", "material-variants", "lights-punctual", "not-mtoon", "mtoon-spec-version", "alpha-mode",
       "occlusion-texture", "metallic-roughness-texture", "material-extension", "outline",
       "uv-animation", "blend-zwrite", "render-queue", "malformed-material", "tex-coord", "texture-extension",
-      "texture-transform", "uv-bind-conflict", "invalid-texture", "invalid-sampler", "invalid-image", "image-uri",
+      "texture-transform", "invalid-texture", "invalid-sampler", "invalid-image", "image-uri",
       "image-data-uri", "image-mime", "image-signature", "buffer-bounds", "primitive-mode", "missing-attribute",
       "invalid-attribute", "extra-uv-set", "unreferenced"
     ]) {
@@ -1029,7 +1047,8 @@ describe("native iOS VRM custom MToon shader swap", () => {
     inOrder(
       modern,
       'textureInfo(material, @"normalTexture")',
-      'info(TextureSlot::Normal))) reject("uv-bind-conflict")',
+      '!transforms[i].matches(main)) reject("texture-transform")',
+      "checkNormalUv(main, UvScope::All, uvBinds)",
       "info(TextureSlot::Normal));",
       'const double normalScale = normal ? scalar(normal, @"scale", 1.0) : 0.0;'
     );
@@ -1039,9 +1058,7 @@ describe("native iOS VRM custom MToon shader swap", () => {
       'NSDictionary *gltfNormal = textureInfo(material, @"normalTexture");',
       'selected(@"_BumpMap", gltfNormal)',
       "if (gltfNormal) checkTextureInfo(gltfNormal, false);",
-      "info(TextureSlot::Normal)) {",
-      'reject("texture-transform")',
-      'reject("uv-bind-conflict")',
+      "checkNormalUv(main, UvScope::Main, uvBinds)",
       "pinsUv0(gltfBase) || pinsUv0(gltfEmission) || pinsUv0(gltfNormal)",
       'textures[@"_BumpMap"] ? scalar(floats, @"_BumpScale", 1.0) : coreNormalScale.value_or(0.0)'
     );
@@ -1065,8 +1082,8 @@ describe("native iOS VRM custom MToon shader swap", () => {
     const plan = methodBody(mtoonHeader, "inline SwapPlan planCustomSwap(");
     expect(plan).toContain("swap_detail::planLegacyMaterial(");
     const legacy = methodBody(mtoonHeader, "inline CustomMaterial planLegacyMaterial(");
-    inOrder(legacy, 'reject("uv-bind-conflict")', "resolveTexture(", "checkGeometry(", "return {materialIndex");
-    expect(mtoonHeader).toContain("*descriptor.legacyUvExpressions : descriptor.uvExpressions");
+    inOrder(legacy, "checkNormalUv(main, UvScope::Main, uvBinds)", "resolveTexture(", "checkGeometry(", "return {materialIndex");
+    expect(mtoonHeader).toContain("*descriptor.legacyUvExpressions : descriptor.vrm1UvExpressions");
     expect(bridge).toContain("mtoon::planCustomSwap(");
   });
 

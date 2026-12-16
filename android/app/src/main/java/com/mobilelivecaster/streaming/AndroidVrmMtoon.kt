@@ -121,7 +121,8 @@ internal data class VrmMaterialDescriptor(
     val expressions: Map<String, List<VrmMaterialBind>> = emptyMap(),
     val uvExpressions: Map<String, List<UvBind>> = emptyMap(),
     val legacyUvExpressions: Map<String, List<UvBind>>? = null,
-    val legacyColorExpressions: Map<String, List<VrmMaterialBind>>? = null
+    val legacyColorExpressions: Map<String, List<VrmMaterialBind>>? = null,
+    val vrm1UvExpressions: Map<String, List<UvBind>> = emptyMap()
 )
 
 internal enum class VrmWriterMode { UBERSHADER, CUSTOM_MTOON }
@@ -234,7 +235,7 @@ internal object AndroidVrmMtoon {
             }
         }.filterValues { it.isNotEmpty() }
         return VrmMaterialDescriptor(descriptors, expressions, supportedUvExpressions,
-            legacyUvExpressions, legacyColorExpressions)
+            legacyUvExpressions, legacyColorExpressions, if (vrm1 != null) uvExpressions else emptyMap())
     }
 
     private fun appendUvBinds(
@@ -258,25 +259,6 @@ internal object AndroidVrmMtoon {
         val offset = if (row.has("offset")) vector(row.optJSONArray("offset"), 2) ?: return null else listOf(0.0, 0.0)
         val rotation = if (includeRotation && row.has("rotation")) number(row.opt("rotation")) ?: return null else 0.0
         return UvTransform(scale, offset, rotation)
-    }
-
-    fun rawVrm1UvBoundMaterials(root: JSONObject, materialCount: Int): Set<Int> = buildSet {
-        val expressions = root.optJSONObject("extensions")?.optJSONObject("VRMC_vrm")?.optJSONObject("expressions")
-        for (groupName in listOf("preset", "custom")) {
-            val group = expressions?.optJSONObject(groupName) ?: continue
-            for (rawName in group.keys()) {
-                val name = normalizeExpressionName(rawName)
-                if (name.isEmpty() || name == "neutral") continue
-                val binds = group.optJSONObject(rawName)?.optJSONArray("textureTransformBinds") ?: continue
-                for (i in 0 until binds.length()) {
-                    val bind = binds.optJSONObject(i) ?: continue
-                    val index = number(bind.opt("material")) ?: continue
-                    if (index >= 0 && index < materialCount && index == floor(index) &&
-                        readTransform(bind, includeRotation = false) != null
-                    ) add(index.toInt())
-                }
-            }
-        }
     }
 
     fun unityTransform(values: List<Double>, scaleIndex: Int, offsetIndex: Int): UvTransform {
@@ -638,8 +620,12 @@ internal class VrmMaterialRuntime(
         }
         val uv = custom.uvBaselines.mapNotNull { (slot, baseline) ->
             val matches = instances.filter { it.writer.hasParameter(slot.parameter) }
+            // A Main UV baseline for auxiliary samplers does not replace the emission anchor.
+            val anchor = if (slot == UvSlot.EMISSIVE && custom.textures.none { it.slot == MtoonTextureSlot.BASE_COLOR }) {
+                baseline
+            } else uvAnchor(custom.uvBaselines, baseline)
             if (matches.isEmpty()) null else baseline.scope to
-                UvState(slot, baseline.transform, uvAnchor(custom.uvBaselines, baseline).transform, matches)
+                UvState(slot, baseline.transform, anchor.transform, matches)
         }
         val deltas = mutableListOf<Delta>()
 
@@ -789,7 +775,7 @@ internal class VrmMaterialRuntime(
                 }
             }
         }
-        val customUvExpressions = descriptor.legacyUvExpressions ?: descriptor.uvExpressions
+        val customUvExpressions = descriptor.legacyUvExpressions ?: descriptor.vrm1UvExpressions
         for ((name, binds) in customUvExpressions.toSortedMap(AndroidVrmMtoon.expressionOrder)) {
             if (name == "neutral") continue
             for (bind in binds) {
@@ -1083,8 +1069,8 @@ internal object AndroidVrmMtoonSwap {
         val extensions = root.optJSONObject("extensions")
         val legacy = if (extensions?.has("VRMC_vrm") == false) extensions.optJSONObject("VRM") else null
         val properties = legacy?.optJSONArray("materialProperties")?.takeIf { it.length() == materials.length() }
-        val legacyBinds = descriptor.legacyUvExpressions.orEmpty().values.flatten().groupBy { it.materialIndex }
-        val uvBound = AndroidVrmMtoon.rawVrm1UvBoundMaterials(root, materials.length())
+        val rawUvExpressions = descriptor.legacyUvExpressions ?: descriptor.vrm1UvExpressions
+        val uvBinds = rawUvExpressions.filterKeys { it != "neutral" }.values.flatten().groupBy { it.materialIndex }
         val eligible = linkedMapOf<Int, MtoonCustomMaterial>()
         val rejected = linkedMapOf<Int, String>()
         val images = linkedMapOf<Int, MtoonImageBytes>()
@@ -1095,11 +1081,11 @@ internal object AndroidVrmMtoonSwap {
                 val resolved = linkedMapOf<Int, MtoonImageBytes>()
                 val baseline = descriptor.materials[index]
                 eligible[index] = if (legacy == null) {
-                    planMaterial(root, index, material, labels[index], baseline, index in uvBound, bin, resolved)
+                    planMaterial(root, index, material, labels[index], baseline, uvBinds[index].orEmpty(), bin, resolved)
                 } else {
                     val row = properties?.optJSONObject(index) ?: reject("malformed-material")
                     planLegacyMaterial(root, index, material, row, labels[index], baseline,
-                        legacyBinds[index].orEmpty(), bin, resolved)
+                        uvBinds[index].orEmpty(), bin, resolved)
                 }
                 images.putAll(resolved)
             } catch (rejection: Rejection) {
@@ -1137,7 +1123,7 @@ internal object AndroidVrmMtoonSwap {
         material: JSONObject,
         label: String?,
         descriptor: VrmMaterial?,
-        uvBound: Boolean,
+        uvBinds: List<UvBind>,
         bin: GlbBin?,
         images: MutableMap<Int, MtoonImageBytes>
     ): MtoonCustomMaterial {
@@ -1196,16 +1182,19 @@ internal object AndroidVrmMtoonSwap {
             MtoonTextureSlot.MATCAP to textureInfo(mtoon, "matcapTexture"),
             MtoonTextureSlot.NORMAL to textureInfo(material, "normalTexture")
         )
-        val transformable = setOf(MtoonTextureSlot.BASE_COLOR, MtoonTextureSlot.EMISSIVE)
-        for ((slot, info) in infos) {
-            if (info != null) checkTextureInfo(info, slot in transformable)
-        }
+        val transforms = infos.mapNotNull { (slot, info) ->
+            info?.let { slot to (checkTextureInfo(it, slot != MtoonTextureSlot.MATCAP) ?: UvTransform()) }
+        }.toMap()
         textureInfo(mtoon, "outlineWidthMultiplyTexture")?.let { checkTextureInfo(it, transformable = false) }
-        if (uvBound && listOf(
-                MtoonTextureSlot.SHADE_MULTIPLY, MtoonTextureSlot.SHADING_SHIFT, MtoonTextureSlot.RIM_MULTIPLY,
-                MtoonTextureSlot.NORMAL
-            ).any { infos[it] != null }
-        ) reject("uv-bind-conflict")
+        val main = transforms[MtoonTextureSlot.BASE_COLOR] ?: UvTransform()
+        for ((slot, transform) in transforms) {
+            if (slot.usesMainUv && !transform.matches(main)) reject("texture-transform")
+        }
+        if (infos[MtoonTextureSlot.NORMAL] != null) checkNormalUv(main, UvScope.ALL, uvBinds)
+        val uv = buildMap {
+            if (transforms.keys.any { it.usesMainUv }) put(UvSlot.BASE_COLOR, UvBaseline(main, UvScope.ALL))
+            transforms[MtoonTextureSlot.EMISSIVE]?.let { put(UvSlot.EMISSIVE, UvBaseline(it, UvScope.ALL)) }
+        }
         val bindings = infos.mapNotNull { (slot, info) ->
             info?.let { resolveTexture(root, slot, it, bin, images) }
         }
@@ -1214,7 +1203,6 @@ internal object AndroidVrmMtoonSwap {
 
         val shiftScale = infos[MtoonTextureSlot.SHADING_SHIFT]?.let { scalar(it, "scale", 1.0) } ?: 0.0
         val normalScale = infos[MtoonTextureSlot.NORMAL]?.let { scalar(it, "scale", 1.0) } ?: 0.0
-        val uv = descriptor.uvBaselines
         val shading = listOf(
             scalar(mtoon, "shadingShiftFactor", 0.0), scalar(mtoon, "shadingToonyFactor", 0.9),
             shiftScale, scalar(mtoon, "giEqualizationFactor", 0.9)
@@ -1316,39 +1304,31 @@ internal object AndroidVrmMtoonSwap {
             // _BumpMap wins; a core normalTexture is the fallback when it is absent.
             MtoonTextureSlot.NORMAL to selected("_BumpMap", gltfNormal)
         )
-        for (info in listOfNotNull(gltfBase, gltfEmission)) checkTextureInfo(info, transformable = true)
+        val baseKhr = gltfBase?.let { checkTextureInfo(it, transformable = true) }
+        val emissionKhr = gltfEmission?.let { checkTextureInfo(it, transformable = true) }
+            ?.takeUnless { textures.has("_EmissionMap") }
         gltfNormal?.let { checkTextureInfo(it, transformable = false) }
-        fun khr(info: JSONObject?): UvTransform? = info?.optJSONObject("extensions")?.optJSONObject(TRANSFORM)
-            ?.let { AndroidVrmMtoon.readTransform(it) }
         fun staticTransform(key: String, scaleIndex: Int, offsetIndex: Int): UvTransform? {
             val values = AndroidVrmMtoon.vector(vectors?.optJSONArray(key), 4) ?: return null
             val transform = AndroidVrmMtoon.unityTransform(values, scaleIndex, offsetIndex)
             return transform.takeIf(UvTransform::componentsFitFloat) ?: reject("malformed-material")
         }
-        val baseInfo = infos[MtoonTextureSlot.BASE_COLOR]
         val emissionInfo = infos[MtoonTextureSlot.EMISSIVE]
         val legacyMain = staticTransform("_MainTex_ST", 0, 2) ?: staticTransform("_MainTex", 2, 0)
         val legacyEmission = staticTransform("_EmissionMap_ST", 0, 2)
-        val main = khr(baseInfo) ?: legacyMain ?: UvTransform()
+        val main = baseKhr?.takeIf { infos[MtoonTextureSlot.BASE_COLOR] === gltfBase } ?: legacyMain ?: UvTransform()
         // The legacy emission sampler uses MainTex UVs unless an explicit transform separates it.
-        val emissionKhr = if (textures.has("_EmissionMap")) null else khr(gltfEmission)
         val independentEmission = emissionKhr != null || legacyEmission != null ||
             uvBinds.any { it.scope == UvScope.EMISSION }
         val uv = buildMap {
-            if (baseInfo != null) put(UvSlot.BASE_COLOR, UvBaseline(main, UvScope.MAIN))
+            if (infos.any { (slot, info) -> slot.usesMainUv && info != null }) {
+                put(UvSlot.BASE_COLOR, UvBaseline(main, UvScope.MAIN))
+            }
             if (emissionInfo != null) put(UvSlot.EMISSIVE, if (independentEmission) {
                 UvBaseline(emissionKhr ?: legacyEmission ?: UvTransform(), UvScope.EMISSION)
             } else UvBaseline(main, UvScope.MAIN))
         }
-        // These samplers read raw UV0, while the legacy shader samples them through Main UV.
-        if (infos[MtoonTextureSlot.SHADE_MULTIPLY] != null || infos[MtoonTextureSlot.RIM_MULTIPLY] != null ||
-            infos[MtoonTextureSlot.NORMAL] != null
-        ) {
-            if (main.scale.any { it != 1.0 } || main.offset.any { it != 0.0 } || main.rotation != 0.0) {
-                reject("texture-transform")
-            }
-            if (uvBinds.isNotEmpty()) reject("uv-bind-conflict")
-        }
+        if (infos[MtoonTextureSlot.NORMAL] != null) checkNormalUv(main, UvScope.MAIN, uvBinds)
         val bindings = infos.mapNotNull { (slot, info) ->
             info?.let { resolveTexture(root, slot, it, bin, images) }
         }
@@ -1408,18 +1388,34 @@ internal object AndroidVrmMtoonSwap {
         "emissiveUvMatrix" to (uv[UvSlot.EMISSIVE]?.transform ?: UvTransform()).customMatrix()
     )
 
-    private fun checkTextureInfo(info: JSONObject, transformable: Boolean) {
+    private val MtoonTextureSlot.usesMainUv: Boolean
+        get() = this != MtoonTextureSlot.EMISSIVE && this != MtoonTextureSlot.MATCAP
+
+    private fun UvTransform.matches(other: UvTransform): Boolean =
+        rotation == other.rotation && (0..1).all { scale[it] == other.scale[it] && offset[it] == other.offset[it] }
+
+    private fun checkNormalUv(main: UvTransform, scope: UvScope, uvBinds: List<UvBind>) {
+        if (main.rotation != 0.0 || main.scale.any { it <= 0.0 }) reject("texture-transform")
+        for (bind in uvBinds) {
+            if (bind.scope != scope) continue
+            val scale = bind.target.scale
+            if ((bind.axes != UvAxes.T && scale[0] < 0.0) || (bind.axes != UvAxes.S && scale[1] < 0.0)) {
+                reject("texture-transform")
+            }
+        }
+    }
+
+    private fun checkTextureInfo(info: JSONObject, transformable: Boolean): UvTransform? {
         if (integer(info, "texCoord", 0) != 0) reject("tex-coord")
-        val extensions = optionalObject(info, "extensions") ?: return
+        val extensions = optionalObject(info, "extensions") ?: return null
         for (key in extensions.keys()) {
             if (key != TRANSFORM) reject("texture-extension")
         }
-        val transform = optionalObject(extensions, TRANSFORM) ?: return
+        val transform = optionalObject(extensions, TRANSFORM) ?: return null
         if (integer(transform, "texCoord", 0) != 0) reject("tex-coord")
         val values = AndroidVrmMtoon.readTransform(transform) ?: reject("malformed-material")
-        if (!transformable && (values.scale.any { it != 1.0 } || values.offset.any { it != 0.0 } ||
-            values.rotation != 0.0)
-        ) reject("texture-transform")
+        if (!transformable && !values.matches(UvTransform())) reject("texture-transform")
+        return values
     }
 
     private fun resolveTexture(
