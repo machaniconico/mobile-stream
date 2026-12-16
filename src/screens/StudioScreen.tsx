@@ -29,7 +29,9 @@ import {
   Wifi
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { refineStillImageAutoRigAnchors } from "../app/stillImageAutoRigFallback";
 import { useCaptionLanguageEditor } from "../app/useCaptionLanguageEditor";
+import { createStillImageMeshPreviewPose } from "../app/webStillImageMeshPreview";
 import type { AvatarExpression, AvatarRuntimeState } from "../domain/avatar";
 import { createAvatarIllustrationRigTuningSummary } from "../domain/avatarIllustrationRigQuality";
 import {
@@ -174,6 +176,7 @@ import {
   serializeSupportBundle
 } from "../domain/supportBundle";
 import { LiveSetupScreen } from "./LiveSetupScreen";
+import { StillImageAvatarPreview } from "./StillImageAvatarPreview";
 import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
@@ -4108,7 +4111,11 @@ const loadBrowserAvatarRigInferenceInput = (
                 input: createBrowserAvatarRigInferenceInput(
                   imageAspectRatio,
                   imageAnalysis,
-                  selectAvatarIllustrationLandmarkAnalysis(landmarkAnalysis, pixelLandmarkAnalysis)
+                  refineStillImageAutoRigAnchors(
+                    imageData,
+                    selectAvatarIllustrationLandmarkAnalysis(landmarkAnalysis, pixelLandmarkAnalysis),
+                    imageAnalysis?.foregroundBounds
+                  )
                 ),
                 analysisReadable: true
               });
@@ -4134,7 +4141,11 @@ const loadBrowserAvatarRigInferenceInput = (
                 foregroundBounds: imageAnalysis?.foregroundBounds ?? null
               });
               resolve({
-                input: createBrowserAvatarRigInferenceInput(imageAspectRatio, imageAnalysis, pixelLandmarkAnalysis),
+                input: createBrowserAvatarRigInferenceInput(
+                  imageAspectRatio,
+                  imageAnalysis,
+                  refineStillImageAutoRigAnchors(imageData, pixelLandmarkAnalysis, imageAnalysis?.foregroundBounds)
+                ),
                 analysisReadable: true
               });
             } catch {
@@ -4440,15 +4451,14 @@ const SourceVisual = ({ source, node, rigPreviewUri }: { source: SceneSource; no
 
     if (source.kind === "pngtuber" && source.imageUri.trim()) {
       return (
-        <div
-          className="avatar-visual still-image"
-          style={{
-            transform: `${bodyTransform} ${headTransform}`,
-            transformOrigin: `${Math.round(rig.faceCenterX * 100)}% ${Math.round(rig.faceCenterY * 100)}%`
-          }}
-        >
-          <img src={source.imageUri} alt="" />
-        </div>
+        <StillImageAvatarPreview
+          imageUri={source.imageUri}
+          rig={rig}
+          pose={createStillImageMeshPreviewPose(motion, source.blink, source.mouthOpen)}
+          imageTransform={`${bodyTransform} ${headTransform}`}
+          meshTransform={`${bodyTransform} translate(${motion.headX * 100}%, ${motion.headY * 100}%) rotate(${motion.headRoll * 18}deg)`}
+          transformOrigin={`${Math.round(rig.faceCenterX * 100)}% ${Math.round(rig.faceCenterY * 100)}%`}
+        />
       );
     }
 
