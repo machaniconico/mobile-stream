@@ -113,6 +113,41 @@ class AndroidVrmDescriptorTest {
     }
 
     @Test
+    fun `prepares materials without rig nodes and resolves original legacy names before renaming`() {
+        val binary = byteArrayOf(41, 17, 0, -1)
+        val prepared = prepareVrmModelForFilament(
+            glb(
+                """{
+                  "asset":{"version":"2.0"},
+                  "nodes":[{}],
+                  "materials":[{"name":"face"},{"name":"__mlc_vrm_mat_0"}],
+                  "extensions":{"VRM":{
+                    "blendShapeMaster":{"blendShapeGroups":[{"presetName":"Joy","materialValues":[
+                      {"materialName":"face","propertyName":"_Color","targetValue":[1,0.5,0,0.4]}
+                    ]}]}
+                  }}
+                }""",
+                binary
+            )
+        )
+
+        assertTrue(prepared.nodeLookupNames.isEmpty())
+        assertEquals(mapOf(0 to "__mlc_vrm_mat_0_1"), prepared.materialLookupNames)
+        assertEquals(0, prepared.descriptor.materials.expressions.getValue("happy").single().index)
+        assertTrue(prepared.descriptor.expressionBinds.values.all { it.isEmpty() })
+        val bytes = ByteBuffer.wrap(prepared.modelData.bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val jsonLength = bytes.getInt(12)
+        val json = org.json.JSONObject(String(prepared.modelData.bytes, 20, jsonLength, StandardCharsets.UTF_8))
+        val materials = json.getJSONArray("materials")
+        assertEquals("__mlc_vrm_mat_0_1", materials.getJSONObject(0).getString("name"))
+        assertEquals("__mlc_vrm_mat_0", materials.getJSONObject(1).getString("name"))
+        val binaryChunkOffset = 20 + jsonLength
+        assertEquals(binary.size, bytes.getInt(binaryChunkOffset))
+        assertEquals(0x004E4942, bytes.getInt(binaryChunkOffset + 4))
+        assertArrayEquals(binary, prepared.modelData.bytes.copyOfRange(binaryChunkOffset + 8, prepared.modelData.size))
+    }
+
+    @Test
     fun `rejects an ambiguous prepared entity lookup`() {
         assertThrows(IllegalArgumentException::class.java) {
             VrmNodeEntityResolver.resolve(
