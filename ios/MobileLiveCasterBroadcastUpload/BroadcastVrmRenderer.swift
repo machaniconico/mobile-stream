@@ -5,6 +5,36 @@ import Foundation
 struct BroadcastVrmSourceReference: Equatable {
     let id: String
     let modelURI: String
+    let poseJSON: String
+
+    init(id: String, modelURI: String, poseJSON: String) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.modelURI = modelURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.poseJSON = poseJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// The CGImage owns its readback. Only an outgoing Fade needs to retain it across model changes.
+final class BroadcastVrmFrame {
+    let image: CGImage
+    let generation: UInt64
+    let sourceID: String
+    let modelKey: String
+    let poseRevision: UInt64
+    let visibleAlphaSamples: Int
+    let transparentCorners: Bool
+
+    init(result: BroadcastVrmRendererResult, generation: UInt64, sourceID: String, modelKey: String, poseRevision: UInt64) {
+        image = result.image
+        self.generation = generation
+        self.sourceID = sourceID
+        self.modelKey = modelKey
+        self.poseRevision = poseRevision
+        visibleAlphaSamples = result.visibleAlphaSamples
+        transparentCorners = result.transparentCorners
+    }
+
+    var proven: Bool { visibleAlphaSamples >= 16 && transparentCorners }
 }
 
 struct BroadcastVrmRendererEvidence: Equatable {
@@ -49,13 +79,16 @@ final class BroadcastVrmRenderer {
         let modelURI: String
         let poseJSON: String
         let generation: UInt64
+        let poseRevision: UInt64
     }
 
     private struct SourceState {
         let modelURI: String
         var requestedPoseJSON: String
         var renderedPoseJSON: String?
-        var image: CGImage?
+        var frame: BroadcastVrmFrame?
+        var poseRevision: UInt64 = 0
+        var rendering = false
         var status: String
         var modelLoaded: Bool
         var productionCompatible: Bool
@@ -110,21 +143,49 @@ final class BroadcastVrmRenderer {
         releaseResources()
     }
 
-    func frame(sourceID: String, modelURI: String, poseJSON: String) -> CGImage? {
-        let normalizedSourceID = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedModelURI = modelURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedPoseJSON = poseJSON.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedSourceID.isEmpty, !normalizedModelURI.isEmpty else {
-            return nil
+    // Called only on adoption, after any outgoing Fade has taken its own reference.
+    func evictUnlessActive(_ source: BroadcastVrmSourceReference?) {
+        lock.performLocked {
+            guard let state = sourceState else { return }
+            if let source, source.id == activeSourceID, source.modelURI == state.modelURI {
+                if state.requestedPoseJSON != source.poseJSON {
+                    sourceState?.poseRevision &+= 1
+                    sourceState?.rendering = false
+                    pendingRequest = nil
+                }
+                return
+            }
+            generation &+= 1
+            pendingRequest = nil
+            sourceState = nil
+            activeSourceID = nil
         }
+    }
+
+    func pinOutgoing(_ source: BroadcastVrmSourceReference) -> BroadcastVrmFrame? {
+        lock.performLocked {
+            guard !released, !memoryPressureSuspended,
+                  let frame = sourceState?.frame, frame.proven,
+                  frame.generation == generation, sourceState?.productionCompatible == true,
+                  frame.sourceID == source.id, frame.modelKey == source.modelURI else { return nil }
+            return frame
+        }
+    }
+
+    func frame(for source: BroadcastVrmSourceReference) -> BroadcastVrmFrame? {
+        let normalizedSourceID = source.id
+        let normalizedModelURI = source.modelURI
+        let normalizedPoseJSON = source.poseJSON
+        guard !normalizedSourceID.isEmpty, !normalizedModelURI.isEmpty else { return nil }
 
         let now = ProcessInfo.processInfo.systemUptime
         var shouldScheduleWorker = false
-        let currentImage = lock.performLocked { () -> CGImage? in
+        let currentFrame = lock.performLocked { () -> BroadcastVrmFrame? in
             guard !released, !memoryPressureSuspended else {
                 return nil
             }
-            if let currentSourceID = activeSourceID, currentSourceID != normalizedSourceID {
+            if let currentSourceID = activeSourceID,
+               currentSourceID != normalizedSourceID || sourceState?.modelURI != normalizedModelURI {
                 generation &+= 1
                 pendingRequest = nil
                 sourceState = nil
@@ -136,13 +197,14 @@ final class BroadcastVrmRenderer {
             let failed = sourceState?.status == "failed"
             let retryFailed = failed &&
                 now - (sourceState?.lastAttemptAt ?? 0) >= Self.failureRetryInterval
-            let needsRender = modelChanged || (!failed && (poseChanged || sourceState?.image == nil)) || retryFailed
+            let staleFrame = sourceState?.frame?.poseRevision != sourceState?.poseRevision
+            let needsRender = modelChanged || (!failed && (poseChanged || sourceState?.frame == nil || staleFrame)) || retryFailed
             if modelChanged {
                 sourceState = SourceState(
                     modelURI: normalizedModelURI,
                     requestedPoseJSON: normalizedPoseJSON,
                     renderedPoseJSON: nil,
-                    image: nil,
+                    frame: nil,
                     status: "loading",
                     modelLoaded: false,
                     productionCompatible: false,
@@ -157,7 +219,9 @@ final class BroadcastVrmRenderer {
                     sourceState?.status = "loading"
                 }
             }
-            if needsRender {
+            if needsRender && (poseChanged || sourceState?.rendering != true) {
+                sourceState?.poseRevision &+= 1
+                sourceState?.rendering = true
                 if pendingRequest != nil {
                     coalescedRequestCount = Self.incrementCapped(coalescedRequestCount)
                 }
@@ -165,22 +229,23 @@ final class BroadcastVrmRenderer {
                     sourceID: normalizedSourceID,
                     modelURI: normalizedModelURI,
                     poseJSON: normalizedPoseJSON,
-                    generation: generation
+                    generation: generation,
+                    poseRevision: sourceState?.poseRevision ?? 0
                 )
                 if !workerScheduled {
                     workerScheduled = true
                     shouldScheduleWorker = true
                 }
             }
-            return sourceState?.image
+            return sourceState?.frame
         }
         if shouldScheduleWorker {
             scheduleWorker()
         }
-        return currentImage
+        return currentFrame
     }
 
-    func evidence(for sources: [BroadcastVrmSourceReference]) -> BroadcastVrmRendererEvidence {
+    func evidence(for sources: [BroadcastVrmSourceReference], drawn: BroadcastVrmFrame?) -> BroadcastVrmRendererEvidence {
         guard !sources.isEmpty else {
             return lock.performLocked {
                 BroadcastVrmRendererEvidence(
@@ -202,7 +267,7 @@ final class BroadcastVrmRenderer {
                 )
             }
         }
-        let modelSources = sources.filter { !$0.modelURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let modelSources = sources.filter { !$0.modelURI.isEmpty }
         guard !modelSources.isEmpty else {
             return lock.performLocked {
                 BroadcastVrmRendererEvidence(
@@ -226,17 +291,20 @@ final class BroadcastVrmRenderer {
         }
 
         return lock.performLocked {
-            let firstSource = modelSources[0]
-            let matches = activeSourceID == firstSource.id &&
-                sourceState?.modelURI == firstSource.modelURI.trimmingCharacters(in: .whitespacesAndNewlines)
-            let state = matches ? sourceState : nil
-            let frameCurrent = state?.image != nil &&
+            let matchingSources = modelSources.filter {
+                $0.id == activeSourceID && $0.modelURI == sourceState?.modelURI
+            }
+            let state = matchingSources.isEmpty ? nil : sourceState
+            let frameCurrent = drawn != nil && drawn === state?.frame &&
+                drawn?.generation == generation && drawn?.poseRevision == state?.poseRevision &&
+                drawn?.proven == true && state?.status == "ready" &&
+                matchingSources.contains(where: { $0.poseJSON == state?.requestedPoseJSON }) &&
                 state?.productionCompatible == true &&
                 state?.renderedPoseJSON == state?.requestedPoseJSON
             let renderedCount = frameCurrent ? 1 : 0
             let sourceOverflow = max(0, sources.count - Self.maximumSourceCount)
             let degraded = state?.status == "degraded" ||
-                (state?.image != nil && state?.productionCompatible == false)
+                (state?.frame != nil && state?.productionCompatible == false)
             let failed = state?.status == "failed"
             let pressureSuspended = memoryPressureSuspended
             let status: String
@@ -328,10 +396,16 @@ final class BroadcastVrmRenderer {
         }
     }
 
+    // Pose changes preserve display continuity. Only evidence requires the exact revision.
+    private func isCurrent(_ request: RenderRequest) -> Bool {
+        !released && !memoryPressureSuspended && request.generation == generation &&
+            request.sourceID == activeSourceID && request.modelURI == sourceState?.modelURI
+    }
+
     private func render(_ request: RenderRequest) {
         let startedAt = ProcessInfo.processInfo.systemUptime
         let accepted = lock.performLocked { () -> Bool in
-            guard !released, request.generation == generation else {
+            guard isCurrent(request) else {
                 return false
             }
             renderAttemptCount = Self.incrementCapped(renderAttemptCount)
@@ -356,17 +430,20 @@ final class BroadcastVrmRenderer {
         do {
             let result = try activeBridge.renderModel(at: modelURL, poseJSON: request.poseJSON)
             let durationMs = Self.elapsedMilliseconds(since: startedAt)
+            let frame = BroadcastVrmFrame(
+                result: result, generation: request.generation, sourceID: request.sourceID,
+                modelKey: request.modelURI, poseRevision: request.poseRevision
+            )
+            guard frame.proven else {
+                recordFailure(request, durationMs: durationMs, code: "invalid-alpha", clearModelState: false)
+                return
+            }
             lock.performLocked {
-                guard !released,
-                      request.generation == generation,
-                      activeSourceID == request.sourceID,
-                      sourceState?.modelURI == request.modelURI
-                else {
-                    return
-                }
+                guard isCurrent(request) else { return }
+                sourceState?.rendering = pendingRequest != nil
                 renderSuccessCount = Self.incrementCapped(renderSuccessCount)
                 recordDuration(durationMs)
-                sourceState?.image = result.image
+                sourceState?.frame = frame
                 sourceState?.renderedPoseJSON = request.poseJSON
                 sourceState?.status = result.productionCompatible ? "ready" : "degraded"
                 sourceState?.modelLoaded = result.modelLoaded
@@ -413,13 +490,8 @@ final class BroadcastVrmRenderer {
         clearModelState: Bool
     ) {
         lock.performLocked {
-            guard !released,
-                  request.generation == generation,
-                  activeSourceID == request.sourceID,
-                  sourceState?.modelURI == request.modelURI
-            else {
-                return
-            }
+            guard isCurrent(request) else { return }
+            sourceState?.rendering = pendingRequest != nil
             renderFailureAttemptCount = Self.incrementCapped(renderFailureAttemptCount)
             recordDuration(durationMs)
             lastFailureCode = code
@@ -428,7 +500,7 @@ final class BroadcastVrmRenderer {
             // A failed render never proves the retained image matches any pose.
             sourceState?.renderedPoseJSON = nil
             if clearModelState {
-                sourceState?.image = nil
+                sourceState?.frame = nil
                 sourceState?.renderedPoseJSON = nil
                 sourceState?.modelLoaded = false
                 sourceState?.productionCompatible = false
@@ -448,8 +520,6 @@ final class BroadcastVrmRenderer {
     }
 
     private func purgeForMemoryPressure() {
-        bridge?.releaseResources()
-        bridge = nil
         lock.performLocked {
             guard !released else {
                 return
@@ -457,13 +527,16 @@ final class BroadcastVrmRenderer {
             memoryPressureSuspended = true
             generation &+= 1
             pendingRequest = nil
-            sourceState?.image = nil
+            sourceState?.frame = nil
+            sourceState?.rendering = false
             sourceState?.renderedPoseJSON = nil
             sourceState?.status = "loading"
             sourceState?.modelLoaded = false
             sourceState?.productionCompatible = false
             lastFailureCode = "memory-pressure"
         }
+        bridge?.releaseResources()
+        bridge = nil
     }
 
     private func resumeAfterMemoryPressure() {

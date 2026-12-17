@@ -711,6 +711,8 @@ public:
             NSInteger &appliedBoneCount,
             NSInteger &appliedExpressionCount,
             bool &productionCompatible,
+            NSInteger &visibleAlphaSamples,
+            bool &transparentCorners,
             NSString **errorMessage,
             BroadcastVrmRendererErrorCode &errorCode) {
         errorCode = BroadcastVrmRendererErrorSessionFailure;
@@ -733,7 +735,7 @@ public:
         }
         applyPose(pose, appliedBoneCount, appliedExpressionCount);
         productionCompatible = !_descriptor.requiresMtoonFallback && !_descriptor.requiresExpressionFallback;
-        CGImageRef image = renderImage(errorMessage, errorCode);
+        CGImageRef image = renderImage(errorMessage, errorCode, visibleAlphaSamples, transparentCorners);
         if (!image && errorCode != BroadcastVrmRendererErrorTransientFrame) destroyModel();
         return image;
     }
@@ -1366,7 +1368,8 @@ private:
     }
 
     CGImageRef renderImage(
-            NSString **errorMessage, BroadcastVrmRendererErrorCode &errorCode) {
+            NSString **errorMessage, BroadcastVrmRendererErrorCode &errorCode,
+            NSInteger &visibleAlphaSamples, bool &transparentCorners) {
         errorCode = BroadcastVrmRendererErrorSessionFailure;
         bool beganFrame = false;
         for (int attempt = 0; attempt < 3 && !beganFrame; ++attempt) {
@@ -1411,6 +1414,8 @@ private:
             errorCode = BroadcastVrmRendererErrorTransientFrame;
             return nullptr;
         }
+        visibleAlphaSamples = static_cast<NSInteger>(visibleSamples);
+        transparentCorners = transparentCorner;
         CGImageRef image = createImage(_readback);
         if (!image) {
             if (errorMessage) *errorMessage = @"VRM readback could not be converted to a compositing image";
@@ -1457,7 +1462,9 @@ private:
                    modelLoaded:(BOOL)modelLoaded
                appliedBoneCount:(NSInteger)appliedBoneCount
          appliedExpressionCount:(NSInteger)appliedExpressionCount
-          productionCompatible:(BOOL)productionCompatible;
+          productionCompatible:(BOOL)productionCompatible
+          visibleAlphaSamples:(NSInteger)visibleAlphaSamples
+           transparentCorners:(BOOL)transparentCorners;
 
 @end
 
@@ -1471,7 +1478,9 @@ private:
                    modelLoaded:(BOOL)modelLoaded
               appliedBoneCount:(NSInteger)appliedBoneCount
         appliedExpressionCount:(NSInteger)appliedExpressionCount
-         productionCompatible:(BOOL)productionCompatible {
+         productionCompatible:(BOOL)productionCompatible
+          visibleAlphaSamples:(NSInteger)visibleAlphaSamples
+           transparentCorners:(BOOL)transparentCorners {
     self = [super init];
     if (self) {
         _image = CGImageRetain(image);
@@ -1479,6 +1488,8 @@ private:
         _appliedBoneCount = appliedBoneCount;
         _appliedExpressionCount = appliedExpressionCount;
         _productionCompatible = productionCompatible;
+        _visibleAlphaSamples = visibleAlphaSamples;
+        _transparentCorners = transparentCorners;
     }
     return self;
 }
@@ -1508,6 +1519,8 @@ private:
     NSInteger appliedBoneCount = 0;
     NSInteger appliedExpressionCount = 0;
     bool productionCompatible = false;
+    NSInteger visibleAlphaSamples = 0;
+    bool transparentCorners = false;
     NSString *message = nil;
     BroadcastVrmRendererErrorCode errorCode = BroadcastVrmRendererErrorSessionFailure;
     CGImageRef image = _session->render(
@@ -1516,6 +1529,8 @@ private:
             appliedBoneCount,
             appliedExpressionCount,
             productionCompatible,
+            visibleAlphaSamples,
+            transparentCorners,
             &message,
             errorCode);
     if (!image) {
@@ -1531,7 +1546,9 @@ private:
             modelLoaded:YES
             appliedBoneCount:appliedBoneCount
             appliedExpressionCount:appliedExpressionCount
-            productionCompatible:productionCompatible];
+            productionCompatible:productionCompatible
+            visibleAlphaSamples:visibleAlphaSamples
+            transparentCorners:transparentCorners];
     CGImageRelease(image);
     return result;
 }

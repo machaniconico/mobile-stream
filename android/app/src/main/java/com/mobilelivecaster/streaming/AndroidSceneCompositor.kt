@@ -232,7 +232,10 @@ object AndroidSceneCompositor {
         AndroidLayeredRigRuntime.release()
     }
 
-    fun prepareCanvas(context: Context, renderGraphJson: String): CanvasComposition {
+    fun prepareCanvas(context: Context, renderGraphJson: String): CanvasComposition =
+        prepareCanvas(context, renderGraphJson, outgoing = false)
+
+    internal fun prepareCanvas(context: Context, renderGraphJson: String, outgoing: Boolean): CanvasComposition {
         val renderNodes = parseRenderGraph(renderGraphJson)
             ?: return CanvasComposition(
                 result = AndroidCompositionResult(appliedCount = 0, skippedCount = 0, skippedKinds = emptySet(), parseFailed = true),
@@ -263,7 +266,7 @@ object AndroidSceneCompositor {
                 // Only the first rig by order is live; later ones are skipped with E_RIG_SOURCE_LIMIT.
                 if (node === rigTarget) createLayeredRigCanvasOverlay(context, node).also { rigAttempt = it }.overlay else null
             } else {
-                createCanvasOverlay(context, node, stillImageEvidence)
+                createCanvasOverlay(context, node, stillImageEvidence, outgoing)
             }
             if (overlay == null) {
                 skippedCount += 1
@@ -304,7 +307,10 @@ object AndroidSceneCompositor {
                 vrmPoseSummary = vrmPoseSummary,
                 layeredRigSummary = canvasLayeredRigSummary(rigNodeCount, rigAttempt)
             ),
-            overlays = canvasOverlays
+            overlays = canvasOverlays,
+            vrmSources = vrmSourceReferences(renderNodes),
+            overlaySources = vrmSourceReferences(overlays),
+            visibleVrmCount = overlays.count { it.kind == "vrm" && it.transform.opacity > 0f }
         )
     }
 
@@ -337,6 +343,7 @@ object AndroidSceneCompositor {
             .sortedBy { node -> node.order }
         val rigNodeCount = overlays.count { node -> node.kind == LayeredRigSourcePayload.KIND }
         val rigTarget = overlays.firstOrNull { node -> node.kind == LayeredRigSourcePayload.KIND }
+        val installedFrames = mutableListOf<AndroidVrmFrame>()
         val rigParse = rigTarget?.let { node -> parseLayeredRig(context, node) }
         val rigStructureKey = rigTarget?.let { node -> layeredRigStructureKey(renderNodes, node, outputWidth, outputHeight) }
         if (rigTarget != null && rigParse != null && rigStructureKey != null) {
@@ -386,6 +393,7 @@ object AndroidSceneCompositor {
 
             applyTransform(filterItem, node, pngTuberMotion, outputWidth, outputHeight)
             glInterface.addFilter(filterItem.filter)
+            if (node.transform.opacity > 0f) filterItem.vrmFrame?.let(installedFrames::add)
             recordStillImageAssetComposited(stillImageEvidence, node)
             appliedCount += 1
             appliedKinds.add(resolveAppliedKind(node))
@@ -393,10 +401,12 @@ object AndroidSceneCompositor {
         val missingStillImageNodes = stillImageNodes.filter { node ->
             stillImageEvidence[assetEvidenceKey(node)]?.loaded != true
         }
+        // RootEncoder owns a copy after filter installation and has no separate post callback.
+        adoptVrmSources(context, vrmSourceReferences(overlays))
         val vrmPoseSummary = summarizeVrmPosePayloads(
             context,
             renderNodes,
-            AndroidVrmRenderer.evidenceFor(vrmSourceReferences(renderNodes))
+            AndroidVrmRenderer.evidenceFor(vrmSourceReferences(renderNodes), installedFrames)
         )
         val live2dPoseSummary = summarizeLive2DPosePayloads(renderNodes)
 
@@ -429,7 +439,7 @@ object AndroidSceneCompositor {
             null
         }
         synchronized(layeredRigFilterLock) { layeredRigFilterState = nextRigState }
-        return result
+        return result.withVrmCoverage()
     }
 
     private fun parseLayeredRig(context: Context, node: RenderGraphNode): LayeredRigSourceParse =
@@ -638,7 +648,7 @@ object AndroidSceneCompositor {
     ): RootEncoderFilterItem? {
         return when (node.kind) {
             "pngtuber" -> createPngTuberFilter(context, node, stillImageEvidence, requireNotNull(pngTuberMotion))
-            "vrm" -> createVrmFilter(context, node)?.let { filter -> RootEncoderFilterItem(filter) }
+            "vrm" -> createVrmFilter(node)
             "live2d" -> createLive2DFilter(context, node)?.let { filter -> RootEncoderFilterItem(filter) }
             "text" -> createTextFilter(node)?.let { filter -> RootEncoderFilterItem(filter) }
             "chat" -> createChatFilter(node)?.let { filter -> RootEncoderFilterItem(filter) }
@@ -648,20 +658,19 @@ object AndroidSceneCompositor {
         }
     }
 
-    private fun createVrmFilter(context: Context, node: RenderGraphNode): ImageObjectFilterRender? {
-        val bitmap = createVrmBitmap(context, node) ?: return null
-        return ImageObjectFilterRender().apply {
-            setImage(bitmap)
-        }
+    private fun createVrmFilter(node: RenderGraphNode): RootEncoderFilterItem? {
+        val frame = AndroidVrmRenderer.displayFrame(node.id, node.payload.optString("modelUri")) ?: return null
+        // The filter recycles the bitmap on upload. Never hand over the cached original.
+        val copy = frame.bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        return RootEncoderFilterItem(ImageObjectFilterRender().apply { setImage(copy) }, vrmFrame = frame)
     }
 
-    private fun createVrmBitmap(context: Context, node: RenderGraphNode): Bitmap? =
-        AndroidVrmRenderer.frameFor(
-            context = context,
-            sourceId = node.id,
-            modelUri = node.payload.optString("modelUri"),
-            poseJson = node.payload.optString("vrmRuntimePoseJson")
-        )
+    private fun adoptVrmSources(context: Context, sources: List<AndroidVrmSourceReference>) {
+        AndroidVrmRenderer.retainSources(sources)
+        for (source in sources) {
+            AndroidVrmRenderer.frameFor(context, source.id, source.modelUri, source.poseJson)
+        }
+    }
 
     private fun createLive2DFilter(context: Context, node: RenderGraphNode): ImageObjectFilterRender? {
         val bitmap = createLive2DBitmap(context, node) ?: return null
@@ -857,10 +866,19 @@ object AndroidSceneCompositor {
     private fun createCanvasOverlay(
         context: Context,
         node: RenderGraphNode,
-        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
+        stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>,
+        outgoing: Boolean
     ): CanvasOverlayItem? {
         val pngTuberMotion = if (node.kind == "pngtuber") parsePngTuberMotion(node) else null
         val transform = resolveOverlayTransform(node, pngTuberMotion)
+        if (node.kind == "vrm") {
+            val frame = if (outgoing) {
+                AndroidVrmRenderer.pinForFade(node.id, node.payload.optString("modelUri"))
+            } else {
+                AndroidVrmRenderer.displayFrame(node.id, node.payload.optString("modelUri"))
+            } ?: return null
+            return CanvasOverlayItem(frame.bitmap, transform, vrmFrame = frame)
+        }
         if (node.kind == "pngtuber") {
             val motion = requireNotNull(pngTuberMotion)
             val bitmap = createPngTuberSourceBitmap(context, node, stillImageEvidence)
@@ -884,7 +902,6 @@ object AndroidSceneCompositor {
         stillImageEvidence: MutableMap<String, AndroidStillImageAssetEvidence>
     ): Bitmap? =
         when (node.kind) {
-            "vrm" -> createVrmBitmap(context, node)
             "live2d" -> createLive2DBitmap(context, node)
             "text" -> createTextBitmap(node)
             "chat" -> createChatBitmap(node)
@@ -1014,9 +1031,40 @@ object AndroidSceneCompositor {
     }
 
     class CanvasComposition internal constructor(
-        val result: AndroidCompositionResult,
-        private val overlays: List<CanvasOverlayItem>
+        result: AndroidCompositionResult,
+        private val overlays: List<CanvasOverlayItem>,
+        private val vrmSources: List<AndroidVrmSourceReference> = emptyList(),
+        private val overlaySources: List<AndroidVrmSourceReference> = emptyList(),
+        private val visibleVrmCount: Int = 0
     ) {
+        private val prepared = result
+        val result = prepared.withVrmCoverage()
+        internal val hasOutgoingFrames get() =
+            overlays.count { it.vrmFrame != null && it.transform.opacity > 0f } == visibleVrmCount
+
+        internal fun adopt(context: Context) {
+            if (!result.parseFailed) adoptVrmSources(context, overlaySources)
+        }
+
+        internal fun postedResult(posted: List<AndroidVrmFrame>): AndroidCompositionResult {
+            if (vrmSources.isEmpty() || posted.isEmpty()) return result
+            val evidence = AndroidVrmRenderer.evidenceFor(vrmSources, posted)
+            val summary = prepared.vrmPoseSummary
+            val bones = evidence.appliedBoneCount.coerceAtMost(summary.poseBoneCount)
+            val expressions = evidence.appliedExpressionCount.coerceAtMost(summary.poseExpressionCount)
+            return prepared.copy(vrmPoseSummary = summary.copy(
+                rendererStatus = evidence.status,
+                modelLoadedCount = evidence.modelLoadedCount,
+                renderedSourceCount = evidence.renderedSourceCount,
+                renderMissingCount = evidence.renderMissingCount,
+                renderFailureCount = maxOf(summary.renderFailureCount, evidence.renderFailureCount),
+                poseBoneAppliedCount = bones,
+                poseBoneUnsupportedCount = summary.poseBoneCount - bones,
+                poseExpressionAppliedCount = expressions,
+                poseExpressionUnsupportedCount = summary.poseExpressionCount - expressions
+            )).withVrmCoverage()
+        }
+
         private val screenPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         private val overlayPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
@@ -1028,8 +1076,20 @@ object AndroidSceneCompositor {
             targetHeight: Int,
             globalAlpha: Float = 1f
         ) {
+            drawAndCollect(canvas, screenBitmap, screenSource, targetWidth, targetHeight, globalAlpha)
+        }
+
+        internal fun drawAndCollect(
+            canvas: Canvas,
+            screenBitmap: Bitmap?,
+            screenSource: Rect?,
+            targetWidth: Int,
+            targetHeight: Int,
+            globalAlpha: Float
+        ): List<AndroidVrmFrame> {
             val normalizedAlpha = globalAlpha.coerceIn(0f, 1f)
-            if (normalizedAlpha <= 0f) return
+            if ((normalizedAlpha * 255f).roundToInt() == 0) return emptyList()
+            val drawn = mutableListOf<AndroidVrmFrame>()
             val alphaLayer = if (normalizedAlpha < 1f) {
                 canvas.saveLayerAlpha(
                     0f,
@@ -1101,6 +1161,11 @@ object AndroidSceneCompositor {
                     try {
                         canvas.rotate(transform.rotation, destination.centerX(), destination.centerY())
                         drawCanvasOverlay(canvas, overlay, bitmap, contentDestination)
+                        overlay.vrmFrame?.let { frame ->
+                            if (overlayPaint.alpha > 0 && !contentDestination.isEmpty &&
+                                !outsideClip(canvas, contentDestination)
+                            ) drawn.add(frame)
+                        }
                     } finally {
                         canvas.restoreToCount(saveCount)
                     }
@@ -1109,7 +1174,13 @@ object AndroidSceneCompositor {
                 overlayPaint.alpha = 255
                 alphaLayer?.let(canvas::restoreToCount)
             }
+            return drawn
         }
+
+        @Suppress("DEPRECATION")
+        private fun outsideClip(canvas: Canvas, destination: RectF): Boolean =
+            if (Build.VERSION.SDK_INT >= 30) canvas.quickReject(destination)
+            else canvas.quickReject(destination, Canvas.EdgeType.AA)
 
         private fun drawOverlay(
             canvas: Canvas,
@@ -1807,7 +1878,11 @@ object AndroidSceneCompositor {
     private fun vrmSourceReferences(renderNodes: List<RenderGraphNode>): List<AndroidVrmSourceReference> =
         renderNodes
             .filter { node -> node.kind == "vrm" }
-            .map { node -> AndroidVrmSourceReference(node.id, node.payload.optString("modelUri")) }
+            .map { node -> AndroidVrmSourceReference(
+                node.id,
+                node.payload.optString("modelUri").trim(),
+                node.payload.optString("vrmRuntimePoseJson").trim()
+            ) }
 
     private fun loadVrmModelMetadata(context: Context, rawUri: String): AndroidVrmModelMetadata? {
         val normalizedUri = rawUri.trim()
@@ -2613,9 +2688,23 @@ private class LayeredRigFilterState(
 
 private data class RootEncoderFilterItem(
     val filter: BaseObjectFilterRender,
+    val vrmFrame: AndroidVrmFrame? = null,
     val aspectFitSourceWidth: Int = 0,
     val aspectFitSourceHeight: Int = 0
 )
+
+internal fun AndroidCompositionResult.withVrmCoverage(): AndroidCompositionResult {
+    val unproven = appliedKinds.count { it == "vrm" } - vrmPoseSummary.renderedSourceCount
+    if (unproven <= 0) return this
+    val kinds = appliedKinds.toMutableList()
+    repeat(unproven) { kinds.remove("vrm") }
+    return copy(
+        appliedCount = appliedCount - unproven,
+        appliedKinds = kinds,
+        skippedCount = skippedCount + unproven,
+        skippedKinds = skippedKinds + "vrm"
+    )
+}
 
 internal class CanvasOverlayItem(
     val bitmap: Bitmap,
@@ -2623,7 +2712,8 @@ internal class CanvasOverlayItem(
     val pngTuberDeformation: CanvasPngTuberDeformation? = null,
     val fitBitmapToDestination: Boolean = false,
     val captionPlayback: AndroidCaptionPlayback<Bitmap>? = null,
-    val rigFrameSource: LayeredRigFrameSource<Bitmap>? = null
+    val rigFrameSource: LayeredRigFrameSource<Bitmap>? = null,
+    val vrmFrame: AndroidVrmFrame? = null
 ) {
     val destinationRect = RectF()
     val contentDestinationRect = RectF()

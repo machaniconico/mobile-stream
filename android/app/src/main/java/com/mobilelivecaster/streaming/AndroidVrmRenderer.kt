@@ -47,7 +47,33 @@ import kotlin.math.tan
 
 internal data class AndroidVrmSourceReference(
     val id: String,
-    val modelUri: String
+    val modelUri: String,
+    val poseJson: String
+)
+
+internal data class AndroidVrmFrameId(
+    val generation: Long,
+    val sourceId: String,
+    val modelKey: String,
+    val poseRevision: Long,
+    val modelRevision: Long
+) {
+    fun matches(generation: Long, sourceId: String, modelKey: String?, modelRevision: Long?): Boolean =
+        this.generation == generation && this.sourceId == sourceId &&
+            this.modelKey == modelKey && this.modelRevision == modelRevision
+
+    fun proves(revision: Long, status: String, proof: AndroidVrmAlphaProof, posted: Boolean): Boolean =
+        posted && proof.proven && status == "ready" && poseRevision == revision
+}
+
+internal data class AndroidVrmAlphaProof(val visibleSamples: Int, val maxCornerAlpha: Int) {
+    val proven get() = visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES && maxCornerAlpha in 0..31
+}
+
+internal class AndroidVrmFrame(
+    val id: AndroidVrmFrameId,
+    val bitmap: Bitmap,
+    val proof: AndroidVrmAlphaProof
 )
 
 internal data class AndroidVrmRendererEvidence(
@@ -86,6 +112,8 @@ internal object AndroidVrmRenderer {
     private val frameReadyNotifier = AndroidVrmFrameReadyNotifier()
     private val renderTelemetry = AndroidVrmRenderTelemetry()
     private val requestLock = Any()
+    // Never reuse a revision, even across eviction and re-insertion of an identical URI.
+    private var nextRevision = 0L
 
     @Volatile
     private var session: FilamentSession? = null
@@ -94,12 +122,34 @@ internal object AndroidVrmRenderer {
         frameReadyNotifier.setListener(listener)
     }
 
+    fun retainSources(sources: List<AndroidVrmSourceReference>) = synchronized(requestLock) {
+        sourceRecency.snapshot().forEach { id ->
+            if (sources.none { it.id == id && it.modelUri == sourceStates[id]?.modelUri }) {
+                evictSourceLocked(id)
+            }
+        }
+    }
+
+    @Volatile
+    internal var renderForTest: ((String) -> RenderOutcome)? = null
+
+    fun displayFrame(sourceId: String, modelUri: String): AndroidVrmFrame? = synchronized(requestLock) {
+        sourceStates[sourceId]?.takeIf { it.modelUri == modelUri.trim() }?.frame
+    }
+
+    // Capture outgoing pixels before incoming preparation changes the source table.
+    fun pinForFade(sourceId: String, modelUri: String): AndroidVrmFrame? = synchronized(requestLock) {
+        sourceStates[sourceId]?.takeIf { it.status == "ready" && it.productionCompatible }?.frame?.takeIf {
+            it.id.generation == generation.get() && it.id.modelKey == modelUri.trim() && it.proof.proven
+        }
+    }
+
     fun frameFor(
         context: Context,
         sourceId: String,
         modelUri: String,
         poseJson: String
-    ): Bitmap? {
+    ): AndroidVrmFrame? {
         val requestGeneration = generation.get()
         val normalizedUri = modelUri.trim()
         if (normalizedUri.isEmpty()) {
@@ -136,12 +186,13 @@ internal object AndroidVrmRenderer {
                             ?: current
                     } else if (current?.modelUri == normalizedUri) {
                         current.copy(
+                            poseRevision = ++nextRevision,
                             requestedPoseJson = normalizedPose,
                             status = VrmRenderRetryPolicy.statusForScheduledAttempt(current.status),
                             lastAttemptAtMs = now
                         )
                     } else {
-                        SourceState(normalizedUri, normalizedPose, status = "loading", lastAttemptAtMs = now)
+                        SourceState(normalizedUri, normalizedPose, ++nextRevision, status = "loading", lastAttemptAtMs = now)
                     }
                 }.also {
                     sourceRecency.touch(sourceId)?.let(::evictSourceLocked)
@@ -152,7 +203,9 @@ internal object AndroidVrmRenderer {
                                 sourceId = sourceId,
                                 modelUri = normalizedUri,
                                 poseJson = normalizedPose,
-                                generation = requestGeneration
+                                generation = requestGeneration,
+                                poseRevision = checkNotNull(it).poseRevision,
+                                modelRevision = it.modelRevision
                             )
                         )
                     }
@@ -160,10 +213,13 @@ internal object AndroidVrmRenderer {
             }
         }
         if (workerNeeded) scheduleWorker()
-        return resolved?.bitmap?.takeIf { resolved.modelUri == normalizedUri }
+        return resolved?.frame?.takeIf { resolved.modelUri == normalizedUri }
     }
 
-    fun evidenceFor(sources: List<AndroidVrmSourceReference>): AndroidVrmRendererEvidence {
+    fun evidenceFor(
+        sources: List<AndroidVrmSourceReference>,
+        posted: List<AndroidVrmFrame> = emptyList()
+    ): AndroidVrmRendererEvidence {
         if (sources.isEmpty()) {
             val telemetry = synchronized(requestLock) { renderTelemetry.snapshot() }
             return AndroidVrmRendererEvidence(
@@ -193,18 +249,20 @@ internal object AndroidVrmRenderer {
             )
         }
 
-        val (matchingStates, telemetry) = synchronized(requestLock) {
-            val states = modelSources.mapNotNull { source ->
-                sourceStates[source.id]?.takeIf { state -> state.modelUri == source.modelUri.trim() }
+        // Failures belong to the model, not the pose: a load failure must keep surfacing while the
+        // pose advances. Rendered/proof evidence still requires the exact requested pose.
+        val (modelStates, telemetry) = synchronized(requestLock) {
+            val states = modelSources.distinctBy { it.id }.mapNotNull { source ->
+                sourceStates[source.id]?.takeIf { state -> state.modelUri == source.modelUri }?.let { state -> source to state }
             }
             states to renderTelemetry.snapshot()
         }
+        val matchingStates = modelStates.filter { (source, state) -> state.requestedPoseJson == source.poseJson }.map { it.second }
         val renderedStates = matchingStates.filter {
-            it.bitmap != null &&
-                it.renderedPoseJson == it.requestedPoseJson &&
-                (it.status == "ready" || it.status == "degraded")
+            val frame = it.frame ?: return@filter false
+            frame.id.proves(it.poseRevision, it.status, frame.proof, frame in posted)
         }
-        val failureCount = matchingStates.count { it.status == "failed" || it.status == "degraded" } +
+        val failureCount = modelStates.count { (_, state) -> state.status == "failed" || state.status == "degraded" } +
             (sources.size - MAX_VRM_SOURCE_COUNT).coerceAtLeast(0)
         val renderedCount = renderedStates.size
         val status = when {
@@ -299,10 +357,15 @@ internal object AndroidVrmRenderer {
         pendingRequests.isNotEmpty()
     }
 
+    private fun isCurrentLocked(request: RenderRequest): Boolean {
+        val state = sourceStates[request.sourceId]
+        return request.id.matches(generation.get(), request.sourceId, state?.modelUri, state?.modelRevision)
+    }
+
     private fun render(request: RenderRequest) {
         val startedAtNanos = SystemClock.elapsedRealtimeNanos()
         val accepted = synchronized(requestLock) {
-            if (request.generation != generation.get()) {
+            if (!isCurrentLocked(request)) {
                 false
             } else {
                 renderTelemetry.recordAttempt()
@@ -313,11 +376,13 @@ internal object AndroidVrmRenderer {
             return
         }
         try {
-            val activeSession = session ?: FilamentSession().also { session = it }
-            val outcome = activeSession.render(request.context, request.modelUri, request.poseJson)
+            val outcome = renderForTest?.invoke(request.poseJson) ?: run {
+                val activeSession = session ?: FilamentSession().also { session = it }
+                activeSession.render(request.context, request.modelUri, request.poseJson)
+            }
             var published = false
             synchronized(requestLock) {
-                if (request.generation != generation.get()) {
+                if (!isCurrentLocked(request)) {
                     return
                 }
                 renderTelemetry.recordSuccess(
@@ -328,11 +393,11 @@ internal object AndroidVrmRenderer {
                         current
                     } else {
                         published = true
-                        SourceState(
-                            modelUri = request.modelUri,
-                            requestedPoseJson = current.requestedPoseJson,
-                            renderedPoseJson = request.poseJson,
-                            bitmap = outcome.bitmap,
+                        // Keep the latest requested revision. Only the frame owns the completed pose.
+                        current.copy(
+                            productionCompatible = outcome.productionCompatible,
+                            retryAttemptCount = 0,
+                            frame = AndroidVrmFrame(request.id, outcome.bitmap, outcome.proof),
                             status = if (outcome.productionCompatible) "ready" else "degraded",
                             modelLoaded = true,
                             appliedBoneCount = outcome.appliedBoneCount,
@@ -342,9 +407,7 @@ internal object AndroidVrmRenderer {
                     }
                 }
             }
-            if (published) {
-                frameReadyNotifier.notifySafely()
-            }
+            if (published) frameReadyNotifier.notifySafely()
         } catch (error: Throwable) {
             val renderDurationMs = AndroidVrmRenderTelemetry.elapsedDurationMs(
                 startedAtNanos,
@@ -355,7 +418,7 @@ internal object AndroidVrmRenderer {
             var published = false
             var retryAttemptCount = 0
             synchronized(requestLock) {
-                if (request.generation != generation.get()) {
+                if (!isCurrentLocked(request)) {
                     return
                 }
                 renderTelemetry.recordFailure(
@@ -368,29 +431,20 @@ internal object AndroidVrmRenderer {
                     } else {
                         published = true
                         retryAttemptCount = current.retryAttemptCount + 1
-                        SourceState(
-                            modelUri = request.modelUri,
-                            requestedPoseJson = current.requestedPoseJson,
-                            renderedPoseJson = current.renderedPoseJson,
-                            bitmap = current.bitmap,
+                        current.copy(
                             status = "failed",
-                            modelLoaded = current.modelLoaded,
-                            appliedBoneCount = current.appliedBoneCount,
-                            appliedExpressionCount = current.appliedExpressionCount,
                             lastAttemptAtMs = SystemClock.elapsedRealtime(),
                             retryAttemptCount = retryAttemptCount
                         )
                     }
                 }
-                if (published) {
-                    discardPendingPoseRetries(request)
-                }
+                if (published) discardPendingPoseRetries(request)
             }
             if (published) {
+                frameReadyNotifier.notifySafely()
                 if (VrmRenderRetryPolicy.shouldAutomaticallyRetry(retryAttemptCount)) {
                     scheduleFailedRequestRetry(request, retryAttemptCount)
                 }
-                frameReadyNotifier.notifySafely()
             }
         }
     }
@@ -398,7 +452,7 @@ internal object AndroidVrmRenderer {
     private fun scheduleFailedRequestRetry(failedRequest: RenderRequest, failedAttemptCount: Int) {
         executor.schedule({
             val accepted = synchronized(requestLock) {
-                if (failedRequest.generation != generation.get()) {
+                if (!isCurrentLocked(failedRequest)) {
                     return@synchronized false
                 }
                 val current = sourceStates[failedRequest.sourceId] ?: return@synchronized false
@@ -410,11 +464,13 @@ internal object AndroidVrmRenderer {
                     return@synchronized false
                 }
                 val now = SystemClock.elapsedRealtime()
+                val revision = ++nextRevision
                 sourceStates[failedRequest.sourceId] = current.copy(
+                    poseRevision = revision,
                     status = "loading",
                     lastAttemptAtMs = now
                 )
-                enqueueLocked(failedRequest.copy(poseJson = current.requestedPoseJson))
+                enqueueLocked(failedRequest.copy(poseJson = current.requestedPoseJson, poseRevision = revision))
             }
             if (accepted) scheduleWorker()
         }, FAILURE_RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
@@ -436,14 +492,20 @@ private data class RenderRequest(
     val sourceId: String,
     val modelUri: String,
     val poseJson: String,
-    val generation: Long
-)
+    val generation: Long,
+    val poseRevision: Long,
+    val modelRevision: Long
+) {
+    val id = AndroidVrmFrameId(generation, sourceId, modelUri, poseRevision, modelRevision)
+}
 
 private data class SourceState(
     val modelUri: String,
     val requestedPoseJson: String,
-    val renderedPoseJson: String = "",
-    val bitmap: Bitmap? = null,
+    val poseRevision: Long,
+    val modelRevision: Long = poseRevision,
+    val productionCompatible: Boolean = false,
+    val frame: AndroidVrmFrame? = null,
     val status: String,
     val modelLoaded: Boolean = false,
     val appliedBoneCount: Int = 0,
@@ -454,6 +516,7 @@ private data class SourceState(
 
 internal data class RenderOutcome(
     val bitmap: Bitmap,
+    val proof: AndroidVrmAlphaProof,
     val appliedBoneCount: Int,
     val appliedExpressionCount: Int,
     val productionCompatible: Boolean
@@ -571,8 +634,8 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
 
         val pose = VrmPoseData.parse(poseJson)
         val applied = applyPose(pose)
-        val bitmap = renderBitmap()
-        return RenderOutcome(bitmap, applied.first, applied.second, !descriptor.requiresMtoonFallback)
+        val (bitmap, proof) = renderBitmap()
+        return RenderOutcome(bitmap, proof, applied.first, applied.second, !descriptor.requiresMtoonFallback)
     }
 
     internal fun unloadModel() {
@@ -1154,7 +1217,7 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
         return appliedBoneCount to appliedExpressionCount
     }
 
-    private fun renderBitmap(): Bitmap {
+    private fun renderBitmap(): Pair<Bitmap, AndroidVrmAlphaProof> {
         readbackBuffer.clear()
         var beganFrame = false
         for (attempt in 0 until 3) {
@@ -1198,11 +1261,11 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
         val bitmap = Bitmap.createBitmap(RENDER_WIDTH, RENDER_HEIGHT, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(readbackBuffer)
         bitmap.setHasAlpha(true)
-        verifyTransparentModelPixels(bitmap)
-        return bitmap
+        val proof = verifyTransparentModelPixels(bitmap)
+        return bitmap.copy(Bitmap.Config.ARGB_8888, false) to proof
     }
 
-    private fun verifyTransparentModelPixels(bitmap: Bitmap) {
+    private fun verifyTransparentModelPixels(bitmap: Bitmap): AndroidVrmAlphaProof {
         bitmap.getPixels(pixelProbe, 0, RENDER_WIDTH, 0, 0, RENDER_WIDTH, RENDER_HEIGHT)
         var visibleSamples = 0
         var index = 0
@@ -1218,9 +1281,9 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
         check(visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES) { "Filament produced an empty VRM frame" }
 
         val cornerIndices = intArrayOf(0, RENDER_WIDTH - 1, pixelProbe.size - RENDER_WIDTH, pixelProbe.size - 1)
-        check(cornerIndices.all { corner -> (pixelProbe[corner] ushr 24) < 32 }) {
-            "Filament VRM frame did not preserve a transparent background"
-        }
+        val proof = AndroidVrmAlphaProof(visibleSamples, cornerIndices.maxOf { pixelProbe[it] ushr 24 })
+        check(proof.proven) { "Filament VRM frame did not preserve a transparent background" }
+        return proof
     }
 
     private fun createDirectionalLight(intensity: Float, x: Float, y: Float, z: Float): Int {
