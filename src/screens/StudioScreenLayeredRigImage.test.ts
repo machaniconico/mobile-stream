@@ -1,0 +1,366 @@
+import { readFileSync } from "node:fs";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { LAYERED_RIG_LAYER_IDS, validateLayeredRigPackage } from "../domain/layeredRigPackageContract";
+import { createDefaultScene, createSource, type SceneDocument, type SceneSource } from "../domain/scene";
+import { portrait } from "../domain/singleImageLayeredRigFixture";
+import { generateLayeredRigFromSingleImage } from "../domain/singleImageLayeredRigGenerator";
+import {
+  applyLayeredRigImport,
+  runLayeredRigImport,
+  type LayeredRigImportContext,
+  type LayeredRigImportRequest
+} from "./layeredRigImportGuard";
+import LayeredRigWebGlPreview, {
+  createLayeredRigPreviewPose,
+  createLayeredRigRenderer,
+  layeredRigBreathingOffset,
+  layeredRigExpression,
+  layeredRigVertexShader,
+  readLayeredRigPreviewModel,
+  withLayeredRigBitmaps,
+  type LayeredRigPreviewModel
+} from "./LayeredRigWebGlPreview";
+
+const oldHash = "a".repeat(64);
+const next = { packageId: `rig-${"b".repeat(64)}`, packageHash: "b".repeat(64) };
+const rigSource = () => {
+  const source = createSource("layered-rig");
+  if (source.kind !== "layered-rig") throw new Error("Expected a layered-rig source");
+  return { ...source, packageId: `rig-${oldHash}`, packageHash: oldHash };
+};
+
+describe("single image generation guards", () => {
+  const source = rigSource();
+  const scene: SceneDocument = { ...createDefaultScene(), sources: [source] };
+  const request: LayeredRigImportRequest = {
+    sceneId: scene.id, sourceId: source.id, packageId: source.packageId, packageHash: source.packageHash
+  };
+  const replace = (patch: Partial<SceneSource>) =>
+    ({ ...scene, sources: [{ ...source, ...patch } as SceneSource] });
+
+  /** Mirrors the Studio settle step: a fresh result is applied, anything else leaves the scene alone. */
+  const run = async (
+    latest: LayeredRigImportContext,
+    { cancelled = false, fails = false }: { cancelled?: boolean; fails?: boolean } = {}
+  ) => {
+    let current = latest.scene;
+    const settle = vi.fn((_value: typeof next, fresh: boolean) => {
+      if (fresh) current = applyLayeredRigImport(current, request, next);
+    });
+    const fail = vi.fn();
+    await runLayeredRigImport({
+      isCurrent: () => !cancelled,
+      context: () => latest,
+      request,
+      produce: async () => {
+        if (fails) throw new Error("worker failed");
+        return next;
+      },
+      settle,
+      fail
+    });
+    return { current, settle, fail };
+  };
+
+  it("applies a fresh result to the requesting source only", async () => {
+    const { current } = await run({ scene, setupLocked: false });
+    expect(current.sources[0]).toMatchObject(next);
+  });
+
+  it.each<[string, LayeredRigImportContext]>([
+    ["the setup is locked", { scene, setupLocked: true }],
+    ["another scene is active", { scene: { ...scene, id: "other-scene" }, setupLocked: false }],
+    ["the source was removed", { scene: { ...scene, sources: [] }, setupLocked: false }],
+    ["the source was locked", { scene: replace({ locked: true }), setupLocked: false }],
+    ["the source was replaced", { scene: replace({ id: "replacement" }), setupLocked: false }],
+    ["the package changed", { scene: replace({ packageId: "rig-newer", packageHash: "c".repeat(64) }), setupLocked: false }]
+  ])("keeps the current source and package when %s", async (_name, latest) => {
+    const { current, settle } = await run(latest);
+    expect(settle).toHaveBeenCalledWith(next, false);
+    expect(current).toBe(latest.scene);
+  });
+
+  it("also refuses a stale package inside the scene updater", () => {
+    const newer = replace({ packageId: "rig-newer" });
+    expect(applyLayeredRigImport(newer, request, next).sources[0]).toBe(newer.sources[0]);
+    const other = { ...scene, id: "other-scene" };
+    expect(applyLayeredRigImport(other, request, next)).toBe(other);
+  });
+
+  it("stays silent after cancel, whether the job succeeds or fails", async () => {
+    for (const fails of [false, true]) {
+      const { current, settle, fail } = await run({ scene, setupLocked: false }, { cancelled: true, fails });
+      expect(settle).not.toHaveBeenCalled();
+      expect(fail).not.toHaveBeenCalled();
+      expect(current).toBe(scene);
+    }
+  });
+
+  it("reports a failed job without touching the source", async () => {
+    const { current, settle, fail } = await run({ scene, setupLocked: false }, { fails: true });
+    expect(fail).toHaveBeenCalledTimes(1);
+    expect(settle).not.toHaveBeenCalled();
+    expect(current).toBe(scene);
+  });
+
+  it("wires the Studio inspector through the guard with lazy chunks", () => {
+    const studio = readFileSync(new URL("./StudioScreen.tsx", import.meta.url), "utf8");
+    expect(studio).toContain("PSDから取り込む");
+    expect(studio).toContain("一枚絵から自動生成 (PNG/WebP/JPEG)");
+    expect(studio).toContain("キャンセル");
+    expect(studio).toContain('await import("../app/webSingleImageLayeredRigImporter")');
+    expect(studio).toContain('import("./LayeredRigWebGlPreview")');
+    expect(studio).not.toMatch(/^import (?!type).*(webSingleImageLayeredRigImporter|\.\/LayeredRigWebGlPreview)/m);
+    expect(studio).toContain("if (!result.ok) {");
+    expect(studio).toContain("applyLayeredRigImport(current, request");
+    expect(studio.match(/await runLayeredRigImport\(/g)).toHaveLength(2);
+  });
+});
+
+describe("web posed layered-rig preview", () => {
+  const anchors = {
+    face: [384, 270], neck: [384, 420], mouth: [384, 369],
+    eyes: { L: { lashLine: [456, 280], lashDrop: 10 }, R: { lashLine: [312, 278], lashDrop: 8 } }
+  } as const;
+  const neutral = createLayeredRigPreviewPose(rigSource());
+  const closed = { ...neutral, blinkL: 1 };
+
+  it("maps a source to the native pose with per-eye blink and finite clamps", () => {
+    const source = { ...rigSource(), blink: 0.4, blinkL: 1.5, mouthOpen: Number.NaN, breathingAmplitude: 2 };
+    expect(createLayeredRigPreviewPose(source)).toMatchObject({
+      blinkL: 1, blinkR: 0.4, mouthOpen: 0, breathingAmplitude: 1, headYaw: 0
+    });
+  });
+
+  it("matches the native source and side expressions", () => {
+    expect(layeredRigExpression({ source: "mouth", side: null }, anchors, neutral)).toEqual([369, 0.13, 0, 1]);
+    expect(layeredRigExpression({ source: "mouth", side: null }, anchors, { ...neutral, mouthOpen: 1 }))
+      .toEqual([369, 1, 0, 1]);
+    const [pivot, scale, drop, opacity] = layeredRigExpression({ source: "eyewhite", side: "L" }, anchors, closed);
+    expect([pivot, drop]).toEqual([280, 0]);
+    expect(opacity).toBeCloseTo(0);
+    expect(scale).toBeCloseTo(0.06);
+    const lash = layeredRigExpression({ source: "eyelash", side: "L" }, anchors, closed);
+    expect([lash[0], lash[2], lash[3]]).toEqual([270, 10, 1]);
+    expect(lash[1]).toBeCloseTo(0.32);
+    expect(layeredRigExpression({ source: "irides", side: "R" }, anchors, closed)).toEqual([278, 1, 0, 1]);
+    expect(layeredRigExpression({ source: "face", side: null }, anchors, closed)).toEqual([0, 1, 0, 1]);
+    expect(layeredRigBreathingOffset(1.2, 1)).toBeCloseTo(1.5);
+    expect(layeredRigBreathingOffset(Number.POSITIVE_INFINITY, 1)).toBe(0);
+  });
+
+  it("keeps the vertex deformation identical to the Android shader", () => {
+    const kotlin = readFileSync(new URL(
+      "../../android/app/src/main/java/com/mobilelivecaster/streaming/AndroidLayeredRigGlesRenderer.kt",
+      import.meta.url
+    ), "utf8");
+    const native = kotlin.split('internal val vertexSource = """')[1].split('""".trimIndent()')[0];
+    const lines = (code: string) => code.split("\n").map((line) => line.trim()).filter(Boolean);
+    expect(lines(layeredRigVertexShader)).toEqual(lines(native));
+  });
+
+  const fakeGl = (overrides: Record<string, unknown> = {}) => {
+    const calls = new Map<string, ReturnType<typeof vi.fn>>();
+    const gl: Record<string, unknown> = new Proxy(overrides, {
+      get(target, name: string) {
+        if (name in target) return target[name];
+        if (/^[A-Z_0-9]+$/.test(name)) return name === "NO_ERROR" ? 0 : name;
+        if (!calls.has(name)) {
+          calls.set(name, vi.fn(() => name === "getProgramParameter" ? true
+            : name === "getError" ? 0
+            : name.startsWith("create") ? { name } : undefined));
+        }
+        return calls.get(name);
+      }
+    });
+    return gl as Record<string, ReturnType<typeof vi.fn>>;
+  };
+  const canvasWith = (context: unknown) =>
+    ({ width: 768, height: 768, isConnected: true, getContext: () => context }) as unknown as HTMLCanvasElement;
+
+  it("draws the generated package in drawOrder with premultiplied blending and frees every object", async () => {
+    const result = await generateLayeredRigFromSingleImage(portrait().image);
+    if (!result.ok) throw new Error(result.reasonCodes.join());
+    const model = readLayeredRigPreviewModel(result.files);
+    if (!model) throw new Error("Expected a readable preview model");
+    const textures = new Map(model.layers.map((layer) => [layer.texture, { layer: layer.id } as unknown as TexImageSource]));
+    const gl = fakeGl();
+    const renderer = createLayeredRigRenderer(canvasWith(gl), model, textures);
+
+    expect(renderer?.draw(neutral, 0)).toBe(true);
+    expect(gl.texImage2D.mock.calls.map((call) => (call.at(-1) as { layer: string }).layer)).toEqual(model.drawOrder);
+    expect(gl.drawElements).toHaveBeenCalledTimes(20);
+    expect(gl.blendFunc).toHaveBeenCalledWith("ONE", "ONE_MINUS_SRC_ALPHA");
+
+    renderer?.dispose(false);
+    expect(gl.deleteTexture).toHaveBeenCalledTimes(20);
+    expect(gl.deleteVertexArray).toHaveBeenCalledTimes(20);
+    expect(gl.deleteBuffer).toHaveBeenCalledTimes(40);
+    expect(gl.deleteShader).toHaveBeenCalledTimes(2);
+    expect(gl.deleteProgram).toHaveBeenCalledTimes(1);
+    expect(gl.getExtension).not.toHaveBeenCalled();
+
+    expect(createLayeredRigRenderer(canvasWith(null), model, textures)).toBeNull();
+    const broken = fakeGl({ getProgramParameter: () => false });
+    expect(createLayeredRigRenderer(canvasWith(broken), model, textures)).toBeNull();
+    expect(broken.deleteProgram).toHaveBeenCalledTimes(1);
+    const missing = fakeGl();
+    expect(createLayeredRigRenderer(canvasWith(missing), model, new Map())).toBeNull();
+    expect(missing.deleteTexture).toHaveBeenCalledTimes(1);
+
+    expect(readLayeredRigPreviewModel(result.files.slice(0, 5))).toBeNull();
+  });
+
+  const layer = (id: string, texture = `${id}.png`) => ({
+    id, texture, source: "eyewhite", side: "L" as const, rect: { x: 0, y: 0, width: 2, height: 2 },
+    headWeight: 1, depth: 0, vertices: [0, 0, 2, 0, 0, 2], triangles: [0, 1, 2]
+  });
+  // Two layers are enough for the renderer and bitmap helpers, which do not validate the package.
+  const smallRig: LayeredRigPreviewModel = {
+    width: 768, height: 768, anchors, drawOrder: ["a", "b"], layers: [layer("a"), layer("b")]
+  };
+  const rigFiles = (rig: unknown) => ["rig.json", "a.png", "b.png"].map((name) => ({
+    name, bytes: new TextEncoder().encode(name === "rig.json" ? JSON.stringify(rig) : name)
+  }));
+
+  // A minimal package that passes the v1 contract: all 20 layers, 2x2 rects and matching PNG IHDR heads.
+  const v1Layer = (id: string) => ({
+    id, source: id.replace(/-[LR]$/, ""), side: id.endsWith("-L") ? "L" : id.endsWith("-R") ? "R" : null,
+    texture: `${id}.png`, rect: { x: 0, y: 0, width: 2, height: 2 },
+    headWeight: 1, depth: 0, vertices: [0, 0, 2, 0, 0, 2], triangles: [0, 1, 2]
+  });
+  type V1Layer = ReturnType<typeof v1Layer>;
+  const v1Rig = {
+    schemaVersion: 1, width: 768, height: 768, anchors,
+    drawOrder: [...LAYERED_RIG_LAYER_IDS], layers: LAYERED_RIG_LAYER_IDS.map(v1Layer)
+  };
+  const pngHead = ({ width, height }: { width: number; height: number }) => {
+    const bytes = new Uint8Array(33);
+    bytes.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(16, width);
+    view.setUint32(20, height);
+    return bytes;
+  };
+  const v1Files = (rig: unknown) => [
+    { name: "rig.json", bytes: new TextEncoder().encode(JSON.stringify(rig)) },
+    ...LAYERED_RIG_LAYER_IDS.map((id) => ({ name: `${id}.png`, bytes: pngHead({ width: 2, height: 2 }) }))
+  ];
+  const withLayers = (patch: (item: V1Layer, index: number) => Partial<V1Layer>) =>
+    ({ ...v1Rig, layers: v1Rig.layers.map((item, index) => ({ ...item, ...patch(item, index) })) });
+  const contract = (rig: unknown) => {
+    const files = v1Files(rig);
+    const entries = files.map(({ name, bytes }) => ({ name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33) }));
+    return validateLayeredRigPackage({ entries, rigJson: files[0].bytes });
+  };
+
+  it("accepts a minimal valid v1 package and rejects an incomplete one", () => {
+    expect(contract(v1Rig)).toEqual({ ok: true });
+    expect(readLayeredRigPreviewModel(v1Files(v1Rig))).not.toBeNull();
+    expect(readLayeredRigPreviewModel(v1Files(v1Rig).slice(0, 19))).toBeNull();
+    expect(readLayeredRigPreviewModel(rigFiles(smallRig))).toBeNull();
+  });
+
+  it("rejects an empty rig so the still image stays instead of a blank canvas", () => {
+    for (const patch of [
+      { drawOrder: [], layers: [] },
+      { drawOrder: [] },
+      { layers: [] },
+      { layers: v1Rig.layers.map((item) => ({ ...item, triangles: [] })) }
+    ]) {
+      expect(readLayeredRigPreviewModel(v1Files({ ...v1Rig, ...patch }))).toBeNull();
+    }
+  });
+
+  it.each<[string, Partial<V1Layer>]>([
+    ["all-degenerate [0, 0, 0] triangles", { triangles: [0, 0, 0] }],
+    ["collinear vertices", { vertices: [0, 0, 1, 1, 2, 2] }],
+    ["an out-of-range triangle index", { triangles: [0, 1, 3] }],
+    ["a negative triangle index", { triangles: [0, 1, -1] }],
+    ["a fractional triangle index", { triangles: [0, 1, 1.5] }],
+    ["a triangle count that is not a multiple of 3", { triangles: [0, 1, 2, 0] }],
+    ["an odd vertex count", { vertices: [0, 0, 2, 0, 0, 2, 1] }],
+    ["a non-finite vertex", { vertices: [0, 0, 2, 0, 0, null as unknown as number] }],
+    ["vertices whose area product overflows to Infinity", { vertices: [0, 0, 1e200, 1e200, 2e200, 2e200] }],
+    ["a vertex outside the canvas width", { vertices: [0, 0, 769, 0, 0, 2] }],
+    ["a negative vertex coordinate", { vertices: [0, -1, 2, 0, 0, 2] }]
+  ])("rejects a rig whose meshes violate the v1 contract: %s", (_name, patch) => {
+    expect(readLayeredRigPreviewModel(v1Files(withLayers(() => patch)))).toBeNull();
+  });
+
+  it("rejects meshes over the v1 vertex limit before they could overflow Uint16 indices", () => {
+    const vertices = (count: number) => {
+      const values = new Array<number>(count * 2).fill(0);
+      values.splice(0, 6, 0, 0, 2, 0, 0, 2);
+      return values;
+    };
+    const overV1 = withLayers((_item, index) => index === 0 ? { vertices: vertices(2049) } : {});
+    expect(contract(overV1)).toEqual({ ok: false, code: "E_VERTEX_COUNT" });
+    expect(readLayeredRigPreviewModel(v1Files(overV1))).toBeNull();
+    const overUint16 = withLayers((_item, index) => index === 0
+      ? { vertices: vertices(65537), triangles: [0, 1, 65536] } : {});
+    expect(readLayeredRigPreviewModel(v1Files(overUint16))).toBeNull();
+  });
+
+  it("rejects a rig with one invalid layer even when the others are valid", () => {
+    const rig = withLayers((_item, index) => index === 0 ? { triangles: [0, 1, 9] } : {});
+    expect(readLayeredRigPreviewModel(v1Files(rig))).toBeNull();
+  });
+
+  it.each<[string, unknown]>([
+    ["anchors", null],
+    ["a short face point", { ...anchors, face: [384] }],
+    ["a non-numeric neck", { ...anchors, neck: [384, "420"] }],
+    ["a null mouth coordinate", { ...anchors, mouth: [null, 369] }],
+    ["eyes", { ...anchors, eyes: undefined }],
+    ["eyes.L", { ...anchors, eyes: { R: anchors.eyes.R } }],
+    ["eyes.R.lashLine", { ...anchors, eyes: { ...anchors.eyes, R: { lashDrop: 8 } } }],
+    ["eyes.L.lashDrop", { ...anchors, eyes: { ...anchors.eyes, L: { lashLine: [456, 280] } } }]
+  ])("rejects malformed anchors: %s", (_name, broken) => {
+    expect(readLayeredRigPreviewModel(v1Files({ ...v1Rig, anchors: broken }))).toBeNull();
+  });
+
+  it("reports a failed frame instead of throwing when an anchor is missing at draw time", () => {
+    const model = { ...smallRig, anchors: { ...anchors, eyes: { R: anchors.eyes.R } } };
+    const textures = new Map(model.layers.map((item) => [item.texture, {} as TexImageSource]));
+    const renderer = createLayeredRigRenderer(canvasWith(fakeGl()), model as unknown as LayeredRigPreviewModel, textures);
+    expect(renderer?.draw(neutral, 0)).toBe(false);
+  });
+
+  it("closes a bitmap that resolves after another texture has already failed to decode", async () => {
+    const close = vi.fn();
+    let resolveLate = () => {};
+    const decode = vi.fn()
+      .mockRejectedValueOnce(new Error("corrupt PNG"))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLate = () => resolve({ close }); }));
+    vi.stubGlobal("createImageBitmap", decode);
+    try {
+      const use = vi.fn();
+      const model = { ...smallRig, layers: [...smallRig.layers, layer("c", "b.png")] };
+      const settled = vi.fn();
+      const pending = withLayeredRigBitmaps(model, rigFiles(model), use).catch(settled);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).not.toHaveBeenCalled();
+      resolveLate();
+      await pending;
+      expect(decode).toHaveBeenCalledTimes(2);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(use).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("starts on the still image and only mounts a canvas when package files are in memory", () => {
+    const props = { source: rigSource(), previewUri: "data:image/png;base64,fixture" };
+    const still = renderToStaticMarkup(createElement(LayeredRigWebGlPreview, props));
+    expect(still).toContain('src="data:image/png;base64,fixture"');
+    expect(still).not.toContain("<canvas");
+    const loading = renderToStaticMarkup(createElement(LayeredRigWebGlPreview, { ...props, files: [] }));
+    expect(loading).toContain('src="data:image/png;base64,fixture"');
+    expect(loading).toContain('data-ready="false"');
+  });
+});

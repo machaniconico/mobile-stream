@@ -28,7 +28,8 @@ import {
   Wand2,
   Wifi
 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import type { SingleImageLayeredRigDiagnostics } from "../app/webSingleImageLayeredRigImporter";
 import { refineStillImageAutoRigAnchors } from "../app/stillImageAutoRigFallback";
 import { useCaptionLanguageEditor } from "../app/useCaptionLanguageEditor";
 import { createStillImageMeshPreviewPose } from "../app/webStillImageMeshPreview";
@@ -177,6 +178,8 @@ import {
 } from "../domain/supportBundle";
 import { LiveSetupScreen } from "./LiveSetupScreen";
 import { StillImageAvatarPreview } from "./StillImageAvatarPreview";
+import { applyLayeredRigImport, runLayeredRigImport, type LayeredRigImportRequest } from "./layeredRigImportGuard";
+import type { LayeredRigPackageFile } from "../domain/layeredRigPackageWriter";
 import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
@@ -330,8 +333,60 @@ const streamStatusLabels: Record<string, string> = {
 
 const sourceKinds: SourceKind[] = ["pngtuber", "live2d", "vrm", "layered-rig", "chat", "text", "image", "solid"];
 
-type LayeredRigSessionAsset = { packageId: string; previewUri?: string; zip: Uint8Array<ArrayBuffer> };
-type LayeredRigImportState = { sourceKey: string; pending: true } | { sourceKey: string; error: string };
+type LayeredRigSessionAsset = {
+  packageId: string;
+  previewUri?: string;
+  zip: Uint8Array<ArrayBuffer>;
+  files?: LayeredRigPackageFile[];
+  diagnostics?: SingleImageLayeredRigDiagnostics;
+};
+type LayeredRigImportKind = "psd" | "image";
+type LayeredRigImportState = { sourceKey: string; kind: LayeredRigImportKind } & (
+  | { pending: true }
+  | { error: string; previewUri?: string; diagnostics?: SingleImageLayeredRigDiagnostics }
+);
+
+const LayeredRigStill = ({ previewUri }: { previewUri: string }) => (
+  <img className="layered-rig-stage-image" src={previewUri} alt="レイヤーリグのプレビュー" />
+);
+// A chunk that fails to load degrades to the still image instead of breaking the stage.
+const LayeredRigWebGlPreview = lazy(() =>
+  import("./LayeredRigWebGlPreview").catch(() => ({ default: LayeredRigStill })));
+
+const LayeredRigDiagnosticsList = ({ diagnostics }: { diagnostics: SingleImageLayeredRigDiagnostics }) => {
+  const { medianRgbError, p95RgbError, reconstructedPixelsTotal, downfitAttempts, warnings } = diagnostics;
+  return (
+    <>
+      {medianRgbError !== undefined || reconstructedPixelsTotal !== undefined ? (
+        <dl className="layered-rig-diagnostics">
+          {medianRgbError !== undefined ? (
+            <div>
+              <dt>再現誤差（中央値・95%）</dt>
+              <dd>{medianRgbError}・{p95RgbError}</dd>
+            </div>
+          ) : null}
+          {reconstructedPixelsTotal !== undefined ? (
+            <div>
+              <dt>背面の補完（推定）</dt>
+              <dd>{reconstructedPixelsTotal.toLocaleString("ja-JP")} px</dd>
+            </div>
+          ) : null}
+          {downfitAttempts ? (
+            <div>
+              <dt>上限に合わせた縮小</dt>
+              <dd>{downfitAttempts} 回</dd>
+            </div>
+          ) : null}
+        </dl>
+      ) : null}
+      {warnings.length > 0 ? (
+        <ul className="layered-rig-warnings">
+          {warnings.map((warning) => <li key={warning}>{warning}</li>)}
+        </ul>
+      ) : null}
+    </>
+  );
+};
 const layeredRigSourceKey = (sceneId: string, sourceId: string) => JSON.stringify([sceneId, sourceId]);
 export const layeredRigPackageKey = ({ packageId, packageHash }: { packageId: string; packageHash: string }) =>
   JSON.stringify([packageId, packageHash]);
@@ -763,12 +818,16 @@ export const StudioScreen = ({
   const sceneSwitchLocked = isBusy || operationBusy || platformApiBusy;
   const [layeredRigAssets, setLayeredRigAssets] = useState(() => new Map<string, LayeredRigSessionAsset>());
   const [layeredRigImport, setLayeredRigImport] = useState<LayeredRigImportState>();
-  const layeredRigImportRef = useRef<symbol | null>(null);
+  const layeredRigImportRef = useRef<AbortController | null>(null);
+  const layeredRigImageInputRef = useRef<HTMLInputElement>(null);
   const latestRigContext = useRef({ scene, setupLocked });
   useLayoutEffect(() => {
     latestRigContext.current = { scene, setupLocked };
   }, [scene, setupLocked]);
-  useLayoutEffect(() => () => { layeredRigImportRef.current = null; }, []);
+  useLayoutEffect(() => () => {
+    layeredRigImportRef.current?.abort();
+    layeredRigImportRef.current = null;
+  }, []);
   useEffect(() => {
     setLayeredRigAssets((assets) => {
       if (assets.size === 0) return assets;
@@ -787,10 +846,12 @@ export const StudioScreen = ({
   const selectedRigAsset = selectedSource.kind === "layered-rig"
     ? layeredRigAssets.get(layeredRigPackageKey(selectedSource))
     : undefined;
-  const selectedRigError = layeredRigImport?.sourceKey === selectedRigKey && "error" in layeredRigImport
-    ? layeredRigImport.error
+  const selectedRigFailure = layeredRigImport?.sourceKey === selectedRigKey && "error" in layeredRigImport
+    ? layeredRigImport
     : undefined;
-  const rigImportPending = layeredRigImport !== undefined && "pending" in layeredRigImport;
+  const rigPendingKind = layeredRigImport && "pending" in layeredRigImport ? layeredRigImport.kind : undefined;
+  const rigImportPending = rigPendingKind !== undefined;
+  const selectedRigPending = rigImportPending && layeredRigImport?.sourceKey === selectedRigKey;
   const chatOverlayMessages = selectChatOverlayMessages(chatReader);
   const [textOverlayClock, setTextOverlayClock] = useState(() => Date.now());
   const [quickSubtitleText, setQuickSubtitleText] = useState("");
@@ -1069,37 +1130,96 @@ export const StudioScreen = ({
     onSelectSource(source.id);
   };
 
-  const importSelectedLayeredRig = async (file: File) => {
-    if (setupLocked || selectedSource.kind !== "layered-rig" || selectedSource.locked || layeredRigImportRef.current) return;
-    const ticket = Symbol();
+  const startLayeredRigImport = (kind: LayeredRigImportKind) => {
+    if (setupLocked || selectedSource.kind !== "layered-rig" || selectedSource.locked || layeredRigImportRef.current) return null;
+    const ticket = new AbortController();
     layeredRigImportRef.current = ticket;
-    setLayeredRigImport({ sourceKey: selectedRigKey, pending: true });
-    let importer: typeof import("../app/webLayeredRigPsdImporter") | undefined;
-    try {
-      importer = await import("../app/webLayeredRigPsdImporter");
-      const { packageId, packageHash, files, preview } = await importer.importLayeredRigPsdFile(file);
-      const zip = await importer.createLayeredRigPackageZip(files);
-      const latest = latestRigContext.current;
-      if (layeredRigImportRef.current !== ticket || latest.scene.id !== scene.id || latest.setupLocked ||
-          !latest.scene.sources.some((source) => source.id === selectedSource.id && source.kind === "layered-rig" && !source.locked)) return;
-
-      const previewUri = importer.layeredRigPreviewDataUrl(preview);
-      onSceneChange((current) => current.id === scene.id
-        ? updateSource(current, selectedSource.id, (source) => source.kind === "layered-rig" && !source.locked
-          ? { ...source, packageId, packageHash }
-          : source)
-        : current);
-      setLayeredRigAssets((assets) => new Map(assets).set(layeredRigPackageKey({ packageId, packageHash }), { packageId, zip, previewUri }));
-    } catch (error) {
-      if (layeredRigImportRef.current !== ticket) return;
-      const message = importer?.getLayeredRigPsdImportErrorMessage(error) ?? "PSDの取り込みに失敗しました。もう一度お試しください。";
-      setLayeredRigImport({ sourceKey: selectedRigKey, error: message });
-    } finally {
-      if (layeredRigImportRef.current === ticket) {
+    const sourceKey = selectedRigKey;
+    setLayeredRigImport({ sourceKey, kind, pending: true });
+    const request: LayeredRigImportRequest = {
+      sceneId: scene.id,
+      sourceId: selectedSource.id,
+      packageId: selectedSource.packageId,
+      packageHash: selectedSource.packageHash
+    };
+    return {
+      sourceKey,
+      signal: ticket.signal,
+      request,
+      isCurrent: () => layeredRigImportRef.current === ticket,
+      context: () => latestRigContext.current,
+      finish: () => {
+        if (layeredRigImportRef.current !== ticket) return;
         layeredRigImportRef.current = null;
         setLayeredRigImport((status) => status && "pending" in status ? undefined : status);
       }
-    }
+    };
+  };
+
+  const applyLayeredRigAsset = (request: LayeredRigImportRequest, packageHash: string, asset: LayeredRigSessionAsset) => {
+    const { packageId } = asset;
+    onSceneChange((current) => applyLayeredRigImport(current, request, { packageId, packageHash }));
+    setLayeredRigAssets((assets) => new Map(assets).set(layeredRigPackageKey({ packageId, packageHash }), asset));
+  };
+
+  const importSelectedLayeredRig = async (file: File) => {
+    const job = startLayeredRigImport("psd");
+    if (!job) return;
+    let importer: typeof import("../app/webLayeredRigPsdImporter") | undefined;
+    await runLayeredRigImport({
+      ...job,
+      produce: async () => {
+        importer = await import("../app/webLayeredRigPsdImporter");
+        const { packageId, packageHash, files, preview } = await importer.importLayeredRigPsdFile(file);
+        const zip = await importer.createLayeredRigPackageZip(files);
+        return { packageHash, asset: { packageId, zip, files, previewUri: importer.layeredRigPreviewDataUrl(preview) } };
+      },
+      settle: ({ packageHash, asset }, fresh) => {
+        if (fresh) applyLayeredRigAsset(job.request, packageHash, asset);
+      },
+      fail: (error) => {
+        const message = importer?.getLayeredRigPsdImportErrorMessage(error) ?? "PSDの取り込みに失敗しました。もう一度お試しください。";
+        setLayeredRigImport({ sourceKey: job.sourceKey, kind: "psd", error: message });
+      }
+    });
+    job.finish();
+  };
+
+  const generateSelectedLayeredRig = async (file: File) => {
+    const job = startLayeredRigImport("image");
+    if (!job) return;
+    const reportFailure = (error: string, detail?: { previewUri?: string; diagnostics?: SingleImageLayeredRigDiagnostics }) =>
+      setLayeredRigImport({ ...detail, sourceKey: job.sourceKey, kind: "image", error });
+    await runLayeredRigImport({
+      ...job,
+      produce: async () => {
+        const importer = await import("../app/webSingleImageLayeredRigImporter");
+        return importer.importSingleImageLayeredRigFile(file, {
+          signal: job.signal,
+          detectLandmarks: detectBrowserAvatarLandmarkAnalysis
+        });
+      },
+      settle: (result, fresh) => {
+        if (!result.ok) {
+          reportFailure(result.message, { previewUri: result.previewUri, diagnostics: result.diagnostics });
+        } else if (!fresh) {
+          reportFailure("生成中に配信や編集の状態が変わったため、適用しませんでした。もう一度お試しください。");
+        } else {
+          const { packageId, packageHash, zip, files, previewUri, diagnostics } = result;
+          applyLayeredRigAsset(job.request, packageHash, { packageId, zip, files, previewUri, diagnostics });
+        }
+      },
+      fail: () => reportFailure("一枚絵からの生成に失敗しました。もう一度お試しください。")
+    });
+    job.finish();
+  };
+
+  const cancelLayeredRigImport = () => {
+    layeredRigImportRef.current?.abort();
+    layeredRigImportRef.current = null;
+    setLayeredRigImport(undefined);
+    // Return keyboard users to the control they started from once it is enabled again.
+    window.setTimeout(() => layeredRigImageInputRef.current?.focus(), 0);
   };
 
   const clearSelectedLayeredRig = () => {
@@ -1651,7 +1771,7 @@ export const StudioScreen = ({
                     type="file"
                     accept=".psd,image/vnd.adobe.photoshop"
                     disabled={setupLocked || selectedSource.locked || rigImportPending}
-                    aria-invalid={selectedRigError ? true : undefined}
+                    aria-invalid={selectedRigFailure?.kind === "psd" ? true : undefined}
                     aria-describedby={rigImportStatusId}
                     onChange={(event) => {
                       const file = event.currentTarget.files?.[0];
@@ -1660,10 +1780,52 @@ export const StudioScreen = ({
                     }}
                   />
                 </label>
+                <label className="field">
+                  <span>一枚絵から自動生成 (PNG/WebP/JPEG)</span>
+                  <input
+                    ref={layeredRigImageInputRef}
+                    type="file"
+                    accept=".png,.webp,.jpg,.jpeg,image/png,image/webp,image/jpeg"
+                    disabled={setupLocked || selectedSource.locked || rigImportPending}
+                    aria-invalid={selectedRigFailure?.kind === "image" ? true : undefined}
+                    aria-describedby={`${rigImportStatusId}-hint ${rigImportStatusId}`}
+                    onChange={(event) => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = "";
+                      if (file) void generateSelectedLayeredRig(file);
+                    }}
+                  />
+                </label>
+                <p id={`${rigImportStatusId}-hint`} className="layered-rig-hint">
+                  正面向き・1人の立ち絵向けです。背景は透過か単色にしてください。画像はこの端末内で処理します。
+                </p>
                 <div id={rigImportStatusId} className="layered-rig-status" role="status">
-                  {rigImportPending && layeredRigImport.sourceKey === selectedRigKey ? "PSDを取り込み中…" : null}
-                  {selectedRigError ? <span className="layered-rig-error">{selectedRigError}</span> : null}
+                  {selectedRigPending && rigPendingKind === "psd" ? "PSDを取り込み中…" : null}
+                  {rigPendingKind === "image"
+                    ? selectedRigPending ? "一枚絵から生成中…" : "別のソースで一枚絵から生成中…"
+                    : null}
+                  {selectedRigFailure ? <span className="layered-rig-error">{selectedRigFailure.error}</span> : null}
+                  {selectedRigFailure && selectedSource.packageId ? <div>現在のパッケージは変更していません。</div> : null}
+                  {!rigImportPending && !selectedRigFailure && selectedRigAsset?.diagnostics
+                    ? "一枚絵から生成したパッケージを適用中です。"
+                    : null}
                 </div>
+                {rigPendingKind === "image" ? (
+                  <button className="tool-button" type="button" onClick={cancelLayeredRigImport}>
+                    キャンセル
+                  </button>
+                ) : null}
+                {selectedRigFailure?.previewUri ? (
+                  <figure className="layered-rig-rejected">
+                    <img src={selectedRigFailure.previewUri} alt="解析に使った画像" />
+                    <figcaption>解析に使った画像（適用していません）</figcaption>
+                  </figure>
+                ) : null}
+                {selectedRigFailure?.diagnostics ? (
+                  <LayeredRigDiagnosticsList diagnostics={selectedRigFailure.diagnostics} />
+                ) : selectedRigAsset?.diagnostics ? (
+                  <LayeredRigDiagnosticsList diagnostics={selectedRigAsset.diagnostics} />
+                ) : null}
                 {selectedSource.packageId ? (
                   <>
                     <p className="layered-rig-package">
@@ -1690,7 +1852,7 @@ export const StudioScreen = ({
                     <button
                       className="tool-button"
                       type="button"
-                      disabled={setupLocked || selectedSource.locked || (rigImportPending && layeredRigImport.sourceKey === selectedRigKey)}
+                      disabled={setupLocked || selectedSource.locked || selectedRigPending}
                       onClick={clearSelectedLayeredRig}
                     >
                       パッケージ解除
@@ -4370,6 +4532,9 @@ const ScenePreviewLayer = ({
         const rigPreviewUri = source.kind === "layered-rig"
           ? layeredRigAssets.get(layeredRigPackageKey(source))?.previewUri
           : undefined;
+        const rigFiles = source.kind === "layered-rig"
+          ? layeredRigAssets.get(layeredRigPackageKey(source))?.files
+          : undefined;
         const style = {
           left: `${source.transform.x * 100}%`,
           top: `${source.transform.y * 100}%`,
@@ -4381,11 +4546,11 @@ const ScenePreviewLayer = ({
         const className = `program-source ${source.kind} ${source.id === selectedSourceId ? "selected" : ""}`;
         return interactive && onSelectSource ? (
           <button key={source.id} className={className} style={style} type="button" onClick={() => onSelectSource(source.id)}>
-            <SourceVisual source={source} node={node} rigPreviewUri={rigPreviewUri} />
+            <SourceVisual source={source} node={node} rigPreviewUri={rigPreviewUri} rigFiles={rigFiles} />
           </button>
         ) : (
           <div key={source.id} className={className} style={style}>
-            <SourceVisual source={source} node={node} rigPreviewUri={rigPreviewUri} />
+            <SourceVisual source={source} node={node} rigPreviewUri={rigPreviewUri} rigFiles={rigFiles} />
           </div>
         );
       })}
@@ -4414,7 +4579,17 @@ const useSceneTransitionOpacity = (transitionPreview: SceneTransitionPreview | n
   return opacity;
 };
 
-const SourceVisual = ({ source, node, rigPreviewUri }: { source: SceneSource; node?: RenderNode; rigPreviewUri?: string }) => {
+const SourceVisual = ({
+  source,
+  node,
+  rigPreviewUri,
+  rigFiles
+}: {
+  source: SceneSource;
+  node?: RenderNode;
+  rigPreviewUri?: string;
+  rigFiles?: LayeredRigPackageFile[];
+}) => {
   if (source.kind === "screen") {
     return (
       <div className="screen-visual">
@@ -4425,9 +4600,13 @@ const SourceVisual = ({ source, node, rigPreviewUri }: { source: SceneSource; no
   }
 
   if (source.kind === "layered-rig") {
-    return rigPreviewUri
-      ? <img className="layered-rig-stage-image" src={rigPreviewUri} alt="レイヤーリグのプレビュー" />
-      : <span className="layered-rig-stage-badge">レイヤーリグ</span>;
+    if (!rigPreviewUri) return <span className="layered-rig-stage-badge">レイヤーリグ</span>;
+    const still = <LayeredRigStill previewUri={rigPreviewUri} />;
+    return rigFiles ? (
+      <Suspense fallback={still}>
+        <LayeredRigWebGlPreview source={source} files={rigFiles} previewUri={rigPreviewUri} />
+      </Suspense>
+    ) : still;
   }
 
   if (source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm") {

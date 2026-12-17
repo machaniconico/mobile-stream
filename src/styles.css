@@ -805,6 +805,13 @@ option {
   object-fit: contain;
 }
 
+/* Stays out of layout behind the still image until its first frame is drawn. */
+.layered-rig-stage-canvas[data-ready="false"] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+}
+
 .layered-rig-stage-badge {
   max-width: calc(100% - 8px);
   overflow: hidden;
@@ -1687,6 +1694,65 @@ option {
   color: var(--teal);
   font-family: var(--font-num);
   overflow-wrap: anywhere;
+}
+
+.layered-rig-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.layered-rig-diagnostics {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  border-block-start: 1px solid var(--line);
+  padding-block-start: 8px;
+  font-size: 12px;
+}
+
+.layered-rig-diagnostics div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 8px;
+}
+
+.layered-rig-diagnostics dt {
+  color: var(--muted);
+}
+
+.layered-rig-diagnostics dd {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-num);
+}
+
+.layered-rig-warnings {
+  margin: 0;
+  padding-inline-start: 1.25em;
+  color: var(--warn-ink);
+  font-size: 12px;
+}
+
+.layered-rig-rejected {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.layered-rig-rejected img {
+  width: 96px;
+  height: 96px;
+  flex: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-ctl);
+  background: var(--screen);
+  object-fit: contain;
 }
 
 .check-row {
