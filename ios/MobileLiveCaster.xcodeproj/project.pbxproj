@@ -44,6 +44,7 @@
 		BC0000000000000000000001 /* BroadcastVideoFrameRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */; };
 		BD0000000000000000000001 /* BroadcastPixelBufferPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */; };
 		BE0000000000000000000001 /* BroadcastVrmRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000000003 /* BroadcastVrmRenderer.swift */; };
+		BE4000000000000000000001 /* BroadcastVrmGpuCompositor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE4000000000000000000003 /* BroadcastVrmGpuCompositor.swift */; };
 		C60000000000000000000001 /* BroadcastLive2DPoseContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60000000000000000000003 /* BroadcastLive2DPoseContract.swift */; };
 		C70000000000000000000001 /* BroadcastLive2DRenderBackend.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70000000000000000000003 /* BroadcastLive2DRenderBackend.swift */; };
 		C80000000000000000000001 /* BroadcastLive2DRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80000000000000000000003 /* BroadcastLive2DRenderer.swift */; };
@@ -167,6 +168,7 @@
 		BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVideoFrameRenderer.swift; sourceTree = "<group>"; };
 		BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPixelBufferPool.swift; sourceTree = "<group>"; };
 		BE0000000000000000000003 /* BroadcastVrmRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVrmRenderer.swift; sourceTree = "<group>"; };
+		BE4000000000000000000003 /* BroadcastVrmGpuCompositor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastVrmGpuCompositor.swift; sourceTree = "<group>"; };
 		C60000000000000000000003 /* BroadcastLive2DPoseContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DPoseContract.swift; sourceTree = "<group>"; };
 		C70000000000000000000003 /* BroadcastLive2DRenderBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DRenderBackend.swift; sourceTree = "<group>"; };
 		C80000000000000000000003 /* BroadcastLive2DRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLive2DRenderer.swift; sourceTree = "<group>"; };
@@ -363,6 +365,7 @@
 				BC0000000000000000000003 /* BroadcastVideoFrameRenderer.swift */,
 				BD0000000000000000000003 /* BroadcastPixelBufferPool.swift */,
 				BE0000000000000000000003 /* BroadcastVrmRenderer.swift */,
+				BE4000000000000000000003 /* BroadcastVrmGpuCompositor.swift */,
 				C60000000000000000000003 /* BroadcastLive2DPoseContract.swift */,
 				C70000000000000000000003 /* BroadcastLive2DRenderBackend.swift */,
 				C80000000000000000000003 /* BroadcastLive2DRenderer.swift */,
@@ -696,6 +699,7 @@
 				BC0000000000000000000001 /* BroadcastVideoFrameRenderer.swift in Sources */,
 				BD0000000000000000000001 /* BroadcastPixelBufferPool.swift in Sources */,
 				BE0000000000000000000001 /* BroadcastVrmRenderer.swift in Sources */,
+				BE4000000000000000000001 /* BroadcastVrmGpuCompositor.swift in Sources */,
 				C60000000000000000000001 /* BroadcastLive2DPoseContract.swift in Sources */,
 				C70000000000000000000001 /* BroadcastLive2DRenderBackend.swift in Sources */,
 				C80000000000000000000001 /* BroadcastLive2DRenderer.swift in Sources */,

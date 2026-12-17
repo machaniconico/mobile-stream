@@ -1,4 +1,5 @@
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -13,7 +14,9 @@ typedef NS_ENUM(NSInteger, BroadcastVrmRendererErrorCode) {
 
 @interface BroadcastVrmRendererResult : NSObject
 
-@property(nonatomic, readonly) CGImageRef image;
+@property(nonatomic, readonly, nullable) CGImageRef image;
+// Keep the result alive through command completion. A bare buffer does not pin its slot.
+@property(nonatomic, readonly, nullable) CVPixelBufferRef pixelBuffer;
 @property(nonatomic, readonly) BOOL modelLoaded;
 @property(nonatomic, readonly) NSInteger appliedBoneCount;
 @property(nonatomic, readonly) NSInteger appliedExpressionCount;
@@ -27,6 +30,8 @@ typedef NS_ENUM(NSInteger, BroadcastVrmRendererErrorCode) {
 
 @interface BroadcastVrmRendererBridge : NSObject
 
+@property(nonatomic) BOOL gpuDirectEnabled;
+- (void)disableGpuDirect;
 - (nullable BroadcastVrmRendererResult *)renderModelAtURL:(NSURL *)modelURL
                                                   poseJSON:(NSString *)poseJSON
                                                      error:(NSError **)error;

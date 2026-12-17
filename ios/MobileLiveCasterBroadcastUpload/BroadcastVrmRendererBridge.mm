@@ -4,6 +4,8 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <ImageIO/ImageIO.h>
 
+#import <Metal/Metal.h>
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -622,6 +624,142 @@ static bool decodeStraightRgba(const mtoon::ImageBytes &image, uint32_t width, u
     return ok;
 }
 
+// Only the worker touches SwapChains. A result (including a Fade pin) shares
+// the storage, never the Engine, and can be released on any consumer queue.
+struct AvatarStorage {
+    CVPixelBufferRef buffer = nullptr;
+    std::atomic<bool> valid{true};
+    ~AvatarStorage() { if (buffer) CVPixelBufferRelease(buffer); }
+};
+using AvatarLease = std::shared_ptr<AvatarStorage>;
+
+static bool beginFrameWithRetry(Engine &engine, Renderer &renderer, SwapChain *chain) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (renderer.beginFrame(chain)) return true;
+        engine.flushAndWait();
+    }
+    return false;
+}
+
+class AvatarTargets {
+    struct Slot {
+        AvatarLease storage;
+        SwapChain *chain = nullptr;
+    };
+    struct Proof { uint32_t visible, clearCorners; };
+    Engine &engine;
+    std::array<Slot, 3> slots{};
+    CVMetalTextureCacheRef cache = nullptr;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> pipeline = nil;
+    id<MTLBuffer> result = nil;
+
+    bool prove(CVPixelBufferRef buffer) {
+        CVMetalTextureRef view = nullptr;
+        if (CVMetalTextureCacheCreateTextureFromImage(nullptr, cache, buffer, nullptr,
+                MTLPixelFormatBGRA8Unorm, kRenderWidth, kRenderHeight, 0, &view) != kCVReturnSuccess || !view)
+            return false;
+        id<MTLTexture> texture = CVMetalTextureGetTexture(view);
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        auto *proof = static_cast<Proof *>(result.contents);
+        *proof = {};
+        if (texture && encoder) {
+            [encoder setComputePipelineState:pipeline];
+            [encoder setTexture:texture atIndex:0];
+            [encoder setBuffer:result offset:0 atIndex:0];
+            [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [encoder endEncoding];
+            [command commit];
+            [command waitUntilCompleted];
+        }
+        CFRelease(view);
+        CVMetalTextureCacheFlush(cache, 0);
+        return command.status == MTLCommandBufferStatusCompleted &&
+                proof->visible >= 16 && proof->clearCorners == 4;
+    }
+
+public:
+    explicit AvatarTargets(Engine &engine) : engine(engine) {}
+    ~AvatarTargets() {
+        for (auto &slot : slots) {
+            if (slot.storage) slot.storage->valid = false;
+            if (slot.chain) engine.destroy(slot.chain);
+        }
+        if (cache) CFRelease(cache);
+    }
+
+    bool initialize() {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        queue = [device newCommandQueue];
+        if (!queue || CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &cache) != kCVReturnSuccess)
+            return false;
+        NSString *source = @R"metal(
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void alphaProof(texture2d<float, access::read> image [[texture(0)]],
+                                   device atomic_uint *proof [[buffer(0)]],
+                                   uint lane [[thread_index_in_threadgroup]]) {
+                uint w = image.get_width(), h = image.get_height();
+                uint visible = 0;
+                for (uint i = lane * 16; i < w * h; i += 256 * 16) {
+                    uint alpha = uint(round(image.read(uint2(i % w, i / w)).a * 255.0f));
+                    visible += (alpha > 8);
+                }
+                atomic_fetch_add_explicit(&proof[0], visible, memory_order_relaxed);
+                if (lane < 4) {
+                    uint2 corner = uint2((lane & 1) ? w - 1 : 0, (lane & 2) ? h - 1 : 0);
+                    if (round(image.read(corner).a * 255.0f) < 32)
+                        atomic_fetch_add_explicit(&proof[1], 1u, memory_order_relaxed);
+                }
+            }
+        )metal";
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:nil];
+        id<MTLFunction> kernel = [library newFunctionWithName:@"alphaProof"];
+        if (!kernel) return false;
+        pipeline = [device newComputePipelineStateWithFunction:kernel error:nil];
+        result = [device newBufferWithLength:sizeof(Proof) options:MTLResourceStorageModeShared];
+        if (pipeline.maxTotalThreadsPerThreadgroup < 256 || !result.contents) return false;
+
+        NSDictionary *attributes = @{
+            (id)kCVPixelBufferWidthKey: @(kRenderWidth),
+            (id)kCVPixelBufferHeightKey: @(kRenderHeight),
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+        };
+        CVPixelBufferPoolRef pool = nullptr;
+        if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attributes, &pool)
+                != kCVReturnSuccess) return false;
+        NSDictionary *limit = @{ (id)kCVPixelBufferPoolAllocationThresholdKey: @(slots.size()) };
+        for (auto &slot : slots) {
+            slot.storage = std::make_shared<AvatarStorage>();
+            if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nullptr, pool,
+                    (__bridge CFDictionaryRef)limit, &slot.storage->buffer) != kCVReturnSuccess) break;
+            slot.chain = engine.createSwapChain((void *)slot.storage->buffer,
+                    SwapChain::CONFIG_APPLE_CVPIXELBUFFER | SwapChain::CONFIG_TRANSPARENT);
+            if (!slot.chain) break;
+        }
+        CVPixelBufferPoolRelease(pool);
+        return slots.back().chain != nullptr;
+    }
+
+    AvatarLease render(Renderer &renderer, View *view, bool &timedOut) {
+        timedOut = false;
+        for (auto &slot : slots) {
+            if (slot.storage.use_count() != 1) continue;
+            if (!beginFrameWithRetry(engine, renderer, slot.chain)) return {};
+            renderer.render(view);
+            renderer.endFrame();
+            timedOut = !engine.flushAndWait(250'000'000);
+            if (timedOut || !prove(slot.storage->buffer)) return {};
+            return slot.storage;
+        }
+        return {};
+    }
+};
+
 class FilamentSession {
 public:
     explicit FilamentSession(mtoon::CandidateFault candidateFault = {}) : _candidateFault(candidateFault) {
@@ -675,6 +813,7 @@ public:
     }
 
     ~FilamentSession() {
+        disableGpuDirect();
         destroyModel();
         if (!_engine) return;
         destroyCustomMaterials();
@@ -705,7 +844,10 @@ public:
                 _materialProvider && _assetLoader && _resourceLoader && _stbDecoder;
     }
 
+    void disableGpuDirect() { _targets.reset(); }
+
     CGImageRef render(
+            BOOL &gpuDirectEnabled, AvatarLease &lease,
             NSURL *modelURL,
             NSString *poseJSON,
             NSInteger &appliedBoneCount,
@@ -735,6 +877,25 @@ public:
         }
         applyPose(pose, appliedBoneCount, appliedExpressionCount);
         productionCompatible = !_descriptor.requiresMtoonFallback && !_descriptor.requiresExpressionFallback;
+        if (gpuDirectEnabled) {
+            bool initialized = _targets != nullptr;
+            if (!initialized) {
+                _targets = std::make_unique<AvatarTargets>(*_engine);
+                initialized = _targets->initialize();
+            }
+            bool timedOut = false;
+            if (initialized) lease = _targets->render(*_renderer, _view, timedOut);
+            if (lease) {
+                visibleAlphaSamples = 16; // Same saturation as the CPU probe.
+                transparentCorners = true;
+                return nullptr;
+            }
+            // A busy slot or unproven pose must leave outgoing Fade leases intact.
+            if (!initialized || timedOut) {
+                gpuDirectEnabled = NO;
+                disableGpuDirect();
+            }
+        }
         CGImageRef image = renderImage(errorMessage, errorCode, visibleAlphaSamples, transparentCorners);
         if (!image && errorCode != BroadcastVrmRendererErrorTransientFrame) destroyModel();
         return image;
@@ -1371,11 +1532,7 @@ private:
             NSString **errorMessage, BroadcastVrmRendererErrorCode &errorCode,
             NSInteger &visibleAlphaSamples, bool &transparentCorners) {
         errorCode = BroadcastVrmRendererErrorSessionFailure;
-        bool beganFrame = false;
-        for (int attempt = 0; attempt < 3 && !beganFrame; ++attempt) {
-            beganFrame = _renderer->beginFrame(_swapChain);
-            if (!beganFrame) _engine->flushAndWait();
-        }
+        const bool beganFrame = beginFrameWithRetry(*_engine, *_renderer, _swapChain);
         if (!beganFrame) {
             if (errorMessage) *errorMessage = @"Filament rejected the offscreen VRM frame";
             errorCode = BroadcastVrmRendererErrorSessionFailure;
@@ -1432,6 +1589,7 @@ private:
     Entity _cameraEntity{};
     Camera *_camera = nullptr;
     SwapChain *_swapChain = nullptr;
+    std::unique_ptr<AvatarTargets> _targets;
     MaterialProvider *_materialProvider = nullptr;
     NameComponentManager *_nameManager = nullptr;
     AssetLoader *_assetLoader = nullptr;
@@ -1459,6 +1617,7 @@ private:
 @interface BroadcastVrmRendererResult ()
 
 - (instancetype)initWithImage:(CGImageRef)image
+                        lease:(const AvatarLease &)lease
                    modelLoaded:(BOOL)modelLoaded
                appliedBoneCount:(NSInteger)appliedBoneCount
          appliedExpressionCount:(NSInteger)appliedExpressionCount
@@ -1470,11 +1629,17 @@ private:
 
 @implementation BroadcastVrmRendererResult {
     CGImageRef _image;
+    AvatarLease _lease;
 }
 
 @synthesize image = _image;
 
+- (CVPixelBufferRef)pixelBuffer {
+    return _lease && _lease->valid.load() ? _lease->buffer : nullptr;
+}
+
 - (instancetype)initWithImage:(CGImageRef)image
+                        lease:(const AvatarLease &)lease
                    modelLoaded:(BOOL)modelLoaded
               appliedBoneCount:(NSInteger)appliedBoneCount
         appliedExpressionCount:(NSInteger)appliedExpressionCount
@@ -1483,7 +1648,8 @@ private:
            transparentCorners:(BOOL)transparentCorners {
     self = [super init];
     if (self) {
-        _image = CGImageRetain(image);
+        _image = image ? CGImageRetain(image) : nullptr;
+        _lease = lease;
         _modelLoaded = modelLoaded;
         _appliedBoneCount = appliedBoneCount;
         _appliedExpressionCount = appliedExpressionCount;
@@ -1523,7 +1689,9 @@ private:
     bool transparentCorners = false;
     NSString *message = nil;
     BroadcastVrmRendererErrorCode errorCode = BroadcastVrmRendererErrorSessionFailure;
+    AvatarLease lease;
     CGImageRef image = _session->render(
+            _gpuDirectEnabled, lease,
             modelURL,
             poseJSON,
             appliedBoneCount,
@@ -1533,7 +1701,7 @@ private:
             transparentCorners,
             &message,
             errorCode);
-    if (!image) {
+    if (!image && !lease) {
         if (error) *error = [NSError errorWithDomain:BroadcastVrmRendererErrorDomain
                                                 code:errorCode
                                             userInfo:@{
@@ -1543,14 +1711,20 @@ private:
     }
     BroadcastVrmRendererResult *result = [[BroadcastVrmRendererResult alloc]
             initWithImage:image
+            lease:lease
             modelLoaded:YES
             appliedBoneCount:appliedBoneCount
             appliedExpressionCount:appliedExpressionCount
             productionCompatible:productionCompatible
             visibleAlphaSamples:visibleAlphaSamples
             transparentCorners:transparentCorners];
-    CGImageRelease(image);
+    if (image) CGImageRelease(image);
     return result;
+}
+
+- (void)disableGpuDirect {
+    _gpuDirectEnabled = NO;
+    if (_session) _session->disableGpuDirect();
 }
 
 - (void)releaseResources {

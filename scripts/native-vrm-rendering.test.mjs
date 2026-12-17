@@ -610,6 +610,75 @@ describe("native iOS VRM rendering", () => {
     expect(bridge).toContain('numberValue(root[@"schemaVersion"])');
   });
 
+  it("keeps direct Metal opt-in and preserves bounded leases on per-pose CPU retry", () => {
+    expect(project).not.toContain("VRM_GPU_DIRECT");
+    expect(renderer).toMatch(/#if VRM_GPU_DIRECT\s+static let gpuDirectEnabled = true\s+#else\s+static let gpuDirectEnabled = false/);
+    expect(renderer).toContain("Self.gpuDirectEnabled && lock.performLocked { !gpuDisabled }");
+    expect(renderer).toMatch(/gpuDisabled = true\s+memoryPressureSuspended = true[\s\S]*?bridge\?\.releaseResources/);
+    expect(bridge).toContain("std::array<Slot, 3>");
+    expect(bridge).toContain("kCVPixelBufferPoolAllocationThresholdKey: @(slots.size())");
+    for (const key of ["kCVPixelBufferMetalCompatibilityKey", "kCVPixelBufferIOSurfacePropertiesKey", "kCVPixelFormatType_32BGRA"]) {
+      expect(bridge).toContain(key);
+    }
+    expect(bridge).toContain("SwapChain::CONFIG_APPLE_CVPIXELBUFFER | SwapChain::CONFIG_TRANSPARENT");
+    expect(bridge).toContain("if (slot.storage.use_count() != 1) continue;");
+    expect(bridge).toMatch(/slot.storage->valid = false;[\s\S]*?engine.destroy\(slot.chain\)/);
+    expect(bridge).toContain("CVPixelBufferRelease(buffer)");
+    expect(bridge).toContain("beginFrameWithRetry(engine, renderer, slot.chain)");
+    expect(bridge).toContain("beginFrameWithRetry(*_engine, *_renderer, _swapChain)");
+    expect(bridge).toContain("timedOut = !engine.flushAndWait(250'000'000);");
+    expect(bridge).toMatch(/CFRelease\(view\);\s+CVMetalTextureCacheFlush\(cache, 0\);/);
+  });
+
+  it("reports the registered ReplayKit backend even with Metal avatar draws", () => {
+    expect(compositor).toContain('private static let runtimeCompositorBackend = "ios-replaykit-coregraphics"');
+    expect(compositor).toMatch(/runtimeCompositorBackend: runtimeCompositedFrameCount > 0 \|\| !overlayNodes.isEmpty\s+\? Self.runtimeCompositorBackend\s+: "none"/);
+    expect(compositor).not.toContain("ios-replaykit-metal-coregraphics");
+  });
+
+  it("matches the CPU alpha stride, exact boundaries, and all four corners", () => {
+    const kernel = bridge.slice(bridge.indexOf("kernel void alphaProof"), bridge.indexOf(')metal"'));
+    expect(kernel).toContain("i = lane * 16; i < w * h; i += 256 * 16");
+    expect(kernel).toContain("round(image.read(uint2(i % w, i / w)).a * 255.0f)");
+    expect(kernel).toContain("visible += (alpha > 8)");
+    expect(kernel).toContain("lane < 4");
+    expect(kernel).toContain("(lane & 1) ? w - 1 : 0, (lane & 2) ? h - 1 : 0");
+    expect(kernel).toContain("round(image.read(corner).a * 255.0f) < 32");
+    expect(bridge).toMatch(/\*proof = \{\};[\s\S]*?waitUntilCompleted[\s\S]*?MTLCommandBufferStatusCompleted &&\s+proof->visible >= 16 && proof->clearCorners == 4/);
+    const alpha = new Uint8Array(512 * 768);
+    const corners = [0, 511, alpha.length - 512, alpha.length - 1];
+    function check(expected) {
+      let count = 0;
+      for (let lane = 0; lane < 256; lane++) {
+        for (let i = lane * 16; i < alpha.length; i += 256 * 16) count += Number(alpha[i] > 8);
+      }
+      expect(count >= 16 && corners.every(i => alpha[i] < 32)).toBe(expected);
+    }
+    for (let i = 1; i <= 15; i++) alpha[i * 16] = 9;
+    alpha[17] = 255;
+    alpha[alpha.length - 16] = 8;
+    check(false);
+    alpha[alpha.length - 16] = 9;
+    check(true);
+    for (const corner of corners) {
+      alpha[corner] = 32;
+      check(false);
+      alpha[corner] = 31;
+      check(true);
+    }
+  });
+
+  it("finishes the ordered Metal pass before resuming CPU draws and rejects failed output", () => {
+    const gpu = readFileSync("ios/MobileLiveCasterBroadcastUpload/BroadcastVrmGpuCompositor.swift", "utf8");
+    expect(project).toContain("BroadcastVrmGpuCompositor.swift in Sources");
+    for (const contract of ["loadAction = .load", "storeAction = .store", "sourceRGBBlendFactor = .one",
+      "destinationRGBBlendFactor = .oneMinusSourceAlpha", "avatar.sample(linearClamp, v.uv) * opacity",
+      "withExtendedLifetime((avatar, source, output, destination))"]) expect(gpu).toContain(contract);
+    expect(gpu).toMatch(/command.commit\(\)\s+command.waitUntilCompleted\(\)\s+return command.status == .completed/);
+    expect(compositor).toMatch(/while index < overlayNodes.count[\s\S]*?withOverlayContext[\s\S]*?pending = [\s\S]*?withExtendedLifetime\(frame[\s\S]*?gpuCompositor.draw[\s\S]*?vrmRenderer.disableGpuDirect\(\)[\s\S]*?return false[\s\S]*?drawnVrm = frame/);
+    expect(compositor).toMatch(/!drawOverlays[\s\S]*?runtimeCompositionFailureCount \+= 1\s+return sampleBuffer[\s\S]*?runtimeCompositedFrameCount \+= 1/);
+  });
+
   it("composites the current VRM frame and reports renderer evidence", () => {
     expect(compositor).toContain('let supportedKinds: Set<String> = ["pngtuber", "vrm"');
     expect(compositor).toContain('case "vrm":');
@@ -619,7 +688,7 @@ describe("native iOS VRM rendering", () => {
     expect(compositor).toContain("skippedCount: skippedCount + skippedVrmOverlays");
     expect(compositor).toContain("appliedCount: overlayNodes.count - skippedVrmOverlays");
     expect(compositor).toMatch(/composedVrm = nil[\s\S]*?guard let composedSampleBuffer[\s\S]*?composedVrm = drawnVrm/);
-    expect(compositor).toMatch(/UIImage\(cgImage: frame.image\).draw[\s\S]*?drawnVrm = frame/);
+    expect(compositor).toMatch(/let image = frame\.image[\s\S]*?UIImage\(cgImage: image\).draw[\s\S]*?drawnVrm = frame/);
     expect(compositor).toContain("pinnedOutgoingVrm ?? vrmRenderer.frame(");
     expect(compositor).toMatch(/guard outgoing.pinOutgoingVrm\(\) else [\s\S]*?downgradeActiveFadeToCut/);
     expect(compositor).toMatch(/transitionFrame.progress <= 0[\s\S]*?discardVrmEvidence/);
