@@ -321,3 +321,45 @@ describe("MobileStudioScreen subtitle and text controls", () => {
     expect(source).toContain('accessibilityRole="summary"');
   });
 });
+
+describe("MobileStudioScreen still-image mesh preview", () => {
+  const source = readFileSync(new URL("./MobileStudioScreen.tsx", import.meta.url), "utf8");
+
+  it("renders the still image through the stateful mesh preview with the tracked channels", () => {
+    expect(source).toMatch(
+      /<MobileStillImageAvatarPreview\s+imageUri=\{source\.imageUri\}\s+rig=\{rig\}\s+motion=\{motion\}\s+blink=\{source\.blink\}\s+mouthOpen=\{source\.mouthOpen\}/
+    );
+    expect(source).not.toContain("source={{ uri: source.imageUri }}");
+  });
+
+  it("puts the rig map inside the rig quality panel with the live pose", () => {
+    const panel = source.slice(
+      source.indexOf("const MobileAvatarRigQualityPanel"),
+      source.indexOf("const MobileRigScoreRow")
+    );
+    expect(panel).toContain(
+      "<MobileStillImageRigMapCard rig={rig} motion={motion} blink={blink} mouthOpen={mouthOpen} />"
+    );
+    expect(source).toMatch(
+      /<MobileAvatarRigQualityPanel\s+rig=\{selectedSource\.illustrationRig\}\s+motion=\{selectedSource\.motion\}/
+    );
+  });
+
+  it("keeps still-image sources selectable by screen readers on the stage", () => {
+    const layer = source.slice(source.indexOf("const ScenePreviewLayer"), source.indexOf("const useSceneTransitionOpacity"));
+    expect(layer).toContain("onPress={() => onSelectSource?.(source.id)}");
+    expect(layer).not.toMatch(/\baccessible=/);
+  });
+
+  it("renders still-image recovery outside the clipped stage and feeds the retry back into it", () => {
+    const preview = source.slice(source.indexOf("const ProgramPreview"), source.indexOf("const ScenePreviewLayer"));
+    const stageEnd = preview.lastIndexOf("</View>");
+    expect(preview.indexOf("<MobileStillImageRecoveryList")).toBeGreaterThan(stageEnd);
+    expect(preview).toContain("retryMobileStillImageSourceLoad(loads, sourceId)");
+    expect(preview).toContain("reportMobileStillImageSourceLoad(loads, sourceId, imageUri, status)");
+    expect(preview).toContain("imageLoads={imageLoads}");
+    expect(source).toContain("imageRetryCount={imageLoads[source.id]?.retryCount}");
+    expect(source).toContain("retryCount={imageRetryCount}");
+    expect(source).toContain("onLoadStatusChange={onImageLoadStatusChange}");
+  });
+});
