@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import com.google.android.filament.Camera
 import com.google.android.filament.Engine
@@ -24,6 +25,7 @@ import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.Gltfio
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
+import com.mobilelivecaster.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -68,6 +70,25 @@ internal data class AndroidVrmFrameId(
 
 internal data class AndroidVrmAlphaProof(val visibleSamples: Int, val maxCornerAlpha: Int) {
     val proven get() = visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES && maxCornerAlpha in 0..31
+}
+
+internal const val VRM_ALPHA_THRESHOLD = 8
+
+internal fun vrmAlphaProof(pixelProbe: IntArray, width: Int): AndroidVrmAlphaProof {
+    var visibleSamples = 0
+    var index = 0
+    while (index < pixelProbe.size) {
+        if ((pixelProbe[index] ushr 24) > VRM_ALPHA_THRESHOLD) {
+            visibleSamples += 1
+            if (visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES) {
+                break
+            }
+        }
+        index += PIXEL_SAMPLE_STEP
+    }
+
+    val cornerIndices = intArrayOf(0, width - 1, pixelProbe.size - width, pixelProbe.size - 1)
+    return AndroidVrmAlphaProof(visibleSamples, cornerIndices.maxOf { pixelProbe[it] ushr 24 })
 }
 
 internal class AndroidVrmFrame(
@@ -148,8 +169,10 @@ internal object AndroidVrmRenderer {
         context: Context,
         sourceId: String,
         modelUri: String,
-        poseJson: String
+        poseJson: String,
+        hardwareCanvas: Boolean = false
     ): AndroidVrmFrame? {
+        val direct = hardwareCanvas && BuildConfig.VRM_GPU_DIRECT_ENABLED && Build.VERSION.SDK_INT >= 29
         val requestGeneration = generation.get()
         val normalizedUri = modelUri.trim()
         if (normalizedUri.isEmpty()) {
@@ -170,7 +193,7 @@ internal object AndroidVrmRenderer {
             } else {
                 var needsRender = false
                 sourceStates.compute(sourceId) { _, current ->
-                    needsRender = VrmRenderRetryPolicy.shouldSchedule(
+                    needsRender = current?.direct != direct || VrmRenderRetryPolicy.shouldSchedule(
                         currentModelUri = current?.modelUri,
                         currentPoseJson = current?.requestedPoseJson,
                         currentStatus = current?.status,
@@ -184,7 +207,7 @@ internal object AndroidVrmRenderer {
                         current?.takeIf { it.modelUri == normalizedUri && it.status == "failed" }
                             ?.copy(requestedPoseJson = normalizedPose)
                             ?: current
-                    } else if (current?.modelUri == normalizedUri) {
+                    } else if (current?.modelUri == normalizedUri && current.direct == direct) {
                         current.copy(
                             poseRevision = ++nextRevision,
                             requestedPoseJson = normalizedPose,
@@ -192,7 +215,7 @@ internal object AndroidVrmRenderer {
                             lastAttemptAtMs = now
                         )
                     } else {
-                        SourceState(normalizedUri, normalizedPose, ++nextRevision, status = "loading", lastAttemptAtMs = now)
+                        SourceState(normalizedUri, normalizedPose, ++nextRevision, direct, status = "loading", lastAttemptAtMs = now)
                     }
                 }.also {
                     sourceRecency.touch(sourceId)?.let(::evictSourceLocked)
@@ -205,7 +228,8 @@ internal object AndroidVrmRenderer {
                                 poseJson = normalizedPose,
                                 generation = requestGeneration,
                                 poseRevision = checkNotNull(it).poseRevision,
-                                modelRevision = it.modelRevision
+                                modelRevision = it.modelRevision,
+                                direct = direct
                             )
                         )
                     }
@@ -377,7 +401,11 @@ internal object AndroidVrmRenderer {
         }
         try {
             val outcome = renderForTest?.invoke(request.poseJson) ?: run {
-                val activeSession = session ?: FilamentSession().also { session = it }
+                session?.takeIf { it.direct != request.direct }?.let { previous ->
+                    session = null
+                    previous.destroy()
+                }
+                val activeSession = session ?: FilamentSession(request.direct).also { session = it }
                 activeSession.render(request.context, request.modelUri, request.poseJson)
             }
             var published = false
@@ -494,7 +522,8 @@ private data class RenderRequest(
     val poseJson: String,
     val generation: Long,
     val poseRevision: Long,
-    val modelRevision: Long
+    val modelRevision: Long,
+    val direct: Boolean
 ) {
     val id = AndroidVrmFrameId(generation, sourceId, modelUri, poseRevision, modelRevision)
 }
@@ -503,6 +532,7 @@ private data class SourceState(
     val modelUri: String,
     val requestedPoseJson: String,
     val poseRevision: Long,
+    val direct: Boolean,
     val modelRevision: Long = poseRevision,
     val productionCompatible: Boolean = false,
     val frame: AndroidVrmFrame? = null,
@@ -559,7 +589,12 @@ internal data class MtoonModelResources(
     val cachedMaterials: Int
 )
 
-internal class FilamentSession(private val candidateFault: (String) -> Unit = {}) {
+internal class FilamentSession(
+    val direct: Boolean = false,
+    private val candidateFault: (String) -> Unit = {}
+) {
+    private val policy = VrmGpuPolicy(BuildConfig.VRM_GPU_DIRECT_ENABLED, Build.VERSION.SDK_INT, direct)
+    private var gpu: AndroidVrmGpuDirect? = null
     private val ownerThread = Thread.currentThread()
     private val entityManager: EntityManager
     private val engine: Engine
@@ -592,7 +627,16 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
     init {
         Gltfio.init()
         entityManager = EntityManager.get()
-        engine = Engine.create(Engine.Backend.OPENGL)
+        val sharedEngine = if (Build.VERSION.SDK_INT >= 29) policy.initialize {
+            val candidate = AndroidVrmGpuDirect(RENDER_WIDTH, RENDER_HEIGHT)
+            try {
+                candidate.createEngine().also { gpu = candidate }
+            } catch (failure: Throwable) {
+                candidate.close()
+                throw failure
+            }
+        } else null
+        engine = sharedEngine ?: Engine.create(Engine.Backend.OPENGL)
         renderer = engine.createRenderer()
         scene = engine.createScene()
         cameraEntity = entityManager.create()
@@ -634,7 +678,9 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
 
         val pose = VrmPoseData.parse(poseJson)
         val applied = applyPose(pose)
-        val (bitmap, proof) = renderBitmap()
+        val (bitmap, proof) = policy.render(direct, {
+            if (Build.VERSION.SDK_INT >= 29) gpu?.render(engine, renderer, view, swapChain) else null
+        }, ::renderBitmap)
         return RenderOutcome(bitmap, proof, applied.first, applied.second, !descriptor.requiresMtoonFallback)
     }
 
@@ -674,7 +720,11 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
         engine.destroyScene(scene)
         engine.destroyCameraComponent(cameraEntity)
         entityManager.destroy(cameraEntity)
-        engine.destroy()
+        try {
+            engine.destroy()
+        } finally {
+            if (Build.VERSION.SDK_INT >= 29) gpu?.close()
+        }
     }
 
     private fun requireOwnerThread() {
@@ -1267,21 +1317,8 @@ internal class FilamentSession(private val candidateFault: (String) -> Unit = {}
 
     private fun verifyTransparentModelPixels(bitmap: Bitmap): AndroidVrmAlphaProof {
         bitmap.getPixels(pixelProbe, 0, RENDER_WIDTH, 0, 0, RENDER_WIDTH, RENDER_HEIGHT)
-        var visibleSamples = 0
-        var index = 0
-        while (index < pixelProbe.size) {
-            if ((pixelProbe[index] ushr 24) > 8) {
-                visibleSamples += 1
-                if (visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES) {
-                    break
-                }
-            }
-            index += PIXEL_SAMPLE_STEP
-        }
-        check(visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES) { "Filament produced an empty VRM frame" }
-
-        val cornerIndices = intArrayOf(0, RENDER_WIDTH - 1, pixelProbe.size - RENDER_WIDTH, pixelProbe.size - 1)
-        val proof = AndroidVrmAlphaProof(visibleSamples, cornerIndices.maxOf { pixelProbe[it] ushr 24 })
+        val proof = vrmAlphaProof(pixelProbe, RENDER_WIDTH)
+        check(proof.visibleSamples >= MIN_VISIBLE_PIXEL_SAMPLES) { "Filament produced an empty VRM frame" }
         check(proof.proven) { "Filament VRM frame did not preserve a transparent background" }
         return proof
     }
@@ -1785,5 +1822,5 @@ private const val GLB_HEADER_BYTES = 20
 private const val GLB_MAGIC = 0x46546C67
 private const val GLB_VERSION = 2
 private const val GLB_JSON_CHUNK_TYPE = 0x4E4F534A
-private const val PIXEL_SAMPLE_STEP = 16
-private const val MIN_VISIBLE_PIXEL_SAMPLES = 16
+internal const val PIXEL_SAMPLE_STEP = 16
+internal const val MIN_VISIBLE_PIXEL_SAMPLES = 16

@@ -660,15 +660,16 @@ object AndroidSceneCompositor {
 
     private fun createVrmFilter(node: RenderGraphNode): RootEncoderFilterItem? {
         val frame = AndroidVrmRenderer.displayFrame(node.id, node.payload.optString("modelUri")) ?: return null
+        if (Build.VERSION.SDK_INT >= 26 && frame.bitmap.config == Bitmap.Config.HARDWARE) return null
         // The filter recycles the bitmap on upload. Never hand over the cached original.
         val copy = frame.bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
         return RootEncoderFilterItem(ImageObjectFilterRender().apply { setImage(copy) }, vrmFrame = frame)
     }
 
-    private fun adoptVrmSources(context: Context, sources: List<AndroidVrmSourceReference>) {
+    private fun adoptVrmSources(context: Context, sources: List<AndroidVrmSourceReference>, hardwareCanvas: Boolean = false) {
         AndroidVrmRenderer.retainSources(sources)
         for (source in sources) {
-            AndroidVrmRenderer.frameFor(context, source.id, source.modelUri, source.poseJson)
+            AndroidVrmRenderer.frameFor(context, source.id, source.modelUri, source.poseJson, hardwareCanvas)
         }
     }
 
@@ -1043,7 +1044,7 @@ object AndroidSceneCompositor {
             overlays.count { it.vrmFrame != null && it.transform.opacity > 0f } == visibleVrmCount
 
         internal fun adopt(context: Context) {
-            if (!result.parseFailed) adoptVrmSources(context, overlaySources)
+            if (!result.parseFailed) adoptVrmSources(context, overlaySources, hardwareCanvas = true)
         }
 
         internal fun postedResult(posted: List<AndroidVrmFrame>): AndroidCompositionResult {
@@ -1160,6 +1161,11 @@ object AndroidSceneCompositor {
                     val saveCount = canvas.save()
                     try {
                         canvas.rotate(transform.rotation, destination.centerX(), destination.centerY())
+                        if (overlay.vrmFrame != null && Build.VERSION.SDK_INT >= 26 && bitmap.config == Bitmap.Config.HARDWARE) {
+                            if (!canvas.isHardwareAccelerated) return@forEach
+                            // GLES row zero is the bottom row. Filament flips only CPU readbacks.
+                            canvas.scale(1f, -1f, contentDestination.centerX(), contentDestination.centerY())
+                        }
                         drawCanvasOverlay(canvas, overlay, bitmap, contentDestination)
                         overlay.vrmFrame?.let { frame ->
                             if (overlayPaint.alpha > 0 && !contentDestination.isEmpty &&

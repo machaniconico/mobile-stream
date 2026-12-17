@@ -114,6 +114,8 @@ def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
  */
 def voicePitchSignalsmithEnabled = project.findProperty("liveCasterVoicePitchSignalsmithEnabled")?.toString() == "true"
 
+def vrmGpuDirectEnabled = project.findProperty("liveCasterVrmGpuDirectEnabled")?.toString() == "true"
+
 android {
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
@@ -130,9 +132,11 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField "boolean", "LAYERED_RIG_ENABLED", (project.findProperty("liveCasterLayeredRigEnabled")?.toString()?.trim() == "true").toString()
         buildConfigField "boolean", "VOICE_PITCH_SIGNALSMITH_ENABLED", voicePitchSignalsmithEnabled.toString()
+        buildConfigField "boolean", "VRM_GPU_DIRECT_ENABLED", vrmGpuDirectEnabled.toString()
         externalNativeBuild {
             cmake {
                 arguments "-DMLC_LIVE2D_NATIVE_REQUIRED=${live2dNativeRequired ? 'ON' : 'OFF'}",
+                    "-DMLC_VRM_GPU_DIRECT=${vrmGpuDirectEnabled ? 'ON' : 'OFF'}",
                     "-DMLC_VOICE_PITCH_SIGNALSMITH=${voicePitchSignalsmithEnabled ? 'ON' : 'OFF'}"
             }
         }
