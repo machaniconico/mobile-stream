@@ -81,8 +81,8 @@ const unit = (value: number) => Math.min(1, Math.max(0, value));
 const center = (b: Rect) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
-function normalize({ width, height, data }: SingleImageRigInput) {
-  const scale = Math.min(N / Math.max(width, height), 4);
+function normalize({ width, height, data }: SingleImageRigInput, fitScale: number) {
+  const scale = Math.min(N / Math.max(width, height), 4) * fitScale;
   const fittedWidth = width * scale, fittedHeight = height * scale;
   const offsetX = (N - fittedWidth) / 2, offsetY = (N - fittedHeight) / 2;
   const fit = { sourceWidth: width, sourceHeight: height, scale, fittedWidth, fittedHeight, offsetX, offsetY };
@@ -476,7 +476,7 @@ function summarize(owner: Uint8Array, d: number, diagnostics: Diagnostics) {
   return summaries;
 }
 
-export function segmentSingleImageLayeredRig(input: SingleImageRigInput): SingleImageSemanticSegmentationResult {
+export function segmentSingleImageLayeredRig(input: SingleImageRigInput, fitScale: 1 | 0.8 | 0.65 = 1): SingleImageSemanticSegmentationResult {
   const diagnostics: Diagnostics = { foregroundConfidence: 0, landmarkCorroboration: 0, colorModelSeparability: 0,
     perPartConfidence: byPart(() => 0), weakestPartScore: 0, ambiguityRatio: 0, warnings: [] };
   const block = (reason: SingleImageRigReasonCode): SingleImageSemanticSegmentationResult =>
@@ -487,7 +487,7 @@ export function segmentSingleImageLayeredRig(input: SingleImageRigInput): Single
     || width * height > SINGLE_IMAGE_RIG_MAX_DECODED_PIXELS) return block("E_ILLUSTRATION_DIMENSIONS");
   if (!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) || data.length !== width * height * 4)
     return block("E_ILLUSTRATION_INPUT_INVALID");
-  const image = normalize(input);
+  const image = normalize(input, fitScale);
   const { fit, rgba } = image;
   const colors = new Int32Array(area), queue = new Int32Array(area);
   const silhouette = matte(image, colors, queue, diagnostics,
@@ -501,6 +501,18 @@ export function segmentSingleImageLayeredRig(input: SingleImageRigInput): Single
   if (typeof models === "string") return block(models);
   const { owner, features } = assignRegions(frame, silhouette, colors, models, queue, diagnostics);
   localFeatures(frame, colors, queue, features, owner, models.skin);
+  // Resampling can leave disconnected pigment at the lash tips. Keep the
+  // dominant iris (including its enclosed highlights) inside each opening.
+  for (const side of ["L", "R"] as const) {
+    const iris = label[`irides-${side}`], lash = label[`eyelash-${side}`];
+    for (let i = 0; i < area; i++) features[i] = Number(owner[i] === iris);
+    let largest = new Int32Array(0);
+    components(features, queue, (_, count) => {
+      if (count > largest.length) largest = queue.slice(0, count);
+      for (let k = 0; k < count; k++) owner[queue[k]] = lash;
+    });
+    for (const i of largest) owner[i] = iris;
+  }
   const partMasks = summarize(owner, eyes.d, diagnostics);
   if (diagnostics.weakestPartScore < 0.4 || diagnostics.ambiguityRatio > 0.35) return block("E_PART_EVIDENCE");
   const anchor = (id: Part) => center(partMasks[id].bounds!);

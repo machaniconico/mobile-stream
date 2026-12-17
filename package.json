@@ -11,6 +11,7 @@
     "typecheck:rn": "tsc -p tsconfig.rn.json --pretty false",
     "test": "vitest run",
     "export:layered-rig": "node scripts/export-layered-rig-package.mjs",
+    "import:layered-rig-image": "node scripts/import-layered-rig-image.mjs",
     "import:layered-rig-psd": "node scripts/import-layered-rig-psd.mjs",
     "test:watch": "vitest",
     "e2e:android-emulator": "bash scripts/e2e-android-emulator.sh",
