@@ -25,7 +25,138 @@ describe("iOS native scene transitions", () => {
     runSwift(vrmProgram, ["BroadcastVrmRenderer.swift"], "VRM lifecycle passed");
   }, 30_000);
 
-  function runSwift(program, sources, expected) {
+  swiftTest("pins GPU frames across Fade, checks quad orientation and recovers on CPU", () => {
+    runSwift(vrmProgram, ["BroadcastVrmRenderer.swift", "BroadcastVrmGpuCompositor.swift", "BroadcastPixelBufferPool.swift"],
+      "GPU lifecycle passed", ["-D", "VRM_GPU_DIRECT"]);
+  }, 30_000);
+
+  swiftTest("keeps the outgoing Fade pixelBuffer valid across slot exhaustion, rejected frames and failed proof", () => {
+    const source = readFileSync("ios/MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.mm", "utf8");
+    const part = (from, to) => {
+      const start = source.indexOf(from);
+      const end = source.indexOf(to, start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      return source.slice(start, end);
+    };
+    // Exercise production storage, selection, submission, and teardown with a fake
+    // Filament driver. No device or IOSurface allocation is required here.
+    const program = `
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <memory>
+using CVPixelBufferRef = int *;
+int released = 0;
+void CVPixelBufferRelease(int *value) { ++released; delete value; }
+struct View {};
+struct SwapChain {};
+struct Engine {
+    int destroyed = 0;
+    bool finished = true;
+    bool initializes = true;
+    void flushAndWait() {}
+    bool flushAndWait(unsigned long long) { return finished; }
+    void destroy(SwapChain *chain) { ++destroyed; delete chain; }
+};
+struct Renderer {
+    int attempts = 0;
+    int rejections = 0;
+    bool beginFrame(SwapChain *) { return ++attempts > rejections; }
+    void render(View *) {}
+    void endFrame() {}
+};
+${part("struct AvatarStorage {", "    CVMetalTextureCacheRef cache")}
+    void *cache = nullptr;
+    void CFRelease(void *) {}
+    bool prove(int *) { return proof; }
+public:
+    bool proof = true;
+    void allocate(int count) {
+        for (int i = 0; i < count; ++i) {
+            slots[i].storage = std::make_shared<AvatarStorage>();
+            slots[i].storage->buffer = new int(i);
+            slots[i].chain = new SwapChain();
+        }
+    }
+${part("    explicit AvatarTargets(", "    bool initialize()")}
+    bool initialize() { allocate(3); return engine.initializes; }
+${part("    AvatarLease render(", "class FilamentSession")}
+struct Session {
+    Engine *_engine;
+    Renderer *_renderer;
+    View *_view = nullptr;
+    std::unique_ptr<AvatarTargets> _targets;
+    bool gpuDirectEnabled = true;
+    int cpuRetries = 0;
+    ${part("    void disableGpuDirect()", "    CGImageRef render(")}
+    void *render(AvatarLease &lease) {
+        constexpr bool NO = false;
+        int visibleAlphaSamples = 0;
+        bool transparentCorners = false;
+${part("        if (gpuDirectEnabled) {", "        CGImageRef image = renderImage")}
+        ++cpuRetries;
+        return this;
+    }
+};
+CVPixelBufferRef pixelBuffer(const AvatarLease &_lease) {
+${part("    return _lease && _lease->valid.load()", "\n}")}
+}
+int main() {
+    Engine engine;
+    Renderer renderer;
+    Session session{&engine, &renderer};
+    AvatarLease pin, second, third;
+    assert(!session.render(pin) && !session.render(second) && !session.render(third));
+    auto outgoing = pixelBuffer(pin);
+    assert(outgoing && *outgoing == 0 && *second->buffer == 1 && *third->buffer == 2);
+    auto expectPoseFallback = [&] {
+        AvatarLease pose;
+        assert(session.render(pose) && !pose && session.gpuDirectEnabled);
+        assert(pixelBuffer(pin) == outgoing && *outgoing == 0 && !engine.destroyed);
+    };
+    expectPoseFallback(); // All slots leased.
+    second.reset();
+    session._targets->proof = false;
+    expectPoseFallback(); // Empty incoming pose during Fade.
+    session._targets->proof = true;
+    renderer.attempts = 0;
+    renderer.rejections = 3;
+    expectPoseFallback();
+    assert(renderer.attempts == 3 && session.cpuRetries == 3);
+    renderer.attempts = 0;
+    renderer.rejections = 2;
+    assert(!session.render(second) && renderer.attempts == 3);
+    assert(*second->buffer == 1 && pixelBuffer(pin) == outgoing);
+    second.reset();
+    third.reset();
+    engine.finished = false;
+    assert(session.render(second) && !second && !session.gpuDirectEnabled);
+    assert(!pixelBuffer(pin) && engine.destroyed == 3 && released == 2);
+    pin.reset();
+    assert(released == 3);
+    { AvatarTargets partial(engine); partial.allocate(2); }
+    assert(engine.destroyed == 5 && released == 5);
+    engine.initializes = false;
+    engine.finished = true;
+    Session failed{&engine, &renderer};
+    assert(failed.render(second) && !failed.gpuDirectEnabled && !failed._targets);
+}
+`;
+    const dir = mkdtempSync(join(tmpdir(), "vrm-slots-"));
+    try {
+      const executable = join(dir, "slots");
+      const compile = spawnSync("xcrun", ["--sdk", "macosx", "clang++", "-std=c++20", "-x", "c++", "-", "-o", executable],
+        { input: program, encoding: "utf8" });
+      expect(compile.status, compile.stderr).toBe(0);
+      const run = spawnSync(executable, [], { encoding: "utf8" });
+      expect(run.status, run.stderr).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function runSwift(program, sources, expected, flags = []) {
     const workspace = resolve(import.meta.dirname, "..");
     const temporaryDirectory = mkdtempSync(join(tmpdir(), "mobile-live-caster-transition-"));
     const mainSource = join(temporaryDirectory, "main.swift");
@@ -41,6 +172,7 @@ describe("iOS native scene transitions", () => {
           "swiftc",
           "-sdk",
           swiftSdk,
+          ...flags,
           ...sources.map((file) => `ios/MobileLiveCasterBroadcastUpload/${file}`),
           mainSource,
           "-o",
@@ -432,6 +564,8 @@ print("iOS scene transition behavioral tests passed")
 `;
 
 const vrmProgram = `import CoreGraphics
+import CoreVideo
+import Metal
 import Foundation
 func require(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() {
@@ -444,7 +578,8 @@ func require(_ condition: @autoclosure () -> Bool, _ message: String) {
 let BroadcastVrmRendererErrorDomain = "test-renderer"
 enum BroadcastVrmRendererErrorCode: Int { case transientFrame = 3 }
 struct BroadcastVrmRendererResult {
-    let image: CGImage
+    let image: CGImage?
+    let pixelBuffer: CVPixelBuffer?
     let modelLoaded = true
     let productionCompatible = true
     let appliedBoneCount = 1
@@ -454,6 +589,8 @@ struct BroadcastVrmRendererResult {
 }
 
 final class BroadcastVrmRendererBridge {
+    var gpuDirectEnabled = false
+    func disableGpuDirect() { gpuDirectEnabled = false }
     static let started = DispatchSemaphore(value: 0)
     static let resume = DispatchSemaphore(value: 0)
     func releaseResources() {}
@@ -465,7 +602,11 @@ final class BroadcastVrmRendererBridge {
         }
         let image = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
-        return BroadcastVrmRendererResult(image: image, visibleAlphaSamples: poseJSON == "blank" ? 15 : 16,
+        var avatar: CVPixelBuffer?
+        if gpuDirectEnabled {
+            require(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_32BGRA, nil, &avatar) == kCVReturnSuccess, "avatar")
+        }
+        return BroadcastVrmRendererResult(image: avatar == nil ? image : nil, pixelBuffer: avatar, visibleAlphaSamples: poseJSON == "blank" ? 15 : 16,
             transparentCorners: poseJSON != "opaque")
     }
 }
@@ -524,6 +665,27 @@ do {
         finishRender()
         tracking.releaseResources()
     }
+    #if VRM_GPU_DIRECT
+    do {
+        let retry = BroadcastVrmRenderer()
+        _ = retry.frame(for: a)
+        awaitRender()
+        retry.disableGpuDirect()
+        finishRender()
+        _ = retry.frame(for: a)
+        awaitRender()
+        finishRender()
+        let deadline = Date().addingTimeInterval(3)
+        while retry.evidence(for: [a], drawn: nil).renderSuccessCount == 0 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        let cpu = retry.frame(for: a)
+        require(cpu?.image != nil && cpu?.pixelBuffer == nil, "CPU retry")
+        let proof = retry.evidence(for: [a], drawn: cpu)
+        require(proof.status == "ready" && proof.renderSuccessCount == 1, "discard late GPU result")
+        retry.releaseResources()
+    }
+    #endif
     require(renderer.pinOutgoing(a) == nil, "missing Fade pin requires downgrade")
     _ = renderer.frame(for: a)
     awaitRender()
@@ -537,6 +699,11 @@ do {
     awaitOutcome(a, successes: 2)
     var pin = renderer.pinOutgoing(a)
     weak var old = pin
+    #if VRM_GPU_DIRECT
+    require(pin?.pixelBuffer != nil && pin?.image == nil, "GPU Fade lease")
+    #else
+    require(pin?.pixelBuffer == nil && pin?.image != nil, "CPU is the default")
+    #endif
     require(pin?.proven == true && pin?.modelKey == a.modelURI, "valid Fade pin")
     require(evidence(a).renderMissingCount == 1 && evidence(a).status != "ready", "prepared or skipped frame")
     require(evidence(a, pin).status == "ready" && evidence(a, pin).appliedBoneCount == 1, "current draw")
@@ -556,6 +723,9 @@ do {
     finishRender()
     awaitOutcome(replacement, successes: 3)
     let current = renderer.frame(for: replacement)
+    #if VRM_GPU_DIRECT
+    require(pin?.pixelBuffer !== current?.pixelBuffer, "incoming must not reuse pinned storage")
+    #endif
     require(pin?.generation != current?.generation && old != nil, "Fade keeps outgoing image")
     require(evidence(replacement, pin).renderedSourceCount == 0, "outgoing cannot prove incoming")
     pin = nil
@@ -591,5 +761,47 @@ do {
     require(evidence(b).renderSuccessCount == 4, "stop rejects in-flight success")
 }
 
+#if VRM_GPU_DIRECT
+let rect = CGRect(x: 0, y: 0, width: 8, height: 8)
+let quad = BroadcastVrmGpuCompositor.vertices(rect: rect, radians: 0, size: rect.size)
+require(quad.first == SIMD4<Float>(-1, 1, 0, 0) && quad.last == SIMD4<Float>(1, -1, 1, 1), "top-left UVs")
+let rotated = BroadcastVrmGpuCompositor.vertices(rect: rect, radians: .pi / 2, size: rect.size)
+require(rotated.first == SIMD4<Float>(1, 1, 0, 0), "clockwise center rotation")
+
+if MTLCreateSystemDefaultDevice() != nil {
+    let pool = BroadcastPixelBufferPool(width: 8, height: 8)
+    let avatar = pool.makePixelBuffer()!, output = pool.makePixelBuffer()!
+    func pixels(_ buffer: CVPixelBuffer, _ body: (Int, Int, UnsafeMutablePointer<UInt8>) -> Void) {
+        require(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess, "lock")
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let start = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<8 {
+            for x in 0..<8 { body(x, y, start + y * CVPixelBufferGetBytesPerRow(buffer) + 4 * x) }
+        }
+    }
+    pixels(avatar) { _, y, p in
+        p[0] = y < 4 ? 0 : 128
+        p[1] = 0
+        p[2] = y < 4 ? 128 : 0
+        p[3] = 128
+    }
+    let gpu = BroadcastVrmGpuCompositor()!
+    for background: [UInt8] in [[0,0,0], [255,255,255], [0,255,0]] {
+        pixels(output) { _, _, p in
+            for i in 0..<3 { p[i] = background[i] }
+            p[3] = 255
+        }
+        require(gpu.draw(avatar, into: output, rect: rect, radians: 0, opacity: 0.5), "Metal draw")
+        pixels(output) { _, y, p in
+            for i in 0..<3 {
+                let expected = (background[i] == 0 ? 0 : 191) + (i == (y < 4 ? 2 : 0) ? 64 : 0)
+                require(abs(Int(p[i]) - expected) <= 1, "premultiplied overlay orientation")
+            }
+            require(p[3] == 255, "opaque output")
+        }
+    }
+}
+print("GPU lifecycle passed")
+#endif
 print("VRM lifecycle passed")
 `;

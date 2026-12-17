@@ -10444,6 +10444,7 @@ final class BroadcastSceneCompositor {
     private let overlayNodes: [BroadcastRenderNode]
     private let vrmSources: [BroadcastVrmSourceReference]
     private var pinnedOutgoingVrm: BroadcastVrmFrame?
+    private var gpuCompositor: BroadcastVrmGpuCompositor?
     private weak var drawnVrm: BroadcastVrmFrame?
     private weak var composedVrm: BroadcastVrmFrame?
     private(set) var compositionSucceeded = false
@@ -10821,7 +10822,42 @@ final class BroadcastSceneCompositor {
     }
 
     private func drawOverlays(to pixelBuffer: CVPixelBuffer) -> Bool {
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        let canvasSize = CGSize(width: targetWidth, height: targetHeight)
+        var index = 0
+        while index < overlayNodes.count {
+            var pending: (BroadcastRenderNode, BroadcastVrmFrame, CGRect)?
+            let success = withOverlayContext(pixelBuffer) { context in
+                while index < overlayNodes.count {
+                    let node = overlayNodes[index]
+                    index += 1
+                    if let frame = draw(node, in: context, canvasSize: canvasSize) {
+                        pending = (node, frame, rect(for: node, canvasSize: canvasSize))
+                        return
+                    }
+                }
+            }
+            guard success else { return false }
+            guard let (node, frame, bounds) = pending else { break }
+            if gpuCompositor == nil, BroadcastVrmRenderer.gpuDirectEnabled {
+                gpuCompositor = BroadcastVrmGpuCompositor()
+            }
+            guard let avatar = frame.pixelBuffer, let gpuCompositor,
+                  withExtendedLifetime(frame, {
+                      gpuCompositor.draw(avatar, into: pixelBuffer, rect: bounds,
+                          radians: rotation(for: node) * .pi / 180, opacity: node.transform.opacity)
+                  }), frame.proven else {
+                vrmRenderer.disableGpuDirect()
+                self.gpuCompositor = nil
+                pinnedOutgoingVrm = nil
+                return false
+            }
+            if pinnedOutgoingVrm == nil { drawnVrm = frame }
+        }
+        return true
+    }
+
+    private func withOverlayContext(_ pixelBuffer: CVPixelBuffer, drawNodes: (CGContext) -> Void) -> Bool {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return false }
         defer {
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
         }
@@ -10843,18 +10879,19 @@ final class BroadcastSceneCompositor {
 
         context.translateBy(x: 0, y: CGFloat(targetHeight))
         context.scaleBy(x: 1, y: -1)
-        let canvasSize = CGSize(width: targetWidth, height: targetHeight)
-        overlayNodes.forEach { draw($0, in: context, canvasSize: canvasSize) }
+        drawNodes(context)
         return true
     }
 
-    private func draw(_ node: BroadcastRenderNode, in context: CGContext, canvasSize: CGSize) {
+    /// Return a leased Metal frame to resume drawing only after the CPU lock is released.
+    private func draw(_ node: BroadcastRenderNode, in context: CGContext, canvasSize: CGSize) -> BroadcastVrmFrame? {
         let rect = rect(for: node, canvasSize: canvasSize)
         guard rect.width > 0, rect.height > 0, node.transform.opacity > 0 else {
-            return
+            return nil
         }
 
         context.saveGState()
+        defer { context.restoreGState() }
         context.setAlpha(node.transform.opacity)
         context.translateBy(x: rect.midX, y: rect.midY)
         context.rotate(by: rotation(for: node) * .pi / 180)
@@ -10864,7 +10901,7 @@ final class BroadcastSceneCompositor {
         case "pngtuber":
             drawPngTuber(node, in: context, rect: localRect)
         case "vrm":
-            drawVrm(node, in: context, rect: localRect)
+            return drawVrm(node, in: context, rect: localRect)
         case "live2d":
             drawLive2D(node, in: context, rect: localRect)
         case "text":
@@ -10881,7 +10918,7 @@ final class BroadcastSceneCompositor {
             break
         }
 
-        context.restoreGState()
+        return nil
     }
 
     /// Draws the last published rig frame only. Loading, decoding, and GPU work stay on the rig worker queue;
@@ -10904,16 +10941,15 @@ final class BroadcastSceneCompositor {
         UIGraphicsPopContext()
     }
 
-    private func drawVrm(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
-        guard let frame = pinnedOutgoingVrm ?? vrmRenderer.frame(for: Self.vrmSource(node)) else {
-            return
-        }
+    private func drawVrm(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) -> BroadcastVrmFrame? {
+        guard let frame = pinnedOutgoingVrm ?? vrmRenderer.frame(for: Self.vrmSource(node)) else { return nil }
+        let visible = !context.boundingBoxOfClipPath.intersection(rect).isEmpty
+        guard let image = frame.image else { return visible ? frame : nil }
         UIGraphicsPushContext(context)
-        UIImage(cgImage: frame.image).draw(in: rect)
+        UIImage(cgImage: image).draw(in: rect)
         UIGraphicsPopContext()
-        if pinnedOutgoingVrm == nil, !context.boundingBoxOfClipPath.intersection(rect).isEmpty {
-            drawnVrm = frame
-        }
+        if pinnedOutgoingVrm == nil, visible { drawnVrm = frame }
+        return nil
     }
 
     private func drawLive2D(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {

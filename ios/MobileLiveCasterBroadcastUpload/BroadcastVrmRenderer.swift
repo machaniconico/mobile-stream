@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Dispatch
 import Foundation
 
@@ -14,9 +15,11 @@ struct BroadcastVrmSourceReference: Equatable {
     }
 }
 
-/// The CGImage owns its readback. Only an outgoing Fade needs to retain it across model changes.
+/// Retaining the native result pins a GPU slot across model changes and Fade.
 final class BroadcastVrmFrame {
-    let image: CGImage
+    private let result: BroadcastVrmRendererResult
+    var image: CGImage? { result.image }
+    var pixelBuffer: CVPixelBuffer? { result.pixelBuffer }
     let generation: UInt64
     let sourceID: String
     let modelKey: String
@@ -25,7 +28,7 @@ final class BroadcastVrmFrame {
     let transparentCorners: Bool
 
     init(result: BroadcastVrmRendererResult, generation: UInt64, sourceID: String, modelKey: String, poseRevision: UInt64) {
-        image = result.image
+        self.result = result
         self.generation = generation
         self.sourceID = sourceID
         self.modelKey = modelKey
@@ -34,7 +37,7 @@ final class BroadcastVrmFrame {
         transparentCorners = result.transparentCorners
     }
 
-    var proven: Bool { visibleAlphaSamples >= 16 && transparentCorners }
+    var proven: Bool { visibleAlphaSamples >= 16 && transparentCorners && (image != nil || pixelBuffer != nil) }
 }
 
 struct BroadcastVrmRendererEvidence: Equatable {
@@ -123,6 +126,13 @@ final class BroadcastVrmRenderer {
     private var lastRenderDurationMs = 0
     private var maxRenderDurationMs = 0
     private var lastFailureCode = "none"
+    // Opt in only for physical-device ReplayKit qualification.
+    #if VRM_GPU_DIRECT
+    static let gpuDirectEnabled = true
+    #else
+    static let gpuDirectEnabled = false
+    #endif
+    private var gpuDisabled = false
     private var bridge: BroadcastVrmRendererBridge?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
@@ -335,6 +345,23 @@ final class BroadcastVrmRenderer {
         }
     }
 
+    // Reject in-flight GPU publication before queuing teardown. The next frame()
+    // schedules the latest pose on CPU, including when the failed draw was a Fade pin.
+    func disableGpuDirect() {
+        let changed = lock.performLocked { () -> Bool in
+            guard !released, !gpuDisabled else { return false }
+            gpuDisabled = true
+            generation &+= 1
+            pendingRequest = nil
+            sourceState = nil
+            activeSourceID = nil
+            return true
+        }
+        if changed {
+            renderQueue.async { [weak self] in self?.bridge?.disableGpuDirect() }
+        }
+    }
+
     func releaseResources() {
         let releaseState = lock.performLocked { () -> (shouldRelease: Bool, pressureSource: DispatchSourceMemoryPressure?) in
             guard !released else {
@@ -427,6 +454,18 @@ final class BroadcastVrmRenderer {
         }
         let activeBridge = bridge ?? BroadcastVrmRendererBridge()
         bridge = activeBridge
+        let attemptGpu = Self.gpuDirectEnabled && lock.performLocked { !gpuDisabled }
+        activeBridge.gpuDirectEnabled = attemptGpu
+        defer {
+            // A failed GPU attempt already retried this pose through readPixels.
+            // Preserve the session decision even if the bridge is recreated.
+            if attemptGpu && !activeBridge.gpuDirectEnabled {
+                lock.performLocked {
+                    gpuDisabled = true
+                    if sourceState?.frame?.proven == false { sourceState?.frame = nil }
+                }
+            }
+        }
         do {
             let result = try activeBridge.renderModel(at: modelURL, poseJSON: request.poseJSON)
             let durationMs = Self.elapsedMilliseconds(since: startedAt)
@@ -524,6 +563,7 @@ final class BroadcastVrmRenderer {
             guard !released else {
                 return
             }
+            gpuDisabled = true
             memoryPressureSuspended = true
             generation &+= 1
             pendingRequest = nil
