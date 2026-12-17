@@ -589,6 +589,11 @@ describe("native Android VRM custom MToon shader swap", () => {
     "utf8"
   );
   const fixture = JSON.parse(readFileSync("android/app/src/test/resources/vrm/mtoon-custom-swap.json", "utf8"));
+  const outlineFixture = JSON.parse(readFileSync("android/app/src/test/resources/vrm/mtoon-outline.json", "utf8"));
+  const outline = readFileSync(
+    "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmMtoonOutline.kt",
+    "utf8"
+  );
   const functionBody = (source, signature) => {
     const start = source.indexOf(signature);
     expect(start, signature).toBeGreaterThan(-1);
@@ -605,7 +610,7 @@ describe("native Android VRM custom MToon shader swap", () => {
   };
 
   it("loads the verified custom MToon payloads from APK assets", () => {
-    for (const variant of ["opaque", "masked", "fade"]) {
+    for (const variant of ["opaque", "masked", "fade", "outline_opaque", "outline_masked", "outline_fade"]) {
       expect(mtoon).toContain(`"materials/vrm_mtoon_${variant}.filamat"`);
       expect(existsSync(`android/app/src/main/assets/materials/vrm_mtoon_${variant}.filamat`)).toBe(true);
     }
@@ -617,38 +622,42 @@ describe("native Android VRM custom MToon shader swap", () => {
   });
 
   it("stages instances, textures and uniforms before committing with setMaterialInstanceAt", () => {
-    const load = functionBody(renderer, "private fun loadModel(");
+    const load = functionBody(renderer, "private fun loadPreparedModel(");
     inOrder(
       load,
-      "resourceLoader.loadResources(nextAsset)",
-      "nextSwap = stageCustomMtoon(context, preparedModel, nextAsset)",
+      "resourceLoader.loadResources(model)",
+      "stageCustomMtoon(context, plan, model, outline, swap, attempt)",
       "VrmMaterialRuntime(",
-      "commitCustomMtoon(swap)",
+      "commitCustomMtoon(swap, attempt)",
       "rollbackCustomMtoon(swap)",
-      "nextAsset.releaseSourceData()",
-      "scene.addEntities(nextAsset.renderableEntities)"
+      "model.releaseSourceData()",
+      "scene.addEntities(model.renderableEntities)",
+      "materialRuntime = runtime"
     );
     const stage = functionBody(renderer, "private fun stageCustomMtoon(");
     expect(stage).not.toContain("setMaterialInstanceAt");
     inOrder(
       stage,
-      "AndroidVrmMtoonSwap.plan(prepared.gltf",
-      "renderableManager.getMaterialInstanceAt(instance, primitive).name",
+      "manager.getMaterialInstanceAt(renderable, primitive).name",
       "AndroidVrmMtoonSwap.matchLivePrimitives(live, plan)",
-      "stageCustomTextures(plan, materials.values, swap)",
+      "validateOutlinePairs(model, it, plan, live, swap)",
+      "stageCustomTextures(plan, materials.values, swap, attempt)",
       ".createInstance(material.label)",
-      "MaterialInstance.FloatElement.MAT3, values, 0, 1",
-      "instance.setParameter(slot.parameter, white, TextureSampler())",
-      "instance::setMaskThreshold",
-      "instance.setDoubleSided(material.doubleSided)",
-      "Material.CullingMode.NONE else Material.CullingMode.BACK"
+      "bindCustomMaterial(surface, material.uniforms, MtoonTextureSlot.surface",
+      "surface.setDoubleSided(material.doubleSided)",
+      "Material.CullingMode.NONE else Material.CullingMode.BACK",
+      "bindCustomMaterial(instance, material.uniforms + shell.uniforms(), MtoonTextureSlot.outline",
+      "instance.setCullingMode(Material.CullingMode.FRONT)",
+      "addBindings(outlineMatches, swap.outlineInstances)"
     );
-    expect(stage).toContain("destroyCustomResources(swap)");
+    const bind = functionBody(renderer, "private fun bindCustomMaterial(");
+    inOrder(bind, "MaterialInstance.FloatElement.MAT3, values, 0, 1",
+      "instance.setParameter(slot.parameter, white, TextureSampler())", "instance::setMaskThreshold");
     const textures = functionBody(renderer, "private fun stageCustomTextures(");
     inOrder(
       textures,
       "inJustDecodeBounds = true",
-      "AndroidVrmMtoonSwap.TEXTURE_BUDGET_BYTES",
+      "AndroidVrmMtoonSwap.textureBudgetSupported(budget)",
       "inPreferredConfig = Bitmap.Config.ARGB_8888",
       "inScaled = false",
       "inPremultiplied = false",
@@ -663,13 +672,20 @@ describe("native Android VRM custom MToon shader swap", () => {
       "val maxTextureSize = Texture.getMaxTextureSize(engine, Texture.Sampler.SAMPLER_2D)",
       "inJustDecodeBounds = true",
       "AndroidVrmMtoonSwap.textureDimensionsSupported(bounds.outWidth, bounds.outHeight, maxTextureSize)",
-      "AndroidVrmMtoonSwap.TEXTURE_BUDGET_BYTES",
+      "AndroidVrmMtoonSwap.textureBudgetSupported(budget)",
       "inPreferredConfig = Bitmap.Config.ARGB_8888"
     );
     expect(mtoon).toContain("const val MAX_TEXTURE_DIMENSION = 65_535");
     expect(mtoonTest).toContain("rejects custom texture dimensions beyond the device and 16-bit limits");
     const commit = functionBody(renderer, "private fun commitCustomMtoon(");
-    expect(commit).toContain("renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement)");
+    inOrder(commit,
+      "manager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement)",
+      "manager.setGlobalBlendOrderEnabledAt(primitive.renderable, primitive.primitive, false)",
+      "manager.setBlendOrderAt(primitive.renderable, primitive.primitive, order)",
+      "manager.setCulling(it, false)",
+      "actual.nativeObject == binding.replacement.nativeObject");
+    inOrder(functionBody(renderer, "private fun validateOutlinePairs("), "swap.blendOrder += source to 1",
+      "swap.blendOrder += shell to 0");
   });
 
   it("restores original bindings before freeing custom resources on rollback", () => {
@@ -685,7 +701,7 @@ describe("native Android VRM custom MToon shader swap", () => {
     expect(rollback).not.toContain("runCatching");
     const destroy = functionBody(renderer, "private fun destroyCustomResources(");
     inOrder(destroy, "engine::destroyMaterialInstance", "engine::destroyTexture");
-    const load = functionBody(renderer, "private fun loadModel(");
+    const load = functionBody(renderer, "private fun loadPreparedModel(");
     expect(load).toContain("if (rollbackCustomMtoon(swap)) nextSwap = null");
     expect(load.match(/nextSwap = null/g)).toHaveLength(1);
     expect(load).toContain("customSwap = nextSwap");
@@ -701,14 +717,19 @@ describe("native Android VRM custom MToon shader swap", () => {
       "assetLoader.destroyAsset(currentAsset)",
       "customSwap?.let(::destroyCustomResources)"
     );
-    const failedLoad = functionBody(renderer, "private fun loadModel(").split("} catch (error: Throwable) {").at(-1);
+    const failedLoad = functionBody(renderer, "private fun loadPreparedModel(");
     inOrder(
       failedLoad,
       "materialRuntime = null",
-      "scene.removeEntities(nextAsset.renderableEntities)",
-      "assetLoader.destroyAsset(nextAsset)",
+      "scene.removeEntities(failed.renderableEntities)",
+      "assetLoader.destroyAsset(failed)",
       "nextSwap?.let(::destroyCustomResources)"
     );
+    inOrder(outline, "return load(attempt)", "attempt.discard()", "return load(null)");
+    expect(functionBody(renderer, "private fun loadModel(")).toContain("plan.surfaceOnly()");
+    for (const fault of outlineFixture.faults) {
+      expect(renderer).toContain(`attempt?.at("${fault.split(":")[0]}"`);
+    }
     inOrder(functionBody(renderer, "fun destroy() {"), "destroyModel()", "destroyCustomMaterials()", "engine.destroy()");
     inOrder(
       functionBody(renderer, "private fun destroyCustomMaterials("),
@@ -740,7 +761,7 @@ describe("native Android VRM custom MToon shader swap", () => {
     const legacyCases = fixture.cases.filter((row) => row.gltf.extensions.VRM && !row.gltf.extensions.VRMC_vrm);
     const outcomes = legacyCases.flatMap((row) => Object.values(row.expected.materials));
     for (const reason of [
-      "cull-mode", "shading-grade-texture", "light-color-attenuation", "occlusion-texture", "outline",
+      "cull-mode", "shading-grade-texture", "light-color-attenuation", "occlusion-texture", "outline-mode",
       "uv-animation", "blend-zwrite", "render-queue", "texture-transform", "extra-uv-set",
     ]) {
       expect(outcomes.some((row) => row.reason === reason), reason).toBe(true);
@@ -792,12 +813,12 @@ describe("native Android VRM custom MToon shader swap", () => {
       "listOfNotNull(gltfBase, gltfEmission, gltfNormal)",
       'scalar(floats, "_BumpScale", 1.0) else coreNormalScale ?: 0.0'
     );
-    const stage = functionBody(renderer, "private fun stageCustomMtoon(");
+    const stage = functionBody(renderer, "private fun bindCustomMaterial(");
     inOrder(
       stage,
-      "for ((name, values) in material.uniforms)",
+      "for ((name, values) in uniforms)",
       "1 -> if (instance.material.hasParameter(name)) instance.setParameter(name, values[0])",
-      "for (slot in MtoonTextureSlot.entries)",
+      "for (slot in slots)",
       "instance.setParameter(slot.parameter, white, TextureSampler())",
       "textures.getValue(binding.key)"
     );
@@ -857,7 +878,7 @@ describe("native Android VRM custom MToon shader swap", () => {
     );
     for (const reason of [
       "vrm-spec-version", "material-variants", "lights-punctual", "not-mtoon", "mtoon-spec-version", "alpha-mode",
-      "occlusion-texture", "metallic-roughness-texture", "material-extension", "outline",
+      "occlusion-texture", "metallic-roughness-texture", "material-extension", "outline-mode",
       "uv-animation", "blend-zwrite", "render-queue", "malformed-material", "tex-coord", "texture-extension",
       "texture-transform", "invalid-texture", "invalid-sampler", "invalid-image", "image-uri",
       "image-data-uri", "image-mime", "image-signature", "buffer-bounds", "primitive-mode", "missing-attribute",
@@ -902,16 +923,17 @@ describe("native iOS VRM custom MToon shader swap", () => {
   };
 
   it("bundles and lazily loads the verified custom MToon payloads from the extension", () => {
-    for (const variant of ["opaque", "masked", "fade"]) {
+    for (const variant of ["opaque", "masked", "fade", "outline_opaque", "outline_masked", "outline_fade"]) {
       expect(existsSync(`ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_${variant}.filamat`)).toBe(true);
       expect(project).toContain(`/* vrm_mtoon_${variant}.filamat in Resources */ = {isa = PBXBuildFile;`);
       expect(project).toContain(`path = Materials/vrm_mtoon_${variant}.filamat;`);
     }
-    const loader = methodBody(bridge, "filament::Material *customMaterial(mtoon::Variant variant)");
+    const loader = methodBody(bridge, "filament::Material *customMaterial(mtoon::Variant variant, bool outline)");
     inOrder(
       loader,
       "if (cached) return cached;",
-      '@"vrm_mtoon_%s", mtoon::variantNames[static_cast<size_t>(variant)]',
+      '@"vrm_mtoon_%s%s",',
+      'outline ? "outline_" : "", mtoon::variantNames[index]',
       "[NSBundle bundleForClass:BroadcastVrmRendererBridge.class] URLForResource:name",
       'withExtension:@"filamat"',
       "filament::Material::Builder().package(payload.bytes, payload.length).build(*_engine)"
@@ -921,44 +943,45 @@ describe("native iOS VRM custom MToon shader swap", () => {
   });
 
   it("stages instances, textures and uniforms before setMaterialInstanceAt and scene insertion", () => {
-    const load = methodBody(bridge, "bool loadModel(NSURL *modelURL, NSString **errorMessage)");
+    const load = methodBody(bridge, "bool loadPreparedAsset(");
     inOrder(
       load,
       "_resourceLoader->loadResources(nextAsset)",
-      "nextSwap = stageCustomMtoon(prepared, nextAsset);",
-      "std::make_unique<FilamentVrmMaterialWriter>(originals[index])",
+      "nextSwap = stageCustomMtoon(plan, nextAsset, augmentation, fault);",
+      "std::make_unique<FilamentVrmMaterialWriter>(originals[i])",
       "entry.second, mtoon::WriterMode::CustomMtoon",
       "std::make_unique<mtoon::Runtime>(",
-      "commitCustomMtoon(*nextSwap);",
+      "commitCustomMtoon(*nextSwap, fault);",
       "if (rollbackCustomMtoon(*nextSwap)) nextSwap.reset();",
       "_scene->addEntities(nextAsset->getRenderableEntities(), nextAsset->getRenderableEntityCount());",
+      "nextAsset->releaseSourceData();",
       "_materialRuntime = std::move(nextRuntime);",
       "_customSwap = std::move(nextSwap);",
-      "_asset->releaseSourceData();"
+      "cleanup.publish();"
     );
     expect(load).not.toContain("setMaterialInstanceAt");
     const stage = methodBody(bridge, "std::unique_ptr<CustomMtoonSwap> stageCustomMtoon(");
     expect(stage).not.toContain("setMaterialInstanceAt");
     inOrder(
       stage,
-      "mtoon::locateGlbBin(prepared.data)",
-      "mtoon::planCustomSwap(",
-      "renderableManager.getInstance(entities[entity])",
-      "renderableManager.getPrimitiveCount(instance)",
-      "renderableManager.getMaterialInstanceAt(instance, primitive)",
+      "manager.getInstance(entity)",
+      "manager.getPrimitiveCount(instance)",
+      "manager.getMorphTargetCount(instance)",
+      "material.outlineLabel != shell->getName()",
+      "manager.getMaterialInstanceAt(instance, primitive)",
       "original->getName()",
+      "matchedNodes.size() != augmentation->nodeMeshes.size()",
       "mtoon::matchLivePrimitives(live, plan)",
-      "stageCustomTextures(plan, materials, *swap)",
+      "validateCustomAttributes(",
+      "stageCustomTextures(plan, materials, *swap, fault)",
       "whiteTexture()",
-      "shader->createInstance(material.label.c_str())",
-      "filament::math::mat3f{",
-      "instance->setParameter(parameter, white, filament::TextureSampler{})",
+      "shader->createInstance(label.c_str())",
+      "stageCustomUniforms(*instance, material, outline)",
+      "instance->setParameter(name, white, filament::TextureSampler{})",
       "filamentSampler(binding->sampler)",
-      "instance->setMaskThreshold(*material.maskThreshold)",
-      "instance->setDoubleSided(material.doubleSided)",
-      "filament::MaterialInstance::CullingMode::NONE",
-      "filament::MaterialInstance::CullingMode::BACK",
-      "renderableManager.getMaterialInstanceAt(primitive.renderable, primitive.primitive)",
+      "instance->setDoubleSided(!outline && material.doubleSided)",
+      "Culling::FRONT",
+      "manager.getMaterialInstanceAt(primitive.renderable, primitive.primitive)",
       "return discardCustomSwap(*swap);"
     );
     const textures = methodBody(bridge, "std::map<mtoon::TextureKey, filament::Texture *> stageCustomTextures(");
@@ -968,7 +991,7 @@ describe("native iOS VRM custom MToon shader swap", () => {
       "imageBounds(plan.images.at(entry.first.image)",
       "mtoon::mipLevels(request.width, request.height)",
       "mtoon::textureBytes(request.width, request.height, request.levels)",
-      "budget > mtoon::textureBudgetBytes",
+      "mtoon::fitsByteBudget(budget, bytes, mtoon::textureBudgetBytes)",
       "decodeStraightRgba(",
       "filament::Texture::InternalFormat::SRGB8_A8",
       "filament::Texture::InternalFormat::RGBA8",
@@ -983,8 +1006,13 @@ describe("native iOS VRM custom MToon shader swap", () => {
     const decode = methodBody(bridge, "static bool decodeStraightRgba(");
     inOrder(decode, "alpha == kCGImageAlphaLast", "CGDataProviderCopyData(", "kCGImageAlphaPremultipliedLast", "/ a)");
     const commit = methodBody(bridge, "void commitCustomMtoon(");
-    expect(commit).toContain(
-      "renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement)"
+    inOrder(
+      commit,
+      "manager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement)",
+      "manager.setCulling(binding.renderable, false)",
+      "manager.setGlobalBlendOrderEnabledAt(binding.renderable, binding.primitive, false)",
+      "manager.setBlendOrderAt(binding.renderable, binding.primitive, binding.outline ? 0 : 1)",
+      "manager.getMaterialInstanceAt(binding.renderable, binding.primitive) != binding.replacement"
     );
   });
 
@@ -1001,8 +1029,13 @@ describe("native iOS VRM custom MToon shader swap", () => {
     expect(rollback).not.toContain("catch (...)");
     const helper = methodBody(mtoonHeader, "inline bool rollbackCustomBindings(");
     inOrder(helper, "if (!restore(*binding)) restored = false;", "restored = false;", "if (restored) release();");
-    const load = methodBody(bridge, "bool loadModel(NSURL *modelURL, NSString **errorMessage)");
+    const load = methodBody(bridge, "bool loadPreparedAsset(");
     expect(load.match(/nextSwap\.reset\(\);/g)).toHaveLength(1);
+    inOrder(load, "mtoon::CandidateCleanup cleanup(", "nextRuntime.reset()", "removeAssetFromScene(nextAsset)",
+      "_assetLoader->destroyAsset(nextAsset)", "destroyCustomResources(*nextSwap)");
+    const fallback = methodBody(bridge, "bool loadModel(NSURL *modelURL, NSString **errorMessage)");
+    inOrder(fallback, "mtoon::planCustomSwap", "mtoon::loadWithOutlineFallback", "mtoon::augmentOutline",
+      "mtoon::replaceGlbJson", "&augmentation", "plan.eligible.erase(it)", "prepared.data, plan, nullptr");
     inOrder(
       methodBody(bridge, "void destroyCustomResources("),
       "_engine->destroy(entry.second)",
@@ -1017,7 +1050,7 @@ describe("native iOS VRM custom MToon shader swap", () => {
     inOrder(
       methodBody(bridge, "void destroyModel()"),
       "_materialRuntime.reset();",
-      "_scene->removeEntities(_asset->getRenderableEntities(), _asset->getRenderableEntityCount());",
+      "removeAssetFromScene(_asset);",
       "_assetLoader->destroyAsset(_asset);",
       "destroyCustomResources(*_customSwap)"
     );
@@ -1037,9 +1070,9 @@ describe("native iOS VRM custom MToon shader swap", () => {
   it("stages normalScale and a linear normalMap for core and legacy normal maps", () => {
     inOrder(
       mtoonHeader,
-      "enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap, Normal };",
+      "enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap, Normal, OutlineWidth };",
       '"matcapMap", "normalMap"',
-      "return slot != TextureSlot::ShadingShift && slot != TextureSlot::Normal;"
+      "return slot != TextureSlot::ShadingShift && slot != TextureSlot::Normal && slot != TextureSlot::OutlineWidth;"
     );
     expect(mtoonHeader).not.toContain('reject("normal-texture")');
     expect(mtoonHeader).toContain('{"normalScale", floats({normalScale})}');
@@ -1062,16 +1095,13 @@ describe("native iOS VRM custom MToon shader swap", () => {
       "pinsUv0(gltfBase) || pinsUv0(gltfEmission) || pinsUv0(gltfNormal)",
       'textures[@"_BumpMap"] ? scalar(floats, @"_BumpScale", 1.0) : coreNormalScale.value_or(0.0)'
     );
+    const uniforms = methodBody(bridge, "void stageCustomUniforms(");
+    inOrder(uniforms, "material.uniforms", "shader->hasParameter(parameter)",
+      "case 1: instance.setParameter(parameter, values[0])", "instance.setMaskThreshold(*material.maskThreshold)");
     const stage = methodBody(bridge, "std::unique_ptr<CustomMtoonSwap> stageCustomMtoon(");
-    inOrder(
-      stage,
-      "for (const auto &uniform : material.uniforms)",
-      "case 1:",
-      "if (instance->getMaterial()->hasParameter(name)) instance->setParameter(name, values[0]);",
-      "mtoon::textureSlotParameters.size()",
-      "instance->setParameter(parameter, white, filament::TextureSampler{})",
-      "textures.at(binding->key())"
-    );
+    inOrder(stage, "shader->hasParameter(name)", "instance->setParameter(name, white, filament::TextureSampler{})",
+      "textures.at(binding->key())", "mtoon::surfaceTextureSlotParameters.size()",
+      "mtoon::outlineTextureSlotParameters[0]");
     const textures = methodBody(bridge, "std::map<mtoon::TextureKey, filament::Texture *> stageCustomTextures(");
     expect(textures).toContain(
       "entry.first.srgb ? filament::Texture::InternalFormat::SRGB8_A8"

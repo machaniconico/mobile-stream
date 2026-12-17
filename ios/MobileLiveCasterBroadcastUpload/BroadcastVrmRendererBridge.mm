@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -82,10 +83,10 @@ using mtoon::normalizeExpressionName;
 
 constexpr uint32_t kRenderWidth = 512;
 constexpr uint32_t kRenderHeight = 768;
-constexpr uint64_t kMaximumModelBytes = 80ull * 1024ull * 1024ull;
-constexpr uint32_t kMaximumJsonBytes = 16u * 1024u * 1024u;
+constexpr uint64_t kMaximumModelBytes = mtoon::maximumGlbBytes;
+constexpr uint32_t kMaximumJsonBytes = mtoon::maximumJsonBytes;
 constexpr uint32_t kMaximumPoseBytes = 256u * 1024u;
-constexpr uint32_t kGlbHeaderBytes = 20;
+constexpr uint32_t kGlbHeaderBytes = mtoon::glbHeaderBytes;
 constexpr uint32_t kGlbMagic = 0x46546c67;
 constexpr uint32_t kGlbVersion = 2;
 constexpr uint32_t kJsonChunkType = 0x4e4f534a;
@@ -114,6 +115,7 @@ struct PreparedModel {
     std::unordered_map<uint32_t, std::string> lookupNames;
     mtoon::Labels materialLookupNames;
     NSDictionary *gltf = nil;
+    NSDictionary *renderGltf = nil;
 };
 
 struct PoseRotation {
@@ -129,17 +131,6 @@ struct VrmPose {
     float rootY = 0;
     float rootZ = 0;
 };
-
-static uint32_t readLittleEndianUInt32(const uint8_t *bytes) {
-    uint32_t value = 0;
-    memcpy(&value, bytes, sizeof(value));
-    return CFSwapInt32LittleToHost(value);
-}
-
-static void writeLittleEndianUInt32(uint8_t *bytes, uint32_t value) {
-    const uint32_t littleEndian = CFSwapInt32HostToLittle(value);
-    memcpy(bytes, &littleEndian, sizeof(littleEndian));
-}
 
 static NSNumber *numberValue(id value) {
     return [value isKindOfClass:NSNumber.class] ? (NSNumber *)value : nil;
@@ -303,10 +294,10 @@ static bool prepareModel(NSData *source, PreparedModel &prepared, NSString **err
         return false;
     }
     const uint8_t *bytes = static_cast<const uint8_t *>(source.bytes);
-    const uint32_t declaredLength = readLittleEndianUInt32(bytes + 8);
-    const uint32_t jsonLength = readLittleEndianUInt32(bytes + 12);
-    if (readLittleEndianUInt32(bytes) != kGlbMagic || readLittleEndianUInt32(bytes + 4) != kGlbVersion ||
-            readLittleEndianUInt32(bytes + 16) != kJsonChunkType || declaredLength > source.length ||
+    const uint32_t declaredLength = mtoon::readGlbWord(bytes + 8);
+    const uint32_t jsonLength = mtoon::readGlbWord(bytes + 12);
+    if (mtoon::readGlbWord(bytes) != kGlbMagic || mtoon::readGlbWord(bytes + 4) != kGlbVersion ||
+            mtoon::readGlbWord(bytes + 16) != kJsonChunkType || declaredLength > source.length ||
             declaredLength < kGlbHeaderBytes || jsonLength == 0 || jsonLength > kMaximumJsonBytes ||
             static_cast<uint64_t>(kGlbHeaderBytes) + jsonLength > declaredLength) {
         if (errorMessage) *errorMessage = @"VRM model is not a valid GLB 2.0 file";
@@ -361,35 +352,15 @@ static bool prepareModel(NSData *source, PreparedModel &prepared, NSString **err
 
     prepared.materialLookupNames = mtoon::assignLabels(root, prepared.descriptor.materials);
     prepared.gltf = mtoon::sourceForCustomSwap(root, prepared.materialLookupNames);
+    prepared.renderGltf = root;
     if (prepared.lookupNames.empty() && prepared.materialLookupNames.empty()) {
         prepared.data = source;
         return true;
     }
     NSData *serializedJson = [NSJSONSerialization dataWithJSONObject:root options:0 error:&jsonError];
-    if (!serializedJson || serializedJson.length > kMaximumJsonBytes) {
-        if (errorMessage) *errorMessage = @"Prepared VRM metadata exceeds the mobile render limit";
-        return false;
-    }
-    const uint32_t paddedJsonLength = static_cast<uint32_t>((serializedJson.length + 3u) & ~3u);
-    const uint32_t oldRemainderOffset = kGlbHeaderBytes + jsonLength;
-    const uint32_t remainderLength = declaredLength - oldRemainderOffset;
-    const uint64_t nextLength64 = static_cast<uint64_t>(kGlbHeaderBytes) + paddedJsonLength + remainderLength;
-    if (nextLength64 > kMaximumModelBytes || nextLength64 > UINT32_MAX) {
-        if (errorMessage) *errorMessage = @"Prepared VRM model exceeds the mobile render limit";
-        return false;
-    }
-    const uint32_t nextLength = static_cast<uint32_t>(nextLength64);
-    NSMutableData *nextData = [NSMutableData dataWithLength:nextLength];
-    uint8_t *nextBytes = static_cast<uint8_t *>(nextData.mutableBytes);
-    memcpy(nextBytes, bytes, 12);
-    writeLittleEndianUInt32(nextBytes + 8, nextLength);
-    writeLittleEndianUInt32(nextBytes + 12, paddedJsonLength);
-    writeLittleEndianUInt32(nextBytes + 16, kJsonChunkType);
-    memset(nextBytes + kGlbHeaderBytes, ' ', paddedJsonLength);
-    memcpy(nextBytes + kGlbHeaderBytes, serializedJson.bytes, serializedJson.length);
-    memcpy(nextBytes + kGlbHeaderBytes + paddedJsonLength, bytes + oldRemainderOffset, remainderLength);
-    prepared.data = nextData;
-    return true;
+    prepared.data = mtoon::replaceGlbJson(source, serializedJson);
+    if (!prepared.data && errorMessage) *errorMessage = @"Prepared VRM model exceeds the mobile render limit or has invalid chunks";
+    return prepared.data != nil;
 }
 
 static bool parsePose(NSString *poseJSON, VrmPose &pose, NSString **errorMessage) {
@@ -517,11 +488,15 @@ struct CustomMtoonBinding {
     size_t primitive = 0;
     filament::MaterialInstance *original = nullptr;
     filament::MaterialInstance *replacement = nullptr;
+    bool outline = false;
+    bool outlineSurface = false;
+    bool fade = false;
 };
 
 // Per-model resources owned by the optional custom MToon swap (the asset owns the originals).
 struct CustomMtoonSwap {
     std::map<NSUInteger, filament::MaterialInstance *> instances;
+    std::map<NSUInteger, filament::MaterialInstance *> outlineInstances;
     std::map<NSUInteger, mtoon::CustomMaterial> materials;
     std::unordered_set<std::string> labels;
     std::vector<filament::Texture *> textures;
@@ -649,7 +624,7 @@ static bool decodeStraightRgba(const mtoon::ImageBytes &image, uint32_t width, u
 
 class FilamentSession {
 public:
-    FilamentSession() {
+    explicit FilamentSession(mtoon::CandidateFault candidateFault = {}) : _candidateFault(candidateFault) {
         _entityManager = &EntityManager::get();
         _engine = Engine::create(Engine::Backend::METAL);
         if (!_engine) return;
@@ -788,95 +763,177 @@ private:
         NSData *source = [NSData dataWithContentsOfURL:modelURL options:NSDataReadingMappedIfSafe error:nil];
         PreparedModel prepared;
         if (!source || !prepareModel(source, prepared, errorMessage)) return false;
-        FilamentAsset *nextAsset = _assetLoader->createAsset(
-                static_cast<const uint8_t *>(prepared.data.bytes),
-                static_cast<uint32_t>(prepared.data.length));
-        if (!nextAsset) {
-            if (errorMessage) *errorMessage = @"Filament could not create the VRM asset";
-            return false;
-        }
-        if (nextAsset->getResourceUriCount() > 0 || !_resourceLoader->loadResources(nextAsset)) {
-            _assetLoader->destroyAsset(nextAsset);
-            if (errorMessage) *errorMessage = @"VRM model must embed all buffers and supported textures";
-            return false;
-        }
-        _resourceLoader->evictResourceData();
-
-        std::unordered_map<uint32_t, Entity> resolvedEntities;
-        for (const auto &entry : prepared.lookupNames) {
-            Entity entity;
-            const size_t count = nextAsset->getEntitiesByName(entry.second.c_str(), &entity, 1);
-            if (count != 1 || !entity) {
-                _assetLoader->destroyAsset(nextAsset);
-                if (errorMessage) *errorMessage = @"VRM rig node could not be mapped to a unique scene entity";
-                return false;
+        auto plan = mtoon::planCustomSwap(prepared.gltf, prepared.descriptor.materials,
+            prepared.materialLookupNames, mtoon::locateGlbBin(prepared.data));
+        const bool hasOutline = std::any_of(plan.eligible.begin(), plan.eligible.end(),
+            [](const auto &entry) { return entry.second.outline.has_value(); });
+        return mtoon::loadWithOutlineFallback(hasOutline, [&] {
+            const auto augmentation = mtoon::augmentOutline(prepared.renderGltf, plan);
+            if (augmentation.meshes.empty()) return false;
+            _candidateFault.check(mtoon::CandidateStep::Serialize);
+            NSData *json = [NSJSONSerialization dataWithJSONObject:augmentation.root options:0 error:nil];
+            NSData *data = mtoon::replaceGlbJson(prepared.data, json);
+            if (!data) return false;
+            return loadPreparedAsset(prepared, data, augmentation.plan, &augmentation, modelURL, errorMessage);
+        }, [&] {
+            for (auto it = plan.eligible.begin(); it != plan.eligible.end();) {
+                if (it->second.outline) it = plan.eligible.erase(it);
+                else ++it;
             }
-            resolvedEntities[entry.first] = entity;
-        }
+            if (errorMessage) *errorMessage = nil;
+            return loadPreparedAsset(prepared, prepared.data, plan, nullptr, modelURL, errorMessage);
+        });
+    }
 
+    bool loadPreparedAsset(PreparedModel &prepared, NSData *data, const mtoon::SwapPlan &plan,
+                           const mtoon::AugmentedOutline *augmentation, NSURL *modelURL, NSString **errorMessage) {
+        using Step = mtoon::CandidateStep;
+        const mtoon::CandidateFault fault = augmentation ? _candidateFault : mtoon::CandidateFault{};
+        FilamentAsset *nextAsset = nullptr;
         std::unique_ptr<CustomMtoonSwap> nextSwap;
         std::unique_ptr<mtoon::Runtime> nextRuntime;
-        if (!prepared.materialLookupNames.empty() && nextAsset->getInstance()) {
-            auto *instance = nextAsset->getInstance();
-            auto *originals = instance->getMaterialInstances();
-            const size_t count = instance->getMaterialInstanceCount();
-            // Optional custom MToon swap: staged first, committed atomically, never fails the model load.
-            nextSwap = stageCustomMtoon(prepared, nextAsset);
-            if (nextSwap) {
-                try {
-                    std::vector<std::unique_ptr<mtoon::Writer>> writers;
-                    for (size_t index = 0; index < count; ++index) {
-                        if (originals[index] && nextSwap->labels.count(originals[index]->getName()) == 0) {
-                            writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(originals[index]));
+        bool sceneTouched = false;
+        mtoon::CandidateCleanup cleanup(
+            [&] { nextRuntime.reset(); },
+            [&] {
+                if (!nextAsset) return;
+                if (sceneTouched) removeAssetFromScene(nextAsset);
+                _assetLoader->destroyAsset(nextAsset);
+                _resourceLoader->evictResourceData();
+            },
+            [&] { if (nextSwap) destroyCustomResources(*nextSwap); });
+        try {
+            fault.check(Step::CreateAsset);
+            nextAsset = _assetLoader->createAsset(static_cast<const uint8_t *>(data.bytes), static_cast<uint32_t>(data.length));
+            if (!nextAsset) {
+                if (errorMessage) *errorMessage = @"Filament could not create the VRM asset";
+                return false;
+            }
+            fault.check(Step::LoadResources);
+            if (!hasEmbeddedResources(nextAsset) || !_resourceLoader->loadResources(nextAsset)) {
+                if (errorMessage) *errorMessage = @"VRM model must embed all buffers and supported textures";
+                return false;
+            }
+            _resourceLoader->evictResourceData();
+
+            std::unordered_map<uint32_t, Entity> entities;
+            for (const auto &entry : prepared.lookupNames) {
+                Entity entity;
+                const size_t count = nextAsset->getEntitiesByName(entry.second.c_str(), &entity, 1);
+                if (count != 1 || !entity) {
+                    if (errorMessage) *errorMessage = @"VRM rig node could not be mapped to a unique scene entity";
+                    return false;
+                }
+                entities.emplace(entry.first, entity);
+            }
+
+            if (!prepared.materialLookupNames.empty() && nextAsset->getInstance()) {
+                auto *instance = nextAsset->getInstance();
+                auto *originals = instance->getMaterialInstances();
+                const size_t count = instance->getMaterialInstanceCount();
+                nextSwap = stageCustomMtoon(plan, nextAsset, augmentation, fault);
+                if (augmentation && !nextSwap) return false;
+                if (nextSwap) {
+                    try {
+                        fault.check(Step::CreateExpressions);
+                        std::vector<std::unique_ptr<mtoon::Writer>> writers;
+                        for (size_t i = 0; i < count; ++i) {
+                            if (originals[i] && nextSwap->labels.count(originals[i]->getName()) == 0) {
+                                writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(originals[i]));
+                            }
                         }
-                    }
-                    for (const auto &entry : nextSwap->instances) {
-                        writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(
-                                entry.second, mtoon::WriterMode::CustomMtoon));
-                    }
-                    nextRuntime = std::make_unique<mtoon::Runtime>(
+                        for (const auto *instances : {&nextSwap->instances, &nextSwap->outlineInstances}) {
+                            for (const auto &entry : *instances) {
+                                writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(
+                                    entry.second, mtoon::WriterMode::CustomMtoon));
+                            }
+                        }
+                        nextRuntime = std::make_unique<mtoon::Runtime>(
                             prepared.descriptor.materials, prepared.materialLookupNames, std::move(writers),
                             nextSwap->materials);
-                    commitCustomMtoon(*nextSwap);
-                } catch (...) {
-                    nextRuntime.reset();
-                    // If a restore failed, keep the swap model-owned so destroyModel frees it after destroyAsset.
-                    if (rollbackCustomMtoon(*nextSwap)) nextSwap.reset();
+                        commitCustomMtoon(*nextSwap, fault);
+                    } catch (...) {
+                        if (augmentation) throw;
+                        nextRuntime.reset();
+                        // Keep resources attached to the asset if any ordinary binding cannot be restored.
+                        if (rollbackCustomMtoon(*nextSwap)) nextSwap.reset();
+                    }
                 }
-            }
-            if (!nextRuntime) {
-                std::vector<std::unique_ptr<mtoon::Writer>> writers;
-                writers.reserve(count);
-                for (size_t index = 0; index < count; ++index) {
-                    if (originals[index]) writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(originals[index]));
-                }
-                nextRuntime = std::make_unique<mtoon::Runtime>(
+                if (!nextRuntime) {
+                    std::vector<std::unique_ptr<mtoon::Writer>> writers;
+                    writers.reserve(count);
+                    for (size_t i = 0; i < count; ++i) {
+                        if (originals[i]) writers.push_back(std::make_unique<FilamentVrmMaterialWriter>(originals[i]));
+                    }
+                    nextRuntime = std::make_unique<mtoon::Runtime>(
                         prepared.descriptor.materials, prepared.materialLookupNames, std::move(writers));
+                }
+            } else if (augmentation) {
+                return false;
             }
-        }
 
-        _scene->addEntities(nextAsset->getRenderableEntities(), nextAsset->getRenderableEntityCount());
-        _scene->addEntities(nextAsset->getLightEntities(), nextAsset->getLightEntityCount());
-        _descriptor = std::move(prepared.descriptor);
-        _entitiesByNode = std::move(resolvedEntities);
-        _asset = nextAsset;
-        _materialRuntime = std::move(nextRuntime);
-        _customSwap = std::move(nextSwap);
-        _loadedModelKey = utf8String(modelURL.path);
-        cacheRestTransforms();
-        configureCamera();
-        if (_asset->getInstance() && _asset->getInstance()->getAnimator()) {
-            _asset->getInstance()->getAnimator()->updateBoneMatrices();
+            std::unordered_map<uint32_t, mat4f> restTransforms;
+            TransformManager &transforms = _engine->getTransformManager();
+            for (const auto &entry : entities) {
+                const auto instance = transforms.getInstance(entry.second);
+                if (instance) restTransforms.emplace(entry.first, transforms.getTransform(instance));
+            }
+            const auto root = nextAsset->getRoot();
+            const auto rootInstance = transforms.getInstance(root);
+            const auto rootRest = rootInstance ? transforms.getTransform(rootInstance) : mat4f{};
+            auto *instance = nextAsset->getInstance();
+            if (instance && instance->getAnimator()) instance->getAnimator()->updateBoneMatrices();
+            const std::string modelKey = utf8String(modelURL.path);
+            configureCamera(nextAsset, prepared.descriptor.cameraZSign);
+            sceneTouched = true;
+            _scene->addEntities(nextAsset->getRenderableEntities(), nextAsset->getRenderableEntityCount());
+            // Exercise cleanup even if insertion fails after a subset of the entities enters the scene.
+            fault.check(Step::InsertScene);
+            _scene->addEntities(nextAsset->getLightEntities(), nextAsset->getLightEntityCount());
+            if (augmentation && (!sceneContains(nextAsset->getRenderableEntities(), nextAsset->getRenderableEntityCount()) ||
+                    !sceneContains(nextAsset->getLightEntities(), nextAsset->getLightEntityCount()))) return false;
+            nextAsset->releaseSourceData();
+
+            _loadedModelKey = modelKey;
+            _descriptor = std::move(prepared.descriptor);
+            _entitiesByNode = std::move(entities);
+            _restTransforms = std::move(restTransforms);
+            _rootEntity = root;
+            _rootRestTransform = rootRest;
+            _materialRuntime = std::move(nextRuntime);
+            _customSwap = std::move(nextSwap);
+            _asset = nextAsset;
+            cleanup.publish();
+            return true;
+        } catch (...) {
+            if (errorMessage) *errorMessage = @"Filament could not stage the VRM model";
+            return false;
         }
-        _asset->releaseSourceData();
+    }
+
+    bool hasEmbeddedResources(FilamentAsset *asset) const {
+        const auto uris = asset->getResourceUris();
+        for (size_t i = 0; i < asset->getResourceUriCount(); ++i) {
+            const char *uri = uris[i];
+            if (!uri || std::strncmp(uri, "data:", 5) != 0) return false;
+        }
         return true;
+    }
+
+    bool sceneContains(const Entity *entities, size_t count) const {
+        for (size_t i = 0; i < count; ++i) if (!_scene->hasEntity(entities[i])) return false;
+        return true;
+    }
+
+    void removeAssetFromScene(FilamentAsset *asset) {
+        _scene->removeEntities(asset->getRenderableEntities(), asset->getRenderableEntityCount());
+        _scene->removeEntities(asset->getLightEntities(), asset->getLightEntityCount());
     }
 
     void destroyModel() {
         _materialRuntime.reset();
         if (_asset && _scene && _assetLoader) {
-            _scene->removeEntities(_asset->getRenderableEntities(), _asset->getRenderableEntityCount());
-            _scene->removeEntities(_asset->getLightEntities(), _asset->getLightEntityCount());
+            removeAssetFromScene(_asset);
             _assetLoader->destroyAsset(_asset);
         }
         if (_customSwap) destroyCustomResources(*_customSwap);
@@ -891,93 +948,180 @@ private:
         _modelHeight = 1.0f;
     }
 
-    // Plans and stages replacement instances, textures, samplers, and uniforms without touching any
-    // renderable. Returns null (after freeing anything it created) whenever the swap cannot be staged.
-    std::unique_ptr<CustomMtoonSwap> stageCustomMtoon(const PreparedModel &prepared, FilamentAsset *model) {
+    void validateCustomAttributes(RenderableManager::Instance instance, size_t primitive,
+                                  const filament::Material &shader) {
+        const auto attributes = _engine->getRenderableManager().getEnabledAttributesAt(instance, primitive);
+        if ((attributes & shader.getRequiredAttributes()) != shader.getRequiredAttributes()) {
+            throw std::runtime_error("Custom MToon vertex attributes are missing");
+        }
+    }
+
+    std::unique_ptr<CustomMtoonSwap> stageCustomMtoon(const mtoon::SwapPlan &plan, FilamentAsset *model,
+            const mtoon::AugmentedOutline *augmentation, const mtoon::CandidateFault &fault) {
+        using Step = mtoon::CandidateStep;
         auto swap = std::make_unique<CustomMtoonSwap>();
         try {
-            const auto bin = mtoon::locateGlbBin(prepared.data);
-            const mtoon::SwapPlan plan = mtoon::planCustomSwap(
-                    prepared.gltf, prepared.descriptor.materials, prepared.materialLookupNames, bin);
             if (plan.eligible.empty()) return nullptr;
-            RenderableManager &renderableManager = _engine->getRenderableManager();
-            std::vector<mtoon::LivePrimitive<RenderableManager::Instance>> live;
+            fault.check(Step::MatchPrimitives);
+            RenderableManager &manager = _engine->getRenderableManager();
+            using Live = mtoon::LivePrimitive<RenderableManager::Instance>;
+            std::vector<Live> live;
+            std::map<NSUInteger, std::vector<Live>> outlines;
+            std::set<std::string> syntheticLabels, matchedNodes;
+            for (const auto &[index, material] : plan.eligible) {
+                if (!material.outlineLabel.empty()) syntheticLabels.insert(material.outlineLabel);
+            }
             const Entity *entities = model->getRenderableEntities();
-            for (size_t entity = 0; entity < model->getRenderableEntityCount(); ++entity) {
-                const RenderableManager::Instance instance = renderableManager.getInstance(entities[entity]);
+            for (size_t i = 0; i < model->getRenderableEntityCount(); ++i) {
+                const auto entity = entities[i];
+                const auto instance = manager.getInstance(entity);
                 if (!instance) continue;
-                for (size_t primitive = 0; primitive < renderableManager.getPrimitiveCount(instance); ++primitive) {
-                    filament::MaterialInstance *original = renderableManager.getMaterialInstanceAt(instance, primitive);
-                    if (original) live.push_back({instance, primitive, original->getName()});
+                const size_t count = manager.getPrimitiveCount(instance);
+                std::map<size_t, NSUInteger> expected;
+                if (augmentation) {
+                    const char *name = model->getName(entity);
+                    const auto mesh = augmentation->nodeMeshes.find(name ? name : "");
+                    if (mesh != augmentation->nodeMeshes.end()) {
+                        if (!matchedNodes.insert(mesh->first).second) {
+                            throw std::runtime_error("Duplicate custom MToon outline renderable");
+                        }
+                        const auto &layout = augmentation->meshes.at(mesh->second);
+                        if (count != layout.primitiveCount || manager.getMorphTargetCount(instance) != layout.morphTargets) {
+                            throw std::runtime_error("Custom MToon outline renderable layout mismatch");
+                        }
+                        for (const auto &pair : layout.pairs) {
+                            const auto &material = plan.eligible.at(pair.material);
+                            const auto *source = manager.getMaterialInstanceAt(instance, pair.sourcePrimitive);
+                            const auto *shell = manager.getMaterialInstanceAt(instance, pair.outlinePrimitive);
+                            if (!source || !shell || material.label != source->getName() ||
+                                    material.outlineLabel != shell->getName()) {
+                                throw std::runtime_error("Custom MToon outline primitive pair is missing");
+                            }
+                            expected.emplace(pair.outlinePrimitive, pair.material);
+                        }
+                    }
                 }
+                for (size_t primitive = 0; primitive < count; ++primitive) {
+                    const auto *original = manager.getMaterialInstanceAt(instance, primitive);
+                    if (!original) continue;
+                    Live match{instance, primitive, original->getName()};
+                    if (const auto found = expected.find(primitive); found != expected.end()) {
+                        outlines[found->second].push_back(std::move(match));
+                    } else if (syntheticLabels.count(match.name)) {
+                        throw std::runtime_error("Unexpected custom MToon outline primitive");
+                    } else {
+                        live.push_back(std::move(match));
+                    }
+                }
+            }
+            if (augmentation && matchedNodes.size() != augmentation->nodeMeshes.size()) {
+                throw std::runtime_error("Custom MToon outline renderable is missing");
             }
             const auto matches = mtoon::matchLivePrimitives(live, plan);
-            if (matches.empty()) return nullptr;
+            if (matches.empty() || (augmentation && outlines.empty())) return nullptr;
             std::map<NSUInteger, mtoon::CustomMaterial> materials;
-            for (const auto &entry : plan.eligible) {
-                if (matches.count(entry.first) > 0) materials.insert(entry);
+            std::map<NSUInteger, filament::Material *> surfaces, shells;
+            for (const auto &[index, primitives] : matches) {
+                const auto &material = plan.eligible.at(index);
+                const auto outlinesAtIndex = outlines.find(index);
+                if (material.outline && (outlinesAtIndex == outlines.end() || outlinesAtIndex->second.size() != primitives.size())) {
+                    throw std::runtime_error("Custom MToon outline coverage mismatch");
+                }
+                materials.emplace(index, material);
+                fault.check(Step::LoadMaterial);
+                const auto surface = customMaterial(material.variant, false);
+                if (!surface) return nullptr;
+                for (const auto &primitive : primitives) validateCustomAttributes(primitive.renderable, primitive.primitive, *surface);
+                surfaces.emplace(index, surface);
+                if (outlinesAtIndex != outlines.end()) {
+                    const auto shell = customMaterial(material.variant, true);
+                    if (!shell) return nullptr;
+                    for (const auto &primitive : outlinesAtIndex->second) {
+                        validateCustomAttributes(primitive.renderable, primitive.primitive, *shell);
+                    }
+                    shells.emplace(index, shell);
+                }
             }
-            const auto textures = stageCustomTextures(plan, materials, *swap);
+            const auto textures = stageCustomTextures(plan, materials, *swap, fault);
             filament::Texture *white = whiteTexture();
             if (!white) return discardCustomSwap(*swap);
-            for (const auto &entry : materials) {
-                const mtoon::CustomMaterial &material = entry.second;
-                filament::Material *shader = customMaterial(material.variant);
-                if (!shader) return discardCustomSwap(*swap);
-                filament::MaterialInstance *instance = shader->createInstance(material.label.c_str());
-                if (!instance) return discardCustomSwap(*swap);
-                swap->instances[entry.first] = instance;
-                for (const auto &uniform : material.uniforms) {
-                    const char *name = uniform.first.c_str();
-                    const std::vector<float> &values = uniform.second;
-                    switch (values.size()) {
-                        case 1:
-                            if (instance->getMaterial()->hasParameter(name)) instance->setParameter(name, values[0]);
-                            break;
-                        case 3: instance->setParameter(name, float3{values[0], values[1], values[2]}); break;
-                        case 4:
-                            instance->setParameter(name, filament::math::float4{values[0], values[1], values[2], values[3]});
-                            break;
-                        case 9:
-                            instance->setParameter(name, filament::math::mat3f{
-                                    float3{values[0], values[1], values[2]},
-                                    float3{values[3], values[4], values[5]},
-                                    float3{values[6], values[7], values[8]}});
-                            break;
-                        default: return discardCustomSwap(*swap);
+            for (const auto &[index, material] : materials) {
+                const auto stageInstance = [&](bool outline, filament::Material *shader) {
+                    fault.check(outline ? Step::CreateOutline : Step::CreateSurface);
+                    auto &owned = outline ? swap->outlineInstances : swap->instances;
+                    auto &instance = owned[index];
+                    const std::string &label = outline ? material.outlineLabel : material.label;
+                    instance = shader->createInstance(label.c_str());
+                    if (!instance) throw std::runtime_error("Custom MToon instance could not be created");
+                    stageCustomUniforms(*instance, material, outline);
+                    const auto bindSlot = [&](size_t slot, const char *name) {
+                        if (!shader->hasParameter(name)) throw std::runtime_error("Custom MToon sampler is missing");
+                        const auto binding = std::find_if(material.textures.begin(), material.textures.end(),
+                            [slot](const auto &row) { return static_cast<size_t>(row.slot) == slot; });
+                        if (binding == material.textures.end()) instance->setParameter(name, white, filament::TextureSampler{});
+                        else instance->setParameter(name, textures.at(binding->key()), filamentSampler(binding->sampler));
+                    };
+                    for (size_t slot = 0; slot < mtoon::surfaceTextureSlotParameters.size(); ++slot) {
+                        bindSlot(slot, mtoon::surfaceTextureSlotParameters[slot]);
+                    }
+                    if (outline) {
+                        bindSlot(static_cast<size_t>(mtoon::TextureSlot::OutlineWidth), mtoon::outlineTextureSlotParameters[0]);
+                    }
+                    instance->setDoubleSided(!outline && material.doubleSided);
+                    using Culling = filament::MaterialInstance::CullingMode;
+                    instance->setCullingMode(outline ? Culling::FRONT : material.doubleSided ? Culling::NONE : Culling::BACK);
+                    swap->labels.insert(label);
+                };
+                stageInstance(false, surfaces.at(index));
+                if (material.outline) stageInstance(true, shells.at(index));
+                swap->materials.emplace(index, material);
+            }
+            const auto bind = [&](const auto &matched, const auto &instances, bool outline) {
+                for (const auto &[index, primitives] : matched) {
+                    const auto &material = materials.at(index);
+                    for (const auto &primitive : primitives) {
+                        swap->bindings.push_back({primitive.renderable, primitive.primitive,
+                            manager.getMaterialInstanceAt(primitive.renderable, primitive.primitive), instances.at(index),
+                            outline, !outline && material.outline.has_value(), material.variant == mtoon::Variant::Fade});
                     }
                 }
-                for (size_t slot = 0; slot < mtoon::textureSlotParameters.size(); ++slot) {
-                    const char *parameter = mtoon::textureSlotParameters[slot];
-                    const auto binding = std::find_if(material.textures.begin(), material.textures.end(),
-                            [slot](const mtoon::TextureBinding &row) { return static_cast<size_t>(row.slot) == slot; });
-                    if (binding == material.textures.end()) {
-                        instance->setParameter(parameter, white, filament::TextureSampler{});
-                    } else {
-                        instance->setParameter(parameter, textures.at(binding->key()), filamentSampler(binding->sampler));
-                    }
-                }
-                if (material.maskThreshold) instance->setMaskThreshold(*material.maskThreshold);
-                instance->setDoubleSided(material.doubleSided);
-                instance->setCullingMode(material.doubleSided
-                        ? filament::MaterialInstance::CullingMode::NONE
-                        : filament::MaterialInstance::CullingMode::BACK);
-                swap->labels.insert(material.label);
-                swap->materials.emplace(entry.first, material);
-            }
-            for (const auto &entry : matches) {
-                filament::MaterialInstance *replacement = swap->instances.at(entry.first);
-                for (const auto &primitive : entry.second) {
-                    swap->bindings.push_back({
-                            primitive.renderable,
-                            primitive.primitive,
-                            renderableManager.getMaterialInstanceAt(primitive.renderable, primitive.primitive),
-                            replacement});
-                }
-            }
+            };
+            bind(matches, swap->instances, false);
+            bind(outlines, swap->outlineInstances, true);
             return swap;
         } catch (...) {
             return discardCustomSwap(*swap);
+        }
+    }
+
+    void stageCustomUniforms(filament::MaterialInstance &instance, const mtoon::CustomMaterial &material, bool outline) {
+        const auto *shader = instance.getMaterial();
+        for (const auto &[name, values] : material.uniforms) {
+            const char *parameter = name.c_str();
+            if (!shader->hasParameter(parameter)) throw std::runtime_error("Custom MToon uniform is missing");
+            switch (values.size()) {
+                case 1: instance.setParameter(parameter, values[0]); break;
+                case 3: instance.setParameter(parameter, float3{values[0], values[1], values[2]}); break;
+                case 4: instance.setParameter(parameter, filament::math::float4{values[0], values[1], values[2], values[3]}); break;
+                case 9: instance.setParameter(parameter, filament::math::mat3f{
+                            float3{values[0], values[1], values[2]}, float3{values[3], values[4], values[5]},
+                            float3{values[6], values[7], values[8]}}); break;
+                default: throw std::runtime_error("Custom MToon uniform size is invalid");
+            }
+        }
+        if (material.maskThreshold) instance.setMaskThreshold(*material.maskThreshold);
+        if (!outline) return;
+        const auto &shell = material.outline.value();
+        const std::pair<const char *, float> parameters[] = {
+            {"outlineLightingMixFactor", shell.mix}, {"outlineWidthFactor", shell.width},
+            {"outlineScreenMode", shell.screen ? 1.0f : 0.0f}, {"outlineLegacy", shell.legacy ? 1.0f : 0.0f},
+            {"outlineScaledMaxDistance", shell.maxDistance}
+        };
+        if (!shader->hasParameter("outlineColorFactor")) throw std::runtime_error("Custom MToon outline color is missing");
+        instance.setParameter("outlineColorFactor", float3{shell.color[0], shell.color[1], shell.color[2]});
+        for (const auto &[name, value] : parameters) {
+            if (!shader->hasParameter(name)) throw std::runtime_error("Custom MToon outline uniform is missing");
+            instance.setParameter(name, value);
         }
     }
 
@@ -985,7 +1129,7 @@ private:
     std::map<mtoon::TextureKey, filament::Texture *> stageCustomTextures(
             const mtoon::SwapPlan &plan,
             const std::map<NSUInteger, mtoon::CustomMaterial> &materials,
-            CustomMtoonSwap &swap) {
+            CustomMtoonSwap &swap, const mtoon::CandidateFault &fault) {
         struct Request {
             uint32_t width = 0;
             uint32_t height = 0;
@@ -1001,11 +1145,15 @@ private:
                 throw std::runtime_error("Custom MToon texture bounds are invalid");
             }
             request.levels = entry.second ? mtoon::mipLevels(request.width, request.height) : 1;
-            budget += mtoon::textureBytes(request.width, request.height, request.levels);
-            if (budget > mtoon::textureBudgetBytes) throw std::runtime_error("Custom MToon textures exceed the budget");
+            const auto bytes = mtoon::textureBytes(request.width, request.height, request.levels);
+            if (!mtoon::fitsByteBudget(budget, bytes, mtoon::textureBudgetBytes)) {
+                throw std::runtime_error("Custom MToon textures exceed the budget");
+            }
+            budget += bytes;
             requests.emplace(entry.first, request);
         }
         std::map<mtoon::TextureKey, filament::Texture *> textures;
+        swap.textures.reserve(requests.size());
         for (const auto &entry : requests) {
             const Request &request = entry.second;
             const size_t size = static_cast<size_t>(request.width) * request.height * 4;
@@ -1026,6 +1174,7 @@ private:
                     .build(*_engine);
             if (!texture) throw std::runtime_error("Custom MToon texture could not be created");
             swap.textures.push_back(texture);
+            fault.check(mtoon::CandidateStep::UploadTexture, swap.textures.size() - 1);
             texture->setImage(*_engine, 0, PixelBufferDescriptor(
                     pixels.release(), size, PixelDataFormat::RGBA, PixelDataType::UBYTE,
                     [](void *buffer, size_t, void *) { free(buffer); }));
@@ -1035,10 +1184,27 @@ private:
         return textures;
     }
 
-    void commitCustomMtoon(const CustomMtoonSwap &swap) {
-        RenderableManager &renderableManager = _engine->getRenderableManager();
-        for (const CustomMtoonBinding &binding : swap.bindings) {
-            renderableManager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement);
+    void commitCustomMtoon(const CustomMtoonSwap &swap, const mtoon::CandidateFault &fault) {
+        RenderableManager &manager = _engine->getRenderableManager();
+        using Step = mtoon::CandidateStep;
+        for (size_t i = 0; i < swap.bindings.size(); ++i) {
+            const auto &binding = swap.bindings[i];
+            manager.setMaterialInstanceAt(binding.renderable, binding.primitive, binding.replacement);
+            fault.check(Step::AssignMaterial, i);
+        }
+        for (const auto &binding : swap.bindings) {
+            if (binding.outline) manager.setCulling(binding.renderable, false);
+            if (binding.fade && (binding.outline || binding.outlineSurface)) {
+                manager.setGlobalBlendOrderEnabledAt(binding.renderable, binding.primitive, false);
+                manager.setBlendOrderAt(binding.renderable, binding.primitive, binding.outline ? 0 : 1);
+                fault.check(Step::AssignBlendOrder);
+            }
+        }
+        fault.check(Step::ValidateBinding);
+        for (const auto &binding : swap.bindings) {
+            if (manager.getMaterialInstanceAt(binding.renderable, binding.primitive) != binding.replacement) {
+                throw std::runtime_error("Custom MToon binding failed validation");
+            }
         }
     }
 
@@ -1059,7 +1225,9 @@ private:
     }
 
     void destroyCustomResources(CustomMtoonSwap &swap) {
-        for (const auto &entry : swap.instances) _engine->destroy(entry.second);
+        for (const auto &entry : swap.outlineInstances) if (entry.second) _engine->destroy(entry.second);
+        for (const auto &entry : swap.instances) if (entry.second) _engine->destroy(entry.second);
+        swap.outlineInstances.clear();
         for (filament::Texture *texture : swap.textures) _engine->destroy(texture);
         swap.instances.clear();
         swap.materials.clear();
@@ -1077,10 +1245,12 @@ private:
         _customWhiteTexture = nullptr;
     }
 
-    filament::Material *customMaterial(mtoon::Variant variant) {
-        filament::Material *&cached = _customMaterials[static_cast<size_t>(variant)];
+    filament::Material *customMaterial(mtoon::Variant variant, bool outline) {
+        const auto index = static_cast<size_t>(variant);
+        filament::Material *&cached = _customMaterials[index + (outline ? mtoon::variantNames.size() : 0)];
         if (cached) return cached;
-        NSString *name = [NSString stringWithFormat:@"vrm_mtoon_%s", mtoon::variantNames[static_cast<size_t>(variant)]];
+        NSString *name = [NSString stringWithFormat:@"vrm_mtoon_%s%s",
+            outline ? "outline_" : "", mtoon::variantNames[index]];
         NSURL *url = [[NSBundle bundleForClass:BroadcastVrmRendererBridge.class] URLForResource:name
                                                                                 withExtension:@"filamat"];
         NSData *payload = url ? [NSData dataWithContentsOfURL:url options:0 error:nil] : nil;
@@ -1106,20 +1276,8 @@ private:
         return _customWhiteTexture;
     }
 
-    void cacheRestTransforms() {
-        TransformManager &manager = _engine->getTransformManager();
-        _restTransforms.clear();
-        for (const auto &entry : _entitiesByNode) {
-            TransformManager::Instance instance = manager.getInstance(entry.second);
-            if (instance) _restTransforms[entry.first] = manager.getTransform(instance);
-        }
-        _rootEntity = _asset->getRoot();
-        TransformManager::Instance rootInstance = manager.getInstance(_rootEntity);
-        _rootRestTransform = rootInstance ? manager.getTransform(rootInstance) : mat4f{};
-    }
-
-    void configureCamera() {
-        const filament::Aabb bounds = _asset->getBoundingBox();
+    void configureCamera(FilamentAsset *asset, double cameraZSign) {
+        const filament::Aabb bounds = asset->getBoundingBox();
         const float3 center = bounds.center();
         const float3 halfExtent = bounds.extent();
         _modelHeight = std::max(halfExtent.y * 2.0f, 0.01f);
@@ -1131,7 +1289,7 @@ private:
         const double farPlane = std::max(nearPlane + 1.0, distance + maximumExtent * 4.0);
         _camera->setProjection(kCameraVerticalFovDegrees, aspect, nearPlane, farPlane, Camera::Fov::VERTICAL);
         _camera->lookAt(
-                double3{center.x, center.y, center.z + distance * _descriptor.cameraZSign},
+                double3{center.x, center.y, center.z + distance * cameraZSign},
                 double3{center.x, center.y, center.z},
                 double3{0.0, 1.0, 0.0});
     }
@@ -1280,7 +1438,8 @@ private:
     VrmDescriptor _descriptor;
     std::unique_ptr<mtoon::Runtime> _materialRuntime;
     std::unique_ptr<CustomMtoonSwap> _customSwap;
-    std::array<filament::Material *, 3> _customMaterials{};
+    std::array<filament::Material *, mtoon::variantNames.size() * 2> _customMaterials{};
+    mtoon::CandidateFault _candidateFault;
     filament::Texture *_customWhiteTexture = nullptr;
     std::unordered_map<uint32_t, Entity> _entitiesByNode;
     std::unordered_map<uint32_t, mat4f> _restTransforms;

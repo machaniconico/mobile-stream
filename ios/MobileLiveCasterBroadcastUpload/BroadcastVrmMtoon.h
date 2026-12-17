@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -285,9 +286,9 @@ inline std::optional<Color> legacyVector(NSArray *values, Channel channel) {
 
 inline std::optional<Color> customLegacyVector(NSArray *values, Channel channel) {
     auto result = legacyVector(values, channel);
-    if (!result || (channel != Channel::Rim && channel != Channel::Emission)) return result;
+    if (!result || (channel != Channel::Rim && channel != Channel::Emission && channel != Channel::Outline)) return result;
     for (size_t i = 0; i < 3; ++i) {
-        (*result)[i] = srgbToLinear(std::max(0.0, (*result)[i]));
+        (*result)[i] = srgbToLinear(channel == Channel::Outline ? sat((*result)[i]) : std::max(0.0, (*result)[i]));
         if (!isFiniteFloat((*result)[i])) return std::nullopt;
     }
     return result;
@@ -699,12 +700,18 @@ inline NSDictionary *sourceForCustomSwap(NSMutableDictionary *root, const Labels
 enum class Variant { Opaque, Masked, Fade };
 inline constexpr std::array variantNames{"opaque", "masked", "fade"};
 
-enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap, Normal };
-inline constexpr std::array textureSlotParameters{
+enum class TextureSlot { BaseColor, ShadeMultiply, ShadingShift, Emissive, RimMultiply, Matcap, Normal, OutlineWidth };
+inline constexpr std::array surfaceTextureSlotParameters{
     "baseColorMap", "shadeMultiplyMap", "shadingShiftMap", "emissiveMap", "rimMultiplyMap", "matcapMap", "normalMap"
 };
+inline constexpr std::array outlineTextureSlotParameters{"outlineWidthMultiplyMap"};
+inline constexpr std::array textureSlotParameters{
+    surfaceTextureSlotParameters[0], surfaceTextureSlotParameters[1], surfaceTextureSlotParameters[2],
+    surfaceTextureSlotParameters[3], surfaceTextureSlotParameters[4], surfaceTextureSlotParameters[5],
+    surfaceTextureSlotParameters[6], outlineTextureSlotParameters[0]
+};
 inline constexpr bool textureSlotSrgb(TextureSlot slot) {
-    return slot != TextureSlot::ShadingShift && slot != TextureSlot::Normal;
+    return slot != TextureSlot::ShadingShift && slot != TextureSlot::Normal && slot != TextureSlot::OutlineWidth;
 }
 
 // Enumerator order and names match Filament's TextureSampler enums; codes are the glTF sampler values.
@@ -760,6 +767,15 @@ struct GlbBin {
     NSUInteger length = 0;
 };
 
+struct Outline {
+    float width = 0;
+    bool screen = false;
+    bool legacy = false;
+    float maxDistance = 1;
+    std::array<float, 3> color{};
+    float mix = 1;
+};
+
 struct CustomMaterial {
     NSUInteger materialIndex = 0;
     std::string label;
@@ -769,9 +785,12 @@ struct CustomMaterial {
     std::map<std::string, std::vector<float>> uniforms;
     std::vector<TextureBinding> textures;
     std::map<UvSlot, UvBaseline> uvBaselines;
+    std::optional<Outline> outline;
+    std::string outlineLabel;
 };
 
 struct SwapPlan {
+    NSUInteger sourceMaterialCount = 0;
     std::map<NSUInteger, CustomMaterial> eligible;
     std::map<NSUInteger, std::string> rejected;
     std::map<NSUInteger, ImageBytes> images;
@@ -1215,6 +1234,66 @@ inline std::map<std::string, std::vector<float>> uniforms(
     };
 }
 
+inline double outlineScalar(NSDictionary *owner, NSString *key, double fallback, const char *reason) {
+    if (!owner[key]) return fallback;
+    const auto value = number(owner[key]);
+    if (!value) reject(reason);
+    return *value;
+}
+
+inline bool normalized(double value) { return value >= 0.0 && value <= 1.0; }
+
+inline std::optional<Outline> modernOutline(NSDictionary *mtoon) {
+    id mode = mtoon[@"outlineWidthMode"] ?: @"none";
+    const bool screen = [mode isEqual:@"screenCoordinates"];
+    const bool enabled = screen || [mode isEqual:@"worldCoordinates"];
+    if (!enabled && ![mode isEqual:@"none"]) reject("outline-mode");
+    const double width = outlineScalar(mtoon, @"outlineWidthFactor", 0, "outline-width");
+    if (width < 0) reject("outline-width");
+    const auto color = factor(mtoon, @"outlineColorFactor", {0, 0, 0});
+    const double mix = scalar(mtoon, @"outlineLightingMixFactor", 1);
+    if (!normalized(mix) || !std::all_of(color.begin(), color.end(), normalized)) reject("malformed-material");
+    if (!enabled || static_cast<float>(width) == 0) return std::nullopt;
+    return Outline{static_cast<float>(width), screen, false, 1,
+        {static_cast<float>(color[0]), static_cast<float>(color[1]), static_cast<float>(color[2])},
+        static_cast<float>(mix)};
+}
+
+inline NSUInteger legacyOutlineMode(NSDictionary *values, NSString *key, NSUInteger maxMode,
+                                    std::optional<NSUInteger> keywordMode, const char *reason) {
+    if (!values[key]) return keywordMode.value_or(0);
+    const auto mode = index(values[key], maxMode + 1);
+    if (!mode || (keywordMode && *mode != *keywordMode)) reject(reason);
+    return *mode;
+}
+
+inline std::optional<Outline> legacyOutline(NSDictionary *values, NSDictionary *vectors, NSDictionary *keywords) {
+    const bool world = [keywords[@"MTOON_OUTLINE_WIDTH_WORLD"] boolValue];
+    const bool screen = [keywords[@"MTOON_OUTLINE_WIDTH_SCREEN"] boolValue];
+    if (world && screen) reject("outline-mode");
+    const auto widthMode = legacyOutlineMode(values, @"_OutlineWidthMode", 2,
+        world || screen ? std::optional<NSUInteger>(screen ? 2 : 1) : std::nullopt, "outline-mode");
+    const bool fixed = [keywords[@"MTOON_OUTLINE_COLOR_FIXED"] boolValue];
+    const bool mixed = [keywords[@"MTOON_OUTLINE_COLOR_MIXED"] boolValue];
+    if (fixed && mixed) reject("outline-color-mode");
+    const auto colorMode = legacyOutlineMode(values, @"_OutlineColorMode", 1,
+        fixed || mixed ? std::optional<NSUInteger>(mixed ? 1 : 0) : std::nullopt, "outline-color-mode");
+    const double width = outlineScalar(values, @"_OutlineWidth", 0.5, "outline-width");
+    if (width < 0) reject("outline-width");
+    const double distance = outlineScalar(values, @"_OutlineScaledMaxDistance", 1, "outline-distance");
+    const double cull = outlineScalar(values, @"_OutlineCullMode", 1, "outline-cull-mode");
+    const double mix = scalar(values, @"_OutlineLightingMix", 1);
+    if (!normalized(mix)) reject("malformed-material");
+    const auto color = customLegacyVector(array(vectors[@"_OutlineColor"]), Channel::Outline).value_or(black);
+    const float scaledWidth = static_cast<float>(width * (widthMode == 2 ? 0.005 : 0.01));
+    if (widthMode == 0 || scaledWidth == 0) return std::nullopt;
+    if (widthMode == 2 && static_cast<float>(distance) <= 0) reject("outline-distance");
+    if (cull != 1) reject("outline-cull-mode");
+    return Outline{scaledWidth, widthMode == 2, true, static_cast<float>(distance),
+        {static_cast<float>(color[0]), static_cast<float>(color[1]), static_cast<float>(color[2])},
+        colorMode == 0 ? 0.0f : static_cast<float>(mix)};
+}
+
 inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDictionary *material, const std::string *label,
                                    const Material *descriptor, const std::vector<UvBind> &uvBinds, const std::optional<GlbBin> &bin,
                                    std::map<NSUInteger, ImageBytes> &images) {
@@ -1230,10 +1309,7 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
     else if ([alphaMode isEqual:@"BLEND"]) variant = Variant::Fade;
     else reject("alpha-mode");
     NSDictionary *pbr = checkMaterialFeatures(material, extensions);
-    if (id mode = mtoon[@"outlineWidthMode"]) {
-        if (!string(mode)) reject("malformed-material");
-        if (![mode isEqual:@"none"]) reject("outline");
-    }
+    const auto outline = modernOutline(mtoon);
     if (mtoon[@"uvAnimationMaskTexture"]) reject("uv-animation");
     for (NSString *key in @[@"uvAnimationScrollXSpeedFactor", @"uvAnimationScrollYSpeedFactor",
                             @"uvAnimationRotationSpeedFactor"]) {
@@ -1267,11 +1343,11 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
     const auto matcap = clamped(factor(mtoon, @"matcapFactor", {1.0, 1.0, 1.0}));
     const auto rim = clamped(factor(mtoon, @"parametricRimColorFactor", {0.0, 0.0, 0.0}));
 
-    const std::array<NSDictionary *, 7> infos{
+    const std::array<NSDictionary *, textureSlotParameters.size()> infos{
         textureInfo(pbr, @"baseColorTexture"), textureInfo(mtoon, @"shadeMultiplyTexture"),
         textureInfo(mtoon, @"shadingShiftTexture"), textureInfo(material, @"emissiveTexture"),
         textureInfo(mtoon, @"rimMultiplyTexture"), textureInfo(mtoon, @"matcapTexture"),
-        textureInfo(material, @"normalTexture")
+        textureInfo(material, @"normalTexture"), textureInfo(mtoon, @"outlineWidthMultiplyTexture")
     };
     const auto info = [&infos](TextureSlot slot) { return infos[static_cast<size_t>(slot)]; };
     std::array<UvTransform, infos.size()> transforms;
@@ -1279,14 +1355,15 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
         const auto slot = static_cast<TextureSlot>(i);
         if (infos[i]) transforms[i] = checkTextureInfo(infos[i], slot != TextureSlot::Matcap).value_or(UvTransform{});
     }
-    if (NSDictionary *outline = textureInfo(mtoon, @"outlineWidthMultiplyTexture")) checkTextureInfo(outline, false);
-    const auto &main = transforms[static_cast<size_t>(TextureSlot::BaseColor)];
+    const bool hasMain = info(TextureSlot::BaseColor) || info(TextureSlot::ShadeMultiply) ||
+        info(TextureSlot::ShadingShift) || info(TextureSlot::RimMultiply) || info(TextureSlot::Normal);
+    const auto &main = transforms[static_cast<size_t>(hasMain ? TextureSlot::BaseColor : TextureSlot::OutlineWidth)];
     std::map<UvSlot, UvBaseline> uv;
     for (size_t i = 0; i < infos.size(); ++i) {
-        if (infos[i] && usesMainUv(static_cast<TextureSlot>(i))) {
-            if (!transforms[i].matches(main)) reject("texture-transform");
-            uv.try_emplace(UvSlot::BaseColor, UvBaseline{main, UvScope::All});
-        }
+        const auto slot = static_cast<TextureSlot>(i);
+        if (!infos[i] || !usesMainUv(slot) || (slot == TextureSlot::OutlineWidth && !outline)) continue;
+        if (!transforms[i].matches(main)) reject("texture-transform");
+        uv.try_emplace(UvSlot::BaseColor, UvBaseline{main, UvScope::All});
     }
     if (info(TextureSlot::Normal)) checkNormalUv(main, UvScope::All, uvBinds);
     if (info(TextureSlot::Emissive)) {
@@ -1294,7 +1371,14 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
     }
     std::vector<TextureBinding> bindings;
     for (size_t i = 0; i < infos.size(); ++i) {
-        if (infos[i]) bindings.push_back(resolveTexture(root, static_cast<TextureSlot>(i), infos[i], bin, images));
+        if (!infos[i]) continue;
+        const auto slot = static_cast<TextureSlot>(i);
+        if (slot == TextureSlot::OutlineWidth && !outline) {
+            std::map<NSUInteger, ImageBytes> unused;
+            resolveTexture(root, slot, infos[i], bin, unused);
+        } else {
+            bindings.push_back(resolveTexture(root, slot, infos[i], bin, images));
+        }
     }
     checkGeometry(root, index, info(TextureSlot::BaseColor) || info(TextureSlot::Emissive) ||
                   info(TextureSlot::Normal));
@@ -1310,7 +1394,7 @@ inline CustomMaterial planMaterial(NSDictionary *root, NSUInteger index, NSDicti
         info(TextureSlot::Matcap) ? 1.0 : 0.0};
     return {index, *label, variant, maskThreshold(variant, cutoff), doubleSided,
         uniforms(color, shade, emission, matcap, rim, shading, rimParams, normalScale, uv),
-        std::move(bindings), std::move(uv)};
+        std::move(bindings), std::move(uv), outline, {}};
 }
 
 inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger materialIndex, NSDictionary *material,
@@ -1325,12 +1409,23 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
     if (!label || !descriptor) reject("unlabeled");
 
     NSDictionary *floats = optionalObject(properties, @"floatProperties");
-    for (NSString *key in floats) scalar(floats, key, 0.0);
+    static NSSet *outlineScalars = [NSSet setWithArray:@[
+        @"_OutlineWidthMode", @"_OutlineWidth", @"_OutlineScaledMaxDistance", @"_OutlineColorMode",
+        @"_OutlineLightingMix", @"_OutlineCullMode"
+    ]];
+    for (NSString *key in floats) {
+        if (![outlineScalars containsObject:key]) scalar(floats, key, 0.0);
+    }
     NSDictionary *vectors = optionalObject(properties, @"vectorProperties");
     for (NSString *key in vectors) {
         const auto channel = bindChannel(key, true);
         NSArray *values = array(vectors[key]);
-        if (!(channel ? customLegacyVector(values, *channel) : vectorValue(values, 4))) reject("malformed-material");
+        if (channel == Channel::Outline) {
+            const auto color = vectorValue(values, 4);
+            if (!color || !std::all_of(color->begin(), color->begin() + 3, normalized)) reject("malformed-material");
+        } else if (!(channel ? customLegacyVector(values, *channel) : vectorValue(values, 4))) {
+            reject("malformed-material");
+        }
     }
     NSDictionary *textures = optionalObject(properties, @"textureProperties");
     for (NSString *key in textures) scalar(textures, key, 0.0);
@@ -1354,10 +1449,7 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
     const double cull = scalar(floats, @"_CullMode", 2.0);
     if (cull != 0.0 && cull != 2.0) reject("cull-mode");
     NSDictionary *pbr = checkMaterialFeatures(material, extensions);
-    if (scalar(floats, @"_OutlineWidthMode", 0.0) != 0.0 ||
-            [keywords[@"MTOON_OUTLINE_WIDTH_WORLD"] boolValue] || [keywords[@"MTOON_OUTLINE_WIDTH_SCREEN"] boolValue]) {
-        reject("outline");
-    }
+    const auto outline = legacyOutline(floats, vectors, keywords);
     if (textures[@"_UvAnimMaskTexture"]) reject("uv-animation");
     for (NSString *key in @[@"_UvAnimScrollX", @"_UvAnimScrollY", @"_UvAnimRotation"]) {
         if (scalar(floats, key, 0.0) != 0.0) reject("uv-animation");
@@ -1382,10 +1474,10 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
         return index(fallback[@"index"], intLimit) == textureIndex ? fallback : @{@"index": authored};
     };
     // _BumpMap wins; a core normalTexture is the fallback when it is absent.
-    const std::array<NSDictionary *, 7> infos{
+    const std::array<NSDictionary *, textureSlotParameters.size()> infos{
         selected(@"_MainTex", gltfBase), selected(@"_ShadeTexture"), nil,
         selected(@"_EmissionMap", gltfEmission), selected(@"_RimTexture"), selected(@"_SphereAdd"),
-        selected(@"_BumpMap", gltfNormal)
+        selected(@"_BumpMap", gltfNormal), selected(@"_OutlineWidthTexture")
     };
     const auto baseKhr = gltfBase ? checkTextureInfo(gltfBase, true) : std::nullopt;
     const auto validatedEmissionKhr = gltfEmission ? checkTextureInfo(gltfEmission, true) : std::nullopt;
@@ -1409,7 +1501,8 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
     const bool independentEmission = emissionKhr || legacyEmission || std::any_of(uvBinds.begin(), uvBinds.end(),
         [](const UvBind &bind) { return bind.scope == UvScope::Emission; });
     std::map<UvSlot, UvBaseline> uv;
-    if (baseInfo || info(TextureSlot::ShadeMultiply) || info(TextureSlot::RimMultiply) || info(TextureSlot::Normal)) {
+    if (baseInfo || info(TextureSlot::ShadeMultiply) || info(TextureSlot::RimMultiply) ||
+            info(TextureSlot::Normal) || (outline && info(TextureSlot::OutlineWidth))) {
         uv.emplace(UvSlot::BaseColor, UvBaseline{main, UvScope::Main});
     }
     if (emissionInfo) {
@@ -1419,7 +1512,14 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
     if (info(TextureSlot::Normal)) checkNormalUv(main, UvScope::Main, uvBinds);
     std::vector<TextureBinding> bindings;
     for (size_t i = 0; i < infos.size(); ++i) {
-        if (infos[i]) bindings.push_back(resolveTexture(root, static_cast<TextureSlot>(i), infos[i], bin, images));
+        if (!infos[i]) continue;
+        const auto slot = static_cast<TextureSlot>(i);
+        if (slot == TextureSlot::OutlineWidth && !outline) {
+            std::map<NSUInteger, ImageBytes> unused;
+            resolveTexture(root, slot, infos[i], bin, unused);
+        } else {
+            bindings.push_back(resolveTexture(root, slot, infos[i], bin, images));
+        }
     }
     const auto pinsUv0 = [gltfTextures](NSDictionary *row) {
         const auto textureIndex = index(row[@"index"], gltfTextures.count);
@@ -1443,7 +1543,7 @@ inline CustomMaterial planLegacyMaterial(NSDictionary *root, NSUInteger material
         {lighting.shift, lighting.toony, 0.0, lighting.gi},
         {lighting.rimPower, lighting.rimLift, lighting.rimMix, hasMatcap}, normalScale, uv);
     return {materialIndex, *label, variant, maskThreshold(variant, scalar(floats, @"_Cutoff", 0.5)), cull == 0.0,
-        std::move(staged), std::move(bindings), std::move(uv)};
+        std::move(staged), std::move(bindings), std::move(uv), outline, {}};
 }
 
 } // namespace swap_detail
@@ -1463,6 +1563,7 @@ inline SwapPlan planCustomSwap(NSDictionary *root, const Descriptor &descriptor,
         for (const auto &bind : binds) uvBinds[bind.materialIndex].push_back(bind);
     }
     SwapPlan plan;
+    plan.sourceMaterialCount = materials.count;
     for (NSUInteger index = 0; index < materials.count; ++index) {
         try {
             if (modelReason) swap_detail::reject(modelReason);
@@ -1489,6 +1590,296 @@ inline SwapPlan planCustomSwap(NSDictionary *root, const Descriptor &descriptor,
     }
     return plan;
 }
+
+// The source plan remains indexed by authored materials. Candidate metadata is local to the load.
+struct OutlinePair {
+    size_t sourcePrimitive;
+    size_t outlinePrimitive;
+    NSUInteger material;
+};
+
+struct OutlineMesh {
+    size_t morphTargets;
+    size_t primitiveCount;
+    std::vector<OutlinePair> pairs;
+};
+
+struct AugmentedOutline {
+    NSDictionary *root = nil;
+    std::map<NSUInteger, OutlineMesh> meshes;
+    std::map<std::string, NSUInteger> nodeMeshes;
+    SwapPlan plan;
+    uint64_t addedBytes = 0;
+};
+
+inline constexpr uint64_t addedGeometryBudgetBytes = 32ull * 1024ull * 1024ull;
+inline constexpr uint64_t maximumJsonBytes = 16ull * 1024ull * 1024ull;
+inline constexpr uint64_t maximumGlbBytes = 80ull * 1024ull * 1024ull;
+inline constexpr size_t maximumMorphTargets = 256;
+inline constexpr uint64_t glbHeaderBytes = 20;
+
+inline uint32_t readGlbWord(const uint8_t *bytes) {
+    uint32_t value;
+    std::memcpy(&value, bytes, sizeof(value));
+    return CFSwapInt32LittleToHost(value);
+}
+
+inline bool fitsByteBudget(uint64_t used, uint64_t extra, uint64_t limit) {
+    return used <= limit && extra <= limit - used;
+}
+
+inline NSData *replaceGlbJson(NSData *source, NSData *json) {
+    const uint64_t jsonLength = json.length;
+    if (source.length < glbHeaderBytes || source.length > maximumGlbBytes ||
+            !json || jsonLength == 0 || jsonLength > maximumJsonBytes) return nil;
+    const uint64_t padded = (jsonLength + 3) & ~3ull;
+    const auto *bytes = static_cast<const uint8_t *>(source.bytes);
+    const uint64_t declared = readGlbWord(bytes + 8);
+    const uint64_t remainderOffset = glbHeaderBytes + readGlbWord(bytes + 12);
+    if (readGlbWord(bytes) != 0x46546c67 || readGlbWord(bytes + 4) != 2 ||
+            readGlbWord(bytes + 16) != 0x4e4f534a || declared > source.length ||
+            remainderOffset > declared || (remainderOffset & 3)) return nil;
+    const uint64_t remainderLength = declared - remainderOffset;
+    const uint64_t size = glbHeaderBytes + padded + remainderLength;
+    if (padded > maximumJsonBytes || size > maximumGlbBytes) return nil;
+    // Validate every chunk before relocating the complete declared remainder, including unknown chunks.
+    for (uint64_t offset = remainderOffset; offset < declared;) {
+        if (declared - offset < 8) return nil;
+        const uint64_t length = readGlbWord(bytes + offset);
+        if ((length & 3) || length > declared - offset - 8) return nil;
+        offset += length + 8;
+    }
+    auto *out = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(size)));
+    if (!out) return nil;
+    std::memcpy(out, bytes, glbHeaderBytes);
+    const uint32_t totalWord = CFSwapInt32HostToLittle(static_cast<uint32_t>(size));
+    const uint32_t jsonWord = CFSwapInt32HostToLittle(static_cast<uint32_t>(padded));
+    std::memcpy(out + 8, &totalWord, sizeof(totalWord));
+    std::memcpy(out + 12, &jsonWord, sizeof(jsonWord));
+    std::memset(out + glbHeaderBytes, ' ', padded);
+    std::memcpy(out + glbHeaderBytes, json.bytes, jsonLength);
+    std::memcpy(out + glbHeaderBytes + padded, bytes + remainderOffset, remainderLength);
+    return [NSData dataWithBytesNoCopy:out length:size freeWhenDone:YES];
+}
+
+namespace swap_detail {
+
+inline std::string uniqueOutlineLabel(std::set<std::string> &used, const std::string &stem) {
+    std::string label = stem;
+    for (size_t suffix = 1; !used.insert(label).second; ++suffix) label = stem + "_" + std::to_string(suffix);
+    return label;
+}
+
+inline void addOutlineJsonBytes(uint64_t &total, uint64_t count, id value) {
+    if (count == 0) return;
+    @autoreleasepool {
+        NSData *encoded = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+        if (!encoded || count > (maximumJsonBytes - total) / (encoded.length + 1)) reject("outline-json-budget");
+        total += count * (encoded.length + 1);
+    }
+}
+
+inline void addOutlineBytes(uint64_t &total, uint64_t count, uint64_t stride) {
+    if (stride == 0 || count > (addedGeometryBudgetBytes - total) / stride) reject("outline-geometry-budget");
+    total += count * stride;
+}
+
+inline uint64_t outlineAccessorCount(NSArray *accessors, id value) {
+    const auto accessor = index(value, accessors.count);
+    const auto count = accessor ? byteSize(dictionary(accessors[*accessor])[@"count"]) : std::nullopt;
+    if (!count || *count == 0) reject("invalid-attribute");
+    return *count;
+}
+
+inline void countOutlinePrimitive(uint64_t &bytes, NSDictionary *primitive, NSArray *accessors, size_t targetCount) {
+    NSDictionary *attributes = dictionary(primitive[@"attributes"]);
+    const uint64_t vertices = outlineAccessorCount(accessors, attributes[@"POSITION"]);
+    const uint64_t indices = primitive[@"indices"] ? outlineAccessorCount(accessors, primitive[@"indices"]) : vertices;
+    for (id key in attributes) {
+        if (outlineAccessorCount(accessors, attributes[key]) != vertices) reject("invalid-attribute");
+    }
+    for (id row in array(primitive[@"targets"])) {
+        NSDictionary *target = dictionary(row);
+        if (!target) reject("outline-morph-layout");
+        for (id key in target) {
+            if (outlineAccessorCount(accessors, target[key]) != vertices) reject("invalid-attribute");
+        }
+    }
+    // Reserve expanded vec4 attributes, generated tangent frames and worst-case 32-bit indices.
+    addOutlineBytes(bytes, vertices, (static_cast<uint64_t>(attributes.count) + 1) * 16);
+    addOutlineBytes(bytes, indices, 4);
+    if (targetCount != 0) addOutlineBytes(bytes, vertices, targetCount * 24);
+}
+
+inline void checkOutlineWeights(id weights, size_t targets) {
+    if (!weights) return;
+    NSArray *values = array(weights);
+    if (!values || values.count != targets) reject("outline-morph-layout");
+    for (id value in values) if (!number(value)) reject("outline-morph-layout");
+}
+
+} // namespace swap_detail
+
+inline AugmentedOutline augmentOutline(NSDictionary *source, const SwapPlan &plan) {
+    using namespace swap_detail;
+    // Production always supplies the pristine prepared tree. Guard against passing a previous candidate.
+    if (array(source[@"materials"]).count != plan.sourceMaterialCount) reject("outline-mode");
+    auto *root = (NSMutableDictionary *)copyJsonContainers(source);
+    NSMutableArray *materials = root[@"materials"];
+    NSMutableArray *meshes = root[@"meshes"];
+    NSArray *nodes = array(root[@"nodes"]);
+    NSArray *accessors = array(root[@"accessors"]);
+    AugmentedOutline result{root, {}, {}, plan};
+    std::set<std::string> usedMaterials, usedNodes;
+    std::map<std::string, size_t> nodeNameCounts;
+    std::map<NSUInteger, std::vector<NSUInteger>> nodesByMesh;
+    for (id row in materials) {
+        usedMaterials.emplace(string(dictionary(row)[@"name"]).UTF8String ?: "");
+    }
+    for (NSUInteger node = 0; node < nodes.count; ++node) {
+        NSDictionary *row = dictionary(nodes[node]);
+        const auto mesh = index(row[@"mesh"], meshes.count);
+        if (mesh) nodesByMesh[*mesh].push_back(node);
+        const std::string name = string(row[@"name"]).UTF8String ?: "";
+        usedNodes.insert(name);
+        ++nodeNameCounts[name];
+    }
+    std::map<NSUInteger, NSUInteger> syntheticMaterials;
+    uint64_t addedJsonBytes = 0;
+    const NSUInteger originalMeshCount = meshes.count;
+    for (NSUInteger mesh = 0; mesh < originalMeshCount; ++mesh) {
+        NSMutableDictionary *row = meshes[mesh];
+        NSArray *primitives = array(dictionary(row)[@"primitives"]);
+        std::vector<OutlinePair> pairs;
+        for (NSUInteger i = 0; i < primitives.count; ++i) {
+            NSDictionary *primitive = dictionary(primitives[i]);
+            const auto materialIndex = index(primitive[@"material"], array(source[@"materials"]).count);
+            if (!materialIndex) continue;
+            const auto material = result.plan.eligible.find(*materialIndex);
+            if (material == result.plan.eligible.end() || !material->second.outline) continue;
+            pairs.push_back({i, primitives.count + pairs.size(), *materialIndex});
+        }
+        if (pairs.empty()) continue;
+        const auto firstPrimitive = dictionary(primitives[0]);
+        const size_t targets = array(firstPrimitive[@"targets"]).count;
+        if (targets > maximumMorphTargets) reject("outline-morph-layout");
+        for (id raw in primitives) {
+            NSDictionary *primitive = dictionary(raw);
+            NSArray *morphs = array(primitive[@"targets"]);
+            if (!primitive || (primitive[@"targets"] && !morphs) || morphs.count != targets) reject("outline-morph-layout");
+            const auto materialIndex = index(primitive[@"material"], materials.count);
+            if (materialIndex && dictionary(dictionary(materials[*materialIndex])[@"extensions"])[@"KHR_materials_unlit"]) {
+                for (id morph in morphs) if (dictionary(morph)[@"NORMAL"]) reject("outline-morph-layout");
+            }
+        }
+        checkOutlineWeights(row[@"weights"], targets);
+        if (targets && !row[@"weights"]) {
+            NSMutableArray *weights = [NSMutableArray arrayWithCapacity:targets];
+            for (size_t i = 0; i < targets; ++i) [weights addObject:@0];
+            row[@"weights"] = weights;
+        }
+
+        const auto &references = nodesByMesh[mesh];
+        const size_t copies = std::max<size_t>(1, references.size());
+        uint64_t shellBytes = 0;
+        NSMutableArray *expanded = [primitives mutableCopy];
+        for (const auto &pair : pairs) {
+            NSDictionary *primitive = primitives[pair.sourcePrimitive];
+            countOutlinePrimitive(shellBytes, primitive, accessors, targets);
+            auto [synthetic, inserted] = syntheticMaterials.try_emplace(pair.material, materials.count);
+            if (inserted) {
+                auto &planned = result.plan.eligible.at(pair.material);
+                planned.outlineLabel = uniqueOutlineLabel(usedMaterials, "__mlc_vrm_outline_" + std::to_string(pair.material));
+                NSMutableDictionary *shell = [materials[pair.material] mutableCopy];
+                shell[@"name"] = @(planned.outlineLabel.c_str());
+                addOutlineJsonBytes(addedJsonBytes, 1, shell);
+                [materials addObject:shell];
+            }
+            NSMutableDictionary *shell = [primitive mutableCopy];
+            shell[@"material"] = @(synthetic->second);
+            addOutlineJsonBytes(addedJsonBytes, 1, shell);
+            [expanded addObject:shell];
+        }
+        addOutlineBytes(result.addedBytes, copies, shellBytes);
+        if (targets && copies > 1) {
+            uint64_t originalBytes = 0;
+            for (NSDictionary *primitive in primitives) countOutlinePrimitive(originalBytes, primitive, accessors, targets);
+            addOutlineBytes(result.addedBytes, copies - 1, originalBytes);
+        }
+
+        row[@"primitives"] = expanded;
+        if (targets) addOutlineJsonBytes(addedJsonBytes, copies - 1, row);
+        const OutlineMesh layout{targets, expanded.count, std::move(pairs)};
+        result.meshes.emplace(mesh, layout);
+        for (size_t instance = 0; instance < references.size(); ++instance) {
+            const auto nodeIndex = references[instance];
+            NSMutableDictionary *node = nodes[nodeIndex];
+            checkOutlineWeights(node[@"weights"], targets);
+            NSUInteger targetMesh = mesh;
+            if (instance > 0 && targets) {
+                targetMesh = meshes.count;
+                [meshes addObject:[row mutableCopy]];
+                node[@"mesh"] = @(targetMesh);
+                result.meshes.emplace(targetMesh, layout);
+            }
+            auto nodeLabel = utf8Bytes(string(node[@"name"]));
+            if (nodeLabel.empty() || nodeLabel.find('\0') != std::string::npos || nodeNameCounts[nodeLabel] != 1) {
+                nodeLabel = uniqueOutlineLabel(usedNodes, "__mlc_vrm_outline_node_" + std::to_string(nodeIndex));
+                node[@"name"] = @(nodeLabel.c_str());
+            }
+            result.nodeMeshes.emplace(std::move(nodeLabel), targetMesh);
+        }
+    }
+    return result;
+}
+
+enum class CandidateStep {
+    Serialize, CreateAsset, LoadResources, MatchPrimitives, LoadMaterial, UploadTexture,
+    CreateSurface, CreateOutline, CreateExpressions, AssignMaterial, AssignBlendOrder, ValidateBinding, InsertScene
+};
+
+struct CandidateFault {
+    std::optional<CandidateStep> step;
+    size_t index = 0;
+
+    void check(CandidateStep stage, size_t current = 0) const {
+        if (step == stage && index == current) throw swap_detail::Rejection{"candidate fault"};
+    }
+};
+
+template<typename Augmented, typename Original>
+inline bool loadWithOutlineFallback(bool hasOutline, Augmented augmented, Original original) {
+    if (hasOutline) {
+        try {
+            if (augmented()) return true;
+        } catch (...) {
+            // Candidate-local resources have unwound before the original asset is loaded.
+        }
+    }
+    return original();
+}
+
+template<typename DropRuntime, typename DropAsset, typename DropResources>
+class CandidateCleanup {
+public:
+    CandidateCleanup(DropRuntime dropRuntime, DropAsset dropAsset, DropResources dropResources)
+        : runtime(dropRuntime), asset(dropAsset), resources(dropResources) {}
+    CandidateCleanup(const CandidateCleanup &) = delete;
+    CandidateCleanup &operator=(const CandidateCleanup &) = delete;
+    ~CandidateCleanup() {
+        if (!armed) return;
+        runtime();
+        asset();
+        resources();
+    }
+    void publish() { armed = false; }
+
+private:
+    DropRuntime runtime;
+    DropAsset asset;
+    DropResources resources;
+    bool armed = true;
+};
 
 class Runtime {
     struct Delta {
@@ -1670,7 +2061,8 @@ class Runtime {
 
         bool legacy;
 
-        CustomGroup(const CustomMaterial &custom, const std::vector<Writer *> &writers, bool legacy)
+        CustomGroup(const CustomMaterial &custom, const std::vector<Writer *> &writers,
+                    const std::vector<Writer *> *outlineWriters, bool legacy)
             : legacy(legacy) {
             for (Writer *writer : writers) {
                 instances.push_back({writer, false, false, {}, {}, {}, true, {}});
@@ -1678,6 +2070,13 @@ class Runtime {
             for (Channel channel : customChannels) {
                 const auto &values = custom.uniforms.at(customParameter(channel));
                 bases.emplace(channel, std::vector<double>(values.begin(), values.end()));
+            }
+            if (custom.outline && outlineWriters) {
+                for (Writer *writer : *outlineWriters) {
+                    instances.push_back({writer, false, false, {}, {}, {}, true, {}});
+                }
+                const auto &color = custom.outline->color;
+                bases.emplace(Channel::Outline, std::vector<double>(color.begin(), color.end()));
             }
             const bool hasBaseTexture = std::any_of(custom.textures.begin(), custom.textures.end(),
                 [](const TextureBinding &binding) { return binding.slot == TextureSlot::BaseColor; });
@@ -1695,7 +2094,10 @@ class Runtime {
             }
             // Seed change suppression with the staged uniforms; nothing is written at load.
             for (auto &instance : instances) {
-                for (const auto &base : bases) instance.lastVectors[customParameter(base.first)] = customValue(base.first, base.second, legacy);
+                for (const auto &[channel, values] : bases) {
+                    const char *name = customParameter(channel);
+                    if (channel != Channel::Outline || instance.writer->hasParameter(name)) instance.lastVectors[name] = customValue(channel, values, legacy);
+                }
             }
             for (const auto &state : uv) {
                 for (size_t index : state.matches) instances[index].lastMatrices[state.slot] = state.customNeutral;
@@ -1711,19 +2113,27 @@ class Runtime {
                 for (size_t i = 0; i < sum.size(); ++i) sum[i] += *weight * delta.components[i];
                 active.insert(delta.expression);
             }
-            for (Channel channel : customChannels) {
+            for (Channel channel : expressionChannels) {
+                const auto base = bases.find(channel);
+                if (base == bases.end()) continue;
                 const auto sum = sums.find(channel);
-                const auto &values = sum == sums.end() ? bases.at(channel) : sum->second;
+                const auto &values = sum == sums.end() ? base->second : sum->second;
                 const auto value = customValue(channel, values, legacy);
-                for (auto &instance : instances) instance.writeVector(customParameter(channel), value, values.size());
+                const char *name = customParameter(channel);
+                for (auto &instance : instances) {
+                    if (instance.lastVectors.count(name)) instance.writeVector(name, value, values.size());
+                }
             }
             for (const auto &state : uv) state.apply(weights, active, instances);
         }
     };
 
-    // outlineColor is intentionally absent: custom MToon renders without outlines.
     static constexpr std::array customChannels{
         Channel::Color, Channel::Shade, Channel::Emission, Channel::Rim, Channel::Matcap
+    };
+
+    static constexpr std::array expressionChannels{
+        Channel::Color, Channel::Shade, Channel::Emission, Channel::Rim, Channel::Matcap, Channel::Outline
     };
 
     static const char *customParameter(Channel channel) {
@@ -1733,7 +2143,7 @@ class Runtime {
             case Channel::Emission: return "emissiveFactor";
             case Channel::Rim: return "parametricRimColorFactor";
             case Channel::Matcap: return "matcapFactor";
-            case Channel::Outline: break;
+            case Channel::Outline: return "outlineColorFactor";
         }
         return "";
     }
@@ -1771,7 +2181,9 @@ public:
             const auto matches = customByLabel.find(entry.second);
             if (custom == customMaterials.end() || custom->second.label != entry.second ||
                     matches == customByLabel.end()) continue;
-            customByIndex[entry.first].emplace_back(custom->second, matches->second, _legacyCustom);
+            const auto outlines = customByLabel.find(custom->second.outlineLabel);
+            customByIndex[entry.first].emplace_back(custom->second, matches->second,
+                outlines == customByLabel.end() ? nullptr : &outlines->second, _legacyCustom);
         }
         std::map<NSUInteger, std::vector<Group>> byIndex;
         for (const auto &entry : labels) {

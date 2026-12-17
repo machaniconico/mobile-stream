@@ -133,6 +133,7 @@ internal interface VrmMaterialWriter {
     val masked: Boolean
     // Custom MToon instances report UNLIT, so the writer mode is explicit instead of inferred.
     val mode: VrmWriterMode get() = VrmWriterMode.UBERSHADER
+    val outline: Boolean get() = false
     fun hasParameter(name: String): Boolean
     fun setMatrix(name: String, values: FloatArray)
     fun setScalar(name: String, value: Float)
@@ -504,6 +505,7 @@ internal object AndroidVrmMtoon {
 
     fun customLegacyVector(values: JSONArray?, channel: VrmMaterialChannel): List<Double>? {
         val target = legacyVector(values, channel) ?: return null
+        if (channel == VrmMaterialChannel.OUTLINE) return target.map { srgbToLinear(it.sat()) }
         if (channel != VrmMaterialChannel.RIM && channel != VrmMaterialChannel.EMISSION) return target
         return target.map { srgbToLinear(it.coerceAtLeast(0.0)) }.takeIf { it.all(Double::isFiniteFloat) }
     }
@@ -615,8 +617,13 @@ internal class VrmMaterialRuntime(
     private class CustomGroup(
         custom: MtoonCustomMaterial, val instances: List<Instance>, private val legacy: Boolean
     ) {
-        val bases: Map<VrmMaterialChannel, List<Double>> = customChannels.associateWith { channel ->
-            custom.uniforms.getValue(customParameter(channel)).map(Float::toDouble)
+        private val channelInstances = customChannels.associateWith { channel ->
+            if (channel == VrmMaterialChannel.OUTLINE) instances.filter { it.writer.outline } else instances
+        }.filterValues { it.isNotEmpty() }
+        val bases = channelInstances.keys.associateWith { channel ->
+            val values = if (channel == VrmMaterialChannel.OUTLINE) checkNotNull(custom.outline).color
+                else custom.uniforms.getValue(customParameter(channel)).map(Float::toDouble)
+            values
         }
         val uv = custom.uvBaselines.mapNotNull { (slot, baseline) ->
             val matches = instances.filter { it.writer.hasParameter(slot.parameter) }
@@ -630,8 +637,10 @@ internal class VrmMaterialRuntime(
         val deltas = mutableListOf<Delta>()
 
         fun seed() {
-            for (instance in instances) {
-                for ((channel, base) in bases) instance.lastVectors[customParameter(channel)] = clampCustom(channel, base, legacy)
+            for ((channel, matches) in channelInstances) {
+                val parameter = customParameter(channel)
+                val baseline = clampCustom(channel, bases.getValue(channel), legacy)
+                for (instance in matches) instance.lastVectors[parameter] = baseline
             }
             for ((_, state) in uv) {
                 for (instance in state.instances) instance.lastMatrices[state.slot] = state.customNeutral
@@ -646,9 +655,9 @@ internal class VrmMaterialRuntime(
                 for (index in sum.indices) sum[index] += weight * delta[index]
                 active.add(name)
             }
-            for (channel in customChannels) {
+            for ((channel, matches) in channelInstances) {
                 val value = clampCustom(channel, sums[channel] ?: bases.getValue(channel), legacy)
-                for (instance in instances) instance.writeVector(customParameter(channel), value)
+                for (instance in matches) instance.writeVector(customParameter(channel), value)
             }
             for ((_, state) in uv) state.apply(weights, active)
         }
@@ -840,10 +849,9 @@ internal class VrmMaterialRuntime(
     }
 
     private companion object {
-        // outlineColor is intentionally absent: custom MToon renders without outlines.
         val customChannels = listOf(
             VrmMaterialChannel.COLOR, VrmMaterialChannel.SHADE, VrmMaterialChannel.EMISSION,
-            VrmMaterialChannel.RIM, VrmMaterialChannel.MATCAP
+            VrmMaterialChannel.RIM, VrmMaterialChannel.MATCAP, VrmMaterialChannel.OUTLINE
         )
 
         fun customParameter(channel: VrmMaterialChannel): String = when (channel) {
@@ -852,7 +860,7 @@ internal class VrmMaterialRuntime(
             VrmMaterialChannel.EMISSION -> "emissiveFactor"
             VrmMaterialChannel.RIM -> "parametricRimColorFactor"
             VrmMaterialChannel.MATCAP -> "matcapFactor"
-            VrmMaterialChannel.OUTLINE -> error("Custom MToon has no outline parameter")
+            VrmMaterialChannel.OUTLINE -> "outlineColorFactor"
         }
 
         fun clampCustom(channel: VrmMaterialChannel, value: List<Double>, legacy: Boolean): List<Float> =
@@ -905,7 +913,17 @@ internal fun normalizeExpressionName(rawName: String): String {
 internal enum class MtoonVariant(val asset: String) {
     OPAQUE("materials/vrm_mtoon_opaque.filamat"),
     MASKED("materials/vrm_mtoon_masked.filamat"),
-    FADE("materials/vrm_mtoon_fade.filamat")
+    FADE("materials/vrm_mtoon_fade.filamat"),
+    OUTLINE_OPAQUE("materials/vrm_mtoon_outline_opaque.filamat"),
+    OUTLINE_MASKED("materials/vrm_mtoon_outline_masked.filamat"),
+    OUTLINE_FADE("materials/vrm_mtoon_outline_fade.filamat");
+
+    fun outlineVariant(): MtoonVariant = when (this) {
+        OPAQUE -> OUTLINE_OPAQUE
+        MASKED -> OUTLINE_MASKED
+        FADE -> OUTLINE_FADE
+        else -> error("Expected a surface material")
+    }
 }
 
 internal enum class MtoonTextureSlot(val parameter: String, val srgb: Boolean) {
@@ -915,7 +933,13 @@ internal enum class MtoonTextureSlot(val parameter: String, val srgb: Boolean) {
     EMISSIVE("emissiveMap", true),
     RIM_MULTIPLY("rimMultiplyMap", true),
     MATCAP("matcapMap", true),
-    NORMAL("normalMap", false)
+    NORMAL("normalMap", false),
+    OUTLINE_WIDTH("outlineWidthMultiplyMap", false);
+
+    companion object {
+        val surface = listOf(BASE_COLOR, SHADE_MULTIPLY, SHADING_SHIFT, EMISSIVE, RIM_MULTIPLY, MATCAP, NORMAL)
+        val outline = surface + OUTLINE_WIDTH
+    }
 }
 
 // Names intentionally match Filament's TextureSampler enums.
@@ -946,6 +970,24 @@ internal class MtoonImageBytes(
 
 internal class GlbBin(val bytes: ByteArray, val offset: Int, val length: Int)
 
+internal data class MtoonOutline(
+    val width: Double,
+    val screen: Boolean,
+    val legacy: Boolean,
+    val maxDistance: Double,
+    val color: List<Double>,
+    val mix: Double
+) {
+    fun uniforms(): Map<String, FloatArray> = mapOf(
+        "outlineColorFactor" to color.map(Double::toFloat).toFloatArray(),
+        "outlineLightingMixFactor" to floatArrayOf(mix.toFloat()),
+        "outlineWidthFactor" to floatArrayOf(width.toFloat()),
+        "outlineScreenMode" to floatArrayOf(if (screen) 1f else 0f),
+        "outlineLegacy" to floatArrayOf(if (legacy) 1f else 0f),
+        "outlineScaledMaxDistance" to floatArrayOf(maxDistance.toFloat())
+    )
+}
+
 internal class MtoonCustomMaterial(
     val materialIndex: Int,
     val label: String,
@@ -954,7 +996,8 @@ internal class MtoonCustomMaterial(
     val doubleSided: Boolean,
     val uniforms: Map<String, FloatArray>,
     val textures: List<MtoonTextureBinding>,
-    val uvBaselines: Map<UvSlot, UvBaseline>
+    val uvBaselines: Map<UvSlot, UvBaseline>,
+    val outline: MtoonOutline? = null
 )
 
 internal class MtoonSwapPlan(
@@ -962,6 +1005,9 @@ internal class MtoonSwapPlan(
     val rejected: Map<Int, String>,
     val images: Map<Int, MtoonImageBytes>
 ) {
+    fun surfaceOnly(): MtoonSwapPlan =
+        MtoonSwapPlan(eligible.filterValues { it.outline == null }, rejected, images)
+
     /** Unique GPU textures keyed by (image, sRGB); the value is whether any use samples mipmaps. */
     fun textureRequests(materials: Collection<MtoonCustomMaterial> = eligible.values): Map<MtoonTextureKey, Boolean> {
         val requests = sortedMapOf<MtoonTextureKey, Boolean>(compareBy({ it.image }, { it.srgb }))
@@ -1025,6 +1071,8 @@ internal object AndroidVrmMtoonSwap {
         if (restored) free()
         return restored
     }
+
+    fun textureBudgetSupported(bytes: Long): Boolean = bytes in 0..TEXTURE_BUDGET_BYTES
 
     fun mipLevels(width: Int, height: Int): Int = 32 - Integer.numberOfLeadingZeros(maxOf(width, height, 1))
 
@@ -1138,11 +1186,7 @@ internal object AndroidVrmMtoonSwap {
             else -> reject("alpha-mode")
         }
         val pbr = checkMaterialFeatures(material, extensions)
-        when (val mode = mtoon.opt("outlineWidthMode")) {
-            null, "none" -> Unit
-            is String -> reject("outline")
-            else -> reject("malformed-material")
-        }
+        val outline = modernOutline(mtoon)
         if (mtoon.has("uvAnimationMaskTexture")) reject("uv-animation")
         for (key in listOf(
             "uvAnimationScrollXSpeedFactor", "uvAnimationScrollYSpeedFactor", "uvAnimationRotationSpeedFactor"
@@ -1173,6 +1217,11 @@ internal object AndroidVrmMtoonSwap {
         val matcap = factor(mtoon, "matcapFactor", listOf(1.0, 1.0, 1.0)).map { it.coerceIn(0.0, 1.0) }
         val rim = factor(mtoon, "parametricRimColorFactor", listOf(0.0, 0.0, 0.0)).map { it.coerceIn(0.0, 1.0) }
 
+        val widthInfo = textureInfo(mtoon, "outlineWidthMultiplyTexture")
+        val widthUv = widthInfo?.let { checkTextureInfo(it, transformable = true) ?: UvTransform() }
+        if (outline == null && widthInfo != null) {
+            resolveTexture(root, MtoonTextureSlot.OUTLINE_WIDTH, widthInfo, bin, mutableMapOf())
+        }
         val infos = linkedMapOf(
             MtoonTextureSlot.BASE_COLOR to textureInfo(pbr, "baseColorTexture"),
             MtoonTextureSlot.SHADE_MULTIPLY to textureInfo(mtoon, "shadeMultiplyTexture"),
@@ -1180,13 +1229,15 @@ internal object AndroidVrmMtoonSwap {
             MtoonTextureSlot.EMISSIVE to textureInfo(material, "emissiveTexture"),
             MtoonTextureSlot.RIM_MULTIPLY to textureInfo(mtoon, "rimMultiplyTexture"),
             MtoonTextureSlot.MATCAP to textureInfo(mtoon, "matcapTexture"),
-            MtoonTextureSlot.NORMAL to textureInfo(material, "normalTexture")
+            MtoonTextureSlot.NORMAL to textureInfo(material, "normalTexture"),
+            MtoonTextureSlot.OUTLINE_WIDTH to widthInfo?.takeIf { outline != null }
         )
         val transforms = infos.mapNotNull { (slot, info) ->
             info?.let { slot to (checkTextureInfo(it, slot != MtoonTextureSlot.MATCAP) ?: UvTransform()) }
         }.toMap()
-        textureInfo(mtoon, "outlineWidthMultiplyTexture")?.let { checkTextureInfo(it, transformable = false) }
-        val main = transforms[MtoonTextureSlot.BASE_COLOR] ?: UvTransform()
+        val main = transforms[MtoonTextureSlot.BASE_COLOR] ?: widthUv?.takeIf {
+            outline != null && transforms.keys.none { slot -> slot.usesMainUv && slot != MtoonTextureSlot.OUTLINE_WIDTH }
+        } ?: UvTransform()
         for ((slot, transform) in transforms) {
             if (slot.usesMainUv && !transform.matches(main)) reject("texture-transform")
         }
@@ -1213,7 +1264,7 @@ internal object AndroidVrmMtoonSwap {
             if (infos[MtoonTextureSlot.MATCAP] != null) 1.0 else 0.0
         )
         return MtoonCustomMaterial(index, label, variant, maskThreshold(variant, cutoff), doubleSided,
-            uniforms(color, shade, emission, matcap, rim, shading, rimParams, normalScale, uv), bindings, uv)
+            uniforms(color, shade, emission, matcap, rim, shading, rimParams, normalScale, uv), bindings, uv, outline)
     }
 
     private fun planLegacyMaterial(
@@ -1233,7 +1284,9 @@ internal object AndroidVrmMtoonSwap {
         if (shader != "VRM/MToon") reject("not-mtoon")
         if (label == null || descriptor == null) reject("unlabeled")
         val floats = optionalObject(properties, "floatProperties") ?: JSONObject()
-        for (key in floats.keys()) scalar(floats, key, 0.0)
+        for (key in floats.keys()) {
+            if (key !in parsedOutlineScalars) scalar(floats, key, 0.0)
+        }
         val vectors = optionalObject(properties, "vectorProperties")
         val colorChannels = mapOf("_Color" to VrmMaterialChannel.COLOR, "_ShadeColor" to VrmMaterialChannel.SHADE,
             "_EmissionColor" to VrmMaterialChannel.EMISSION, "_RimColor" to VrmMaterialChannel.RIM,
@@ -1269,9 +1322,7 @@ internal object AndroidVrmMtoonSwap {
             else -> reject("cull-mode")
         }
         val pbr = checkMaterialFeatures(material, extensions)
-        if (scalar(floats, "_OutlineWidthMode", 0.0) != 0.0 ||
-            listOf("MTOON_OUTLINE_WIDTH_WORLD", "MTOON_OUTLINE_WIDTH_SCREEN").any { keywords?.opt(it) == true }
-        ) reject("outline")
+        val outline = legacyOutline(floats, vectors, keywords)
         if (textures.has("_UvAnimMaskTexture") || listOf("_UvAnimScrollX", "_UvAnimScrollY", "_UvAnimRotation")
                 .any { scalar(floats, it, 0.0) != 0.0 }
         ) reject("uv-animation")
@@ -1295,6 +1346,10 @@ internal object AndroidVrmMtoonSwap {
             return if (index(fallback?.opt("index"), Int.MAX_VALUE) == textureIndex) fallback
                 else JSONObject().put("index", authored)
         }
+        val widthInfo = selected("_OutlineWidthTexture")
+        if (outline == null && widthInfo != null) {
+            resolveTexture(root, MtoonTextureSlot.OUTLINE_WIDTH, widthInfo, bin, mutableMapOf())
+        }
         val infos = linkedMapOf(
             MtoonTextureSlot.BASE_COLOR to selected("_MainTex", gltfBase),
             MtoonTextureSlot.SHADE_MULTIPLY to selected("_ShadeTexture"),
@@ -1302,7 +1357,8 @@ internal object AndroidVrmMtoonSwap {
             MtoonTextureSlot.RIM_MULTIPLY to selected("_RimTexture"),
             MtoonTextureSlot.MATCAP to selected("_SphereAdd"),
             // _BumpMap wins; a core normalTexture is the fallback when it is absent.
-            MtoonTextureSlot.NORMAL to selected("_BumpMap", gltfNormal)
+            MtoonTextureSlot.NORMAL to selected("_BumpMap", gltfNormal),
+            MtoonTextureSlot.OUTLINE_WIDTH to widthInfo?.takeIf { outline != null }
         )
         val baseKhr = gltfBase?.let { checkTextureInfo(it, transformable = true) }
         val emissionKhr = gltfEmission?.let { checkTextureInfo(it, transformable = true) }
@@ -1354,7 +1410,63 @@ internal object AndroidVrmMtoonSwap {
             listOf(lighting.rimPower, lighting.rimLift, lighting.rimMix, if (matcap) 1.0 else 0.0), normalScale, uv
         )
         return MtoonCustomMaterial(index, label, variant, maskThreshold(variant, scalar(floats, "_Cutoff", 0.5)),
-            doubleSided, uniforms, bindings, uv)
+            doubleSided, uniforms, bindings, uv, outline)
+    }
+
+    private fun modernOutline(mtoon: JSONObject): MtoonOutline? {
+        val mode = when (mtoon.opt("outlineWidthMode")) {
+            null, "none" -> 0
+            "worldCoordinates" -> 1
+            "screenCoordinates" -> 2
+            else -> reject("outline-mode")
+        }
+        val width = scalar(mtoon, "outlineWidthFactor", 0.0, "outline-width")
+        if (width < 0.0) reject("outline-width")
+        val color = factor(mtoon, "outlineColorFactor", List(3) { 0.0 })
+        val mix = scalar(mtoon, "outlineLightingMixFactor", 1.0)
+        if (color.any { it !in 0.0..1.0 } || mix !in 0.0..1.0) reject("malformed-material")
+        return if (mode == 0 || width.toFloat() == 0f) null
+            else MtoonOutline(width, mode == 2, false, 1.0, color, mix)
+    }
+
+    private val parsedOutlineScalars = setOf(
+        "_OutlineWidthMode", "_OutlineWidth", "_OutlineScaledMaxDistance", "_OutlineColorMode",
+        "_OutlineLightingMix", "_OutlineCullMode"
+    )
+
+    private fun legacyOutline(floats: JSONObject, vectors: JSONObject?, keywords: JSONObject?): MtoonOutline? {
+        fun resolveMode(
+            key: String, default: Int, first: Pair<String, Int>, second: Pair<String, Int>, reason: String
+        ): Int {
+            val active = listOf(first, second).filter { keywords?.opt(it.first) == true }
+            if (active.size > 1) reject(reason)
+            val inferred = active.singleOrNull()?.second
+            val mode = scalar(floats, key, (inferred ?: default).toDouble(), reason)
+            if (mode != default.toDouble() && mode != first.second.toDouble() && mode != second.second.toDouble()) {
+                reject(reason)
+            }
+            if (inferred != null && mode != inferred.toDouble()) reject(reason)
+            return mode.toInt()
+        }
+        val mode = resolveMode("_OutlineWidthMode", 0,
+            "MTOON_OUTLINE_WIDTH_WORLD" to 1, "MTOON_OUTLINE_WIDTH_SCREEN" to 2, "outline-mode")
+        val colorMode = resolveMode("_OutlineColorMode", 0,
+            "MTOON_OUTLINE_COLOR_FIXED" to 0, "MTOON_OUTLINE_COLOR_MIXED" to 1, "outline-color-mode")
+        val width = scalar(floats, "_OutlineWidth", 0.5, "outline-width")
+        if (width < 0.0) reject("outline-width")
+        val distance = scalar(floats, "_OutlineScaledMaxDistance", 1.0, "outline-distance")
+        val mix = scalar(floats, "_OutlineLightingMix", 1.0)
+        if (mix !in 0.0..1.0) reject("malformed-material")
+        val authoredColor = factor(vectors, "_OutlineColor", List(4) { 0.0 })
+        if (authoredColor.take(3).any { it !in 0.0..1.0 }) reject("malformed-material")
+        val color = AndroidVrmMtoon.customLegacyVector(vectors?.optJSONArray("_OutlineColor"),
+            VrmMaterialChannel.OUTLINE) ?: List(3) { 0.0 }
+        val cull = scalar(floats, "_OutlineCullMode", 1.0, "outline-cull-mode")
+        val normalized = width * if (mode == 2) 0.005 else 0.01
+        if (mode == 0 || normalized.toFloat() == 0f) return null
+        if (mode == 2 && distance.toFloat() <= 0f) reject("outline-distance")
+        if (cull != 1.0) reject("outline-cull-mode")
+        return MtoonOutline(normalized, mode == 2, true, distance, color, if (colorMode == 0) 0.0 else mix)
     }
 
     private fun checkMaterialFeatures(material: JSONObject, extensions: JSONObject?): JSONObject? {
@@ -1523,9 +1635,9 @@ internal object AndroidVrmMtoonSwap {
         return owner.opt(key) as? JSONObject ?: reject("malformed-material")
     }
 
-    private fun scalar(owner: JSONObject, key: String, default: Double): Double {
+    private fun scalar(owner: JSONObject, key: String, default: Double, reason: String = "malformed-material"): Double {
         if (!owner.has(key)) return default
-        return (owner.opt(key) as? Number)?.toDouble()?.takeIf { it.isFiniteFloat() } ?: reject("malformed-material")
+        return (owner.opt(key) as? Number)?.toDouble()?.takeIf { it.isFiniteFloat() } ?: reject(reason)
     }
 
     private fun integer(owner: JSONObject, key: String, default: Int): Int {
