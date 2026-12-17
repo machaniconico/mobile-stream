@@ -1,7 +1,17 @@
 import type { Layer, PixelData } from "ag-psd";
-// @ts-expect-error ag-psd pins pako 2.1.0, which ships without declarations.
-import { deflate as pakoDeflate } from "pako";
-import { LAYERED_RIG_LAYER_IDS, validateLayeredRigPackage } from "../domain/layeredRigPackageContract";
+import { LAYERED_RIG_ERROR_CODES } from "../domain/layeredRigPackageContract";
+import {
+  buildLayeredRigPackage,
+  computeLayeredRigPackageHash,
+  LAYERED_RIG_CANVAS_SIZE as canvasSize,
+  LAYERED_RIG_DEFAULT_MOTION,
+  type LayeredRigAnchors,
+  type LayeredRigPreparedPart,
+  type LayeredRigPreviewImage,
+  type LayeredRigRect
+} from "../domain/layeredRigPackageWriter";
+
+export { createLayeredRigPackageZip, type LayeredRigPackageFile } from "../domain/layeredRigPackageWriter";
 
 export const MAX_PSD_BYTES = 64 * 1024 * 1024;
 
@@ -13,10 +23,8 @@ export const SEE_THROUGH_PSD_LAYER_ORDER = Object.freeze([
 
 type LayerName = (typeof SEE_THROUGH_PSD_LAYER_ORDER)[number];
 type PixelLayer = Layer & { imageData: PixelData };
-type Rect = { x: number; y: number; width: number; height: number };
-type RgbaImage = { width: number; height: number; data: Uint8ClampedArray<ArrayBuffer> };
-type PackageValidation = ReturnType<typeof validateLayeredRigPackage>;
-type ErrorCode = Extract<PackageValidation, { ok: false }>["code"] |
+type PackageErrorCode = (typeof LAYERED_RIG_ERROR_CODES)[number];
+type ErrorCode = PackageErrorCode |
   "E_PSD_TOO_LARGE" | "E_PSD_PARSE_FAILED" | "E_PSD_DIMENSIONS" |
   "E_PSD_INPUT_INVALID" | "E_PSD_LAYERS_INVALID" | "E_PACKAGE_DIGEST";
 
@@ -53,26 +61,7 @@ export function getLayeredRigPsdImportErrorMessage(error: unknown): string {
   return packageErrorMessage;
 }
 
-const canvasSize = 768;
 const paired = new Set<LayerName>(["eyewhite", "irides", "eyebrow", "eyelash"]);
-const motion: Partial<Record<LayerName, [number, number]>> = {
-  "back hair": [0.38, 0.08],
-  neck: [0.28, 0],
-  ears: [1, 0.1],
-  face: [1, 0.28],
-  nose: [1, 0.72],
-  mouth: [1, 0.68],
-  eyewhite: [1, 0.67],
-  irides: [1, 0.67],
-  eyebrow: [1, 0.68],
-  eyelash: [1, 0.67],
-  "front hair": [1, 1]
-};
-
-export type LayeredRigPackageFile = { name: string; bytes: Uint8Array<ArrayBuffer> };
-const packageNames = ["rig.json", ...LAYERED_RIG_LAYER_IDS.map((id) => `${id}.png`)];
-const textEncoder = new TextEncoder();
-const domainTag = textEncoder.encode("mlc-layered-rig-package-v1\n");
 
 function isPixelLayer(layer: Layer | undefined): layer is PixelLayer {
   return !!layer?.imageData && !layer.children;
@@ -90,8 +79,7 @@ function getSourceLayers(children: Layer[] = []): Map<LayerName, PixelLayer> {
   }));
 }
 
-// Keep alpha baking, part geometry and manifest field order in sync with
-// scripts/import-layered-rig-psd.mjs. The package digest covers the exact bytes.
+// Match the PSD-specific alpha baking and part geometry in scripts/import-layered-rig-psd.mjs.
 function bakeAlpha(layers: Iterable<PixelLayer>) {
   for (const { imageData, mask, left = 0, top = 0, opacity = 1 } of layers) {
     for (let y = 0; y < imageData.height; y++) {
@@ -112,7 +100,7 @@ function bakeAlpha(layers: Iterable<PixelLayer>) {
   }
 }
 
-function bounds(layer: PixelLayer, minX: number, maxX: number, alpha = 1): Rect {
+function bounds(layer: PixelLayer, minX: number, maxX: number, alpha = 1): LayeredRigRect {
   const { width, height, data } = layer.imageData;
   const { left = 0, top = 0 } = layer;
   let x0 = width, y0 = height, x1 = 0, y1 = 0;
@@ -129,7 +117,7 @@ function bounds(layer: PixelLayer, minX: number, maxX: number, alpha = 1): Rect 
   return { x: x0 + left, y: y0 + top, width: x1 - x0, height: y1 - y0 };
 }
 
-function crop(layer: PixelLayer, rect: Rect) {
+function crop(layer: PixelLayer, rect: LayeredRigRect) {
   if (rect.width > 512 || rect.height > 512) fail("E_RECT_SIZE");
   if (rect.y < 0 || rect.y + rect.height > canvasSize) fail("E_RECT_BOUNDS");
   const { width, data } = layer.imageData;
@@ -143,149 +131,7 @@ function crop(layer: PixelLayer, rect: Rect) {
   return { width: rect.width, height: rect.height, data: pixels };
 }
 
-function mesh(image: ReturnType<typeof crop>, rect: Rect, step: number) {
-  const { width, height, data } = image;
-  const vertices: number[] = [];
-  const triangles: number[] = [];
-  const points = new Map<number, number>();
-
-  function vertex(x: number, y: number): number {
-    const key = y * (width + 1) + x;
-    const existing = points.get(key);
-    if (existing !== undefined) return existing;
-    const index = vertices.length / 2;
-    points.set(key, index);
-    vertices.push(rect.x + x, rect.y + y);
-    return index;
-  }
-
-  for (let y = 0; y < height; y += step) {
-    for (let x = 0; x < width; x += step) {
-      const right = Math.min(x + step, width);
-      const bottom = Math.min(y + step, height);
-      let occupied = false;
-      for (let py = y; py < bottom && !occupied; py++) {
-        for (let px = x; px < right; px++) {
-          if (data[(py * width + px) * 4 + 3]) {
-            occupied = true;
-            break;
-          }
-        }
-      }
-      if (!occupied) continue;
-      const a = vertex(x, y), b = vertex(right, y);
-      const c = vertex(x, bottom), d = vertex(right, bottom);
-      triangles.push(a, b, c, b, d, c);
-    }
-  }
-  return { vertices, triangles };
-}
-
-const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
-  let crc = index;
-  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-  return crc;
-});
-
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-function concatenate(parts: Uint8Array[]) {
-  const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    bytes.set(part, offset);
-    offset += part.length;
-  }
-  return bytes;
-}
-
-function paeth(left: number, up: number, upperLeft: number): number {
-  const estimate = left + up - upperLeft;
-  const leftDistance = Math.abs(estimate - left);
-  const upDistance = Math.abs(estimate - up);
-  const diagonalDistance = Math.abs(estimate - upperLeft);
-  if (leftDistance <= upDistance && leftDistance <= diagonalDistance) return left;
-  return upDistance <= diagonalDistance ? up : upperLeft;
-}
-
-// Match the CLI's adaptive filter scoring before byte wrapping, including first-filter tie breaks.
-function filterScanlines({ width, height, data }: ReturnType<typeof crop>) {
-  const stride = width * 4;
-  const lines = new Uint8Array((stride + 1) * height);
-  const candidates = Array.from({ length: 5 }, () => new Uint8Array(stride));
-  const scores = new Float64Array(5);
-  for (let y = 0; y < height; y++) {
-    scores.fill(0);
-    const row = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const value = data[row + x];
-      const left = x >= 4 ? data[row + x - 4] : 0;
-      const up = y > 0 ? data[row + x - stride] : 0;
-      const upperLeft = y > 0 && x >= 4 ? data[row + x - stride - 4] : 0;
-      const predictors = [0, left, up, (left + up) >> 1, paeth(left, up, upperLeft)];
-      for (let filter = 0; filter < candidates.length; filter++) {
-        const residual = value - predictors[filter];
-        scores[filter] += Math.abs(residual);
-        candidates[filter][x] = residual;
-      }
-    }
-    const best = scores.indexOf(Math.min(...scores));
-    const offset = y * (stride + 1);
-    lines[offset] = best;
-    lines.set(candidates[best], offset + 1);
-  }
-  return lines;
-}
-
-function pngChunk(type: string, data = new Uint8Array()) {
-  const chunk = new Uint8Array(data.length + 12);
-  const view = new DataView(chunk.buffer);
-  view.setUint32(0, data.length);
-  chunk.set(textEncoder.encode(type), 4);
-  chunk.set(data, 8);
-  view.setUint32(8 + data.length, crc32(chunk.subarray(4, 8 + data.length)));
-  return chunk;
-}
-
-function encodeCanonicalPng(image: ReturnType<typeof crop>) {
-  const header = new Uint8Array(13);
-  const view = new DataView(header.buffer);
-  view.setUint32(0, image.width);
-  view.setUint32(4, image.height);
-  header.set([8, 6], 8); // 8-bit RGBA
-  // The CLI writes one IDAT with zlib level 9 and Z_RLE. A stored PNG would
-  // decode to the same pixels but produce a different package ID.
-  const compressed: Uint8Array<ArrayBuffer> = pakoDeflate(filterScanlines(image), { level: 9, strategy: 3 });
-  return concatenate([
-    Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10),
-    pngChunk("IHDR", header),
-    pngChunk("IDAT", compressed),
-    pngChunk("IEND")
-  ]);
-}
-
-function composite(preview: RgbaImage, rect: Rect, { data }: ReturnType<typeof crop>) {
-  for (let y = 0; y < rect.height; y++) {
-    for (let x = 0; x < rect.width; x++) {
-      const src = (y * rect.width + x) * 4;
-      const srcAlpha = data[src + 3] / 255;
-      if (srcAlpha === 0) continue;
-      const dst = ((y + rect.y) * preview.width + x + rect.x) * 4;
-      const dstAlpha = (preview.data[dst + 3] / 255) * (1 - srcAlpha);
-      const alpha = srcAlpha + dstAlpha;
-      for (let channel = 0; channel < 3; channel++) {
-        preview.data[dst + channel] = (data[src + channel] * srcAlpha + preview.data[dst + channel] * dstAlpha) / alpha;
-      }
-      preview.data[dst + 3] = alpha * 255;
-    }
-  }
-}
-
-function buildPackage(sourceLayers: Map<LayerName, PixelLayer>) {
+function preparePackage(sourceLayers: Map<LayerName, PixelLayer>) {
   const layer = (name: LayerName) => sourceLayers.get(name)!;
   const whole = (name: LayerName) => bounds(layer(name), 0, canvasSize, 96);
   const face = whole("face");
@@ -294,63 +140,36 @@ function buildPackage(sourceLayers: Map<LayerName, PixelLayer>) {
   const nose = whole("nose");
   const faceX = face.x + face.width / 2;
   const splitX = Math.round((faceX + nose.x + nose.width / 2) / 2);
-  const eyes: Partial<Record<"L" | "R", { lashLine: number[]; lashDrop: number }>> = {};
-  const anchors = {
-    face: [faceX, face.y + face.height * 0.52],
-    neck: [neck.x + neck.width / 2, neck.y + neck.height * 0.72],
-    mouth: [mouth.x + mouth.width / 2, mouth.y + mouth.height * 0.32],
-    eyes
-  };
   // Anatomical left is on screen right.
   const halves = [["L", splitX, canvasSize], ["R", 0, splitX]] as const;
-  for (const [side, min, max] of halves) {
+  const eye = ([, min, max]: (typeof halves)[number]) => {
     const white = bounds(layer("eyewhite"), min, max, 96);
     const lash = bounds(layer("eyelash"), min, max, 96);
     const lashY = white.y + white.height * 0.66;
-    eyes[side] = {
-      lashLine: [white.x + white.width / 2, lashY],
+    return {
+      lashLine: [white.x + white.width / 2, lashY] as const,
       lashDrop: Math.max(0, lashY - (lash.y + lash.height * 0.38))
     };
-  }
+  };
+  const anchors: LayeredRigAnchors = {
+    face: [faceX, face.y + face.height * 0.52],
+    neck: [neck.x + neck.width / 2, neck.y + neck.height * 0.72],
+    mouth: [mouth.x + mouth.width / 2, mouth.y + mouth.height * 0.32],
+    eyes: { L: eye(halves[0]), R: eye(halves[1]) }
+  };
 
-  const preview = { width: canvasSize, height: canvasSize, data: new Uint8ClampedArray(canvasSize ** 2 * 4) };
-  const textures: LayeredRigPackageFile[] = [];
-  const layers = SEE_THROUGH_PSD_LAYER_ORDER.flatMap((name) => {
+  const parts = SEE_THROUGH_PSD_LAYER_ORDER.flatMap((name): LayeredRigPreparedPart[] => {
     const isPaired = paired.has(name);
     const ranges = isPaired ? halves : [[null, 0, canvasSize]] as const;
     return ranges.map(([side, min, max]) => {
       const id = name.replaceAll(" ", "-") + (side ? `-${side}` : "");
       const rect = bounds(layer(name), min, max);
       const image = crop(layer(name), rect);
-      const [headWeight, depth] = motion[name] ?? [0, 0];
-      const texture = `${id}.png`;
-      textures.push({ name: texture, bytes: encodeCanonicalPng(image) });
-      composite(preview, rect, image);
-      return { id, source: name, side, texture, rect, headWeight, depth, ...mesh(image, rect, isPaired || name === "mouth" ? 4 : 12) };
+      const [headWeight, depth] = LAYERED_RIG_DEFAULT_MOTION[name] ?? [0, 0];
+      return { id, source: name, side, rect, image, headWeight, depth, meshStep: isPaired || name === "mouth" ? 4 : 12 };
     });
   });
-
-  const rig = { schemaVersion: 1, width: canvasSize, height: canvasSize, anchors, drawOrder: layers.map(({ id }) => id), layers };
-  const rigJson = textEncoder.encode(JSON.stringify(rig));
-  const files = [{ name: "rig.json", bytes: rigJson }, ...textures];
-  const entries = files.map(({ name, bytes }) => ({ name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33) }));
-  const result = validateLayeredRigPackage({ entries, rigJson });
-  if (!result.ok) fail(result.code);
-  return { files, preview, partCount: layers.length };
-}
-
-async function computePackageHash(files: readonly LayeredRigPackageFile[]) {
-  const preimage = concatenate([domainTag, ...files.flatMap(({ name, bytes }) => {
-    const length = new Uint8Array(8);
-    new DataView(length.buffer).setBigUint64(0, BigInt(bytes.length));
-    return [textEncoder.encode(name + "\0"), length, bytes];
-  })]);
-  try {
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", preimage);
-    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  } catch (error) {
-    fail("E_PACKAGE_DIGEST", error);
-  }
+  return { anchors, parts };
 }
 
 export async function importLayeredRigPsdBytes(input: ArrayBuffer | Uint8Array) {
@@ -377,9 +196,17 @@ export async function importLayeredRigPsdBytes(input: ArrayBuffer | Uint8Array) 
   }
   const layers = getSourceLayers(psd.children);
   bakeAlpha(layers.values());
-  const result = buildPackage(layers);
-  const packageHash = await computePackageHash(result.files);
-  return { ...result, packageId: `rig-${packageHash}`, packageHash };
+  const prepared = preparePackage(layers);
+  try {
+    const result = buildLayeredRigPackage(prepared);
+    const packageHash = await computeLayeredRigPackageHash(result.files);
+    return { ...result, packageId: `rig-${packageHash}`, packageHash };
+  } catch (error) {
+    if (error instanceof Error && "code" in error && LAYERED_RIG_ERROR_CODES.includes(error.code as PackageErrorCode)) {
+      fail(error.code as PackageErrorCode);
+    }
+    throw error;
+  }
 }
 
 export async function importLayeredRigPsdFile(file: File) {
@@ -393,7 +220,7 @@ export async function importLayeredRigPsdFile(file: File) {
   return importLayeredRigPsdBytes(bytes);
 }
 
-export function layeredRigPreviewDataUrl(preview: RgbaImage): string | undefined {
+export function layeredRigPreviewDataUrl(preview: LayeredRigPreviewImage): string | undefined {
   if (typeof document === "undefined") return undefined;
   try {
     const canvas = document.createElement("canvas");
@@ -407,61 +234,4 @@ export function layeredRigPreviewDataUrl(preview: RgbaImage): string | undefined
   } catch {
     return undefined;
   }
-}
-
-export async function createLayeredRigPackageZip(files: readonly LayeredRigPackageFile[]) {
-  // Hash and write the same private copy even if the caller edits the input during the digest.
-  if (files.length !== packageNames.length) fail("E_FS_UNEXPECTED_ENTRY");
-  const snapshot = packageNames.map((name, index) => {
-    const file = files[index];
-    if (file?.name !== name) fail("E_FS_UNEXPECTED_ENTRY");
-    return { name, bytes: new Uint8Array(file.bytes) };
-  });
-  const packageId = `rig-${await computePackageHash(snapshot)}`;
-  const records: Uint8Array[] = [];
-  const directory: Uint8Array[] = [];
-  let offset = 0;
-  let directoryLength = 0;
-
-  for (const { name, bytes } of snapshot) {
-    const path = textEncoder.encode(`${packageId}/${name}`);
-    const crc = crc32(bytes);
-    // Zero-initialized flags and compression method specify Store without a data descriptor.
-    const local = new Uint8Array(30 + path.length);
-    const localView = new DataView(local.buffer);
-    localView.setUint32(0, 0x04034b50, true);
-    localView.setUint16(4, 20, true);
-    localView.setUint16(12, 0x21, true); // DOS date 1980-01-01
-    localView.setUint32(14, crc, true);
-    localView.setUint32(18, bytes.length, true);
-    localView.setUint32(22, bytes.length, true);
-    localView.setUint16(26, path.length, true);
-    local.set(path, 30);
-    records.push(local, bytes);
-
-    const entry = new Uint8Array(46 + path.length);
-    const entryView = new DataView(entry.buffer);
-    entryView.setUint32(0, 0x02014b50, true);
-    entryView.setUint16(4, 20, true);
-    entryView.setUint16(6, 20, true);
-    entryView.setUint16(14, 0x21, true);
-    entryView.setUint32(16, crc, true);
-    entryView.setUint32(20, bytes.length, true);
-    entryView.setUint32(24, bytes.length, true);
-    entryView.setUint16(28, path.length, true);
-    entryView.setUint32(42, offset, true);
-    entry.set(path, 46);
-    directory.push(entry);
-    directoryLength += entry.length;
-    offset += local.length + bytes.length;
-  }
-
-  const end = new Uint8Array(22);
-  const endView = new DataView(end.buffer);
-  endView.setUint32(0, 0x06054b50, true);
-  endView.setUint16(8, snapshot.length, true);
-  endView.setUint16(10, snapshot.length, true);
-  endView.setUint32(12, directoryLength, true);
-  endView.setUint32(16, offset, true);
-  return concatenate([...records, ...directory, end]);
 }
