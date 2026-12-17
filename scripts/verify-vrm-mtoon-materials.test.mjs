@@ -20,6 +20,14 @@ import {
 const glOpaque = outputs.find(({ backend, variant }) => backend === "opengl" && variant === "opaque").path;
 const glMasked = outputs.find(({ backend, variant }) => backend === "opengl" && variant === "masked").path;
 const metalOpaque = outputs.find(({ backend, variant }) => backend === "metal" && variant === "opaque").path;
+const outlineOutputs = outputs.filter(({ variant }) => variant.startsWith("outline_"));
+const glOutline = outlineOutputs.find(({ backend, variant }) => backend === "opengl" && variant === "outline_opaque").path;
+const metalOutline = outlineOutputs.find(({ backend, variant }) => backend === "metal" && variant === "outline_opaque").path;
+const outlineUniformNames = [
+  "outlineColorFactor", "outlineLightingMixFactor", "outlineWidthFactor", "outlineScreenMode", "outlineLegacy",
+  "outlineScaledMaxDistance"
+];
+const widthSampler = "outlineWidthMultiplyMap";
 
 function chunk(bytes, tag) {
   let offset = 0;
@@ -54,28 +62,38 @@ function syntheticSib(overrides = {}) {
     [cstring(name), Buffer.from([index + 1, type, 2, precisions.DEFAULT, 1, 0]), cstring("")])]);
 }
 
-function syntheticDsli() {
+function syntheticDsli(samplerCount = requiredSamplers.length) {
   const uniformBuffer = [26, 3, 0, 1, 0, 0];
-  const samplers = requiredSamplers.flatMap((_, index) => [0, 2, index + 1, 0, 0, 0]);
-  return Buffer.from([requiredSamplers.length + 1, ...uniformBuffer, ...samplers]);
+  const samplers = Array.from({ length: samplerCount }, (_, index) => [0, 2, index + 1, 0, 0, 0]);
+  return Buffer.from([samplerCount + 1, ...uniformBuffer, ...samplers.flat()]);
 }
 
 describe("VRM MToon material parameter declarations", () => {
   it("parses every checked-in package with normalScale as high-precision float and normalMap as sampler2d", () => {
-    for (const { path } of outputs) {
+    for (const { path, variant } of outputs) {
       const bytes = readFileSync(join(repoRoot, path));
       const uib = parseInterfaceBlock(chunk(bytes, "MAT_UIB ").bytes, "MAT_UIB");
       const sib = parseInterfaceBlock(chunk(bytes, "MAT_SIB ").bytes, "MAT_SIB");
       expect(uib.fields.get("normalScale")).toMatchObject({ type: uniformTypes.FLOAT, precision: precisions.HIGH });
       expect(sib.fields.get("normalMap")).toMatchObject({ type: samplerTypes.SAMPLER_2D, format: 2 });
       expect(() => validateMaterialParameters(
-        chunk(bytes, "MAT_UIB ").bytes, chunk(bytes, "MAT_SIB ").bytes, chunk(bytes, "MAT_DSLI").bytes
+        chunk(bytes, "MAT_UIB ").bytes, chunk(bytes, "MAT_SIB ").bytes, chunk(bytes, "MAT_DSLI").bytes,
+        variant.startsWith("outline_")
       )).not.toThrow();
     }
   });
 
   it("accepts synthetic chunks with the full required table", () => {
     expect(() => validateMaterialParameters(syntheticUib(), syntheticSib(), syntheticDsli())).not.toThrow();
+  });
+
+  it("rejects outline parameters in a surface material", () => {
+    const uib = syntheticUib({ outlineColorFactor: [uniformTypes.FLOAT3, precisions.DEFAULT] });
+    const sib = syntheticSib({ [widthSampler]: samplerTypes.SAMPLER_2D });
+    expect(() => validateMaterialParameters(uib, syntheticSib(), syntheticDsli()))
+      .toThrow(/MAT_UIB unexpected outline parameter outlineColorFactor/);
+    expect(() => validateMaterialParameters(syntheticUib(), sib, syntheticDsli()))
+      .toThrow(/MAT_SIB unexpected outline parameter outlineWidthMultiplyMap/);
   });
 
   it("rejects a missing normalScale", () => {
@@ -128,6 +146,14 @@ describe("VRM MToon material parameter declarations", () => {
     expect(() => validateMaterialParameters(uib, sib, Buffer.concat([dsli, Buffer.from([0])])))
       .toThrow(/invalid MAT_DSLI descriptor count or chunk length/);
   });
+
+  it("rejects extra samplers and descriptors", () => {
+    const dsli = syntheticDsli(requiredSamplers.length + 1);
+    const sib = syntheticSib({ extraMap: samplerTypes.SAMPLER_2D });
+    expect(() => validateMaterialParameters(syntheticUib(), sib, dsli)).toThrow(/unexpected sampler or descriptor count/);
+    expect(() => validateMaterialParameters(syntheticUib(), syntheticSib(), dsli))
+      .toThrow(/unexpected sampler or descriptor count/);
+  });
 });
 
 describe("VRM MToon material verifier", () => {
@@ -147,8 +173,24 @@ describe("VRM MToon material verifier", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("accepts the checked-in sources and six compiler-generated packages", () => {
-    expect(verifyVrmMtoonMaterials({ root }).outputs).toHaveLength(6);
+  function rejectMutation(path, mutate, message) {
+    const file = join(root, path);
+    const manifestFile = join(root, manifestPath);
+    const bytes = readFileSync(file);
+    mutate(bytes);
+    writeFileSync(file, bytes);
+    const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+    Object.assign(manifest.outputs.find((record) => record.path === path), { sha256: sha256(bytes) });
+    writeFileSync(manifestFile, JSON.stringify(manifest));
+    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(message);
+    copyFileSync(join(repoRoot, path), file);
+    copyFileSync(join(repoRoot, manifestPath), manifestFile);
+  }
+
+  it("accepts the checked-in sources and twelve compiler-generated packages", () => {
+    const records = verifyVrmMtoonMaterials({ root }).outputs;
+    expect(records).toHaveLength(12);
+    expect(records.filter(({ variant }) => variant.startsWith("outline_"))).toHaveLength(6);
   });
 
   it("forces opaque alpha in the OPAQUE material", () => {
@@ -175,9 +217,19 @@ describe("VRM MToon material verifier", () => {
     expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/shader backend mismatch \(expected opengl\)/);
   });
 
+  it("rejects swapped OpenGL and Metal outline packages of the same variant", () => {
+    copyFileSync(join(root, metalOutline), join(root, glOutline));
+    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/shader backend mismatch \(expected opengl\)/);
+  });
+
   it("rejects a package with a different material name", () => {
     copyFileSync(join(root, glMasked), join(root, glOpaque));
     expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/material name mismatch/);
+  });
+
+  it("rejects a surface package in an outline slot", () => {
+    copyFileSync(join(root, glOpaque), join(root, glOutline));
+    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/material name mismatch \(expected vrm_mtoon_outline_opaque\)/);
   });
 
   it("rejects a package with a different ABI version", () => {
@@ -190,17 +242,21 @@ describe("VRM MToon material verifier", () => {
   });
 
   it("rejects corruption even when package framing is intact", () => {
-    const path = join(root, glOpaque);
-    const bytes = readFileSync(path);
-    bytes[bytes.length - 1] ^= 1;
-    writeFileSync(path, bytes);
-    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/package byte length or SHA-256 mismatch/);
+    rejectMutation(glOpaque, (bytes) => { bytes[bytes.length - 1] ^= 1; }, /MAT_CRC mismatch/);
   });
 
-  it("rejects stale shared GLSL source hashes", () => {
-    const path = join(root, "materials/vrm_mtoon.glsl");
+  it.each(["vrm_mtoon.glsl", "vrm_mtoon_outline.glsl", "vrm_mtoon_outline_fade.mat"])("rejects a stale %s source hash", (name) => {
+    const path = join(root, "materials", name);
     writeFileSync(path, readFileSync(path, "utf8") + "\n");
-    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/vrm_mtoon\.glsl: source SHA-256 mismatch/);
+    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(`${name}: source SHA-256 mismatch`);
+  });
+
+  it("rejects a stale outline package hash", () => {
+    const manifestFile = join(root, manifestPath);
+    const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+    manifest.outputs.find(({ path }) => path === metalOutline).sha256 = "0".repeat(64);
+    writeFileSync(manifestFile, JSON.stringify(manifest));
+    expect(() => verifyVrmMtoonMaterials({ root })).toThrow(/outline_opaque\.filamat: package byte length or SHA-256 mismatch/);
   });
 
   it("rejects a missing package", () => {
@@ -258,17 +314,102 @@ describe("VRM MToon material verifier", () => {
     }, /MAT_DSLI has invalid descriptor type 0 or binding 255/]
   ])("rejects a package with %s even when the manifest hash matches", (_, tag, mutate, message) => {
     for (const { path } of outputs) {
-      const file = join(root, path);
-      const bytes = readFileSync(file);
-      mutate(bytes, chunk(bytes, tag).start);
-      writeFileSync(file, bytes);
-      const manifestFile = join(root, manifestPath);
-      const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
-      Object.assign(manifest.outputs.find((record) => record.path === path), { sha256: sha256(bytes) });
-      writeFileSync(manifestFile, JSON.stringify(manifest));
-      expect(() => verifyVrmMtoonMaterials({ root })).toThrow(message);
-      copyFileSync(join(repoRoot, path), file);
-      copyFileSync(join(repoRoot, manifestPath), manifestFile);
+      rejectMutation(path, (bytes) => mutate(bytes, chunk(bytes, tag).start), message);
     }
   });
+
+  it.each([
+    "MAT_FEAT", "MAT_SHAD", "MAT_VEDO", "MAT_CUMO", "MAT_DOSI", "MAT_DTES", "MAT_DWRI", "MAT_BLEN", "MAT_CSDP", "MAT_REQA"
+  ])(
+    "rejects an outline package with altered %s even when the manifest hash matches", (tag) => {
+      for (const { path } of outlineOutputs) {
+        rejectMutation(path, (bytes) => { chunk(bytes, tag).bytes[0] ^= 1; }, `${tag} mismatch`);
+      }
+    }
+  );
+
+  it.each(outlineUniformNames)("rejects a missing or mistyped %s in an outline package", (name) => {
+    for (const { path } of outlineOutputs) {
+      rejectMutation(path, (bytes) => {
+        const payload = chunk(bytes, "MAT_UIB ").bytes;
+        payload[payload.indexOf(cstring(name))] = "X".charCodeAt(0);
+      }, `MAT_UIB missing parameter ${name}`);
+      rejectMutation(path, (bytes) => {
+        const payload = chunk(bytes, "MAT_UIB ").bytes;
+        payload[payload.indexOf(cstring(name)) + name.length + 1 + 8] = uniformTypes.INT;
+      }, `MAT_UIB parameter ${name} has unexpected type`);
+    }
+  });
+
+  it.each(["outlineLightingMixFactor", "outlineWidthFactor", "outlineScaledMaxDistance"])(
+    "rejects default precision for %s in an outline package", (name) => {
+      for (const { path } of outlineOutputs) {
+        rejectMutation(path, (bytes) => {
+          const payload = chunk(bytes, "MAT_UIB ").bytes;
+          payload[payload.indexOf(cstring(name)) + name.length + 1 + 8 + 1] = precisions.DEFAULT;
+        }, `MAT_UIB parameter ${name} has unexpected type, precision, or array size`);
+      }
+    }
+  );
+
+  it("rejects a missing or mistyped width sampler in an outline package", () => {
+    for (const { path } of outlineOutputs) {
+      rejectMutation(path, (bytes) => {
+        const payload = chunk(bytes, "MAT_SIB ").bytes;
+        payload[payload.indexOf(cstring(widthSampler))] = "X".charCodeAt(0);
+      }, `MAT_SIB missing parameter ${widthSampler}`);
+      rejectMutation(path, (bytes) => {
+        const payload = chunk(bytes, "MAT_SIB ").bytes;
+        payload[payload.indexOf(cstring(widthSampler)) + widthSampler.length + 1 + 1] = samplerTypes.SAMPLER_CUBEMAP;
+      }, `MAT_SIB parameter ${widthSampler} is not a float sampler2d`);
+    }
+  });
+
+  it.each([0, 2, 3])("rejects width sampler stage flags %i in an outline package", (stages) => {
+    for (const { path } of outlineOutputs) {
+      rejectMutation(path, (bytes) => {
+        const sib = parseInterfaceBlock(chunk(bytes, "MAT_SIB ").bytes, "MAT_SIB");
+        const { binding } = sib.fields.get(widthSampler);
+        const layout = chunk(bytes, "MAT_DSLI").bytes;
+        for (let offset = 1; offset < layout.length; offset += 6) {
+          if (layout[offset + 2] === binding) {
+            layout[offset + 1] = stages;
+          }
+        }
+      }, `MAT_DSLI ${widthSampler} must be a vertex-only sampler2d`);
+    }
+  });
+
+  it.each([
+    [0, 1, "type"], [1, 3, "stage"], [3, 1, "flags"], [4, 1, "array count"]
+  ])("rejects an invalid sampler descriptor at byte %i with value %i (%s)", (fieldOffset, value) => {
+    for (const { path } of outputs) {
+      rejectMutation(path, (bytes) => {
+        // The ABI's first sampler binding is baseColorMap.
+        const layout = chunk(bytes, "MAT_DSLI").bytes;
+        layout[1 + 6 + fieldOffset] = value;
+      }, "MAT_DSLI baseColorMap must be a fragment-only sampler2d");
+    }
+  });
+
+  it.each([
+    [0, 27, "type"], [1, 2, "stage"], [2, 63, "binding"], [3, 0, "flags"], [4, 1, "array count"]
+  ])("rejects an invalid uniform buffer descriptor at byte %i with value %i (%s)", (fieldOffset, value) => {
+    for (const { path } of outputs) {
+      rejectMutation(path, (bytes) => {
+        chunk(bytes, "MAT_DSLI").bytes[1 + fieldOffset] = value;
+      }, "MAT_DSLI binding 0 must be a dynamic uniform buffer for both shader stages");
+    }
+  });
+
+  it.each([[glOutline, "MAT_GLSL"], [metalOutline, "MAT_METL"]])(
+    "rejects a malformed shader chunk in %s even when the manifest hash matches", (path, tag) => {
+      rejectMutation(path, (bytes) => {
+        bytes.writeUInt32LE(0xffffffff, chunk(bytes, tag).start - 4);
+      }, `truncated ${tag} chunk payload`);
+      rejectMutation(path, (bytes) => {
+        chunk(bytes, tag).bytes[0] ^= 1;
+      }, "MAT_CRC mismatch");
+    }
+  );
 });

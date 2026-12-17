@@ -3,12 +3,16 @@ import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { crc32 } from "node:zlib";
 
 export const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 export const manifestPath = "materials/vrm_mtoon_manifest.json";
 export const filamentVersion = "1.71.6";
 export const materialAbiVersion = 71;
-const variants = ["opaque", "masked", "fade"];
+// Filament 1.71.6 BlendingMode values for opaque, masked and premultiplied transparent.
+const blendingModes = { opaque: 0, masked: 3, fade: 1 };
+const surfaceVariants = Object.keys(blendingModes);
+const variants = [...surfaceVariants, ...surfaceVariants.map((variant) => `outline_${variant}`)];
 const backendDirectories = {
   opengl: "android/app/src/main/assets/materials",
   metal: "ios/MobileLiveCasterBroadcastUpload/Materials"
@@ -16,7 +20,10 @@ const backendDirectories = {
 const shaderTags = { opengl: "MAT_GLSL", metal: "MAT_METL" };
 export const backends = Object.keys(backendDirectories);
 export const matcFlags = Object.fromEntries(backends.map((backend) => [backend, ["-p", "mobile", "-a", backend]]));
-const sourcePaths = ["materials/vrm_mtoon.glsl", ...variants.map((variant) => `materials/vrm_mtoon_${variant}.mat`)];
+const sourcePaths = [
+  "materials/vrm_mtoon.glsl", "materials/vrm_mtoon_outline.glsl",
+  ...variants.map((variant) => `materials/vrm_mtoon_${variant}.mat`)
+];
 export const outputs = backends.flatMap((backend) => variants.map((variant) => ({
   path: `${backendDirectories[backend]}/vrm_mtoon_${variant}.filamat`,
   variant,
@@ -31,6 +38,11 @@ export const samplerFormats = { INT: 0, UINT: 1, FLOAT: 2, SHADOW: 3 };
 const lastSamplerDescriptorType = 25; // DescriptorType::SAMPLER_EXTERNAL
 const lastDescriptorType = 28; // DescriptorType::INPUT_ATTACHMENT
 const maxDescriptorCount = 64; // DriverEnums.h, per descriptor set
+const floatSamplerDescriptor = 0; // DescriptorType::SAMPLER_2D_FLOAT
+const uniformBufferDescriptor = 26; // DescriptorType::UNIFORM_BUFFER
+const vertexStage = 0x01;
+const fragmentStage = 0x02;
+const dynamicOffset = 0x01; // DescriptorFlags::DYNAMIC_OFFSET
 const { FLOAT, FLOAT3, FLOAT4, MAT3 } = uniformTypes;
 const { HIGH, DEFAULT } = precisions;
 // Typed declarations from materials/vrm_mtoon_{opaque,masked,fade}.mat that every package must carry.
@@ -53,6 +65,15 @@ export const requiredUniforms = {
 export const requiredSamplers = [
   "baseColorMap", "shadeMultiplyMap", "shadingShiftMap", "emissiveMap", "rimMultiplyMap", "matcapMap", "normalMap"
 ];
+const outlineUniforms = {
+  outlineColorFactor: [FLOAT3, DEFAULT],
+  outlineLightingMixFactor: [FLOAT, HIGH],
+  outlineWidthFactor: [FLOAT, HIGH],
+  outlineScreenMode: [FLOAT, DEFAULT],
+  outlineLegacy: [FLOAT, DEFAULT],
+  outlineScaledMaxDistance: [FLOAT, HIGH]
+};
+const outlineWidthSampler = "outlineWidthMultiplyMap";
 
 export function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -161,10 +182,39 @@ export function validateMaterialPackage(bytes, { path, variant, backend }) {
       || !chunks.get("MAT_CPRM")?.equals(Buffer.from(`${matcFlags[backend].join(" ")}\0`))) {
     fail(`shader backend mismatch (expected ${backend})`);
   }
+  const outline = variant.startsWith("outline_");
+  const surfaceVariant = outline ? variant.slice("outline_".length) : variant;
+  // ABI 71 serializes these enum and bool chunks as single bytes.
+  const renderState = {
+    MAT_FEAT: 1,
+    MAT_SHAD: 0, // Shading::UNLIT
+    MAT_VEDO: 0, // VertexDomain::OBJECT
+    MAT_CUMO: outline ? 1 : 2, // CullingMode::FRONT or BACK
+    MAT_DOSI: outline ? 0 : 1,
+    MAT_DTES: 1,
+    MAT_DWRI: Number(surfaceVariant !== "fade"),
+    MAT_BLEN: blendingModes[surfaceVariant],
+    MAT_CSDP: Number(outline || surfaceVariant === "masked")
+  };
+  for (const [tag, value] of Object.entries(renderState)) {
+    const chunk = chunks.get(tag);
+    if (chunk?.length !== 1 || chunk[0] !== value) {
+      fail(`${tag} mismatch (expected ${value})`);
+    }
+  }
+  // VertexAttribute bits for POSITION, TANGENTS and UV0.
+  const requiredAttributes = chunks.get("MAT_REQA");
+  if (requiredAttributes?.length !== 4 || requiredAttributes.readUInt32LE() !== 0b1011) {
+    fail("MAT_REQA mismatch (expected position, tangents and UV0)");
+  }
   try {
-    validateMaterialParameters(chunks.get("MAT_UIB "), chunks.get("MAT_SIB "), chunks.get("MAT_DSLI"));
+    validateMaterialParameters(chunks.get("MAT_UIB "), chunks.get("MAT_SIB "), chunks.get("MAT_DSLI"), outline);
   } catch (error) {
     fail(error.message);
+  }
+  // MAT_CRC covers every byte preceding the final chunk header, including shaders and dictionary.
+  if (chunks.get(lastTag).readUInt32LE() !== crc32(bytes.subarray(0, -16))) {
+    fail("MAT_CRC mismatch");
   }
 }
 
@@ -226,7 +276,7 @@ export function parseInterfaceBlock(bytes, tag) {
 
 // ABI 71 MAT_DSLI is the per-material layout (MaterialDescriptorSetLayoutChunk::flatten).
 // u8 descriptor count, then u8 type, u8 stage flags, u8 binding, u8 flags, u16 array count.
-function parseMaterialSamplerBindings(bytes) {
+function parseMaterialDescriptorBindings(bytes) {
   if (!bytes) {
     throw new Error("missing MAT_DSLI chunk");
   }
@@ -235,8 +285,7 @@ function parseMaterialSamplerBindings(bytes) {
   if (!count || count > maxDescriptorCount || bytes.length !== 1 + count * recordSize) {
     throw new Error("invalid MAT_DSLI descriptor count or chunk length");
   }
-  const bindings = new Set();
-  const samplerBindings = new Set();
+  const bindings = new Map();
   for (let offset = 1; offset < bytes.length; offset += recordSize) {
     const type = bytes[offset];
     const binding = bytes[offset + 2];
@@ -246,21 +295,21 @@ function parseMaterialSamplerBindings(bytes) {
     if (bindings.has(binding)) {
       throw new Error(`MAT_DSLI has duplicate binding ${binding}`);
     }
-    bindings.add(binding);
-    if (type <= lastSamplerDescriptorType) {
-      samplerBindings.add(binding);
-    }
+    bindings.set(binding, {
+      type, stages: bytes[offset + 1], flags: bytes[offset + 3], arrayCount: bytes.readUInt16LE(offset + 4)
+    });
   }
-  return samplerBindings;
+  return bindings;
 }
 
-export function validateMaterialParameters(uibBytes, sibBytes, dsliBytes) {
+export function validateMaterialParameters(uibBytes, sibBytes, dsliBytes, outline = false) {
   const uib = parseInterfaceBlock(uibBytes, "MAT_UIB");
   const sib = parseInterfaceBlock(sibBytes, "MAT_SIB");
   if (uib.block !== "MaterialParams" || sib.block !== "MaterialParams") {
     throw new Error("unexpected material parameter block name");
   }
-  for (const [name, [type, precision]] of Object.entries(requiredUniforms)) {
+  const uniforms = outline ? { ...requiredUniforms, ...outlineUniforms } : requiredUniforms;
+  for (const [name, [type, precision]] of Object.entries(uniforms)) {
     const field = uib.fields.get(name);
     if (!field) {
       throw new Error(`MAT_UIB missing parameter ${name}`);
@@ -269,7 +318,17 @@ export function validateMaterialParameters(uibBytes, sibBytes, dsliBytes) {
       throw new Error(`MAT_UIB parameter ${name} has unexpected type, precision, or array size`);
     }
   }
-  const samplerBindings = parseMaterialSamplerBindings(dsliBytes);
+  if (!outline) {
+    for (const name of Object.keys(outlineUniforms)) {
+      if (uib.fields.has(name)) {
+        throw new Error(`MAT_UIB unexpected outline parameter ${name}`);
+      }
+    }
+    if (sib.fields.has(outlineWidthSampler)) {
+      throw new Error(`MAT_SIB unexpected outline parameter ${outlineWidthSampler}`);
+    }
+  }
+  const descriptors = parseMaterialDescriptorBindings(dsliBytes);
   const bindings = new Set();
   for (const [name, sampler] of sib.fields) {
     if (!Object.values(precisions).includes(sampler.precision)) {
@@ -278,12 +337,14 @@ export function validateMaterialParameters(uibBytes, sibBytes, dsliBytes) {
     if (bindings.has(sampler.binding)) {
       throw new Error(`MAT_SIB parameter ${name} has duplicate binding ${sampler.binding}`);
     }
-    if (sampler.binding === 0 || !samplerBindings.has(sampler.binding)) {
+    const descriptor = descriptors.get(sampler.binding);
+    if (sampler.binding === 0 || !descriptor || descriptor.type > lastSamplerDescriptorType) {
       throw new Error(`MAT_SIB parameter ${name} has invalid sampler binding ${sampler.binding}`);
     }
     bindings.add(sampler.binding);
   }
-  for (const name of requiredSamplers) {
+  const samplers = outline ? [...requiredSamplers, outlineWidthSampler] : requiredSamplers;
+  for (const name of samplers) {
     const field = sib.fields.get(name);
     if (!field) {
       throw new Error(`MAT_SIB missing parameter ${name}`);
@@ -291,6 +352,21 @@ export function validateMaterialParameters(uibBytes, sibBytes, dsliBytes) {
     if (field.type !== samplerTypes.SAMPLER_2D || field.format !== samplerFormats.FLOAT || field.multisample !== 0) {
       throw new Error(`MAT_SIB parameter ${name} is not a float sampler2d`);
     }
+    const descriptor = descriptors.get(field.binding);
+    const vertexOnly = name === outlineWidthSampler;
+    const stages = vertexOnly ? vertexStage : fragmentStage;
+    if (descriptor.type !== floatSamplerDescriptor || descriptor.stages !== stages
+        || descriptor.flags !== 0 || descriptor.arrayCount !== 0) {
+      throw new Error(`MAT_DSLI ${name} must be a ${vertexOnly ? "vertex" : "fragment"}-only sampler2d`);
+    }
+  }
+  if (sib.fields.size !== samplers.length || descriptors.size !== samplers.length + 1) {
+    throw new Error(`unexpected sampler or descriptor count (expected ${samplers.length} samplers and one uniform buffer)`);
+  }
+  const uniformBuffer = descriptors.get(0);
+  if (uniformBuffer?.type !== uniformBufferDescriptor || uniformBuffer.stages !== (vertexStage | fragmentStage)
+      || uniformBuffer.flags !== dynamicOffset || uniformBuffer.arrayCount !== 0) {
+    throw new Error("MAT_DSLI binding 0 must be a dynamic uniform buffer for both shader stages");
   }
 }
 

@@ -85,6 +85,12 @@ async function build({ check, selectedBackends }) {
       }
     }
 
+    const currentSources = sourceDigests(repoRoot);
+    const changedSource = Object.keys(sources).find((path) => sources[path] !== currentSources[path]);
+    if (changedSource) {
+      throw new Error(`${changedSource}: source changed during material compilation; retry the build`);
+    }
+
     if (!check) {
       for (const { path, target } of compiled.values()) {
         const destination = join(repoRoot, path);

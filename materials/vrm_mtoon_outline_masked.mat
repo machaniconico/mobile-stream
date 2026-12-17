@@ -1,0 +1,62 @@
+material {
+    name : vrm_mtoon_outline_masked,
+    shadingModel : unlit,
+    featureLevel : 1,
+    vertexDomain : object,
+    requires : [ tangents, uv0 ],
+    flipUV : false,
+    doubleSided : false,
+    culling : front,
+    blending : masked,
+    depthWrite : true,
+    depthCulling : true,
+    useDefaultDepthVariant : false,
+    variables : [ outlineCoverage ],
+    maskThreshold : 0.5,
+    parameters : [
+        { type : float4, name : baseColorFactor },
+        { type : float3, name : shadeColorFactor },
+        { type : float3, name : emissiveFactor },
+        { type : float3, name : matcapFactor },
+        { type : float3, name : parametricRimColorFactor },
+        { type : float4, name : shadingParams },
+        { type : float4, name : rimParams },
+        { type : float3, name : lightDirection },
+        { type : float3, name : lightColor },
+        { type : float3, name : ambientSkyColor },
+        { type : float3, name : ambientGroundColor },
+        { type : mat3, name : baseColorUvMatrix },
+        { type : mat3, name : emissiveUvMatrix },
+        { type : float, name : normalScale, precision : high },
+        { type : sampler2d, name : baseColorMap, stages : [ fragment ] },
+        { type : sampler2d, name : shadeMultiplyMap, stages : [ fragment ] },
+        { type : sampler2d, name : shadingShiftMap, stages : [ fragment ] },
+        { type : sampler2d, name : emissiveMap, stages : [ fragment ] },
+        { type : sampler2d, name : rimMultiplyMap, stages : [ fragment ] },
+        { type : sampler2d, name : matcapMap, stages : [ fragment ] },
+        { type : sampler2d, name : normalMap, stages : [ fragment ] },
+        { type : float3, name : outlineColorFactor },
+        { type : float, name : outlineLightingMixFactor, precision : high },
+        { type : float, name : outlineWidthFactor, precision : high },
+        { type : float, name : outlineScreenMode },
+        { type : float, name : outlineLegacy },
+        { type : float, name : outlineScaledMaxDistance, precision : high },
+        { type : sampler2d, name : outlineWidthMultiplyMap, stages : [ vertex ] }
+    ]
+}
+
+vertex {
+    #define MTOON_OUTLINE_VERTEX
+    #include "vrm_mtoon_outline.glsl"
+}
+
+fragment {
+    #include "vrm_mtoon_outline.glsl"
+
+    void material(inout MaterialInputs material) {
+        material.normal = mtoonTangentNormal();
+        prepareMaterial(material);
+        vec4 outline = evaluateMToonOutline();
+        material.baseColor = outline;
+    }
+}
