@@ -271,6 +271,7 @@ it.skipIf(process.platform !== "darwin")("matches shared iOS VRM material descri
 
 const swapHarness = String.raw`
 #import "BroadcastVrmMtoon.h"
+#import <CommonCrypto/CommonDigest.h>
 
 #include <cstdlib>
 #include <iostream>
@@ -652,9 +653,394 @@ static void exerciseRuntime(NSDictionary *vector) {
     }
 }
 
+static void exerciseOutlineCase(NSDictionary *vector) {
+    const auto planned = planFor(copyJsonContainers(vector));
+    NSDictionary *expected = vector[@"expected"];
+    NSDictionary *materials = expected[@"materials"];
+    const std::string context = text(vector[@"name"]);
+    check(materials.count == planned.plan.eligible.size() + planned.plan.rejected.size(), context + " material count");
+    for (NSString *key in materials) {
+        NSDictionary *row = materials[key];
+        const auto index = [key integerValue];
+        if (![row[@"eligible"] boolValue]) {
+            const auto reason = planned.plan.rejected.find(index);
+            check(reason != planned.plan.rejected.end() && reason->second == text(row[@"reason"]), context + " rejection");
+            continue;
+        }
+        check(planned.plan.eligible.count(index), context + " eligibility");
+        const auto &material = planned.plan.eligible.at(index);
+        id outline = row[@"outline"];
+        if (outline == NSNull.null) {
+            check(!material.outline, context + " surface only");
+            continue;
+        }
+        check(material.outline.has_value(), context + " outline");
+        const auto &actual = *material.outline;
+        checkVector(@[outline[@"width"], outline[@"maxDistance"], outline[@"mix"]],
+            std::array{actual.width, actual.maxDistance, actual.mix}, 3, 0, context + " width, distance, mix");
+        checkVector(outline[@"color"], actual.color, 3, 0, context + " color");
+        check(actual.screen == [outline[@"screen"] boolValue] && actual.legacy == [outline[@"legacy"] boolValue],
+            context + " flags");
+        if (NSArray *main = row[@"mainUv"]) {
+            checkVector(main, material.uniforms.at("baseColorUvMatrix"), 9, 0, context + " Main UV");
+        }
+        NSDictionary *expectedSlots = row[@"textures"];
+        for (NSString *slot in expectedSlots) {
+            const auto binding = std::find_if(material.textures.begin(), material.textures.end(), [&](const auto &texture) {
+                return text(slot) == textureSlotParameters[static_cast<size_t>(texture.slot)];
+            });
+            NSDictionary *expectedSlot = expectedSlots[slot];
+            check(binding != material.textures.end() && binding->image == [expectedSlot[@"image"] unsignedIntegerValue] &&
+                binding->key().srgb == [expectedSlot[@"srgb"] boolValue], context + " texture binding " + text(slot));
+        }
+        if (!expectedSlots[@"outlineWidthMultiplyMap"]) {
+            check(std::none_of(material.textures.begin(), material.textures.end(), [](const auto &binding) {
+                return binding.slot == TextureSlot::OutlineWidth;
+            }), context + " white width fallback");
+        }
+    }
+    if (NSArray *requests = expected[@"textureRequests"]) {
+        const auto actual = planned.plan.textureRequests();
+        check(requests.count == actual.size(), context + " texture request count");
+        NSUInteger i = 0;
+        for (const auto &[key, mipmapped] : actual) {
+            NSArray *request = requests[i++];
+            check(key.image == [request[0] unsignedIntegerValue] && key.srgb == [request[1] boolValue] &&
+                  mipmapped == [request[2] boolValue], context + " texture request");
+        }
+    }
+}
+
+static void setWord(NSMutableData *data, NSUInteger offset, uint32_t word) {
+    const uint32_t little = CFSwapInt32HostToLittle(word);
+    [data replaceBytesInRange:NSMakeRange(offset, 4) withBytes:&little];
+}
+
+static NSMutableData *glbWithBin(NSData *bin) {
+    const NSUInteger binLength = bin.length;
+    NSMutableData *data = [NSMutableData dataWithLength:24 + (bin ? 8 + binLength : 0)];
+    setWord(data, 0, 0x46546c67);
+    setWord(data, 4, 2);
+    setWord(data, 8, static_cast<uint32_t>(data.length));
+    setWord(data, 12, 4);
+    setWord(data, 16, 0x4e4f534a);
+    [data replaceBytesInRange:NSMakeRange(20, 4) withBytes:"{}  "];
+    if (bin) {
+        setWord(data, 24, static_cast<uint32_t>(binLength));
+        setWord(data, 28, 0x004e4942);
+        [data replaceBytesInRange:NSMakeRange(32, binLength) withBytes:bin.bytes];
+    }
+    return data;
+}
+
+static NSString *geometryFailure(NSDictionary *model, const SwapPlan &plan) {
+    try { augmentOutline(model, plan); }
+    catch (const swap_detail::Rejection &error) { return @(error.reason); }
+    return nil;
+}
+
+static void exerciseOutlineGeometry(NSDictionary *fixture) {
+    NSDictionary *vector = fixture[@"geometry"];
+    const auto planned = planFor(vector);
+    NSDictionary *model = vector[@"gltf"];
+    const auto bin = binFor(vector);
+    check(bin.has_value() && planned.plan.eligible.at(0).outline.has_value(), "geometry candidate inputs");
+    const NSDictionary *snapshot = copyJsonContainers(model);
+    const auto candidate = augmentOutline(model, planned.plan);
+    check([candidate.root[@"meshes"] count] == [vector[@"meshes"] unsignedIntegerValue], "isolated morph meshes");
+    check(candidate.nodeMeshes.size() == 2 && candidate.meshes.size() == 2, "both reused nodes paired");
+    check([model isEqual:snapshot], "original JSON unchanged");
+    const NSUInteger syntheticMaterial = [model[@"materials"] count];
+    check([candidate.root[@"materials"] count] == syntheticMaterial + 1 &&
+          candidate.plan.eligible.at(0).outlineLabel != "__mlc_vrm_outline_0", "collision-safe synthetic material");
+    check([candidate.root isEqual:augmentOutline(model, planned.plan).root], "deterministic preparation");
+    check([geometryFailure(candidate.root, planned.plan) isEqual:@"outline-mode"], "reject repeated augmentation");
+    check([candidate.root[@"accessors"] isEqual:model[@"accessors"]], "accessors unchanged");
+    check([candidate.root[@"skins"] isEqual:model[@"skins"]], "skin unchanged");
+    NSUInteger visited = 0;
+    for (const auto &[mesh, layout] : candidate.meshes) {
+        check(layout.morphTargets == 1 && layout.primitiveCount == 4, "morph pair layout");
+        NSArray *primitives = candidate.root[@"meshes"][mesh][@"primitives"];
+        check([candidate.root[@"meshes"][mesh][@"weights"] isEqual:@[@0]], "default mesh weights");
+        for (const auto &pair : layout.pairs) {
+            NSArray *expected = vector[@"pairs"][visited++];
+            check(mesh == [expected[0] unsignedIntegerValue] && pair.sourcePrimitive == [expected[1] unsignedIntegerValue] &&
+                  pair.outlinePrimitive == [expected[2] unsignedIntegerValue], "planned primitive order");
+            NSDictionary *source = primitives[pair.sourcePrimitive];
+            NSMutableDictionary *shell = [primitives[pair.outlinePrimitive] mutableCopy];
+            check([shell[@"material"] unsignedIntegerValue] == syntheticMaterial, "single synthetic material");
+            shell[@"material"] = source[@"material"];
+            check([source isEqual:shell], "every primitive property copied");
+        }
+    }
+    check(visited == [vector[@"pairs"] count], "all pairs visited");
+    for (NSUInteger i = 0; i < 2; ++i) {
+        check([candidate.root[@"nodes"][i][@"mesh"] unsignedIntegerValue] == i &&
+              [candidate.root[@"nodes"][i][@"weights"] isEqual:model[@"nodes"][i][@"weights"]],
+              "node indices, meshes and authored weights");
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:candidate.root options:0 error:nil];
+    NSData *original = glbWithBin(bin->data);
+    NSData *rebuilt = replaceGlbJson(original, json);
+    const auto found = locateGlbBin(rebuilt);
+    check(found.has_value() && found->length == bin->length, "augmented GLB BIN located");
+    NSData *binBytes = [found->data subdataWithRange:NSMakeRange(found->offset, found->length)];
+    check([binBytes isEqual:bin->data] && [[locateGlbBin(original)->data
+          subdataWithRange:NSMakeRange(locateGlbBin(original)->offset, bin->length)] isEqual:bin->data],
+          "original and candidate BIN unchanged");
+    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> hash{};
+    CC_SHA256(binBytes.bytes, static_cast<CC_LONG>(binBytes.length), hash.data());
+    NSMutableString *digest = [NSMutableString string];
+    for (uint8_t byte : hash) [digest appendFormat:@"%02x", unsigned(byte)];
+    check([digest isEqual:vector[@"binSha256"]], "rebuilt BIN SHA-256");
+
+    for (NSDictionary *row in fixture[@"geometryCases"]) {
+        const auto n = [row[@"targets"] unsignedIntegerValue];
+        auto *copy = (NSMutableDictionary *)copyJsonContainers(model);
+        for (NSMutableDictionary *primitive in copy[@"meshes"][0][@"primitives"]) {
+            NSMutableArray *targets = [NSMutableArray arrayWithCapacity:n];
+            for (NSUInteger i = 0; i < n; ++i) [targets addObject:@{@"POSITION": @6, @"NORMAL": @7}];
+            primitive[@"targets"] = targets;
+        }
+        for (NSMutableDictionary *node in copy[@"nodes"]) [node removeObjectForKey:@"weights"];
+        const auto reason = geometryFailure(copy, planned.plan);
+        check(row[@"expected"] == NSNull.null ? reason == nil : [reason isEqual:row[@"expected"]],
+              "geometry target ceiling " + std::to_string(n));
+    }
+
+    auto *copy = (NSMutableDictionary *)copyJsonContainers(model);
+    copy[@"meshes"][0][@"primitives"][0][@"targets"] = @[];
+    check([geometryFailure(copy, planned.plan) isEqual:@"outline-morph-layout"], "inconsistent sibling morph counts");
+    copy = copyJsonContainers(model);
+    copy[@"meshes"][0][@"primitives"][0][@"targets"][0][@"POSITION"] = @999;
+    check([geometryFailure(copy, planned.plan) isEqual:@"invalid-attribute"], "out-of-bounds morph accessor");
+    copy = copyJsonContainers(model);
+    copy[@"materials"][0][@"extensions"][@"KHR_materials_unlit"] = @{};
+    check([geometryFailure(copy, planned.plan) isEqual:@"outline-morph-layout"], "unlit normal morph excluded");
+    copy = copyJsonContainers(model);
+    for (NSUInteger i = 0; i < 8; ++i) copy[@"accessors"][i][@"count"] = @2147483647;
+    check([geometryFailure(copy, planned.plan) isEqual:@"outline-geometry-budget"], "checked GPU expansion bound");
+    copy = copyJsonContainers(model);
+    copy[@"meshes"][0][@"extras"] = @{@"label": [@"a" stringByPaddingToLength:1024 * 1024 withString:@"a" startingAtIndex:0]};
+    for (size_t i = 0; i < 16; ++i) {
+        [copy[@"nodes"] addObject:@{@"mesh": @0}];
+    }
+    check([geometryFailure(copy, planned.plan) isEqual:@"outline-json-budget"], "reused mesh expansion bounded before cloning");
+}
+
+static void exerciseOutlineLimits(NSDictionary *limits) {
+    check([limits[@"textureBytes"] unsignedLongLongValue] == textureBudgetBytes, "shared texture budget");
+    check([limits[@"addedGeometryBytes"] unsignedLongLongValue] == addedGeometryBudgetBytes, "shared geometry budget");
+    check([limits[@"jsonBytes"] unsignedLongLongValue] == maximumJsonBytes, "shared JSON budget");
+    check([limits[@"glbBytes"] unsignedLongLongValue] == maximumGlbBytes, "shared GLB budget");
+    check([limits[@"morphTargets"] unsignedLongLongValue] == maximumMorphTargets, "shared morph ceiling");
+    check(fitsByteBudget(1, textureBudgetBytes - 1, textureBudgetBytes) &&
+          !fitsByteBudget(1, textureBudgetBytes, textureBudgetBytes), "exact texture byte boundary");
+    uint64_t bytes = addedGeometryBudgetBytes - 1;
+    swap_detail::addOutlineBytes(bytes, 1, 1);
+    check(bytes == addedGeometryBudgetBytes, "exact geometry byte boundary");
+    try {
+        swap_detail::addOutlineBytes(bytes, 1, 1);
+        check(false, "over-limit geometry bytes");
+    } catch (const swap_detail::Rejection &error) {
+        check(std::string(error.reason) == "outline-geometry-budget", "geometry rejection reason");
+    }
+    NSData *source = glbWithBin(nil);
+    for (NSUInteger padding = 0; padding < 4; ++padding) {
+        NSData *json = [NSData dataWithBytes:"1234" length:4 - padding];
+        NSData *result = replaceGlbJson(source, json);
+        check(result.length == 24, "correct four-byte padding");
+        const auto *contents = static_cast<const uint8_t *>(result.bytes);
+        for (NSUInteger i = 24 - padding; i < 24; ++i) check(contents[i] == ' ', "space padding");
+        check(!locateGlbBin(result), "absent BIN remains absent");
+    }
+    @autoreleasepool {
+        check(replaceGlbJson(source, [NSMutableData dataWithLength:maximumJsonBytes]) != nil, "exact JSON limit");
+        check(replaceGlbJson(source, [NSMutableData dataWithLength:maximumJsonBytes + 1]) == nil, "padded JSON over limit");
+    }
+    @autoreleasepool {
+        NSData *bin = [NSMutableData dataWithLength:maximumGlbBytes - 32];
+        NSData *large = glbWithBin(bin);
+        check(replaceGlbJson(large, [NSData dataWithBytes:"1234" length:4]).length == maximumGlbBytes, "exact GLB limit");
+        check(replaceGlbJson(large, [NSData dataWithBytes:"12345" length:5]) == nil, "GLB four-byte overflow");
+    }
+    NSMutableData *malformed = glbWithBin([NSMutableData dataWithLength:4]);
+    setWord(malformed, 24, UINT32_MAX - 3);
+    check(replaceGlbJson(malformed, [NSData dataWithBytes:"{}" length:2]) == nil, "overflowing chunk length");
+    setWord(malformed, 24, 4);
+    setWord(malformed, 12, UINT32_MAX - 3);
+    check(replaceGlbJson(malformed, [NSData dataWithBytes:"{}" length:2]) == nil, "overflowing JSON chunk");
+    setWord(malformed, 12, 4);
+    setWord(malformed, 4, 1);
+    check(replaceGlbJson(malformed, [NSData dataWithBytes:"{}" length:2]) == nil, "invalid GLB version");
+}
+
+static NSDictionary *outlineVector(NSDictionary *fixture, NSString *name) {
+    for (NSDictionary *vector in fixture[@"cases"]) if ([vector[@"name"] isEqual:name]) return vector;
+    check(false, "missing outline test case");
+    return nil;
+}
+
+static void exerciseOutlineExpressions(NSDictionary *fixture, bool legacy) {
+    NSDictionary *vector = outlineVector(fixture, legacy ? @"legacy screen 1" : @"modern width only sets Main UV");
+    auto *copy = (NSMutableDictionary *)copyJsonContainers(vector);
+    NSMutableDictionary *model = copy[@"gltf"];
+    const auto outlineBind = legacy
+        ? @{@"materialName": @"outline", @"propertyName": @"_OutlineColor", @"targetValue": @[@1, @1, @1, @1]}
+        : @{@"material": @0, @"type": @"outlineColor", @"targetValue": @[@1, @1, @1, @1]};
+    if (legacy) {
+        model[@"extensions"][@"VRM"][@"blendShapeMaster"] = @{@"blendShapeGroups": @[
+            @{@"name": @"shell", @"presetName": @"unknown", @"materialValues": @[outlineBind]}
+        ]};
+    } else {
+        model[@"extensions"][@"VRMC_vrm"][@"expressions"] = @{@"custom": @{
+            @"shell": @{@"materialColorBinds": @[outlineBind]},
+            @"malformed": @{@"materialColorBinds": @[@{@"material": @0, @"type": @"outlineColor", @"targetValue": @[@1, @1, @1]}]},
+            @"uv": @{@"textureTransformBinds": @[@{@"material": @0, @"scale": @[@2, @3], @"offset": @[@0.5, @0.25]}]},
+            @"overflow": @{@"textureTransformBinds": @[
+                @{@"material": @0, @"scale": @[@3.4e38, @3.4e38]},
+                @{@"material": @0, @"scale": @[@3.4e38, @3.4e38]}
+            ]}
+        }};
+    }
+    const auto planned = planFor(copy);
+    auto material = planned.plan.eligible.at(0);
+    material.outlineLabel = "__test_outline";
+    const auto surface = new RecordingWriter(@{@"id": @"surface", @"mode": @"custom", @"params": @[@"baseColorUvMatrix"]},
+        @(material.label.c_str()));
+    const auto shell = new RecordingWriter(@{@"id": @"outline", @"mode": @"custom",
+        @"params": @[@"baseColorUvMatrix", @"outlineColorFactor"]}, @(material.outlineLabel.c_str()));
+    std::vector<std::unique_ptr<Writer>> writers;
+    writers.emplace_back(surface);
+    writers.emplace_back(shell);
+    Runtime runtime(planned.descriptor, planned.labels, std::move(writers), {{0, material}});
+    NSDictionary *expression = fixture[@"expression"];
+    NSArray *weights = expression[@"weights"];
+    for (NSUInteger i = 0; i < weights.count; ++i) {
+        runtime.apply({{"shell", [weights[i] floatValue]}, {"malformed", 1}});
+        const auto expected = [expression[@"values"][i] doubleValue];
+        const bool written = [expression[@"writes"][i] boolValue];
+        check(runtime.activeExpressionCount() == [expression[@"active"][i] unsignedIntegerValue], std::string(legacy ? "legacy" : "modern") + " outline active threshold frame " + std::to_string(i));
+        check(surface->writes.empty() && shell->writes.size() == static_cast<size_t>(written), "outline-only color dispatch");
+        if (written) {
+            const auto &write = shell->writes[0];
+            check(write.parameter == "outlineColorFactor", "outline color parameter");
+            checkVector(@[@(expected), @(expected), @(expected)], write.values, 3, 0, "outlined color interpolation");
+            shell->writes.clear();
+        }
+    }
+    if (!legacy) {
+        runtime.apply({{"uv", 1}});
+        check(surface->writes.size() == 1 && shell->writes.size() == 1 &&
+              surface->writes[0].values == shell->writes[0].values, "shared Main UV update");
+        surface->writes.clear();
+        shell->writes.clear();
+        runtime.apply({{"overflow", 1}});
+        check(surface->writes.size() == 1 && shell->writes.size() == 1 &&
+              surface->writes[0].values == shell->writes[0].values, "shared UV overflow restoration");
+        checkVector(@[@2, @0, @0, @0, @3, @0, @0.25, @0.125, @1], shell->writes[0].values, 9, 0,
+            "staged Main UV restored");
+    }
+}
+
+static void exerciseCandidateFaults(NSArray *injections) {
+    using Step = CandidateStep;
+    const std::vector<std::pair<NSString *, CandidateFault>> steps{
+        {@"serialize", {Step::Serialize}}, {@"createAsset", {Step::CreateAsset}}, {@"loadResources", {Step::LoadResources}},
+        {@"matchPrimitives", {Step::MatchPrimitives}}, {@"loadMaterial", {Step::LoadMaterial}},
+        {@"uploadTexture:0", {Step::UploadTexture, 0}}, {@"uploadTexture:1", {Step::UploadTexture, 1}},
+        {@"createSurface", {Step::CreateSurface}}, {@"createOutline", {Step::CreateOutline}},
+        {@"createExpressions", {Step::CreateExpressions}}, {@"assignMaterial:0", {Step::AssignMaterial, 0}},
+        {@"assignMaterial:1", {Step::AssignMaterial, 1}}, {@"assignMaterial:2", {Step::AssignMaterial, 2}},
+        {@"assignBlendOrder", {Step::AssignBlendOrder}}, {@"validateBinding", {Step::ValidateBinding}},
+        {@"insertScene", {Step::InsertScene}}
+    };
+    check(injections.count == steps.size(), "shared candidate fault count");
+    for (NSUInteger i = 0; i < steps.size(); ++i) {
+        check([injections[i] isEqual:steps[i].first], "shared candidate fault order");
+    }
+    for (size_t cycle = 0; cycle < 100; ++cycle) {
+        for (const auto &failure : steps) {
+            const auto fault = failure.second;
+            size_t augmentedAttempts = 0, originalAttempts = 0;
+            bool live = false, writer = false, surface = false, shell = false, scene = false;
+            std::set<size_t> textures, destroyed;
+            const auto clearAsset = [&] {
+                check(!writer, "writer dropped before candidate asset");
+                live = scene = false;
+            };
+            const auto releaseCustom = [&] {
+                check(!live && !scene, "asset and scene dropped before custom resources");
+                surface = shell = false;
+                for (auto texture : textures) check(destroyed.insert(texture).second, "texture destroyed exactly once");
+                textures.clear();
+            };
+            const auto original = [&] {
+                ++originalAttempts;
+                check(!live && !scene && !writer && !surface && !shell && textures.empty(),
+                      "ordinary fallback starts after candidate cleanup");
+                return true;
+            };
+            const auto attempt = [&](CandidateFault injection) {
+                ++augmentedAttempts;
+                CandidateCleanup cleanup([&] { writer = false; }, clearAsset, releaseCustom);
+                for (const auto &[label, point] : steps) {
+                    switch (*point.step) {
+                        case Step::LoadResources: live = true; break;
+                        case Step::UploadTexture: textures.insert(point.index); break;
+                        case Step::CreateOutline: surface = true; break;
+                        case Step::CreateExpressions: shell = true; break;
+                        case Step::AssignMaterial: writer = true; break;
+                        case Step::InsertScene: scene = true; break;
+                        default: break;
+                    }
+                    injection.check(*point.step, point.index);
+                }
+                cleanup.publish();
+                return true;
+            };
+            check(loadWithOutlineFallback(true, [&] { return attempt(fault); }, original) &&
+                  augmentedAttempts == 1 && originalAttempts == 1, "exactly one ordinary fallback " + text(failure.first));
+            destroyed.clear();
+            check(loadWithOutlineFallback(true, [&] { return attempt({}); }, original) &&
+                  augmentedAttempts == 2 && originalAttempts == 1 && live && scene && writer && surface && shell,
+                  "subsequent candidate publishes");
+            writer = false;
+            clearAsset();
+            releaseCustom();
+            check(destroyed.size() == 2, "successful candidate teardown within bounded resources");
+        }
+    }
+}
+
+static void exerciseOutline(NSDictionary *fixture) {
+    NSArray *cases = fixture[@"cases"];
+    check(cases.count > 0, "shared outline cases");
+    for (NSDictionary *vector in cases) exerciseOutlineCase(vector);
+    for (double value : {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+        auto *copy = (NSMutableDictionary *)copyJsonContainers(outlineVector(fixture, @"world 5 mm"));
+        copy[@"gltf"][@"materials"][0][@"extensions"][@"VRMC_materials_mtoon"][@"outlineWidthFactor"] = @(value);
+        check(planFor(copy).plan.rejected.at(0) == "outline-width", "nonfinite outline width");
+    }
+    const auto modern = planFor(copyJsonContainers(outlineVector(fixture, @"screen 7.68 px at 768"))).plan.eligible.at(0).outline;
+    const auto legacy = planFor(copyJsonContainers(outlineVector(fixture, @"legacy screen 1"))).plan.eligible.at(0).outline;
+    check(modern && modern->screen && !modern->legacy && std::abs(modern->width * 768.0 - 7.68) <= 1e-6, "modern screen ratio");
+    check(legacy && legacy->screen && legacy->legacy && std::abs(legacy->width * 768.0 - 3.84) <= 1e-6, "legacy screen ratio");
+    for (NSArray *row in fixture[@"channels"][@"samples"]) {
+        check([row[legacy->legacy ? 0 : 1] isEqual:row[2]] && [row[modern->legacy ? 0 : 1] isEqual:row[3]],
+            "fixture width mask channel selected from normalized legacy flag");
+    }
+    exerciseOutlineGeometry(fixture);
+    exerciseOutlineLimits(fixture[@"limits"]);
+    exerciseOutlineExpressions(fixture, false);
+    exerciseOutlineExpressions(fixture, true);
+    exerciseCandidateFaults(fixture[@"faults"]);
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        check(argc == 2, "Expected fixture path");
+        check(argc == 3, "Expected surface and outline fixture paths");
         NSData *data = [NSData dataWithContentsOfFile:@(argv[1])];
         check(data != nil, "Could not read fixture");
         NSDictionary *fixture = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
@@ -693,6 +1079,11 @@ int main(int argc, const char *argv[]) {
         check(runtimeCases.count > 0, "runtime cases");
         for (NSDictionary *vector in runtimeCases) exerciseRuntime(vector);
 
+        NSData *outlineData = [NSData dataWithContentsOfFile:@(argv[2])];
+        NSDictionary *outline = [NSJSONSerialization JSONObjectWithData:outlineData options:NSJSONReadingMutableContainers error:nil];
+        check([outline isKindOfClass:NSDictionary.class], "Could not read outline fixture");
+        exerciseOutline(outline);
+
         // A failed restore (false or throw) must keep replacements alive until the asset is destroyed.
         for (int failing : {2, -2}) {
             std::vector<std::string> events;
@@ -727,6 +1118,7 @@ it.skipIf(process.platform !== "darwin")("matches the shared custom MToon swap p
     ], { timeout: 45_000 });
     execFileSync(executable, [
       resolve("android/app/src/test/resources/vrm/mtoon-custom-swap.json"),
+      resolve("android/app/src/test/resources/vrm/mtoon-outline.json"),
     ], { timeout: 10_000 });
   } finally {
     rmSync(directory, { force: true, recursive: true });

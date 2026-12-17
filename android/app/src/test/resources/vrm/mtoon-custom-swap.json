@@ -5,12 +5,12 @@
   "expected.labels: {materialIndex: label} returned by assignLabels. expected.materials: every material index -> {eligible:false, reason} or {eligible:true, label, variant: opaque|masked|fade, maskThreshold: number|null, doubleSided, culling: NONE|BACK, uniforms: {name: float[]} (scalars such as normalScale are 1 float; mat3 column-major, 9 floats), textures: {samplerParameter: {image, srgb, wrapS, wrapT, magFilter, minFilter}} for present slots only (absent slots bind the shared 1x1 white texture; normalMap is linear and an absent normal map stages normalScale 0), uberBaseColorUvMatrix?: PR 2 ubershader row-vector matrix for the same transform}.",
   "expected.images?: {imageIndex: {source: bufferView|data-uri, mimeType, byteLength}} for images used by eligible materials. expected.textureRequests?: [[image, srgb, mipmapped]] sorted by image then srgb (false first); one GPU texture per (image, srgb).",
   "live?: [[renderable, primitive, materialInstanceName]] simulating loaded renderables; expected.commit: {materialIndex: [[renderable, primitive]]} exact-name matches staged for setMaterialInstanceAt.",
-  "Reason codes (first failing rule wins; model-level codes apply to every material): vrm-spec-version, material-variants, lights-punctual, not-mtoon, mtoon-spec-version, unlabeled, alpha-mode, occlusion-texture, metallic-roughness-texture, material-extension, outline, uv-animation, blend-zwrite, render-queue, malformed-material, tex-coord, texture-extension, texture-transform, invalid-texture, invalid-sampler, invalid-image, image-uri, image-data-uri, image-mime, image-signature, buffer-bounds, primitive-mode, missing-attribute, invalid-attribute, extra-uv-set, unreferenced.",
+  "Reason codes (first failing rule wins; model-level codes apply to every material): vrm-spec-version, material-variants, lights-punctual, not-mtoon, mtoon-spec-version, unlabeled, alpha-mode, occlusion-texture, metallic-roughness-texture, material-extension, outline-mode, uv-animation, blend-zwrite, render-queue, malformed-material, tex-coord, texture-extension, texture-transform, invalid-texture, invalid-sampler, invalid-image, image-uri, image-data-uri, image-mime, image-signature, buffer-bounds, primitive-mode, missing-attribute, invalid-attribute, extra-uv-set, unreferenced.",
   "rawOnlyLegacyUv?: {expression: [{materialIndex, scope, axes, target: {scale, offset, rotation}}]} describes the legacy Custom MToon UV binds absent from the Ubershader descriptor.",
   "uvParity: both conventions must map input to expected. uber: (u*m[0] + v*m[1] + m[2], u*m[3] + v*m[4] + m[5]); custom: (u*m[0] + v*m[3] + m[6], u*m[1] + v*m[4] + m[7]).",
   "glbCases[]: build a zero-filled buffer of fileBytes; write 'glTF', version 2, declaredLength at 8, jsonChunkLength at 12, 'JSON' at 16; when 20 + jsonChunkLength + 8 <= fileBytes write binChunkLength and binChunkType (default 'BIN\\0' = 0x004E4942) at 20 + jsonChunkLength. expected bin: [payloadOffset, payloadLength] or null (all uint32 math must be overflow-free).",
   "textureSizes[]: [width, height, mipmapped, levels, bytes] for RGBA8 uploads; textureBudgetBytes caps per-model incremental custom texture memory.",
-  "runtimeCases[]: {gltf, binBase64, eligibility: {index: true|reason}, instances: [{id, index, mode?: custom, unlit?, params}], loadWrites, frames: [{weights, active, writes, resetToStagedMain?}]}. Writers named by params; writes are [parameter, ...values] in call order; resetToStagedMain maps writer IDs to eligible material indices for exact comparison with the staged Main UV matrix; custom writers use the custom matrix orientation and are seeded with staged uniforms (no load writes); outlineColor is a no-op; active counts material/UV expressions and is separate from the morph-only appliedExpressionCount."
+  "runtimeCases[]: {gltf, binBase64, eligibility: {index: true|reason}, instances: [{id, index, mode?: custom, unlit?, params}], loadWrites, frames: [{weights, active, writes, resetToStagedMain?}]}. Writers named by params; writes are [parameter, ...values] in call order; resetToStagedMain maps writer IDs to eligible material indices for exact comparison with the staged Main UV matrix; custom writers use the custom matrix orientation and are seeded with staged uniforms (no load writes); outlineColor is a no-op for surface-only materials; active counts material/UV expressions and is separate from the morph-only appliedExpressionCount."
  ],
  "constants": {
   "lightDirection": [
@@ -2405,7 +2405,7 @@
       "extensions": {
        "VRMC_materials_mtoon": {
         "specVersion": "1.0",
-        "outlineWidthMode": "worldCoordinates",
+        "outlineWidthMode": "unknown",
         "outlineWidthFactor": 0.01
        }
       }
@@ -2534,7 +2534,7 @@
      },
      "6": {
       "eligible": false,
-      "reason": "outline"
+      "reason": "outline-mode"
      },
      "7": {
       "eligible": false,
@@ -2771,7 +2771,7 @@
      },
      "5": {
       "eligible": false,
-      "reason": "malformed-material"
+      "reason": "outline-mode"
      },
      "6": {
       "eligible": false,
@@ -6323,9 +6323,9 @@
       {"shader":"VRM/MToon","name":"gate-6"},
       {"shader":"VRM/MToon","name":"gate-7"},
       {"shader":"VRM/MToon","name":"gate-8"},
-      {"shader":"VRM/MToon","name":"gate-9","floatProperties":{"_OutlineWidthMode":1}},
-      {"shader":"VRM/MToon","name":"gate-10","keywordMap":{"MTOON_OUTLINE_WIDTH_WORLD":true}},
-      {"shader":"VRM/MToon","name":"gate-11","keywordMap":{"MTOON_OUTLINE_WIDTH_SCREEN":true}},
+      {"shader":"VRM/MToon","name":"gate-9","floatProperties":{"_OutlineWidthMode":3}},
+      {"shader":"VRM/MToon","name":"gate-10","keywordMap":{"MTOON_OUTLINE_WIDTH_WORLD":true},"floatProperties":{"_OutlineWidthMode":0}},
+      {"shader":"VRM/MToon","name":"gate-11","keywordMap":{"MTOON_OUTLINE_WIDTH_SCREEN":true},"floatProperties":{"_OutlineWidthMode":0}},
       {"shader":"VRM/MToon","name":"gate-12","floatProperties":{"_OutlineWidth":3,"_OutlineWidthMode":0},"keywordMap":{"MTOON_OUTLINE_WIDTH_WORLD":false}},
       {"shader":"VRM/MToon","name":"gate-13","textureProperties":{"_UvAnimMaskTexture":0}},
       {"shader":"VRM/MToon","name":"gate-14","floatProperties":{"_UvAnimScrollX":0.01}},
@@ -6376,9 +6376,9 @@
      "6": {"eligible":false,"reason":"occlusion-texture"},
      "7": {"eligible":false,"reason":"metallic-roughness-texture"},
      "8": {"eligible":false,"reason":"material-extension"},
-     "9": {"eligible":false,"reason":"outline"},
-     "10": {"eligible":false,"reason":"outline"},
-     "11": {"eligible":false,"reason":"outline"},
+     "9": {"eligible":false,"reason":"outline-mode"},
+     "10": {"eligible":false,"reason":"outline-mode"},
+     "11": {"eligible":false,"reason":"outline-mode"},
      "12": {"eligible":true,"label":"__mlc_vrm_mat_12","variant":"opaque","maskThreshold":null,"doubleSided":false,"culling":"BACK","uniforms":{"baseColorFactor":[1,1,1,1],"shadeColorFactor":[1,1,1],"emissiveFactor":[0,0,0],"matcapFactor":[0,0,0],"parametricRimColorFactor":[0,0,0],"shadingParams":[-0.05,0.95,0,0.9],"rimParams":[1,0,0,0],"normalScale":[0],"lightDirection":[0.34197238087654114,0.8305043578147888,0.43967875838279724],"lightColor":[1,1,1],"ambientSkyColor":[0.3733333349227905,0.3733333349227905,0.3733333349227905],"ambientGroundColor":[0,0,0],"baseColorUvMatrix":[1,0,0,0,1,0,0,0,1],"emissiveUvMatrix":[1,0,0,0,1,0,0,0,1]},"textures":{}},
      "13": {"eligible":false,"reason":"uv-animation"},
      "14": {"eligible":false,"reason":"uv-animation"},
