@@ -92,6 +92,49 @@ describe("native Android VRM rendering", () => {
     expect(renderer).toContain('private const val RENDERER_BACKEND = "filament-opengl-es"');
   });
 
+  it("gates the app-owned VRM import on explicit opt-in and hardware Canvas", () => {
+    const cmake = readFileSync("android/app/src/main/cpp/CMakeLists.txt", "utf8");
+    const jni = readFileSync("android/app/src/main/cpp/VrmGpuDirectJni.cpp", "utf8");
+    expect(gradle).toContain('findProperty("liveCasterVrmGpuDirectEnabled")?.toString() == "true"');
+    expect(gradle).toContain('"VRM_GPU_DIRECT_ENABLED", vrmGpuDirectEnabled.toString()');
+    expect(gradle).toContain("-DMLC_VRM_GPU_DIRECT=");
+    inOrder(cmake, "option(MLC_VRM_GPU_DIRECT", "OFF)", "if(ANDROID AND MLC_VRM_GPU_DIRECT)",
+      "add_library(livecaster_vrm_gpu SHARED VrmGpuDirectJni.cpp)");
+    for (const symbol of ["AHardwareBuffer_fromHardwareBuffer", "eglGetNativeClientBufferANDROID",
+      "eglCreateImageKHR", "glEGLImageTargetTexture2DOES", "eglDestroyImageKHR"]) {
+      expect(jni).toContain('"' + symbol + '"');
+    }
+    expect(renderer).toContain("hardwareCanvas && BuildConfig.VRM_GPU_DIRECT_ENABLED && Build.VERSION.SDK_INT >= 29");
+    expect(compositor).toContain("adoptVrmSources(context, overlaySources, hardwareCanvas = true)");
+    inOrder(methodBody(compositor, "private fun createVrmFilter("), "Bitmap.Config.HARDWARE) return null",
+      "copy(Bitmap.Config.ARGB_8888", "setImage(copy)");
+    inOrder(compositor, "if (!canvas.isHardwareAccelerated) return@forEach", "canvas.scale(1f, -1f",
+      "drawCanvasOverlay(canvas, overlay, bitmap, contentDestination)");
+  });
+
+  it("proves each fresh imported pose before immutable publication and keeps CPU retry", () => {
+    const gpu = readFileSync(
+      "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmGpuDirect.kt", "utf8"
+    );
+    expect(gpu).toContain(".sharedContext(context)");
+    expect(gpu).toContain("HardwareBuffer.USAGE_GPU_COLOR_OUTPUT or HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE");
+    inOrder(gpu, "HardwareBuffer.create(", "VrmGpuNative.bind(", "GL.glClearColor(0f, 0f, 0f, 0f)",
+      "draw(name)", "resources.close()", "Bitmap.wrapHardwareBuffer(", "ColorSpace.Named.SRGB");
+    inOrder(gpu, "Texture.Usage.COLOR_ATTACHMENT or Texture.Usage.SAMPLEABLE", ".importTexture(",
+      "Texture.Usage.DEPTH_ATTACHMENT", "RenderTarget.Builder()", "renderer.render(view)",
+      "renderer.endFrame()", "fence.wait(Fence.Mode.FLUSH", "return prove(name).also { check(it.proven) }");
+    // The worker releases each stack in reverse acquisition order.
+    inOrder(gpu, "actions.addFirst(action)", "actions.removeFirst()", "VrmGpuNative.destroy(image[0])",
+      "val name = texture(resources)", "engine.flushAndWait(TIMEOUT_NS)", "engine.destroyTexture(color)",
+      "engine.destroyTexture(depth)", "engine.destroyRenderTarget(target)", "view.setRenderTarget(null)");
+    expect(gpu.match(/GL\.glReadPixels\(/g)).toHaveLength(1);
+    expect(gpu).toContain("GL.glReadPixels(0, 0, 1, 1, GL.GL_RGBA_INTEGER");
+    expect(gpu).toContain("i += $PIXEL_SAMPLE_STEP");
+    expect(gpu).toContain("last.y - i / size.x");
+    expect(gpu).toContain("check(result[3] == 1)");
+    inOrder(renderer, "policy.render(direct", "gpu?.render(", "::renderBitmap");
+  });
+
   it("renders a transparent readable headless frame and rejects blank output", () => {
     expect(renderer).toContain("SwapChainFlags.CONFIG_TRANSPARENT or SwapChainFlags.CONFIG_READABLE");
     expect(renderer).toContain("blendMode = View.BlendMode.TRANSLUCENT");
