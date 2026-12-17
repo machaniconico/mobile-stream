@@ -93,6 +93,9 @@
 		F47100000000000000000001 /* vrm_mtoon_opaque.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000001 /* vrm_mtoon_opaque.filamat */; };
 		F47100000000000000000002 /* vrm_mtoon_masked.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000002 /* vrm_mtoon_masked.filamat */; };
 		F47100000000000000000003 /* vrm_mtoon_fade.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000003 /* vrm_mtoon_fade.filamat */; };
+		F47100000000000000000004 /* vrm_mtoon_outline_opaque.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000004 /* vrm_mtoon_outline_opaque.filamat */; };
+		F47100000000000000000005 /* vrm_mtoon_outline_masked.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000005 /* vrm_mtoon_outline_masked.filamat */; };
+		F47100000000000000000006 /* vrm_mtoon_outline_fade.filamat in Resources */ = {isa = PBXBuildFile; fileRef = F47200000000000000000006 /* vrm_mtoon_outline_fade.filamat */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -215,6 +218,9 @@
 		F47200000000000000000001 /* vrm_mtoon_opaque.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_opaque.filamat; path = Materials/vrm_mtoon_opaque.filamat; sourceTree = "<group>"; };
 		F47200000000000000000002 /* vrm_mtoon_masked.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_masked.filamat; path = Materials/vrm_mtoon_masked.filamat; sourceTree = "<group>"; };
 		F47200000000000000000003 /* vrm_mtoon_fade.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_fade.filamat; path = Materials/vrm_mtoon_fade.filamat; sourceTree = "<group>"; };
+		F47200000000000000000004 /* vrm_mtoon_outline_opaque.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_outline_opaque.filamat; path = Materials/vrm_mtoon_outline_opaque.filamat; sourceTree = "<group>"; };
+		F47200000000000000000005 /* vrm_mtoon_outline_masked.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_outline_masked.filamat; path = Materials/vrm_mtoon_outline_masked.filamat; sourceTree = "<group>"; };
+		F47200000000000000000006 /* vrm_mtoon_outline_fade.filamat */ = {isa = PBXFileReference; lastKnownFileType = file; name = vrm_mtoon_outline_fade.filamat; path = Materials/vrm_mtoon_outline_fade.filamat; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -323,6 +329,9 @@
 				F47200000000000000000001 /* vrm_mtoon_opaque.filamat */,
 				F47200000000000000000002 /* vrm_mtoon_masked.filamat */,
 				F47200000000000000000003 /* vrm_mtoon_fade.filamat */,
+				F47200000000000000000004 /* vrm_mtoon_outline_opaque.filamat */,
+				F47200000000000000000005 /* vrm_mtoon_outline_masked.filamat */,
+				F47200000000000000000006 /* vrm_mtoon_outline_fade.filamat */,
 				E52300000000000000000002 /* MobileLiveCasterBroadcastUpload.release.xcconfig */,
 				E52300000000000000000001 /* MobileLiveCasterBroadcastUpload.debug.xcconfig */,
 				B10000000000000000000003 /* SampleHandler.swift */,
@@ -488,6 +497,9 @@
 				F47100000000000000000001 /* vrm_mtoon_opaque.filamat in Resources */,
 				F47100000000000000000002 /* vrm_mtoon_masked.filamat in Resources */,
 				F47100000000000000000003 /* vrm_mtoon_fade.filamat in Resources */,
+				F47100000000000000000004 /* vrm_mtoon_outline_opaque.filamat in Resources */,
+				F47100000000000000000005 /* vrm_mtoon_outline_masked.filamat in Resources */,
+				F47100000000000000000006 /* vrm_mtoon_outline_fade.filamat in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

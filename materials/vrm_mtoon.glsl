@@ -2,6 +2,7 @@ highp vec2 mtoonBaseUv(highp vec2 uv) {
     return (materialParams.baseColorUvMatrix * vec3(uv, 1.0)).xy;
 }
 
+#ifndef MTOON_OUTLINE_VERTEX
 // Tangent-space normal for material.normal. Zero scale skips the sample so an absent map
 // can bind the linear white fallback. The common rescale keeps large scales finite.
 highp vec3 mtoonTangentNormal() {
@@ -21,7 +22,7 @@ highp vec3 mtoonTangentNormal() {
     return dot(n, n) <= 1e-12 ? vec3(0.0, 0.0, 1.0) : n;
 }
 
-vec4 evaluateMToon() {
+void evaluateMToonShading(out vec3 litRGB, out vec3 rimRGB, out vec3 emissionRGB, out float baseAlpha) {
     highp vec3 normal = getWorldNormalVector();
     highp vec3 view = getWorldViewVector();
     highp vec2 uv = getUV0();
@@ -65,5 +66,18 @@ vec4 evaluateMToon() {
     rim *= mix(vec3(1.0), directLight + gi, rimParams.z);
 
     vec3 emission = materialParams.emissiveFactor * texture(materialParams_emissiveMap, emissiveUv).rgb;
-    return vec4(lit + rim + emission, base.a);
+    litRGB = lit;
+    rimRGB = rim;
+    emissionRGB = emission;
+    baseAlpha = base.a;
 }
+
+vec4 evaluateMToon() {
+    vec3 litRGB;
+    vec3 rimRGB;
+    vec3 emissionRGB;
+    float baseAlpha;
+    evaluateMToonShading(litRGB, rimRGB, emissionRGB, baseAlpha);
+    return vec4(litRGB + rimRGB + emissionRGB, baseAlpha);
+}
+#endif
