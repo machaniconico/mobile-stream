@@ -10443,6 +10443,10 @@ final class BroadcastSceneCompositor {
     private let targetHeight: Int
     private let overlayNodes: [BroadcastRenderNode]
     private let vrmSources: [BroadcastVrmSourceReference]
+    private var pinnedOutgoingVrm: BroadcastVrmFrame?
+    private weak var drawnVrm: BroadcastVrmFrame?
+    private weak var composedVrm: BroadcastVrmFrame?
+    private(set) var compositionSucceeded = false
     private let live2dSources: [BroadcastLive2DSourceReference]
     private let skippedCount: Int
     private let skippedKinds: [String]
@@ -10468,7 +10472,10 @@ final class BroadcastSceneCompositor {
     private var runtimeCompositionFailureCount = 0
 
     var summary: BroadcastSceneCompositionSummary {
-        let effectiveVrmPoseSummary = vrmPoseSummary.applying(vrmRenderer.evidence(for: vrmSources))
+        let effectiveVrmPoseSummary = vrmPoseSummary.applying(vrmRenderer.evidence(for: vrmSources, drawn: composedVrm))
+        var appliedKinds = overlayNodes.filter { $0.kind != "vrm" }.map(Self.appliedKind)
+        appliedKinds += Array(repeating: "vrm", count: effectiveVrmPoseSummary.renderedSourceCount)
+        let skippedVrmOverlays = overlayNodes.count - appliedKinds.count
         let stillImageNodes = overlayNodes.filter(Self.requiresStillImageAsset)
         let loadedCount = stillImageAssetResults.values.filter { $0.loaded }.count
         let decodedCount = stillImageAssetResults.values.filter { $0.loaded && $0.pixelCount > 0 }.count
@@ -10495,10 +10502,10 @@ final class BroadcastSceneCompositor {
             rejectedRenderGraphUpdatedAt: 0,
             liveRenderGraphUpdateFailure: "",
             transitionTelemetry: .idle,
-            appliedCount: overlayNodes.count,
-            appliedKinds: overlayNodes.map(Self.appliedKind).sorted(),
-            skippedCount: skippedCount,
-            skippedKinds: skippedKinds,
+            appliedCount: overlayNodes.count - skippedVrmOverlays,
+            appliedKinds: appliedKinds.sorted(),
+            skippedCount: skippedCount + skippedVrmOverlays,
+            skippedKinds: skippedVrmOverlays > 0 ? Array(Set(skippedKinds + ["vrm"])).sorted() : skippedKinds,
             parseFailed: parseFailed,
             stillImageAssetCount: stillImageNodes.count,
             stillImageAssetLoadedCount: loadedCount,
@@ -10631,14 +10638,7 @@ final class BroadcastSceneCompositor {
         }
         live2dPoseSummary = Self.summarizeLive2DPosePayloads(renderNodes)
         vrmPoseSummary = Self.summarizeVrmPosePayloads(renderNodes)
-        vrmSources = renderNodes
-            .filter { $0.kind == "vrm" }
-            .map {
-                BroadcastVrmSourceReference(
-                    id: $0.id,
-                    modelURI: $0.payload.stringValue("modelUri")
-                )
-            }
+        vrmSources = renderNodes.filter { $0.kind == "vrm" }.map(Self.vrmSource)
 
         let primaryScreenOrder = renderNodes
             .filter { $0.kind == "screen" }
@@ -10724,7 +10724,38 @@ final class BroadcastSceneCompositor {
         }
     }
 
+    private static func vrmSource(_ node: BroadcastRenderNode) -> BroadcastVrmSourceReference {
+        BroadcastVrmSourceReference(
+            id: node.id,
+            modelURI: node.payload.stringValue("modelUri"),
+            poseJSON: node.payload.stringValue("vrmRuntimePoseJson")
+        )
+    }
+
+    private var visibleVrmSources: [BroadcastVrmSourceReference] {
+        overlayNodes.filter { $0.kind == "vrm" && $0.transform.opacity > 0 }.map(Self.vrmSource)
+    }
+
+    func activateVrm() {
+        vrmRenderer.evictUnlessActive(visibleVrmSources.first)
+    }
+
+    func pinOutgoingVrm() -> Bool {
+        let sources = visibleVrmSources
+        guard let source = sources.first else { return true }
+        guard sources.count == 1, let frame = vrmRenderer.pinOutgoing(source) else { return false }
+        pinnedOutgoingVrm = frame
+        return true
+    }
+
+    func discardVrmEvidence() {
+        composedVrm = nil
+    }
+
     func compose(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer {
+        drawnVrm = nil
+        composedVrm = nil
+        compositionSucceeded = false
         guard let inputPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             runtimeDroppedFrameCount += 1
             return sampleBuffer
@@ -10735,6 +10766,7 @@ final class BroadcastSceneCompositor {
             CVPixelBufferGetHeight(inputPixelBuffer) != targetHeight ||
             exifOrientation != 1
         guard requiresOutputFrame else {
+            compositionSucceeded = true
             return sampleBuffer
         }
         guard let outputPixelBuffer = pixelBufferPool.makePixelBuffer() else {
@@ -10759,6 +10791,8 @@ final class BroadcastSceneCompositor {
             return sampleBuffer
         }
         runtimeCompositedFrameCount += 1
+        composedVrm = drawnVrm
+        compositionSucceeded = true
         return composedSampleBuffer
     }
 
@@ -10871,16 +10905,15 @@ final class BroadcastSceneCompositor {
     }
 
     private func drawVrm(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
-        guard let image = vrmRenderer.frame(
-            sourceID: node.id,
-            modelURI: node.payload.stringValue("modelUri"),
-            poseJSON: node.payload.stringValue("vrmRuntimePoseJson")
-        ) else {
+        guard let frame = pinnedOutgoingVrm ?? vrmRenderer.frame(for: Self.vrmSource(node)) else {
             return
         }
         UIGraphicsPushContext(context)
-        UIImage(cgImage: image).draw(in: rect)
+        UIImage(cgImage: frame.image).draw(in: rect)
         UIGraphicsPopContext()
+        if pinnedOutgoingVrm == nil, !context.boundingBoxOfClipPath.intersection(rect).isEmpty {
+            drawnVrm = frame
+        }
     }
 
     private func drawLive2D(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
@@ -12831,13 +12864,17 @@ final class BroadcastUploadPipeline {
             let sceneTransitionBlender
         {
             let outgoingSampleBuffer = outgoingSceneCompositor.compose(sampleBuffer)
-            if let blendedSampleBuffer = sceneTransitionBlender.blend(
+            if outgoingSceneCompositor.compositionSucceeded, sceneCompositor?.compositionSucceeded == true,
+               let blendedSampleBuffer = sceneTransitionBlender.blend(
                 outgoing: outgoingSampleBuffer,
                 incoming: incomingSampleBuffer,
                 source: sampleBuffer,
                 progress: transitionFrame.progress
             ) {
                 sampleForEncoding = blendedSampleBuffer
+                if transitionFrame.progress <= 0 {
+                    sceneCompositor?.discardVrmEvidence()
+                }
                 shouldPersistTransitionTelemetry = recordTransitionTelemetryProgress(transitionFrame)
                 if transitionFrame.completed {
                     self.outgoingSceneCompositor = nil
@@ -13471,6 +13508,7 @@ final class BroadcastUploadPipeline {
         if transitionChanged, let sceneTransition = nextConfiguration.sceneTransition {
             applySceneTransition(sceneTransition, configuration: nextConfiguration)
         }
+        preparedSceneCompositor?.activateVrm()
         lastRejectedRenderGraphUpdateKey = nil
         rejectedRenderGraphUpdatedAt = 0
         liveRenderGraphUpdateFailure = ""
@@ -13564,7 +13602,7 @@ final class BroadcastUploadPipeline {
             }
             logger.info("Applied immediate native scene cut id=\(transition.transitionID, privacy: .public)")
         case .fade:
-            outgoingSceneCompositor = BroadcastSceneCompositor(
+            let outgoing = BroadcastSceneCompositor(
                 width: configuration.width,
                 height: configuration.height,
                 renderGraphJSON: transition.outgoingRenderGraphJSON,
@@ -13573,6 +13611,17 @@ final class BroadcastUploadPipeline {
                 live2dRenderer: live2dRenderer,
                 layeredRigCoordinator: layeredRigCoordinator
             )
+            guard outgoing.pinOutgoingVrm() else {
+                outgoingSceneCompositor = nil
+                sceneTransitionLock.performLocked {
+                    _ = sceneTransitionState.downgradeActiveFadeToCut(
+                        completedAtMillis: Date().timeIntervalSince1970 * 1_000
+                    )
+                    lastTransitionTelemetryProgressBucket = -1
+                }
+                return
+            }
+            outgoingSceneCompositor = outgoing
             sceneTransitionLock.performLocked {
                 lastTransitionTelemetryProgressBucket = -1
             }

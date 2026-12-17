@@ -1,6 +1,26 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+const methodBody = (source, signature) => {
+  const start = source.indexOf(signature);
+  expect(start, signature).toBeGreaterThan(-1);
+  const open = source.indexOf("{", start + signature.length);
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    if (source[index] === "}" && --depth === 0) return source.slice(start, index + 1);
+  }
+  throw new Error(`unterminated ${signature}`);
+};
+const inOrder = (source, ...needles) => {
+  let cursor = -1;
+  for (const needle of needles) {
+    const index = source.indexOf(needle, cursor + 1);
+    expect(index, `${needle} after offset ${cursor}`).toBeGreaterThan(cursor);
+    cursor = index;
+  }
+};
+
 describe("native Android VRM rendering", () => {
   const renderer = readFileSync(
     "android/app/src/main/java/com/mobilelivecaster/streaming/AndroidVrmRenderer.kt",
@@ -90,8 +110,8 @@ describe("native Android VRM rendering", () => {
     expect(renderer).toContain("renderableManager.setMorphWeights(instance, weights, 0)");
     expect(renderer).toContain("model.instance.animator.updateBoneMatrices()");
     expect(renderer).toContain("restTransforms.forEach");
-    expect(compositor).toContain('"vrm" -> createVrmFilter(context, node)');
-    expect(compositor).toContain('"vrm" -> createVrmBitmap(context, node)');
+    expect(compositor).toContain('"vrm" -> createVrmFilter(node)');
+    expect(compositor).toContain('CanvasOverlayItem(frame.bitmap, transform, vrmFrame = frame)');
     expect(compositor).toContain("rendererStatus = rendererEvidence.status");
     expect(compositor).toContain("rendererBackend = rendererEvidence.backend");
     expect(compositor).toContain("renderedSourceCount = rendererEvidence.renderedSourceCount");
@@ -160,7 +180,7 @@ describe("native Android VRM rendering", () => {
     expect(release.indexOf("sourceStates.clear()")).toBeLessThan(releaseCleanup);
     expect(release.slice(releaseCleanup)).not.toContain("sourceStates.clear()");
     expect(failedRetry).toContain("val accepted = synchronized(requestLock)");
-    expect(failedRetry).toContain("enqueueLocked(failedRequest.copy(poseJson = current.requestedPoseJson))");
+    expect(failedRetry).toContain("enqueueLocked(failedRequest.copy(poseJson = current.requestedPoseJson, poseRevision = revision))");
     expect(failedRetry).not.toContain("retryRequest?.let(::enqueue)");
     expect(renderer).toContain("VrmRenderRetryPolicy.shouldSchedule(");
     expect(renderer).toContain("VrmRenderRetryPolicy.shouldAutomaticallyRetry(retryAttemptCount)");
@@ -212,6 +232,18 @@ describe("native Android VRM rendering", () => {
     expect(nativeModule).toContain('putDouble("vrmRenderAttemptCount"');
     expect(nativeModule).toContain('putDouble("vrmMaxRenderDurationMs"');
     expect(nativeModule).toContain('putString("vrmLastRenderFailureCode"');
+  });
+
+  it("publishes incoming VRM proof and counts the output only after a successful canvas post", () => {
+    const render = methodBody(directStream, "private fun renderCompositeFrame(");
+    const draw = methodBody(render, "val drawn = surface.withMediaCodecHardwareCanvas");
+    expect(draw).toContain("compositionFrame.incoming.drawAndCollect(");
+    expect(draw).not.toMatch(/postedVrmFrames|compositedVideoFrames/);
+    expect(directStream.match(/compositedVideoFrames\s*\+=/g)).toHaveLength(1);
+    inOrder(render, draw, "if (!running.get()) return false",
+      "if (canvasComposition === compositionFrame.incoming) postedVrmFrames = drawn",
+      "compositedVideoFrames += 1", "catch (error: Throwable)", "compositionFailures += 1");
+    expect(directStream).toContain("canvasComposition?.postedResult(postedVrmFrames)");
   });
 
   it("composites the latest screen and avatar at encoder cadence even when capture is static", () => {
@@ -285,6 +317,18 @@ describe("native iOS VRM rendering", () => {
     expect(bridge).toContain('@"Filament produced an empty VRM frame"');
     expect(bridge).toContain('@"Filament VRM frame did not preserve a transparent background"');
     expect(bridge).toContain("_readback[3] < 32 &&");
+    expect(bridge).toContain("index += 4 * 16");
+    expect(bridge).toContain("_readback[index] > 8 && ++visibleSamples >= 16");
+    for (const corner of ["rowBytes - 1", "lastRow + 3", "lastRow + rowBytes - 1"]) {
+      expect(bridge).toContain(`_readback[${corner}] < 32`);
+    }
+    expect(bridge).toContain("visibleAlphaSamples = static_cast<NSInteger>(visibleSamples)");
+    expect(bridge).toContain("transparentCorners = transparentCorner");
+    for (const field of ["visibleAlphaSamples", "transparentCorners"]) {
+      expect(bridgeHeader).toContain(`${field};`);
+      expect(bridge).toContain(`_${field} = ${field};`);
+      expect(renderer).toContain(`${field} = result.${field}`);
+    }
   });
 
   it("distinguishes transient VRM frame failures from session failures", () => {
@@ -399,19 +443,19 @@ describe("native iOS VRM rendering", () => {
     expect(clearModelEnd).toBeGreaterThan(clearModelOpen);
     const clearModelBlock = recordFailure.slice(clearModelOpen, clearModelEnd + 1);
     const afterClearModel = recordFailure.slice(clearModelEnd + 1);
-    expect(clearModelBlock).toContain("sourceState?.image = nil");
+    expect(clearModelBlock).toContain("sourceState?.frame = nil");
     expect(clearModelBlock).toContain("sourceState?.renderedPoseJSON = nil");
     expect(clearModelBlock).toContain("sourceState?.modelLoaded = false");
     expect(clearModelBlock).toContain("sourceState?.appliedBoneCount = 0");
     expect(clearModelBlock).toContain("sourceState?.appliedExpressionCount = 0");
     const beforeClearModel = recordFailure.slice(0, recordFailure.indexOf("if clearModelState {"));
-    expect(beforeClearModel).not.toContain("sourceState?.image = nil");
+    expect(beforeClearModel).not.toContain("sourceState?.frame = nil");
     expect(beforeClearModel).not.toContain("sourceState?.modelLoaded = false");
     expect(beforeClearModel).not.toContain("sourceState?.appliedBoneCount = 0");
     expect(beforeClearModel).not.toContain("sourceState?.appliedExpressionCount = 0");
     expect(beforeClearModel).toContain("sourceState?.renderedPoseJSON = nil");
     for (const clearing of [
-      "sourceState?.image = nil",
+      "sourceState?.frame = nil",
       "sourceState?.modelLoaded = false",
       "sourceState?.appliedBoneCount = 0",
       "sourceState?.appliedExpressionCount = 0"
@@ -433,7 +477,7 @@ describe("native iOS VRM rendering", () => {
     expect(clearModelBlock).toContain("sourceState?.productionCompatible = false");
 
     const evidenceMethod = renderer.slice(
-      renderer.indexOf("func evidence(for sources: [BroadcastVrmSourceReference])"),
+      renderer.indexOf("func evidence(for sources: [BroadcastVrmSourceReference], drawn: BroadcastVrmFrame?)"),
       renderer.indexOf("func releaseResources()")
     );
     const frameCurrentDecl = evidenceMethod.slice(
@@ -486,7 +530,7 @@ describe("native iOS VRM rendering", () => {
     expect(renderer).toContain("private var workerScheduled = false");
     expect(renderer).toContain("private static let minimumRenderInterval: TimeInterval = 0.18");
     expect(renderer).toContain("let failed = sourceState?.status == \"failed\"");
-    expect(renderer).toContain("(!failed && (poseChanged || sourceState?.image == nil))");
+    expect(renderer).toContain("(!failed && (poseChanged || sourceState?.frame == nil || staleFrame))");
     expect(renderer).toContain("DispatchSource.makeMemoryPressureSource");
     expect(renderer).toContain("eventMask: [.normal, .warning, .critical]");
     expect(renderer).toContain("guard !released, !memoryPressureSuspended");
@@ -570,8 +614,15 @@ describe("native iOS VRM rendering", () => {
     expect(compositor).toContain('let supportedKinds: Set<String> = ["pngtuber", "vrm"');
     expect(compositor).toContain('case "vrm":');
     expect(compositor).toContain("vrmRenderer.frame(");
-    expect(compositor).toContain("vrmPoseSummary.applying(vrmRenderer.evidence(for: vrmSources))");
+    expect(compositor).toContain("vrmPoseSummary.applying(vrmRenderer.evidence(for: vrmSources, drawn: composedVrm))");
     expect(compositor).toContain("vrmRenderer?.releaseResources()");
+    expect(compositor).toContain("skippedCount: skippedCount + skippedVrmOverlays");
+    expect(compositor).toContain("appliedCount: overlayNodes.count - skippedVrmOverlays");
+    expect(compositor).toMatch(/composedVrm = nil[\s\S]*?guard let composedSampleBuffer[\s\S]*?composedVrm = drawnVrm/);
+    expect(compositor).toMatch(/UIImage\(cgImage: frame.image\).draw[\s\S]*?drawnVrm = frame/);
+    expect(compositor).toContain("pinnedOutgoingVrm ?? vrmRenderer.frame(");
+    expect(compositor).toMatch(/guard outgoing.pinOutgoingVrm\(\) else [\s\S]*?downgradeActiveFadeToCut/);
+    expect(compositor).toMatch(/transitionFrame.progress <= 0[\s\S]*?discardVrmEvidence/);
   });
 });
 
@@ -743,7 +794,7 @@ describe("native Android VRM custom MToon shader swap", () => {
     expect(applyPose).toMatch(/if \(applied\) \{\s+appliedExpressionCount \+= 1/);
     expect(applyPose.match(/appliedExpressionCount \+= 1/g)).toHaveLength(1);
     expect(renderer).not.toContain("activeExpressionCount");
-    expect(renderer).toContain("RenderOutcome(bitmap, applied.first, applied.second, !descriptor.requiresMtoonFallback)");
+    expect(renderer).toContain("RenderOutcome(bitmap, proof, applied.first, applied.second, !descriptor.requiresMtoonFallback)");
     expect(renderer).toContain("FilamentVrmMaterialWriter(it, VrmWriterMode.CUSTOM_MTOON)");
     expect(mtoon).toContain("internal enum class VrmWriterMode { UBERSHADER, CUSTOM_MTOON }");
     expect(mtoon).toContain("fun customMatrix(): FloatArray");
@@ -902,26 +953,6 @@ describe("native iOS VRM custom MToon shader swap", () => {
   const bridge = readFileSync("ios/MobileLiveCasterBroadcastUpload/BroadcastVrmRendererBridge.mm", "utf8");
   const mtoonHeader = readFileSync("ios/MobileLiveCasterBroadcastUpload/BroadcastVrmMtoon.h", "utf8");
   const project = readFileSync("ios/MobileLiveCaster.xcodeproj/project.pbxproj", "utf8");
-  const methodBody = (source, signature) => {
-    const start = source.indexOf(signature);
-    expect(start, signature).toBeGreaterThan(-1);
-    const open = source.indexOf("{", start + signature.length);
-    let depth = 0;
-    for (let index = open; index < source.length; index += 1) {
-      if (source[index] === "{") depth += 1;
-      if (source[index] === "}" && --depth === 0) return source.slice(start, index + 1);
-    }
-    throw new Error(`unterminated ${signature}`);
-  };
-  const inOrder = (source, ...needles) => {
-    let cursor = -1;
-    for (const needle of needles) {
-      const index = source.indexOf(needle, cursor + 1);
-      expect(index, `${needle} after offset ${cursor}`).toBeGreaterThan(cursor);
-      cursor = index;
-    }
-  };
-
   it("bundles and lazily loads the verified custom MToon payloads from the extension", () => {
     for (const variant of ["opaque", "masked", "fade", "outline_opaque", "outline_masked", "outline_fade"]) {
       expect(existsSync(`ios/MobileLiveCasterBroadcastUpload/Materials/vrm_mtoon_${variant}.filamat`)).toBe(true);

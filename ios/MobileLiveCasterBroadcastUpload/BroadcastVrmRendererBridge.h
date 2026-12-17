@@ -18,6 +18,8 @@ typedef NS_ENUM(NSInteger, BroadcastVrmRendererErrorCode) {
 @property(nonatomic, readonly) NSInteger appliedBoneCount;
 @property(nonatomic, readonly) NSInteger appliedExpressionCount;
 @property(nonatomic, readonly) BOOL productionCompatible;
+@property(nonatomic, readonly) NSInteger visibleAlphaSamples;
+@property(nonatomic, readonly) BOOL transparentCorners;
 
 - (instancetype)init NS_UNAVAILABLE;
 

@@ -11,12 +11,26 @@ const sdkLookup =
 const swiftSdk = sdkLookup.status === 0 ? sdkLookup.stdout.trim() : "";
 
 describe("iOS native scene transitions", () => {
-  it.skipIf(!swiftSdk)("executes PTS state changes and Core Image pixel blending", () => {
+  const swiftTest = it.skipIf(!swiftSdk);
+  swiftTest("executes PTS state changes and Core Image pixel blending", () => {
+    runSwift(swiftProgram, [
+      "BroadcastSceneTransition.swift",
+      "BroadcastPixelBufferPool.swift",
+      "BroadcastVideoFrameRenderer.swift",
+      "BroadcastSceneTransitionFrameBlender.swift",
+    ], "iOS scene transition behavioral tests passed");
+  });
+
+  swiftTest("binds VRM proof to current draws and rejects late render completions", () => {
+    runSwift(vrmProgram, ["BroadcastVrmRenderer.swift"], "VRM lifecycle passed");
+  }, 30_000);
+
+  function runSwift(program, sources, expected) {
     const workspace = resolve(import.meta.dirname, "..");
     const temporaryDirectory = mkdtempSync(join(tmpdir(), "mobile-live-caster-transition-"));
     const mainSource = join(temporaryDirectory, "main.swift");
     const executable = join(temporaryDirectory, "transition-tests");
-    writeFileSync(mainSource, swiftProgram, "utf8");
+    writeFileSync(mainSource, program, "utf8");
 
     try {
       const compilation = spawnSync(
@@ -27,10 +41,7 @@ describe("iOS native scene transitions", () => {
           "swiftc",
           "-sdk",
           swiftSdk,
-          "ios/MobileLiveCasterBroadcastUpload/BroadcastSceneTransition.swift",
-          "ios/MobileLiveCasterBroadcastUpload/BroadcastPixelBufferPool.swift",
-          "ios/MobileLiveCasterBroadcastUpload/BroadcastVideoFrameRenderer.swift",
-          "ios/MobileLiveCasterBroadcastUpload/BroadcastSceneTransitionFrameBlender.swift",
+          ...sources.map((file) => `ios/MobileLiveCasterBroadcastUpload/${file}`),
           mainSource,
           "-o",
           executable,
@@ -41,11 +52,11 @@ describe("iOS native scene transitions", () => {
 
       const execution = spawnSync(executable, [], { cwd: workspace, encoding: "utf8" });
       expect(execution.status, execution.stderr || execution.stdout).toBe(0);
-      expect(execution.stdout).toContain("iOS scene transition behavioral tests passed");
+      expect(execution.stdout).toContain(expected);
     } finally {
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
-  });
+  }
 
   it("keeps the bridge, App Group handoff, pipeline, telemetry, and target membership connected", () => {
     const bridge = readFileSync("ios/MobileLiveCaster/LiveCasterBridge.swift", "utf8");
@@ -418,4 +429,167 @@ do {
 }
 
 print("iOS scene transition behavioral tests passed")
+`;
+
+const vrmProgram = `import CoreGraphics
+import Foundation
+func require(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+        fputs("FAILED: \\(message)\\n", stderr)
+        exit(1)
+    }
+}
+
+// Stand in for the Objective-C bridge, leaving the production worker and its locks intact.
+let BroadcastVrmRendererErrorDomain = "test-renderer"
+enum BroadcastVrmRendererErrorCode: Int { case transientFrame = 3 }
+struct BroadcastVrmRendererResult {
+    let image: CGImage
+    let modelLoaded = true
+    let productionCompatible = true
+    let appliedBoneCount = 1
+    let appliedExpressionCount = 1
+    let visibleAlphaSamples: Int
+    let transparentCorners: Bool
+}
+
+final class BroadcastVrmRendererBridge {
+    static let started = DispatchSemaphore(value: 0)
+    static let resume = DispatchSemaphore(value: 0)
+    func releaseResources() {}
+    func renderModel(at url: URL, poseJSON: String) throws -> BroadcastVrmRendererResult {
+        Self.started.signal()
+        require(Self.resume.wait(timeout: .now() + 5) == .success, "worker blocked")
+        if poseJSON == "failure" {
+            throw NSError(domain: BroadcastVrmRendererErrorDomain, code: 3)
+        }
+        let image = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        return BroadcastVrmRendererResult(image: image, visibleAlphaSamples: poseJSON == "blank" ? 15 : 16,
+            transparentCorners: poseJSON != "opaque")
+    }
+}
+
+func awaitRender() {
+    require(BroadcastVrmRendererBridge.started.wait(timeout: .now() + 5) == .success, "render must start")
+}
+
+func finishRender() { BroadcastVrmRendererBridge.resume.signal() }
+
+do {
+    let root = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    func source(_ pose: String, _ name: String = "one") -> BroadcastVrmSourceReference {
+        let file = root.appendingPathComponent(name + ".vrm")
+        try! Data([1]).write(to: file)
+        return BroadcastVrmSourceReference(id: "avatar", modelURI: file.path, poseJSON: pose)
+    }
+    let a = source("a"), b = source("b"), replacement = source("c", "two")
+    let renderer = BroadcastVrmRenderer()
+    func evidence(_ node: BroadcastVrmSourceReference, _ frame: BroadcastVrmFrame? = nil) -> BroadcastVrmRendererEvidence {
+        renderer.evidence(for: [node], drawn: frame)
+    }
+    func awaitOutcome(_ node: BroadcastVrmSourceReference, successes: Int, failures: Int = 0) {
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            let result = evidence(node)
+            if result.renderSuccessCount == successes && result.renderFailureAttemptCount == failures { return }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        require(false, "unexpected render outcomes")
+    }
+    do {
+        let tracking = BroadcastVrmRenderer()
+        _ = tracking.frame(for: a)
+        awaitRender()
+        _ = tracking.frame(for: b)
+        finishRender()
+        awaitRender()
+        let previous = tracking.frame(for: b)
+        require(previous != nil, "superseded A is available during B")
+        require(tracking.evidence(for: [b], drawn: previous).renderedSourceCount == 0, "A cannot prove B")
+        finishRender()
+        let deadline = Date().addingTimeInterval(3)
+        while tracking.evidence(for: [b], drawn: nil).renderSuccessCount < 2 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        let current = tracking.frame(for: b)
+        require(tracking.evidence(for: [b], drawn: current).status == "ready", "B proves B")
+        _ = tracking.frame(for: source("failure"))
+        awaitRender()
+        _ = tracking.frame(for: a)
+        finishRender()
+        awaitRender()
+        let failed = tracking.evidence(for: [a], drawn: current)
+        require(failed.status == "failed" && failed.renderFailureAttemptCount == 1, "superseded failure recorded")
+        finishRender()
+        tracking.releaseResources()
+    }
+    require(renderer.pinOutgoing(a) == nil, "missing Fade pin requires downgrade")
+    _ = renderer.frame(for: a)
+    awaitRender()
+    _ = renderer.frame(for: b)
+    _ = renderer.frame(for: a)
+    finishRender()
+    awaitRender()
+    let firstA = renderer.frame(for: a)
+    require(firstA != nil && evidence(a, firstA).renderedSourceCount == 0, "A-B-A needs a new proof")
+    finishRender()
+    awaitOutcome(a, successes: 2)
+    var pin = renderer.pinOutgoing(a)
+    weak var old = pin
+    require(pin?.proven == true && pin?.modelKey == a.modelURI, "valid Fade pin")
+    require(evidence(a).renderMissingCount == 1 && evidence(a).status != "ready", "prepared or skipped frame")
+    require(evidence(a, pin).status == "ready" && evidence(a, pin).appliedBoneCount == 1, "current draw")
+    require(evidence(b, pin).renderedSourceCount == 0, "same model, different scene pose")
+    let overflow = renderer.evidence(for: [replacement, a], drawn: pin)
+    require(overflow.renderedSourceCount == 1 && overflow.renderMissingCount == 1 && overflow.status == "failed",
+            "count only the active overlay when another model is skipped")
+    renderer.evictUnlessActive(b)
+    renderer.evictUnlessActive(a)
+    _ = renderer.frame(for: a)
+    awaitRender()
+    require(evidence(a, pin).renderedSourceCount == 0, "invalidated pose must be rendered again")
+    require(renderer.frame(for: replacement) == nil, "same ID model change drops continuity")
+    finishRender()
+    awaitRender()
+    require(evidence(replacement).renderSuccessCount == 2, "old model cannot publish")
+    finishRender()
+    awaitOutcome(replacement, successes: 3)
+    let current = renderer.frame(for: replacement)
+    require(pin?.generation != current?.generation && old != nil, "Fade keeps outgoing image")
+    require(evidence(replacement, pin).renderedSourceCount == 0, "outgoing cannot prove incoming")
+    pin = nil
+    require(old == nil && evidence(replacement, current).status == "ready", "pin released without stomping incoming")
+    let failure = source("failure", "two")
+    require(renderer.frame(for: failure) === current, "retained image for continuity")
+    awaitRender()
+    require(evidence(failure, current).renderedSourceCount == 0, "old pose not proof")
+    renderer.evictUnlessActive(nil)
+    finishRender()
+    for (index, pose) in ["blank", "opaque"].enumerated() {
+        let invalid = source(pose, pose)
+        _ = renderer.frame(for: invalid)
+        awaitRender()
+        require(evidence(invalid).renderFailureAttemptCount == index, "evicted failure rejected")
+        finishRender()
+        awaitOutcome(invalid, successes: 3, failures: index + 1)
+        require(renderer.pinOutgoing(invalid) == nil && evidence(invalid).status == "failed", "probe required")
+    }
+    _ = renderer.frame(for: a)
+    awaitRender()
+    finishRender()
+    awaitOutcome(a, successes: 4, failures: 2)
+    _ = renderer.frame(for: b)
+    awaitRender()
+    require(renderer.pinOutgoing(a) != nil, "continuity pin before stop")
+    DispatchQueue.global().async {
+        while renderer.pinOutgoing(a) != nil { Thread.sleep(forTimeInterval: 0.001) }
+        finishRender()
+    }
+    renderer.releaseResources()
+    require(renderer.frame(for: a) == nil && evidence(a).renderedSourceCount == 0, "stop invalidates frame")
+    require(evidence(b).renderSuccessCount == 4, "stop rejects in-flight success")
+}
+
+print("VRM lifecycle passed")
 `;

@@ -96,6 +96,28 @@ internal fun parseAndroidSceneTransition(transitionJson: String): AndroidSceneTr
     )
 }
 
+// The direct compositor owns this pin under its composition lock, separately from incoming refreshes.
+internal class AndroidSceneFadePin<T> {
+    private var outgoing: T? = null
+
+    fun update(disposition: AndroidSceneTransitionDisposition, candidate: T?) {
+        when (disposition) {
+            AndroidSceneTransitionDisposition.FADE -> outgoing = candidate
+            AndroidSceneTransitionDisposition.CUT,
+            AndroidSceneTransitionDisposition.DOWNGRADED -> clear()
+            AndroidSceneTransitionDisposition.IGNORED -> Unit
+        }
+    }
+
+    fun frame(transition: AndroidSceneTransitionFrame): T? {
+        val pinned = outgoing.takeIf { transition.usesFade }
+        if (transition.completed || !transition.usesFade) clear()
+        return pinned
+    }
+
+    fun clear() { outgoing = null }
+}
+
 internal class AndroidSceneTransitionState {
     private data class ActiveFade(
         val request: AndroidSceneTransitionRequest,

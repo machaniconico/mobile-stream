@@ -293,7 +293,8 @@ internal class AndroidMediaCodecDirectStream(
     private var captureHeight = 0
     private val compositionLock = Any()
     private var canvasComposition: AndroidSceneCompositor.CanvasComposition? = null
-    private var outgoingCanvasComposition: AndroidSceneCompositor.CanvasComposition? = null
+    private var postedVrmFrames = emptyList<AndroidVrmFrame>()
+    private val outgoingCanvasComposition = AndroidSceneFadePin<AndroidSceneCompositor.CanvasComposition>()
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
     private var cleanupThread: Thread? = null
@@ -351,7 +352,9 @@ internal class AndroidMediaCodecDirectStream(
         staleCommand?.let { completeVideoEncoderCommand(it, staleVideoEncoderCommandResult()) }
         synchronized(compositionLock) {
             canvasComposition = composition
-            outgoingCanvasComposition = null
+            postedVrmFrames = emptyList()
+            composition.adopt(appContext)
+            outgoingCanvasComposition.clear()
         }
         publisherConfigured = false
         pendingPublisherConnectionAdmission = null
@@ -514,6 +517,7 @@ internal class AndroidMediaCodecDirectStream(
         publisherLifecycleGenerationGate.invalidate()
         running.set(false)
         publisherConfigured = false
+        invalidateComposition()
         pendingPublisherConnectionAdmission = null
         encoderProbeState.recordStopped()
         val pendingCommand = synchronized(videoEncoderCommandLock) {
@@ -632,7 +636,7 @@ internal class AndroidMediaCodecDirectStream(
             }
             synchronized(compositionLock) {
                 canvasComposition = null
-                outgoingCanvasComposition = null
+                outgoingCanvasComposition.clear()
             }
         }
 
@@ -687,9 +691,19 @@ internal class AndroidMediaCodecDirectStream(
         return fatalCallbackError
     }
 
+    private fun invalidateComposition() {
+        synchronized(compositionLock) {
+            outgoingCanvasComposition.clear()
+            postedVrmFrames = emptyList()
+            AndroidVrmRenderer.retainSources(emptyList())
+        }
+    }
+
     fun updateComposition(composition: AndroidSceneCompositor.CanvasComposition) {
         synchronized(compositionLock) {
             canvasComposition = composition
+            postedVrmFrames = emptyList()
+            composition.adopt(appContext)
         }
     }
 
@@ -699,18 +713,13 @@ internal class AndroidMediaCodecDirectStream(
         transition: AndroidSceneTransitionRequest,
         completedAtMillis: Long
     ): AndroidSceneTransitionUpdateResult = synchronized(compositionLock) {
-        canvasComposition = composition
         sceneTransitionState.apply(
             request = transition,
-            fadeSupported = true,
+            fadeSupported = outgoingComposition?.hasOutgoingFrames == true,
             completedAtMillis = completedAtMillis
         ).also { result ->
-            when (result.disposition) {
-                AndroidSceneTransitionDisposition.FADE -> outgoingCanvasComposition = outgoingComposition
-                AndroidSceneTransitionDisposition.CUT,
-                AndroidSceneTransitionDisposition.DOWNGRADED -> outgoingCanvasComposition = null
-                AndroidSceneTransitionDisposition.IGNORED -> Unit
-            }
+            updateComposition(composition)
+            outgoingCanvasComposition.update(result.disposition, outgoingComposition)
         }
     }
 
@@ -802,6 +811,13 @@ internal class AndroidMediaCodecDirectStream(
                 "The stream was stopped before media publishing."
         )
         return false
+    }
+
+    fun snapshotWithComposition(): Pair<AndroidMediaCodecDirectStreamSnapshot, AndroidCompositionResult?> {
+        val currentResult = synchronized(compositionLock) {
+            canvasComposition?.postedResult(postedVrmFrames)
+        }
+        return snapshot() to currentResult
     }
 
     fun snapshot(): AndroidMediaCodecDirectStreamSnapshot {
@@ -1173,10 +1189,7 @@ internal class AndroidMediaCodecDirectStream(
                 nowNanos = nowNanos,
                 completedAtMillis = System.currentTimeMillis()
             )
-            val outgoingComposition = outgoingCanvasComposition.takeIf { transitionFrame.usesFade }
-            if (transitionFrame.completed) {
-                outgoingCanvasComposition = null
-            }
+            val outgoingComposition = outgoingCanvasComposition.frame(transitionFrame)
             DirectCompositionFrame(
                 incoming = incomingComposition,
                 outgoing = outgoingComposition,
@@ -1184,7 +1197,7 @@ internal class AndroidMediaCodecDirectStream(
             )
         } ?: return false
         return try {
-            surface.withMediaCodecHardwareCanvas { canvas ->
+            val drawn = surface.withMediaCodecHardwareCanvas { canvas ->
                 compositionFrame.outgoing?.draw(
                     canvas = canvas,
                     screenBitmap = screenBitmap,
@@ -1192,7 +1205,7 @@ internal class AndroidMediaCodecDirectStream(
                     targetWidth = currentProfile.width,
                     targetHeight = currentProfile.height
                 )
-                compositionFrame.incoming.draw(
+                compositionFrame.incoming.drawAndCollect(
                     canvas = canvas,
                     screenBitmap = screenBitmap,
                     screenSource = screenSourceRect.takeIf { screenBitmap != null },
@@ -1200,9 +1213,13 @@ internal class AndroidMediaCodecDirectStream(
                     targetHeight = currentProfile.height,
                     globalAlpha = compositionFrame.incomingAlpha
                 )
-                synchronized(counterLock) { compositedVideoFrames += 1 }
-                true
             }
+            synchronized(compositionLock) {
+                if (!running.get()) return false
+                if (canvasComposition === compositionFrame.incoming) postedVrmFrames = drawn
+                synchronized(counterLock) { compositedVideoFrames += 1 }
+            }
+            true
         } catch (error: Throwable) {
             synchronized(counterLock) { compositionFailures += 1 }
             reportFatalError(safeMessage(error))
@@ -1388,6 +1405,7 @@ internal class AndroidMediaCodecDirectStream(
         publisherConfigured = false
         pendingPublisherConnectionAdmission = null
         running.set(false)
+        invalidateComposition()
         lastError = resolvedMessage
         encoderProbeState.recordFailure(resolvedMessage)
         if (fatalErrorReported.compareAndSet(false, true)) {

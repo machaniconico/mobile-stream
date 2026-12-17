@@ -628,15 +628,15 @@ class MediaProjectionService : Service() {
             requireValidSceneRenderGraph(sceneUpdate.renderGraphJson)
         }
         if (directStream != null) {
+            val outgoingComposition = transition
+                ?.takeIf { it.kind == AndroidSceneTransitionKind.FADE }
+                ?.let { AndroidSceneCompositor.prepareCanvas(applicationContext, it.outgoingRenderGraphJson, outgoing = true) }
+            if (rejectParseFailure && outgoingComposition?.result?.parseFailed == true) {
+                throw SceneUpdateParseException("Native outgoing scene render graph is invalid")
+            }
             val composition = AndroidSceneCompositor.prepareCanvas(applicationContext, sceneUpdate.renderGraphJson)
             if (rejectParseFailure && composition.result.parseFailed) {
                 throw SceneUpdateParseException("Native scene render graph is invalid")
-            }
-            val outgoingComposition = transition
-                ?.takeIf { it.kind == AndroidSceneTransitionKind.FADE }
-                ?.let { AndroidSceneCompositor.prepareCanvas(applicationContext, it.outgoingRenderGraphJson) }
-            if (rejectParseFailure && outgoingComposition?.result?.parseFailed == true) {
-                throw SceneUpdateParseException("Native outgoing scene render graph is invalid")
             }
             if (transition == null) {
                 directStream.updateComposition(composition)
@@ -1548,7 +1548,7 @@ class MediaProjectionService : Service() {
         lastError: String? = null,
         message: String = LiveCasterSession.health.message
     ): NativeRuntimeContinuity {
-        val snapshot = directMediaCodecStream?.snapshot()
+        val (snapshot, currentResult) = directMediaCodecStream?.snapshotWithComposition() ?: (null to null)
         val observedPublisherState = publisherState
             ?: snapshot?.publisherState
             ?: LiveCasterSession.nativeRuntime?.publisher?.state
@@ -1569,7 +1569,7 @@ class MediaProjectionService : Service() {
         val videoFrameInterval = videoFrameIntervalTracker.record(snapshot?.sentVideoFrames)
         LiveCasterSession.updateNativeRuntime(
             publisherState = resolvedPublisherState,
-            compositionResult = compositionResult ?: nativeCompositionResult,
+            compositionResult = currentResult ?: compositionResult ?: nativeCompositionResult,
             runtimeCompositorBackend = snapshot?.runtimeCompositorBackend,
             runtimeCompositedFrameCount = snapshot?.runtimeCompositedFrameCount,
             runtimeDroppedFrameCount = snapshot?.runtimeDroppedFrameCount,
