@@ -293,7 +293,9 @@ export function createLayeredRigPackageDigestPreimage(files: readonly LayeredRig
   assertCanonicalFileOrder(files);
   return concatenate([domainTag, ...files.flatMap(({ name, bytes }) => {
     const length = new Uint8Array(8);
-    new DataView(length.buffer).setBigUint64(0, BigInt(bytes.length));
+    const view = new DataView(length.buffer);
+    view.setUint32(0, Math.floor(bytes.length / 0x100000000));
+    view.setUint32(4, bytes.length);
     return [encodeUtf8(name + "\0"), length, bytes];
   })]);
 }
@@ -302,25 +304,35 @@ type DigestGlobal = typeof globalThis & {
   crypto?: { subtle?: { digest(algorithm: string, data: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer> } };
 };
 
-export async function computeLayeredRigPackageHash(files: readonly LayeredRigPackageFile[]) {
+export type LayeredRigSha256 = (bytes: Uint8Array<ArrayBuffer>) => Uint8Array | Promise<Uint8Array>;
+
+const webCryptoSha256: LayeredRigSha256 = async (bytes) => {
+  const subtle = (globalThis as DigestGlobal).crypto?.subtle;
+  if (!subtle) throw new Error("WebCrypto SHA-256 is unavailable.");
+  return new Uint8Array(await subtle.digest("SHA-256", bytes));
+};
+
+export async function computeLayeredRigPackageHash(
+  files: readonly LayeredRigPackageFile[],
+  sha256: LayeredRigSha256 = webCryptoSha256
+) {
   const preimage = createLayeredRigPackageDigestPreimage(files);
   try {
-    const subtle = (globalThis as DigestGlobal).crypto?.subtle;
-    if (!subtle) throw new Error("WebCrypto SHA-256 is unavailable.");
-    const digest = await subtle.digest("SHA-256", preimage);
-    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const digest = await sha256(preimage);
+    if (digest.length !== 32) throw new Error("Invalid SHA-256 digest length.");
+    return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   } catch (error) {
     fail("E_PACKAGE_DIGEST", digestMessage, error);
   }
 }
 
-export async function createLayeredRigPackageZip(files: readonly LayeredRigPackageFile[]) {
+export async function createLayeredRigPackageZip(files: readonly LayeredRigPackageFile[], sha256?: LayeredRigSha256) {
   // Hash and write the same private copy even if the caller edits the input during the digest.
   assertCanonicalFileOrder(files);
   const snapshot = LAYERED_RIG_PACKAGE_FILE_NAMES.map((name, index) => ({
     name, bytes: new Uint8Array(files[index].bytes)
   }));
-  const packageId = `rig-${await computeLayeredRigPackageHash(snapshot)}`;
+  const packageId = `rig-${await computeLayeredRigPackageHash(snapshot, sha256)}`;
   const records: Uint8Array[] = [];
   const directory: Uint8Array[] = [];
   let offset = 0;
