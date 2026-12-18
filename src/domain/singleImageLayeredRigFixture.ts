@@ -3,7 +3,7 @@ import type { SingleImageLayeredPartId as Part } from "./singleImageLayeredRigSe
 const code = (id: Part) => ids.indexOf(id) + 1;
 // Paint independent layers back to front, recording only the last visible label.
 export function portrait({ opaque = false, unusual = false, angle = 0, missingEye = false,
-  extras = false, size = 768, missingMouth = false } = {}) {
+  extras = false, size = 768, missingMouth = false, openSmile = false } = {}) {
   const height = size, width = size * 2 / 3;
   const data = new Uint8ClampedArray(width * height * 4);
   const truth = new Uint8Array(768 ** 2);
@@ -47,7 +47,13 @@ export function portrait({ opaque = false, unusual = false, angle = 0, missingEy
       if (ellipse(cx, -53, w - 4, 5)) paint(`eyebrow-${suffix}`, 0x422239);
     }
     if (ellipse(0, 51, 5, 8)) paint("nose", 0xaa6173);
-    if (!missingMouth && ellipse(3, 99, 36, 8)) paint("mouth", 0xa62756);
+    if (!missingMouth) {
+      if (openSmile && ellipse(3, 99, 36, 17)) {
+        paint("mouth", 0x65213d);
+        if (ellipse(3, 94, 26, 5)) paint("mouth", 0xfff9f3);
+        if (ellipse(6, 106, 24, 7)) paint("mouth", unusual ? 0xdfb4ee : 0xfcd0b5);
+      } else if (!openSmile && ellipse(3, 99, 36, 8)) paint("mouth", 0xa62756);
+    }
     if (ellipse(0, -140 + 13 * Math.sin(x / 26), 169, 81)) paint("front-hair", unusual ? 0x36deeb : 0x913f66);
     data.set([color >> 16, (color >> 8) & 255, color & 255, label || opaque ? 255 : 0], i * 4);
     if (size === 768) truth[Math.floor(i / width) * 768 + 128 + i % width] = label;
