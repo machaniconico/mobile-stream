@@ -1741,7 +1741,7 @@ option {
 
 @container (min-width: 360px) {
   .rig-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .rig-part-list li { grid-template-columns: 1fr 1.5fr; }
+  .rig-part-list li { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
   .rig-part-list li > div { text-align: end; }
 }
 

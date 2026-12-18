@@ -353,6 +353,10 @@ type LayeredRigImportState = { sourceKey: string; kind: LayeredRigImportKind } &
   | { error: string; previewUri?: string; diagnostics?: SingleImageLayeredRigDiagnostics }
 );
 
+export function clearLayeredRigImportStatus(status: LayeredRigImportState | undefined, sourceKey: string) {
+  return status?.sourceKey === sourceKey ? undefined : status;
+}
+
 const LayeredRigStill = ({ previewUri }: { previewUri: string }) => (
   <img className="layered-rig-stage-image" src={previewUri} alt="レイヤーリグのプレビュー" />
 );
@@ -1278,7 +1282,7 @@ export const StudioScreen = ({
     onSceneChange(updateSource(scene, selectedSource.id, (source) => source.kind === "layered-rig"
       ? { ...source, packageId: "", packageHash: "" }
       : source));
-    setLayeredRigImport((status) => status?.sourceKey === selectedRigKey ? undefined : status);
+    setLayeredRigImport((status) => clearLayeredRigImportStatus(status, selectedRigKey));
   };
 
   const addTextOverlayPreset = (presetId: TextOverlayPresetId) => {

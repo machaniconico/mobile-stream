@@ -44,13 +44,35 @@ function checkFormat(flags: number, method: number) {
   if (flags & ~0x800) throw new ZipError("format");
 }
 
+const yieldIntervalMs = 16;
+
+function yieldToEventLoop(): Promise<void> {
+  if (typeof MessageChannel !== "function") return new Promise(resolve => setTimeout(resolve, 0));
+  // Posted messages avoid the background-tab timer clamp.
+  return new Promise(resolve => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
 async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
   const view = new DataView(zip.buffer, zip.byteOffset, zip.length);
   const u16 = (i: number) => view.getUint16(i, true);
   const u32 = (i: number) => view.getUint32(i, true);
-  const pause = async () => {
-    await new Promise(resolve => setTimeout(resolve, 0));
+  // Yield at the first checkpoint so a queued cancellation can run before parsing records.
+  let lastYield = -Infinity;
+  const pause = () => {
     signal?.throwIfAborted();
+    if (performance.now() - lastYield < yieldIntervalMs) return;
+    return yieldToEventLoop().then(() => {
+      signal?.throwIfAborted();
+      lastYield = performance.now();
+    });
   };
   const end = zip.length - 22;
   if (end < 0 || u32(end) !== 0x06054b50) {
@@ -72,7 +94,8 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
   let cursor = start, root = "", textures = 0, total = 0;
   const records = new Map<string, { offset: number; data: number; stop: number; crc: number }>();
   for (let index = 0; index < count; index++) {
-    await pause();
+    const pending = pause();
+    if (pending) await pending;
     const c = cursor;
     if (c + 46 > end || u32(c) !== 0x02014b50) throw new ZipError("invalid");
     // Local headers can be in a different order from the central directory.
@@ -113,13 +136,15 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
   // Require an exact partition: no prefix, hidden records, holes or overlapping entries.
   let position = 0;
   for (const record of [...records.values()].sort((a, b) => a.offset - b.offset)) {
+    signal?.throwIfAborted();
     if (record.offset !== position) throw new ZipError("invalid");
     position = record.stop;
   }
   if (position !== start) throw new ZipError("invalid");
   const files: LayeredRigPackageFile[] = [];
   for (const name of names) {
-    await pause();
+    const pending = pause();
+    if (pending) await pending;
     const { data, stop, crc } = records.get(name)!;
     const bytes = zip.subarray(data, stop);
     if (crc32(bytes) !== crc) throw new ZipError("crc");

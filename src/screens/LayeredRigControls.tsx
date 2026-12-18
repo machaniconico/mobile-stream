@@ -58,7 +58,7 @@ export function LayeredRigDiagnosticsList({ diagnostics, summary }: {
       {structure && <div><dt>パッケージ構成</dt><dd>{structure}</dd></div>}
       {medianRgbError !== undefined && <div><dt>再現誤差（中央値・95%）</dt><dd>{medianRgbError}・{p95RgbError}</dd></div>}
       {reconstructedPixelsTotal !== undefined && <div><dt>補完（各パーツの合計）</dt><dd>{count(reconstructedPixelsTotal)} px</dd></div>}
-      {downfitAttempts !== undefined && <div><dt>上限に合わせた縮小</dt><dd>{downfitAttempts} 回</dd></div>}
+      {downfitAttempts !== undefined && downfitAttempts > 0 && <div><dt>上限に合わせた縮小</dt><dd>{downfitAttempts} 回</dd></div>}
     </dl>
     {alerts}
     <p className="layered-rig-hint">左右はキャラクター基準です。{parts && "確度は画像内のパーツ判別指標です。"}</p>
