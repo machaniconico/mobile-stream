@@ -64,6 +64,14 @@ RCT_EXTERN_METHOD(pickLayeredRigZipPackage:(NSArray *)retainPackageIds
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(pickLayeredRigIllustration:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(stageGeneratedLayeredRigZip:(NSString *)zipBase64
+                  retainPackageIds:(NSArray *)retainPackageIds
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(saveSessionSummaries:(NSString *)summariesJson
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)

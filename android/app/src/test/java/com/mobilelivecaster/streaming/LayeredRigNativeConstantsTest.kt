@@ -2,6 +2,7 @@ package com.mobilelivecaster.streaming
 
 import com.mobilelivecaster.BuildConfig
 import java.io.File
+import java.util.Properties
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -45,8 +46,17 @@ class LayeredRigNativeConstantsTest {
     }
 
     @Test
-    fun flagIsDisabledByDefault() {
-        assertFalse(BuildConfig.LAYERED_RIG_ENABLED)
-        assertEquals(false, LayeredRigNativeConstants.values(filesDir)["layeredRigEnabled"])
+    fun flagRequiresExplicitOptIn() {
+        val buildFile = generateSequence(File("").canonicalFile) { it.parentFile }
+            .flatMap { directory -> sequenceOf(File(directory, "build.gradle"), File(directory, "android/app/build.gradle")) }
+            .first { it.isFile && File(it.parentFile, "src/main/AndroidManifest.xml").isFile }
+        val propertiesFile = buildFile.resolveSibling("../gradle.properties")
+        val properties = Properties().apply { propertiesFile.inputStream().use { load(it) } }
+        assertFalse(properties.getProperty("liveCasterLayeredRigEnabled")?.trim() == "true")
+
+        val declaration = buildFile.readLines().single { it.contains("buildConfigField \"boolean\", \"LAYERED_RIG_ENABLED\"") }
+        assertTrue(declaration.contains("""(project.findProperty("liveCasterLayeredRigEnabled")?.toString()?.trim() == "true").toString()"""))
+        assertEquals(System.getProperty("explicitLayeredRigEnabled") == "true", BuildConfig.LAYERED_RIG_ENABLED)
+        assertEquals(BuildConfig.LAYERED_RIG_ENABLED, LayeredRigNativeConstants.values(filesDir)["layeredRigEnabled"])
     }
 }

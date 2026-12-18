@@ -11,6 +11,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.system.Os
+import android.util.Base64
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
@@ -67,6 +68,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         private const val LIVE2D_MODEL_PICK_REQUEST_CODE = 42073
         private const val LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE = 42074
         private const val LAYERED_RIG_ZIP_PICK_REQUEST_CODE = 42075
+        private const val LAYERED_RIG_ILLUSTRATION_PICK_REQUEST_CODE = 42076
         private const val LAYERED_RIG_IMPORT_FAILED = "layered_rig_import_failed"
         private const val SCENE_ASSET_STAGING_PREFIX = ".scene-asset-staging-"
         private const val TAG = "SceneStoreModule"
@@ -104,7 +106,8 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
                 requestCode != VRM_MODEL_PICK_REQUEST_CODE &&
                 requestCode != LIVE2D_MODEL_PICK_REQUEST_CODE &&
                 requestCode != LAYERED_RIG_PACKAGE_PICK_REQUEST_CODE &&
-                requestCode != LAYERED_RIG_ZIP_PICK_REQUEST_CODE
+                requestCode != LAYERED_RIG_ZIP_PICK_REQUEST_CODE &&
+                requestCode != LAYERED_RIG_ILLUSTRATION_PICK_REQUEST_CODE
             ) {
                 return
             }
@@ -115,6 +118,10 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             val assetKind = selection.assetKind
             val uri = selection.uri
 
+            if (requestCode == LAYERED_RIG_ILLUSTRATION_PICK_REQUEST_CODE) {
+                enqueuePickedLayeredRigIllustration(uri, promise)
+                return
+            }
             if (assetKind == SceneAssetKind.LAYERED_RIG_PACKAGE) {
                 enqueuePickedLayeredRigPackageImport(selection, requestCode == LAYERED_RIG_ZIP_PICK_REQUEST_CODE)
                 return
@@ -512,6 +519,83 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         pickLayeredRigSource(retainPackageIds, promise, LAYERED_RIG_ZIP_PICK_REQUEST_CODE)
     }
 
+    @ReactMethod
+    fun pickLayeredRigIllustration(promise: Promise) {
+        if (!BuildConfig.LAYERED_RIG_ENABLED) {
+            promise.reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build")
+            return
+        }
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.reject("scene_asset_picker_unavailable", "The illustration picker is unavailable")
+            return
+        }
+        val requestCode = LAYERED_RIG_ILLUSTRATION_PICK_REQUEST_CODE
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            type = "image/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/png", "image/jpeg"))
+        }
+        if (!registerPendingPicker(promise, "", SceneAssetKind.STILL_IMAGE, requestCode)) {
+            promise.reject("scene_asset_picker_busy", "A scene asset picker is already open or unavailable")
+            return
+        }
+        launchLayeredRigPicker(activity, intent, requestCode, promise, "The illustration picker could not be opened")
+    }
+
+    @ReactMethod
+    fun stageGeneratedLayeredRigZip(zipBase64: String, retainPackageIds: ReadableArray, promise: Promise) {
+        if (!BuildConfig.LAYERED_RIG_ENABLED) {
+            promise.reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build")
+            return
+        }
+        if (zipBase64.length > LayeredRigIllustrationIngress.ZIP_BASE64_LIMIT) {
+            val code = "E_RIG_GENERATED_ZIP_TOO_LARGE"
+            promise.reject(code, code)
+            return
+        }
+        enqueueLayeredRigPackageImport(retainPackageIds.toArrayList(), promise) { registerScratch ->
+            val invalid = "E_IMAGE_SYNTHESIS_FAILED"
+            val expectedSize = LayeredRigIllustrationIngress.zipDecodedLength(zipBase64)
+                ?: throw LayeredRigIllustrationIngress.Rejected(invalid)
+            val bytes = Base64.decode(zipBase64, Base64.NO_WRAP)
+            if (bytes.size != expectedSize) throw LayeredRigIllustrationIngress.Rejected(invalid)
+            val scratch = File.createTempFile("layered-rig-generated-", ".zip", reactContext.cacheDir)
+            registerScratch(scratch)
+            scratch.writeBytes(bytes)
+            LayeredRigZipPackageSource(scratch.name) { FileInputStream(scratch) }
+        }
+    }
+
+    private fun enqueuePickedLayeredRigIllustration(rawUri: Uri, promise: Promise) {
+        try {
+            assetIoExecutor.execute {
+                if (moduleInvalidated) return@execute
+                try {
+                    val uri = rawUri.normalizeScheme()
+                    require(uri.scheme == "content" && DocumentsContract.isDocumentUri(reactContext, uri))
+                    val bytes = requireNotNull(reactContext.contentResolver.openInputStream(uri)).use {
+                        LayeredRigIllustrationIngress.snapshot(it) { !moduleInvalidated }
+                    }
+                    if (moduleInvalidated) return@execute
+                    val pixels = LayeredRigIllustrationIngress.decode(bytes)
+                    val result = Arguments.createMap().apply {
+                        putInt("width", pixels.width)
+                        putInt("height", pixels.height)
+                        putString("rgbaBase64", Base64.encodeToString(pixels.rgba, Base64.NO_WRAP))
+                    }
+                    settleAssetPromise(promise) { promise.resolve(result) }
+                } catch (error: Throwable) {
+                    val code = (error as? LayeredRigIllustrationIngress.Rejected)?.code ?: "E_IMAGE_DECODE_FAILED"
+                    settleAssetPromise(promise) { promise.reject(code, code) }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            settleAssetPromise(promise) { promise.reject("E_IMAGE_DECODE_FAILED", "E_IMAGE_DECODE_FAILED") }
+        }
+    }
+
     private fun pickLayeredRigSource(retainPackageIds: ReadableArray, promise: Promise, requestCode: Int) {
         if (!BuildConfig.LAYERED_RIG_ENABLED) {
             promise.reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build")
@@ -550,7 +634,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        launchLayeredRigPackagePicker(activity, intent, requestCode, promise)
+        launchLayeredRigPicker(activity, intent, requestCode, promise, "The layered rig package picker could not be opened")
     }
 
     @ReactMethod
@@ -829,7 +913,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         retainPackageIds: List<Any?>,
         promise: Promise,
         promiseAlreadyRegistered: Boolean = false,
-        source: () -> LayeredRigPackageSource?
+        source: (registerScratch: (File) -> Unit) -> LayeredRigPackageSource?
     ) {
         if (!promiseAlreadyRegistered && !registerAssetPromise(promise, requireExclusiveImport = false)) {
             promise.reject(LAYERED_RIG_IMPORT_FAILED, "Layered rig package import is unavailable")
@@ -837,17 +921,23 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
         }
         try {
             assetIoExecutor.execute {
+                if (moduleInvalidated) return@execute
+                var scratch: File? = null
                 val outcome = try {
-                    val importSource = if (BuildConfig.LAYERED_RIG_ENABLED) source() else null
+                    val importSource = if (BuildConfig.LAYERED_RIG_ENABLED) source { scratch = it } else null
                     layeredRigImportController.prepare(importSource, retainPackageIds) { !moduleInvalidated }
-                } catch (error: Throwable) {
+                } catch (error: LayeredRigIllustrationIngress.Rejected) {
+                    LayeredRigPackageImportController.Outcome.Rejected(error.code, error.code)
+                } catch (_: Throwable) {
                     LayeredRigPackageImportController.Outcome.Rejected(LAYERED_RIG_IMPORT_FAILED, "Layered rig package import failed")
+                } finally {
+                    scratch?.delete()
                 }
                 settleLayeredRigOutcome(promise, outcome)
             }
-        } catch (error: RejectedExecutionException) {
+        } catch (_: RejectedExecutionException) {
             settleAssetPromise(promise) {
-                promise.reject(LAYERED_RIG_IMPORT_FAILED, "Layered rig package import is unavailable", error)
+                promise.reject(LAYERED_RIG_IMPORT_FAILED, "Layered rig package import is unavailable")
             }
         }
     }
@@ -1559,18 +1649,14 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
      * rejects with `scene_asset_picker_unavailable`, unlike the older pickers' `scene_asset_picker_failed`. The
      * pending-picker release happens under [assetPromiseLock] exactly like [rejectPendingPickerStartFailure].
      */
-    private fun launchLayeredRigPackagePicker(host: Activity, intent: Intent, requestCode: Int, promise: Promise) {
+    private fun launchLayeredRigPicker(host: Activity, intent: Intent, requestCode: Int, promise: Promise, message: String) {
         try {
             host.startActivityForResult(intent, requestCode)
-        } catch (error: Throwable) {
+        } catch (_: Throwable) {
             synchronized(assetPromiseLock) {
                 if (pendingPicker?.promise === promise) {
                     pendingPicker = null
-                    promise.reject(
-                        "scene_asset_picker_unavailable",
-                        "The layered rig package picker could not be opened",
-                        error
-                    )
+                    promise.reject("scene_asset_picker_unavailable", message)
                 }
             }
         }
