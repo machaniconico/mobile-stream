@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { normalizeNativeLayeredRigComposition, type NativeLayeredRigComposition } from "../domain/layeredRigRuntime";
 import { createSource, type LayeredRigSource, type SourceKind } from "../domain/scene";
-import { createLayeredRigImportError, type LayeredRigImportErrorKind } from "./layeredRigAssetWorkflow";
+import { createLayeredRigImportError, describeLayeredRigGenerationError, type LayeredRigImportErrorKind } from "./layeredRigAssetWorkflow";
 import {
   LAYERED_RIG_PANEL_MIN_TOUCH_SIZE,
   createLayeredRigImportPanelModel,
@@ -708,5 +708,146 @@ describe("layered-rig import ui", () => {
     } finally {
       vi.doUnmock("react-native");
     }
+  });
+});
+
+describe("single-illustration import panel", () => {
+  it("routes illustration creation, replacement and retry only to the illustration picker", async () => {
+    vi.doMock("react-native", () => ({
+      ActivityIndicator: "ActivityIndicator",
+      Pressable: "Pressable",
+      StyleSheet: { create: <T>(styles: T) => styles },
+      Text: "Text",
+      View: "View"
+    }));
+    try {
+      const { LayeredRigImportPanel } = await import("./LayeredRigImportPanel");
+      const { Children, isValidElement } = await import("react");
+      const options = { zipImportSupported: true, generationSupported: true };
+      const pickerModels = [
+        [model(options), "import-illustration"],
+        [model({ ...options, source: withPackage() }), "replace-illustration"],
+        [
+          model({
+            ...options,
+            operation: {
+              phase: "failed",
+              sourceId: SOURCE_ID,
+              method: "illustration",
+              error: createLayeredRigImportError("io")
+            }
+          }),
+          "retry-illustration"
+        ]
+      ] as const;
+
+      type ButtonProps = { action?: { id: string }; onPress?: () => void; children?: Parameters<typeof Children.toArray>[0] };
+      const findPressHandler = (node: unknown, id: string): (() => void) | undefined => {
+        if (!isValidElement<ButtonProps>(node)) return undefined;
+        if (node.props.action?.id === id) return node.props.onPress;
+        for (const child of Children.toArray(node.props.children)) {
+          const handler = findPressHandler(child, id);
+          if (handler) return handler;
+        }
+        return undefined;
+      };
+
+      for (const onImportIllustration of [vi.fn(), undefined]) {
+        const onImport = vi.fn();
+        const onImportZip = vi.fn();
+        for (const [panelModel, id] of pickerModels) {
+          const press = findPressHandler(
+            LayeredRigImportPanel({ model: panelModel, onImport, onImportZip, onImportIllustration, onRemove: vi.fn(), onBreathingChange: vi.fn() }),
+            id
+          );
+          expect(press).toBeTypeOf("function");
+          press?.();
+        }
+        expect(onImport).not.toHaveBeenCalled();
+        expect(onImportZip).not.toHaveBeenCalled();
+        if (onImportIllustration) expect(onImportIllustration).toHaveBeenCalledTimes(3);
+      }
+    } finally {
+      vi.doUnmock("react-native");
+    }
+  });
+
+  it("offers creation and replacement with an accessible format hint when generation is supported", () => {
+    const illustrationOnly = { importSupported: false, generationSupported: true };
+    expect(model({ ...illustrationOnly, featureEnabled: false }).actions).toEqual([]);
+    expect(model({ ...illustrationOnly, generationSupported: false }).state).toBe("unavailable");
+    const empty = model(illustrationOnly);
+    expect(empty.state).toBe("empty");
+    expect(empty.actions).toEqual([{
+      id: "import-illustration",
+      label: "イラストから作成",
+      accessibilityRole: "button",
+      accessibilityLabel: "イラストから作成",
+      accessibilityHint: "画像選択画面を開き、PNG または JPEG のイラストを選びます。",
+      accessibilityState: { disabled: false, busy: false },
+      disabled: false,
+      variant: "primary"
+    }]);
+    const ready = model({ source: withPackage(), zipImportSupported: true, generationSupported: true });
+    expect(ready.actions.map(({ id }) => id)).toEqual(["replace-illustration", "replace-zip", "replace", "remove"]);
+    expect(ready.actions[0]?.label).toBe("イラストで差し替える");
+  });
+
+  it.each([
+    ["picking", "イラストを選択しています…"],
+    ["generating", "イラストからパッケージを作成しています…"],
+    ["staging", "作成したパッケージを保存しています…"]
+  ] as const)("shows %s live status and marks only illustration replacement busy", (phase, statusText) => {
+    const options = { source: withPackage(), zipImportSupported: true, generationSupported: true };
+    const operation = { phase, sourceId: SOURCE_ID, method: "illustration" } as const;
+    const pending = model({ ...options, operation, assetOperationPending: true });
+    expect(pending).toMatchObject({ state: "importing", statusText, statusTone: "pending" });
+    expect(pending.actions.every(({ disabled, accessibilityState }) => disabled && accessibilityState.disabled)).toBe(true);
+    expect(pending.actions.filter(({ accessibilityState }) => accessibilityState.busy).map(({ id }) => id)).toEqual(["replace-illustration"]);
+    expect(model({ ...options, operation, setupLocked: true }).actions.every(({ disabled }) => disabled)).toBe(true);
+    expect(model({ ...options, operation }).state).toBe("ready");
+  });
+
+  it.each([
+    ["E_RIG_GENERATION_REVIEW", "イラストの一部を確認できませんでした。"],
+    ["E_RIG_GENERATION_BLOCKED", "このイラストから Layered Rig を作成できません。"]
+  ])("offers another illustration while retaining the current package after %s", (code, message) => {
+    const operation: LayeredRigImportOperation = {
+      phase: "failed",
+      sourceId: SOURCE_ID,
+      method: "illustration",
+      error: describeLayeredRigGenerationError(new Error(code))
+    };
+    const result = model({ source: withPackage(), generationSupported: true, operation });
+    expect(result).toMatchObject({ statusRole: "alert", statusTone: "error", errorCode: code });
+    expect(result.statusText).toContain(message);
+    expect(result.statusText).toContain("現在のパッケージは引き続き使用されます。");
+    expect(result.packageLabel).toBe(formatLayeredRigPackageLabel(CONTENT_ID));
+    expect(result.actions[0]).toMatchObject({ id: "retry-illustration", label: "別のイラストを選ぶ" });
+  });
+
+  it("wires the generation capability and picker through the studio asset workflow", () => {
+    const screen = readSource("./MobileStudioScreen.tsx");
+    for (const expected of [
+      "isLayeredRigGenerationSupported()",
+      "generationSupported: layeredRigGenerationSupported",
+      "runSingleImageLayeredRigAssetWorkflow(",
+      "pick: pickLayeredRigIllustration",
+      "stage: stageGeneratedLayeredRigZip",
+      'onImportIllustration={() => void importSelectedLayeredRigPackage("illustration")}'
+    ]) {
+      expect(screen, expected).toContain(expected);
+    }
+    const importHandler = screen.slice(
+      screen.indexOf("const importSelectedLayeredRigPackage"),
+      screen.indexOf("const removeSelectedLayeredRigPackage")
+    );
+    const synchronousGuard = importHandler.indexOf('if (setupLockedRef.current || assetOperationActiveRef.current || selectedSource.kind !== "layered-rig")');
+    const beginOperation = importHandler.indexOf("beginAssetOperation(");
+    expect(synchronousGuard).toBeGreaterThanOrEqual(0);
+    expect(beginOperation).toBeGreaterThan(synchronousGuard);
+    expect(importHandler.indexOf("runSingleImageLayeredRigAssetWorkflow(")).toBeGreaterThan(beginOperation);
+    const lockInitializer = screen.slice(screen.indexOf("const beginAssetOperation"), screen.indexOf("const isAssetOperationCurrent"));
+    expect(lockInitializer).toContain("assetOperationActiveRef.current = true;");
   });
 });

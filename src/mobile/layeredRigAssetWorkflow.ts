@@ -155,7 +155,7 @@ export type LayeredRigImportErrorKind =
 export type LayeredRigImportRecovery = "retry" | "pick-another" | "free-slots" | "none";
 
 export interface LayeredRigImportError {
-  kind: LayeredRigImportErrorKind;
+  kind: LayeredRigImportErrorKind | LayeredRigGenerationErrorKind;
   code: string;
   message: string;
   recovery: LayeredRigImportRecovery;
@@ -312,16 +312,104 @@ export const describeLayeredRigImportError = (error: unknown): LayeredRigImportE
   return createLayeredRigImportError(classify(detail, rejectCode), detail ?? rejectCode ?? UNKNOWN_CODE);
 };
 
+const GENERATION_ERRORS = {
+  E_IMAGE_FORMAT: ["image-format", "PNG または JPEG のイラストを選んでください。"],
+  E_IMAGE_TOO_LARGE: ["image-too-large", "イラストが大きすぎます。解像度またはファイルサイズを下げてください。"],
+  E_IMAGE_DECODE_FAILED: ["image-decode", "イラストを読み込めませんでした。別のイラストを選んでください。"],
+  E_IMAGE_SYNTHESIS_FAILED: ["generation-failed", "Layered Rig を作成できませんでした。別のイラストを選んでください。"],
+  E_RIG_GENERATION_REVIEW: ["generation-review", "イラストの一部を確認できませんでした。顔のパーツがはっきり見える別のイラストを選んでください。"],
+  E_RIG_GENERATION_BLOCKED: ["generation-blocked", "このイラストから Layered Rig を作成できません。正面を向いた別のイラストを選んでください。"],
+  E_RIG_GENERATED_ZIP_TOO_LARGE: ["generated-zip-too-large", "作成したパッケージが 2.5 MiB の上限を超えています。別のイラストを選んでください。"]
+} as const;
+
+type GenerationErrorCode = keyof typeof GENERATION_ERRORS;
+type LayeredRigGenerationErrorKind = typeof GENERATION_ERRORS[GenerationErrorCode][0];
+
+export const layeredRigGenerationError = (code: GenerationErrorCode): Error => new Error(code);
+
+const MAX_ILLUSTRATION_EDGE = 768;
+const MAX_ILLUSTRATION_BASE64 = 3_145_728;
+const MAX_GENERATED_ZIP_BYTES = 2.5 * 1024 * 1024;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+export interface LayeredRigIllustration {
+  width: number;
+  height: number;
+  rgbaBase64: string;
+}
+
+export const validateLayeredRigIllustration = (value: unknown): LayeredRigIllustration => {
+  if (!isRecord(value)) throw layeredRigGenerationError("E_IMAGE_DECODE_FAILED");
+  const { width, height, rgbaBase64 } = value;
+  if (typeof width !== "number" || typeof height !== "number" ||
+      !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 ||
+      typeof rgbaBase64 !== "string") {
+    throw layeredRigGenerationError("E_IMAGE_DECODE_FAILED");
+  }
+  if (width > MAX_ILLUSTRATION_EDGE || height > MAX_ILLUSTRATION_EDGE || rgbaBase64.length > MAX_ILLUSTRATION_BASE64) {
+    throw layeredRigGenerationError("E_IMAGE_TOO_LARGE");
+  }
+  const bytes = width * height * 4;
+  const padding = (3 - bytes % 3) % 3;
+  const dataEnd = rgbaBase64.length - padding;
+  if (rgbaBase64.length !== Math.ceil(bytes / 3) * 4 || rgbaBase64.slice(dataEnd) !== "=".repeat(padding) ||
+      /[^A-Za-z0-9+/]/.test(rgbaBase64.slice(0, dataEnd)) ||
+      (padding > 0 && BASE64_ALPHABET.indexOf(rgbaBase64[dataEnd - 1]) % (padding === 1 ? 4 : 16) !== 0)) {
+    throw layeredRigGenerationError("E_IMAGE_DECODE_FAILED");
+  }
+  return { width, height, rgbaBase64 };
+};
+
+export const validateGeneratedLayeredRigZip = (zipBytes: Uint8Array): void => {
+  if (!(zipBytes instanceof Uint8Array) || zipBytes.length === 0) throw layeredRigGenerationError("E_IMAGE_SYNTHESIS_FAILED");
+  if (zipBytes.length > MAX_GENERATED_ZIP_BYTES) throw layeredRigGenerationError("E_RIG_GENERATED_ZIP_TOO_LARGE");
+};
+
+export const invalidLayeredRigResult = (): Error => Object.assign(new Error("layered_rig_result_invalid"), {
+  code: "layered_rig_result_invalid"
+});
+
+const GENERATION_NATIVE_CODES = new Set([
+  "layered_rig_feature_disabled", "layered_rig_import_unavailable", "layered_rig_result_invalid",
+  "scene_asset_picker_busy", "scene_asset_picker_unavailable", "layered_rig_storage_unavailable",
+  "layered_rig_storage_quota", "layered_rig_import_failed", "layered_rig_import_cancelled", "scene_store_invalidated"
+]);
+
+export const describeLayeredRigGenerationError = (error: unknown): LayeredRigImportError => {
+  const detail = isRecord(error) ? ownString(error, "message") : null;
+  const code = isRecord(error) ? ownString(error, "code") : null;
+  for (const candidate of [code, detail]) {
+    if (candidate && Object.prototype.hasOwnProperty.call(GENERATION_ERRORS, candidate)) {
+      const [kind, message] = GENERATION_ERRORS[candidate as GenerationErrorCode];
+      return { kind, code: candidate, message, recovery: "pick-another" };
+    }
+  }
+  if (detail && Object.prototype.hasOwnProperty.call(STAGING_DETAIL_KINDS, detail)) {
+    return createLayeredRigImportError(STAGING_DETAIL_KINDS[detail]!, detail);
+  }
+  if (code && GENERATION_NATIVE_CODES.has(code)) {
+    const classified = createLayeredRigImportError(classify(null, code), code);
+    if (classified.kind === "picker-unavailable") {
+      return { ...classified, message: "イラストの選択画面を開けませんでした。アプリを前面に表示してから、もう一度お試しください。" };
+    }
+    return classified;
+  }
+  return createLayeredRigImportError("unknown");
+};
+
 // ---- import and removal runs ------------------------------------------------------------------
 
-export interface LayeredRigImportDeps {
-  pick(retainPackageIds: string[]): Promise<unknown>;
+export interface LayeredRigPublicationDeps {
   discard(packageId: string): Promise<boolean>;
   currentScene(): SceneDocument;
   currentScenes(): readonly SceneDocument[];
   isCurrent(generation: number): boolean;
   publish(generation: number, scene: SceneDocument): boolean;
   canDiscard(): boolean;
+}
+
+export interface LayeredRigImportDeps extends LayeredRigPublicationDeps {
+  pick(retainPackageIds: string[]): Promise<unknown>;
 }
 
 export interface LayeredRigImportRequest {
@@ -356,6 +444,30 @@ const discardReplacedPackage = (deps: DiscardDeps, previousPackageId: string, ne
   }
 };
 
+export const checkLayeredRigOperation = (
+  deps: Pick<LayeredRigPublicationDeps, "isCurrent">,
+  request: LayeredRigImportRequest,
+  scene: SceneDocument
+): { status: "superseded" | "stale" } | null => {
+  if (!deps.isCurrent(request.generation)) return { status: "superseded" };
+  if (!findCurrentRig(scene, request.sourceId, request.sceneId, request.expectedPackageId)) return { status: "stale" };
+  return null;
+};
+
+export const publishPreparedLayeredRigPackage = (
+  deps: LayeredRigPublicationDeps,
+  request: LayeredRigImportRequest,
+  prepared: PreparedLayeredRigPackage
+): LayeredRigImportOutcome => {
+  const scene = deps.currentScene();
+  const interruption = checkLayeredRigOperation(deps, request, scene);
+  if (interruption) return interruption;
+  const published = replaceRigPackage(scene, request.sourceId, prepared.packageId, prepared.packageHash);
+  if (!deps.publish(request.generation, published)) return { status: "superseded" };
+  discardReplacedPackage(deps, request.expectedPackageId, prepared.packageId, published);
+  return { status: "applied", ...prepared, scene: published };
+};
+
 export const runLayeredRigImport = async (
   deps: LayeredRigImportDeps,
   request: LayeredRigImportRequest
@@ -380,21 +492,7 @@ export const runLayeredRigImport = async (
   if (!prepared) {
     return { status: "failed", error: createLayeredRigImportError("invalid-result", "layered_rig_result_invalid") };
   }
-  const applied = applyPreparedLayeredRigPackageIfCurrent(
-    deps.currentScene(),
-    request.sourceId,
-    request.sceneId,
-    request.expectedPackageId,
-    prepared
-  );
-  if (applied.status !== "applied") {
-    return { status: "stale" };
-  }
-  if (!deps.publish(request.generation, applied.scene)) {
-    return { status: "superseded" };
-  }
-  discardReplacedPackage(deps, request.expectedPackageId, prepared.packageId, applied.scene);
-  return { status: "applied", packageId: prepared.packageId, packageHash: prepared.packageHash, scene: applied.scene };
+  return publishPreparedLayeredRigPackage(deps, request, prepared);
 };
 
 export const runLayeredRigPackageRemoval = (

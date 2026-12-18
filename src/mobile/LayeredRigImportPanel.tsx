@@ -15,6 +15,7 @@ interface LayeredRigImportPanelProps {
   model: LayeredRigImportPanelModel;
   onImport(): void;
   onImportZip?(): void;
+  onImportIllustration?(): void;
   onRemove(): void;
   onBreathingChange(value: number): void;
 }
@@ -69,7 +70,14 @@ const RuntimeBadge = ({ badge }: { badge: LayeredRigRuntimeBadge }) => (
   </View>
 );
 
-export const LayeredRigImportPanel = ({ model, onImport, onImportZip, onRemove, onBreathingChange }: LayeredRigImportPanelProps) => {
+export const LayeredRigImportPanel = ({
+  model,
+  onImport,
+  onImportZip,
+  onImportIllustration,
+  onRemove,
+  onBreathingChange
+}: LayeredRigImportPanelProps) => {
   const { breathing } = model;
   const pressHandlerFor = (id: LayeredRigImportPanelAction["id"]): (() => void) => {
     if (id === "remove") {
@@ -78,6 +86,9 @@ export const LayeredRigImportPanel = ({ model, onImport, onImportZip, onRemove, 
     if (id === "import-zip" || id === "replace-zip" || id === "retry-zip") {
       // Never fall back to onImport: a ZIP button must not open the folder picker.
       return () => onImportZip?.();
+    }
+    if (id === "import-illustration" || id === "replace-illustration" || id === "retry-illustration") {
+      return () => onImportIllustration?.();
     }
     return onImport;
   };
@@ -109,6 +120,7 @@ export const LayeredRigImportPanel = ({ model, onImport, onImportZip, onRemove, 
         accessible
         accessibilityRole={model.statusRole === "alert" ? "alert" : "text"}
         accessibilityLiveRegion="polite"
+        accessibilityState={{ busy: model.statusTone === "pending" }}
         accessibilityLabel={model.errorCode !== null ? `${model.statusText} コード: ${model.errorCode}` : model.statusText}
       >
         <View style={styles.statusLine}>

@@ -208,4 +208,59 @@ describe("layered-rig package store", () => {
     const withoutZip = await loadStore();
     await expect(withoutZip.pickLayeredRigZipPackage([])).rejects.toMatchObject({ code: "layered_rig_import_unavailable" });
   });
+
+  it("detects generation only with the flag, picker, stager and discard", async () => {
+    const methods = {
+      pickLayeredRigIllustration: vi.fn(), stageGeneratedLayeredRigZip: vi.fn(), discardLayeredRigPackage: vi.fn()
+    };
+    const store = await loadStore();
+    installNative({ enabled: true, sceneStore: methods });
+    expect(store.isLayeredRigGenerationSupported()).toBe(true);
+    for (const missing of Object.keys(methods)) {
+      installNative({ enabled: true, sceneStore: { ...methods, [missing]: undefined } });
+      expect(store.isLayeredRigGenerationSupported()).toBe(false);
+    }
+    installNative({ enabled: true });
+    await expect(store.pickLayeredRigIllustration()).rejects.toMatchObject({ code: "layered_rig_import_unavailable" });
+    await expect(store.stageGeneratedLayeredRigZip(Uint8Array.of(1), [])).rejects.toMatchObject({ code: "layered_rig_import_unavailable" });
+    installNative({ enabled: false, sceneStore: methods });
+    expect(store.isLayeredRigGenerationSupported()).toBe(false);
+    await expect(store.pickLayeredRigIllustration()).rejects.toMatchObject({ code: "layered_rig_feature_disabled" });
+    await expect(store.stageGeneratedLayeredRigZip(Uint8Array.of(1), [])).rejects.toMatchObject({ code: "layered_rig_feature_disabled" });
+    expect(methods.pickLayeredRigIllustration).not.toHaveBeenCalled();
+    expect(methods.stageGeneratedLayeredRigZip).not.toHaveBeenCalled();
+  });
+
+  it("accepts the exact illustration limit and rejects larger or malformed native payloads", async () => {
+    const illustration = { width: 768, height: 768, rgbaBase64: "A".repeat(3_145_728) };
+    const pick = vi.fn()
+      .mockResolvedValueOnce(illustration)
+      .mockResolvedValueOnce({ ...illustration, rgbaBase64: illustration.rgbaBase64 + "AAAA" })
+      .mockResolvedValueOnce({ ...illustration, width: 769 })
+      .mockResolvedValueOnce({ width: 1, height: 1, rgbaBase64: "AAAAAB==" })
+      .mockResolvedValueOnce(null);
+    installNative({ enabled: true, sceneStore: { pickLayeredRigIllustration: pick } });
+    const store = await loadStore();
+    await expect(store.pickLayeredRigIllustration()).resolves.toEqual(illustration);
+    await expect(store.pickLayeredRigIllustration()).rejects.toThrow("E_IMAGE_TOO_LARGE");
+    await expect(store.pickLayeredRigIllustration()).rejects.toThrow("E_IMAGE_TOO_LARGE");
+    await expect(store.pickLayeredRigIllustration()).rejects.toThrow("E_IMAGE_DECODE_FAILED");
+    await expect(store.pickLayeredRigIllustration()).resolves.toBeNull();
+  });
+
+  it("bounds generated ZIPs, sanitizes retains and rejects malformed stage results", async () => {
+    const stage = vi.fn().mockResolvedValueOnce(PREPARED).mockResolvedValueOnce({ ...PREPARED, packageHash: "b".repeat(64) });
+    installNative({ enabled: true, sceneStore: { stageGeneratedLayeredRigZip: stage } });
+    const store = await loadStore();
+    const zip = new Uint8Array(2_621_440);
+    await expect(store.stageGeneratedLayeredRigZip(zip, ["rig-a", "rig-a", "../b", ""])).resolves.toEqual(PREPARED);
+    const [encoded, retained] = stage.mock.calls[0];
+    expect(encoded.length).toBe(3_495_256);
+    expect(encoded.slice(-4)).toBe("AA==");
+    expect(retained).toEqual(["rig-a"]);
+    await expect(store.stageGeneratedLayeredRigZip(new Uint8Array(zip.length + 1), [])).rejects.toThrow("E_RIG_GENERATED_ZIP_TOO_LARGE");
+    expect(stage).toHaveBeenCalledTimes(1);
+    await expect(store.stageGeneratedLayeredRigZip(Uint8Array.of(1, 2, 3), [])).rejects.toMatchObject({ code: "layered_rig_result_invalid" });
+    expect(stage).toHaveBeenLastCalledWith("AQID", []);
+  });
 });

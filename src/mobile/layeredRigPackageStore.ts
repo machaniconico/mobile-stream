@@ -1,5 +1,13 @@
+import { fromByteArray } from "base64-js";
 import { NativeModules } from "react-native";
 import { LAYERED_RIG_PACKAGE_ID_PATTERN, resolveLayeredRigRuntimeOptions } from "../domain/layeredRigSource";
+import {
+  invalidLayeredRigResult,
+  normalizePreparedLayeredRigPackage,
+  validateGeneratedLayeredRigZip,
+  validateLayeredRigIllustration,
+  type LayeredRigIllustration
+} from "./layeredRigAssetWorkflow";
 
 // Thin wrapper around the native layered-rig package entry points (PR 6 SPEC §5.1).
 // Both platforms expose them on LiveCasterSceneStore; the feature flag comes from the
@@ -14,6 +22,8 @@ export interface PreparedLayeredRigPackage {
 interface LayeredRigSceneStoreModule {
   pickLayeredRigPackage?(retainPackageIds: string[]): Promise<unknown>;
   pickLayeredRigZipPackage?(retainPackageIds: string[]): Promise<unknown>;
+  pickLayeredRigIllustration?(): Promise<unknown>;
+  stageGeneratedLayeredRigZip?(zipBase64: string, retainPackageIds: string[]): Promise<unknown>;
   prepareLayeredRigPackage?(sourceUri: string, retainPackageIds: string[]): Promise<unknown>;
   discardLayeredRigPackage?(packageId: string): Promise<unknown>;
 }
@@ -59,6 +69,42 @@ export const isLayeredRigZipImportSupported = (): boolean => {
   }
   const store = sceneStoreModule();
   return typeof store?.pickLayeredRigZipPackage === "function" && typeof store.discardLayeredRigPackage === "function";
+};
+
+export const isLayeredRigGenerationSupported = (): boolean => {
+  if (!isMobileLayeredRigEnabled()) return false;
+  const store = sceneStoreModule();
+  return typeof store?.pickLayeredRigIllustration === "function" &&
+    typeof store.stageGeneratedLayeredRigZip === "function" && typeof store.discardLayeredRigPackage === "function";
+};
+
+const requireLayeredRigGenerationEnabled = (): void => {
+  if (!isMobileLayeredRigEnabled()) {
+    throw Object.assign(new Error("Layered rig is disabled"), { code: "layered_rig_feature_disabled" });
+  }
+};
+
+export const pickLayeredRigIllustration = async (): Promise<LayeredRigIllustration | null> => {
+  requireLayeredRigGenerationEnabled();
+  const store = sceneStoreModule();
+  if (typeof store?.pickLayeredRigIllustration !== "function") throw unavailableError();
+  const result = await store.pickLayeredRigIllustration();
+  return result === null ? null : validateLayeredRigIllustration(result);
+};
+
+export const stageGeneratedLayeredRigZip = async (
+  zipBytes: Uint8Array,
+  retainPackageIds: readonly string[]
+): Promise<PreparedLayeredRigPackage> => {
+  requireLayeredRigGenerationEnabled();
+  const store = sceneStoreModule();
+  if (typeof store?.stageGeneratedLayeredRigZip !== "function") throw unavailableError();
+  validateGeneratedLayeredRigZip(zipBytes);
+  const result = normalizePreparedLayeredRigPackage(
+    await store.stageGeneratedLayeredRigZip(fromByteArray(zipBytes), sanitizeRetainPackageIds(retainPackageIds))
+  );
+  if (!result) throw invalidLayeredRigResult();
+  return result;
 };
 
 export const pickLayeredRigPackage = async (retainPackageIds: readonly string[]): Promise<unknown> => {

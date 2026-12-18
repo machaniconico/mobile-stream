@@ -208,6 +208,7 @@ import {
 import { applyPreparedVrmAssetIfCurrent } from "./vrmAssetWorkflow";
 import {
   createLayeredRigImportError,
+  describeLayeredRigGenerationError,
   describeLayeredRigImportError,
   runLayeredRigImport,
   runLayeredRigPackageRemoval,
@@ -216,17 +217,24 @@ import {
 import {
   createLayeredRigImportPanelModel,
   getAddableSourceKinds,
+  isLayeredRigImportPending,
+  LAYERED_RIG_IMPORT_PHASE_TEXT,
+  type LayeredRigImportMethod,
   type LayeredRigImportOperation
 } from "./layeredRigImportUi";
 import {
   discardLayeredRigPackage,
+  isLayeredRigGenerationSupported,
   isLayeredRigImportSupported,
   isLayeredRigZipImportSupported,
   isMobileLayeredRigEnabled,
+  pickLayeredRigIllustration,
   pickLayeredRigPackage,
-  pickLayeredRigZipPackage
+  pickLayeredRigZipPackage,
+  stageGeneratedLayeredRigZip
 } from "./layeredRigPackageStore";
 import { LayeredRigImportPanel } from "./LayeredRigImportPanel";
+import { runSingleImageLayeredRigAssetWorkflow } from "./singleImageLayeredRigAssetWorkflow";
 import { MobileStillImageAvatarPreview, MobileStillImageRecoveryList } from "./MobileStillImageAvatarPreview";
 import {
   hasMobileStillImageSourceFailed,
@@ -701,6 +709,7 @@ export const MobileStudioScreen = ({
   const [voicePitchSignalsmithEnabled] = useState(() => isMobileVoicePitchSignalsmithEnabled());
   const [layeredRigImportSupported] = useState(() => isLayeredRigImportSupported());
   const [layeredRigZipImportSupported] = useState(() => isLayeredRigZipImportSupported());
+  const [layeredRigGenerationSupported] = useState(() => isLayeredRigGenerationSupported());
   const [layeredRigOperation, setLayeredRigOperation] = useState<LayeredRigImportOperation | null>(null);
   // Mirrors assetOperationActiveRef for rendering. Unlike assetPrepareStatus (cleared whenever the selected source
   // changes), this stays true until the in-flight asset operation actually settles or is invalidated.
@@ -816,8 +825,8 @@ export const MobileStudioScreen = ({
     assetOperationActiveRef.current = false;
     assetOperationGenerationRef.current += 1;
     setAssetOperationInFlight(false);
-    // The invalidated operation can no longer settle, so its "importing" marker must not outlive it.
-    setLayeredRigOperation((current) => (current?.phase === "importing" ? null : current));
+    // Clear the pending marker when the operation is invalidated.
+    setLayeredRigOperation((current) => (isLayeredRigImportPending(current) ? null : current));
     setAssetPrepareStatus({
       kind: "error",
       message: "配信設定がロックされたため、シーン素材の更新を中止しました。"
@@ -841,8 +850,8 @@ export const MobileStudioScreen = ({
     assetOperationGenerationRef.current = generation;
     assetOperationActiveRef.current = true;
     setAssetOperationInFlight(true);
-    // A new operation supersedes any earlier "importing" marker; a layered-rig import sets its own right after this.
-    setLayeredRigOperation((current) => (current?.phase === "importing" ? null : current));
+    // A new layered-rig import sets its pending marker after this reset.
+    setLayeredRigOperation((current) => (isLayeredRigImportPending(current) ? null : current));
     setAssetPrepareStatus({ kind: "pending", message });
     return generation;
   };
@@ -1692,6 +1701,7 @@ export const MobileStudioScreen = ({
           featureEnabled: layeredRigEnabled,
           importSupported: layeredRigImportSupported,
           zipImportSupported: layeredRigZipImportSupported,
+          generationSupported: layeredRigGenerationSupported,
           setupLocked,
           assetOperationPending: assetOperationInFlight,
           operation: layeredRigOperation,
@@ -1710,29 +1720,45 @@ export const MobileStudioScreen = ({
     canDiscard: () => latestStreamStatusRef.current === "idle"
   };
 
-  const importSelectedLayeredRigPackage = async (method: "folder" | "zip" = "folder") => {
+  const importSelectedLayeredRigPackage = async (method: LayeredRigImportMethod) => {
     if (setupLocked || assetOperationInFlight || !layeredRigEnabled) {
       return;
     }
     if (setupLockedRef.current || assetOperationActiveRef.current || selectedSource.kind !== "layered-rig") {
       return;
     }
+    if (method === "illustration" && !layeredRigGenerationSupported) {
+      return;
+    }
 
     const sceneId = scene.id;
     const sourceId = selectedSource.id;
     const expectedPackageId = selectedSource.packageId;
-    const generation = beginAssetOperation("パッケージを取り込んでいます…");
-    const importingOperation: LayeredRigImportOperation = { phase: "importing", sourceId, method };
+    const initialPhase = method === "illustration" ? "picking" : "importing";
+    const generation = beginAssetOperation(LAYERED_RIG_IMPORT_PHASE_TEXT[initialPhase]);
+    const request = { generation, sceneId, sourceId, expectedPackageId };
+    let importingOperation: LayeredRigImportOperation = { phase: initialPhase, sourceId, method };
     setLayeredRigOperation(importingOperation);
-    // An import that was invalidated (setup lock, unmount) must not leave its "importing" marker behind.
+    // Clear this operation's marker without clearing a subsequent import's marker.
     const releaseImportingOperation = () =>
       setLayeredRigOperation((current) => (current === importingOperation ? null : current));
     try {
-      const deps: LayeredRigImportDeps = {
-        ...layeredRigImportDeps,
-        pick: method === "zip" ? pickLayeredRigZipPackage : pickLayeredRigPackage
-      };
-      const outcome = await runLayeredRigImport(deps, { generation, sceneId, sourceId, expectedPackageId });
+      const outcome = method === "illustration"
+        ? await runSingleImageLayeredRigAssetWorkflow({
+            ...layeredRigImportDeps,
+            pick: pickLayeredRigIllustration,
+            stage: stageGeneratedLayeredRigZip,
+            setPhase: (phase) => {
+              if (phase !== importingOperation.phase && isAssetOperationCurrent(generation)) {
+                importingOperation = { phase, sourceId, method };
+                setLayeredRigOperation(importingOperation);
+              }
+            }
+          }, request)
+        : await runLayeredRigImport({
+            ...layeredRigImportDeps,
+            pick: method === "zip" ? pickLayeredRigZipPackage : pickLayeredRigPackage
+          }, request);
       if (outcome.status === "superseded") {
         releaseImportingOperation();
         return;
@@ -1752,7 +1778,8 @@ export const MobileStudioScreen = ({
       }
     } catch (failure) {
       if (settleAssetOperation(generation, null)) {
-        setLayeredRigOperation({ phase: "failed", sourceId, error: describeLayeredRigImportError(failure), method });
+        const describeError = method === "illustration" ? describeLayeredRigGenerationError : describeLayeredRigImportError;
+        setLayeredRigOperation({ phase: "failed", sourceId, error: describeError(failure), method });
       } else {
         releaseImportingOperation();
       }
@@ -2355,6 +2382,7 @@ export const MobileStudioScreen = ({
               model={layeredRigPanelModel}
               onImport={() => void importSelectedLayeredRigPackage("folder")}
               onImportZip={() => void importSelectedLayeredRigPackage("zip")}
+              onImportIllustration={() => void importSelectedLayeredRigPackage("illustration")}
               onRemove={() => confirmSelectedLayeredRigPackageRemoval(layeredRigPanelModel.removeConfirmation)}
               onBreathingChange={changeSelectedLayeredRigBreathing}
             />

@@ -2,7 +2,7 @@ import { LAYERED_RIG_ERROR_CODES, LAYERED_RIG_LAYER_IDS as ids } from "./layered
 import {
   buildLayeredRigPackage, computeLayeredRigPackageHash, createLayeredRigPackageZip,
   LAYERED_RIG_DEFAULT_MOTION, type LayeredRigAnchors, type LayeredRigBuiltPackage,
-  type LayeredRigPreparedPart, type LayeredRigRect
+  type LayeredRigPreparedPart, type LayeredRigRect, type LayeredRigSha256
 } from "./layeredRigPackageWriter";
 import {
   segmentSingleImageLayeredRig, SINGLE_IMAGE_RIG_CANVAS_SIZE as N,
@@ -208,7 +208,7 @@ function prepare(masks: Masks, anchors: LayeredRigAnchors, stats: Reconstruction
 
 export async function generateLayeredRigFromSingleImage(
   input: SingleImageRigInput,
-  options: Pick<SingleImageRigInput, "detectorAnalysis" | "pixelAnalysis"> = {}
+  { sha256, ...options }: Pick<SingleImageRigInput, "detectorAnalysis" | "pixelAnalysis"> & { sha256?: LayeredRigSha256 } = {}
 ): Promise<SingleImageLayeredRigGenerationResult> {
   const scales = [1, 0.8, 0.65] as const;
   let lastBudgetCode: WriterCode | undefined;
@@ -240,10 +240,10 @@ export async function generateLayeredRigFromSingleImage(
         if (metrics.medianRgbError > 3 || metrics.p95RgbError > 16) {
           return { ...qualityFailure("E_SOURCE_FIDELITY"), diagnostics: { ...diagnostics, fidelity: metrics } };
         }
-        const packageId = await computeLayeredRigPackageHash(built.files);
+        const packageId = await computeLayeredRigPackageHash(built.files, sha256);
         const snapshot = built.files.map(({ name, bytes }) => ({ name, bytes: bytes.slice() }));
         return { ...built, ok: true, grade: "ready", partCount: 20, segmentation, reconstruction,
-          fidelity: metrics, packageId, createZip: () => createLayeredRigPackageZip(snapshot) };
+          fidelity: metrics, packageId, createZip: () => createLayeredRigPackageZip(snapshot, sha256) };
       } catch (error) {
         const code = (error as { code?: WriterCode })?.code;
         if (!code || !(code === "E_PACKAGE_DIGEST" || LAYERED_RIG_ERROR_CODES.includes(code))) throw error;
