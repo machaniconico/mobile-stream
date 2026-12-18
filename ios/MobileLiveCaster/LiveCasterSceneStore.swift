@@ -1,9 +1,11 @@
 import Darwin
 import Foundation
+import ImageIO
 import React
 import UIKit
 import UniformTypeIdentifiers
 import Vision
+import zlib
 
 private let liveCasterSceneAppGroup = "group.com.mobilelivecaster.app"
 
@@ -311,7 +313,7 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
             return
         }
         stageLayeredRigPackage(
-            sourceURL: sourceURL,
+            input: .package(sourceURL, zipOnly: false),
             requestedRetainedPackageIDs: Self.layeredRigRetainIDs(retainPackageIds),
             resolve: resolve,
             reject: reject
@@ -366,6 +368,46 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         pickLayeredRigSource(retainPackageIds, contentType: .zip, resolve: resolve, reject: reject)
     }
 
+    @objc(pickLayeredRigIllustration:rejecter:)
+    func pickLayeredRigIllustration(
+        _ resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard LiveCasterLayeredRigFeature.isEnabled else {
+            reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build", nil)
+            return
+        }
+        presentSceneAssetPicker(
+            filenameHint: "layered-rig-illustration",
+            fallbackFilename: "layered-rig-illustration",
+            assetKind: .layeredRigIllustration,
+            contentTypes: [.png, .jpeg],
+            busyMessage: "A scene asset picker is already open",
+            unavailableMessage: "No view controller is available to present the layered rig illustration picker",
+            resolve: resolve,
+            reject: reject
+        )
+    }
+
+    @objc(stageGeneratedLayeredRigZip:retainPackageIds:resolver:rejecter:)
+    func stageGeneratedLayeredRigZip(
+        _ zipBase64: String,
+        retainPackageIds: [Any],
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard LiveCasterLayeredRigFeature.isEnabled else {
+            reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build", nil)
+            return
+        }
+        stageLayeredRigPackage(
+            input: .generatedZip(zipBase64),
+            requestedRetainedPackageIDs: Self.layeredRigRetainIDs(retainPackageIds),
+            resolve: resolve,
+            reject: reject
+        )
+    }
+
     private func pickLayeredRigSource(
         _ retainPackageIds: [Any],
         contentType: UTType,
@@ -396,9 +438,8 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
     }
 
     private func stageLayeredRigPackage(
-        sourceURL: URL,
+        input: LayeredRigPackageInput,
         requestedRetainedPackageIDs: Set<String>,
-        zipOnly: Bool = false,
         resolve: @escaping RCTPromiseResolveBlock,
         reject: @escaping RCTPromiseRejectBlock
     ) {
@@ -412,41 +453,28 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         }
 
         sceneAssetIOQueue.async { [self] in
-            let accessGranted = sourceURL.startAccessingSecurityScopedResource()
-            defer {
-                if accessGranted {
-                    sourceURL.stopAccessingSecurityScopedResource()
-                }
-            }
-            guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
-                completeAssetOperation(operationID) {
-                    reject(
-                        "layered_rig_source_untrusted",
-                        "External layered rig packages must be selected through the system picker",
-                        nil
-                    )
-                }
-                return
-            }
-            if !FileManager.default.fileExists(atPath: sceneAssetsDirectory.path) {
-                try? FileManager.default.createDirectory(at: sceneAssetsDirectory, withIntermediateDirectories: true)
-            }
+            let shouldContinue = { [weak self] in self?.isAssetOperationActive(operationID) == true }
+            guard shouldContinue() else { return }
             do {
-                let shouldContinue = { [weak self] in self?.isAssetOperationActive(operationID) == true }
-                let staged = try Self.withCoordinatedLayeredRigDirectory(
-                    sourceURL,
-                    zipOnly: zipOnly,
-                    shouldContinue: shouldContinue
-                ) { directory in
-                    try LiveCasterLayeredRigPackageStaging.stage(
-                        sourceDirectory: directory,
-                        sceneAssetsDirectory: sceneAssetsDirectory,
-                        retainPackageIDs: {
-                            requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
-                        },
-                        retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
+                let staged = try withLayeredRigPackageURL(input, shouldContinue: shouldContinue) { sourceURL, zipOnly in
+                    if !FileManager.default.fileExists(atPath: sceneAssetsDirectory.path) {
+                        try? FileManager.default.createDirectory(at: sceneAssetsDirectory, withIntermediateDirectories: true)
+                    }
+                    return try Self.withCoordinatedLayeredRigDirectory(
+                        sourceURL,
+                        zipOnly: zipOnly,
                         shouldContinue: shouldContinue
-                    )
+                    ) { directory in
+                        try LiveCasterLayeredRigPackageStaging.stage(
+                            sourceDirectory: directory,
+                            sceneAssetsDirectory: sceneAssetsDirectory,
+                            retainPackageIDs: {
+                                requestedRetainedPackageIDs.union(LiveCasterLayeredRigBroadcastRetention.packageIDs())
+                            },
+                            retentionLock: LiveCasterLayeredRigBroadcastRetention.lock,
+                            shouldContinue: shouldContinue
+                        )
+                    }
                 }
                 completeAssetOperation(operationID) {
                     resolve(["packageId": staged.packageID, "packageHash": staged.packageHash])
@@ -454,10 +482,53 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
             } catch {
                 let failure = Self.layeredRigRejection(for: error)
                 completeAssetOperation(operationID) {
-                    reject(failure.code, failure.message, error)
+                    switch input {
+                    case .package:
+                        reject(failure.code, failure.message, error is LayeredRigIngressError ? nil : error)
+                    case .generatedZip:
+                        reject(failure.code, failure.message, nil)
+                    }
                 }
             }
         }
+    }
+
+    private func withLayeredRigPackageURL<T>(
+        _ input: LayeredRigPackageInput,
+        shouldContinue: () -> Bool,
+        _ stage: (URL, Bool) throws -> T
+    ) throws -> T {
+        switch input {
+        case .package(let sourceURL, let zipOnly):
+            return try withLayeredRigReadAccess(sourceURL) { try stage(sourceURL, zipOnly) }
+        case .generatedZip(let base64):
+            let data = try LayeredRigIngress.decodeGeneratedZip(base64)
+            guard shouldContinue() else {
+                throw LiveCasterLayeredRigPackageStaging.StagingError(code: LiveCasterLayeredRigPackageStaging.cancelledCode)
+            }
+            let scratchDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("generated-layered-rig-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: scratchDirectory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+            )
+            defer { try? FileManager.default.removeItem(at: scratchDirectory) }
+            let scratchURL = scratchDirectory.appendingPathComponent("package.zip", isDirectory: false)
+            try data.write(to: scratchURL, options: .withoutOverwriting)
+            return try stage(scratchURL, true)
+        }
+    }
+
+    private func withLayeredRigReadAccess<T>(_ sourceURL: URL, _ read: () throws -> T) throws -> T {
+        let accessGranted = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessGranted {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard accessGranted || isAppOwnedSourceURL(sourceURL) else {
+            throw LayeredRigIngressError.untrustedSource
+        }
+        return try read()
     }
 
     private static func withCoordinatedLayeredRigDirectory<T>(
@@ -467,35 +538,43 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         stage: (URL) throws -> T
     ) throws -> T {
         typealias Staging = LiveCasterLayeredRigPackageStaging
+        return try withCoordinatedLayeredRigRead(url) { coordinatedURL in
+            guard shouldContinue() else { throw Staging.StagingError(code: Staging.cancelledCode) }
+            var info = stat()
+            guard lstat(coordinatedURL.path, &info) == 0 else {
+                throw Staging.StagingError(code: Staging.ioCode)
+            }
+            switch info.st_mode & mode_t(S_IFMT) {
+            case mode_t(S_IFDIR) where !zipOnly:
+                return try stage(coordinatedURL)
+            case mode_t(S_IFREG):
+                return try LiveCasterLayeredRigZipExtractor.withExtractedDirectory(
+                    archiveURL: coordinatedURL,
+                    shouldContinue: shouldContinue,
+                    stage
+                )
+            default:
+                throw Staging.StagingError(code: "E_FS_ROOT_INVALID")
+            }
+        }
+    }
+
+    private static func withCoordinatedLayeredRigRead<T>(_ url: URL, _ read: (URL) throws -> T) throws -> T {
+        typealias Staging = LiveCasterLayeredRigPackageStaging
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
         var result: Result<T, Error>?
         coordinator.coordinate(readingItemAt: url, options: [.withoutChanges], error: &coordinationError) { coordinatedURL in
-            result = Result {
-                guard shouldContinue() else { throw Staging.StagingError(code: Staging.cancelledCode) }
-                var info = stat()
-                guard lstat(coordinatedURL.path, &info) == 0 else {
-                    throw Staging.StagingError(code: Staging.ioCode)
-                }
-                switch info.st_mode & mode_t(S_IFMT) {
-                case mode_t(S_IFDIR) where !zipOnly:
-                    return try stage(coordinatedURL)
-                case mode_t(S_IFREG):
-                    return try LiveCasterLayeredRigZipExtractor.withExtractedDirectory(
-                        archiveURL: coordinatedURL,
-                        shouldContinue: shouldContinue,
-                        stage
-                    )
-                default:
-                    throw Staging.StagingError(code: "E_FS_ROOT_INVALID")
-                }
-            }
+            result = Result { try read(coordinatedURL) }
         }
         guard coordinationError == nil, let result else { throw Staging.StagingError(code: Staging.ioCode) }
         return try result.get()
     }
 
     static func layeredRigRejection(for error: Error) -> (code: String, message: String) {
+        if let ingressError = error as? LayeredRigIngressError {
+            return ingressError.rejection
+        }
         guard let stagingError = error as? LiveCasterLayeredRigPackageStaging.StagingError else {
             return ("layered_rig_import_failed", "Layered rig package import failed")
         }
@@ -548,12 +627,13 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                 )
             case .layeredRigPackage(let requestedRetainedPackageIDs, let zipOnly):
                 stageLayeredRigPackage(
-                    sourceURL: sourceURL,
+                    input: .package(sourceURL, zipOnly: zipOnly),
                     requestedRetainedPackageIDs: requestedRetainedPackageIDs,
-                    zipOnly: zipOnly,
                     resolve: pending.resolve,
                     reject: pending.reject
                 )
+            case .layeredRigIllustration:
+                enqueueLayeredRigIllustrationRead(sourceURL, resolve: pending.resolve, reject: pending.reject)
             case .stillImage, .vrmModel:
                 enqueueSceneAssetCopy(
                     sourceURL: sourceURL,
@@ -562,6 +642,32 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
                     resolve: pending.resolve,
                     reject: pending.reject
                 )
+            }
+        }
+    }
+
+    private func enqueueLayeredRigIllustrationRead(
+        _ sourceURL: URL,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("scene_asset_picker_unavailable", "The scene store is no longer available", nil)
+            return
+        }
+        sceneAssetIOQueue.async { [self] in
+            guard isAssetOperationActive(operationID) else { return }
+            do {
+                let snapshot = try withLayeredRigReadAccess(sourceURL) {
+                    try Self.withCoordinatedLayeredRigRead(sourceURL, LayeredRigIngress.readIllustration)
+                }
+                guard isAssetOperationActive(operationID) else { return }
+                let illustration = try LayeredRigIngress.decodeIllustration(snapshot)
+                completeAssetOperation(operationID) { resolve(illustration) }
+            } catch {
+                let ingressError = (error as? LayeredRigIngressError) ?? .invalidIllustration
+                let failure = (ingressError == .untrustedSource ? .invalidIllustration : ingressError).rejection
+                completeAssetOperation(operationID) { reject(failure.code, failure.message, nil) }
             }
         }
     }
@@ -1622,6 +1728,7 @@ private enum SceneAssetKind: Equatable {
     case vrmModel
     case live2DModelPackage
     case layeredRigPackage(retainPackageIDs: Set<String>, zipOnly: Bool)
+    case layeredRigIllustration
 
     var label: String {
         switch self {
@@ -1633,6 +1740,8 @@ private enum SceneAssetKind: Equatable {
             return "Live2D model package"
         case .layeredRigPackage:
             return "Layered rig package"
+        case .layeredRigIllustration:
+            return "Layered rig illustration"
         }
     }
 
@@ -1646,6 +1755,8 @@ private enum SceneAssetKind: Equatable {
             return "model3.json"
         case .layeredRigPackage:
             return "json"
+        case .layeredRigIllustration:
+            return "png"
         }
     }
 
@@ -1659,6 +1770,8 @@ private enum SceneAssetKind: Equatable {
             return "live2d-model"
         case .layeredRigPackage:
             return "layered-rig"
+        case .layeredRigIllustration:
+            return "layered-rig-illustration"
         }
     }
 
@@ -1672,7 +1785,256 @@ private enum SceneAssetKind: Equatable {
             return 256 * 1024 * 1024
         case .layeredRigPackage:
             return 3 * 1024 * 1024
+        case .layeredRigIllustration:
+            return Int64(LayeredRigIngress.maximumSourceBytes)
         }
+    }
+}
+
+private enum LayeredRigPackageInput {
+    case package(URL, zipOnly: Bool)
+    case generatedZip(String)
+}
+
+private enum LayeredRigIngressError: Error, Equatable {
+    case untrustedSource
+    case unsupportedIllustration
+    case oversizedIllustration
+    case invalidIllustration
+    case invalidGeneratedZip
+    case oversizedGeneratedZip
+
+    var rejection: (code: String, message: String) {
+        switch self {
+        case .untrustedSource:
+            return ("layered_rig_source_untrusted", "External layered rig packages must be selected through the system picker")
+        case .unsupportedIllustration:
+            return ("E_IMAGE_FORMAT", "Select a PNG or JPEG illustration")
+        case .oversizedIllustration:
+            return ("E_IMAGE_TOO_LARGE", "The illustration exceeds the file or pixel limit")
+        case .invalidIllustration:
+            return ("E_IMAGE_DECODE_FAILED", "The illustration could not be decoded")
+        case .invalidGeneratedZip:
+            return ("E_IMAGE_SYNTHESIS_FAILED", "The generated ZIP could not be decoded")
+        case .oversizedGeneratedZip:
+            return ("E_RIG_GENERATED_ZIP_TOO_LARGE", "The generated ZIP exceeds the size limit")
+        }
+    }
+}
+
+private enum LayeredRigIngress {
+    static let maximumSourceBytes = 16 * 1024 * 1024
+    private static let maximumSourceAxis = 4_096
+    private static let maximumSourcePixels = 8_388_608
+    private static let maximumOutputAxis = 768
+    private static let maximumGeneratedZipBytes = 2_621_440
+    private static let maximumGeneratedZipBase64 = 3_495_256
+
+    static func readIllustration(_ url: URL) throws -> Data {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw LayeredRigIngressError.invalidIllustration }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG, metadata.st_size > 0 else {
+            throw LayeredRigIngressError.invalidIllustration
+        }
+        guard metadata.st_size <= maximumSourceBytes else {
+            throw LayeredRigIngressError.oversizedIllustration
+        }
+
+        var snapshot = Data()
+        snapshot.reserveCapacity(Int(metadata.st_size))
+        while let chunk = try file.read(upToCount: min(64 * 1024, maximumSourceBytes - snapshot.count + 1)),
+              !chunk.isEmpty {
+            guard chunk.count <= maximumSourceBytes - snapshot.count else {
+                throw LayeredRigIngressError.oversizedIllustration
+            }
+            snapshot.append(chunk)
+        }
+        guard snapshot.count == metadata.st_size else { throw LayeredRigIngressError.invalidIllustration }
+        return snapshot
+    }
+
+    static func decodeIllustration(_ snapshot: Data) throws -> [String: Any] {
+        guard snapshot.count <= maximumSourceBytes else {
+            throw LayeredRigIngressError.oversizedIllustration
+        }
+        let format: UTType
+        if snapshot.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) {
+            guard hasCompletePNGChunks(snapshot) else { throw LayeredRigIngressError.invalidIllustration }
+            format = .png
+        } else if snapshot.starts(with: [0xff, 0xd8, 0xff]) {
+            guard hasCompleteJPEGScans(snapshot) else {
+                throw LayeredRigIngressError.invalidIllustration
+            }
+            format = .jpeg
+        } else {
+            throw LayeredRigIngressError.unsupportedIllustration
+        }
+
+        guard let source = CGImageSourceCreateWithData(
+            snapshot as CFData, [kCGImageSourceShouldCache: false] as CFDictionary
+        ),
+            CGImageSourceGetType(source) as String? == format.identifier,
+            CGImageSourceGetStatus(source) == .statusComplete,
+            let bounds = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            let sourceWidth = bounds[kCGImagePropertyPixelWidth] as? Int, sourceWidth > 0,
+            let sourceHeight = bounds[kCGImagePropertyPixelHeight] as? Int, sourceHeight > 0 else {
+            throw LayeredRigIngressError.invalidIllustration
+        }
+        let sourceAxis = max(sourceWidth, sourceHeight)
+        guard sourceAxis <= maximumSourceAxis, sourceWidth * sourceHeight <= maximumSourcePixels else {
+            throw LayeredRigIngressError.oversizedIllustration
+        }
+
+        let outputAxis = min(sourceAxis, maximumOutputAxis)
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: outputAxis,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              image.width > 0, image.height > 0, max(image.width, image.height) <= outputAxis,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw LayeredRigIngressError.invalidIllustration
+        }
+        let width = image.width
+        let height = image.height
+        var pixels = Data(count: width * height * 4)
+        try pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            guard let context = CGContext(
+                data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw LayeredRigIngressError.invalidIllustration
+            }
+            context.setBlendMode(.copy)
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            // Core Graphics' bitmap rows already start at the top of the image.
+            for offset in stride(from: 0, to: bytes.count, by: 4) {
+                let alpha = Int(bytes[offset + 3])
+                if alpha == 0 {
+                    bytes[offset] = 0
+                    bytes[offset + 1] = 0
+                    bytes[offset + 2] = 0
+                } else if alpha < 255 {
+                    for channel in offset..<(offset + 3) {
+                        bytes[channel] = UInt8(min(255, (Int(bytes[channel]) * 255 + alpha / 2) / alpha))
+                    }
+                }
+            }
+        }
+        return ["width": width, "height": height, "rgbaBase64": pixels.base64EncodedString()]
+    }
+
+    private static func hasCompleteJPEGScans(_ snapshot: Data) -> Bool {
+        snapshot.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var offset = 2 // Skip the already matched SOI marker.
+            var inScan = false
+            var sawScan = false
+            var hasScanData = false
+
+            while offset < bytes.count {
+                let value = bytes[offset]
+                offset += 1
+                if inScan && value != 0xff {
+                    hasScanData = true
+                    continue
+                }
+
+                guard value == 0xff else { return false }
+                while offset < bytes.count && bytes[offset] == 0xff { offset += 1 }
+                guard offset < bytes.count else { return false }
+                let marker = bytes[offset]
+                offset += 1
+
+                if inScan && (marker == 0 || (0xd0...0xd7).contains(marker)) {
+                    // A stuffed FF contributes scan data. Restart markers only delimit it.
+                    if marker == 0 { hasScanData = true }
+                    continue
+                }
+                guard !inScan || hasScanData else { return false }
+                inScan = false
+                if marker == 0xd9 { return sawScan } // EOI can precede metadata trailers.
+
+                guard (0xc0...0xfe).contains(marker), !(0xd0...0xd8).contains(marker),
+                      bytes.count - offset >= 2 else { return false }
+                let length = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+                guard length >= 2, length <= bytes.count - offset else { return false }
+                offset += length
+                if marker == 0xda { // SOS
+                    inScan = true
+                    sawScan = true
+                    hasScanData = false
+                }
+            }
+            return false
+        }
+    }
+
+    // ImageIO can report complete status for thumbnails with missing or corrupt PNG data.
+    private static func hasCompletePNGChunks(_ snapshot: Data) -> Bool {
+        snapshot.withUnsafeBytes { rawBytes in
+            let bytes = rawBytes.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return false }
+            func uint32(at index: Int) -> UInt32 {
+                UInt32(bytes[index]) << 24 | UInt32(bytes[index + 1]) << 16 |
+                    UInt32(bytes[index + 2]) << 8 | UInt32(bytes[index + 3])
+            }
+
+            var offset = 8
+            var hasImageData = false
+            while offset <= bytes.count - 12 {
+                let length = Int(uint32(at: offset))
+                guard length <= bytes.count - offset - 12 else { return false }
+                let type = uint32(at: offset + 4)
+                let checksumOffset = offset + 8 + length
+                guard crc32(0, base.advanced(by: offset + 4), uInt(length + 4)) == uint32(at: checksumOffset) else {
+                    return false
+                }
+                offset = checksumOffset + 4
+                if type == 0x49444154 { hasImageData = true } // IDAT
+                if type == 0x49454E44 { // IEND
+                    return hasImageData && length == 0 && offset == bytes.count
+                }
+            }
+            return false
+        }
+    }
+
+    static func decodeGeneratedZip(_ base64: String) throws -> Data {
+        let bytes = base64.utf8
+        let length = bytes.count
+        guard length <= maximumGeneratedZipBase64 else { throw LayeredRigIngressError.oversizedGeneratedZip }
+        guard length > 0, length % 4 == 0 else { throw LayeredRigIngressError.invalidGeneratedZip }
+
+        let padding = bytes.last == 61 ? (bytes.dropLast().last == 61 ? 2 : 1) : 0
+        let expectedSize = length / 4 * 3 - padding
+        guard expectedSize <= maximumGeneratedZipBytes else { throw LayeredRigIngressError.oversizedGeneratedZip }
+
+        var lastValue: UInt8 = 0
+        for byte in bytes.dropLast(padding) {
+            switch byte {
+            case 65...90: lastValue = byte - 65
+            case 97...122: lastValue = byte - 97 + 26
+            case 48...57: lastValue = byte - 48 + 52
+            case 43: lastValue = 62
+            case 47: lastValue = 63
+            default: throw LayeredRigIngressError.invalidGeneratedZip
+            }
+        }
+        let paddingBits: UInt8 = padding == 2 ? 15 : padding == 1 ? 3 : 0
+        guard lastValue & paddingBits == 0,
+              let data = Data(base64Encoded: base64), data.count == expectedSize else {
+            throw LayeredRigIngressError.invalidGeneratedZip
+        }
+        return data
     }
 }
 

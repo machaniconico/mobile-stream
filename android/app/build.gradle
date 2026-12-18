@@ -198,6 +198,8 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all { test ->
+            test.inputs.file(rootProject.file("gradle.properties")).withPathSensitivity(PathSensitivity.RELATIVE)
+            test.systemProperty("explicitLayeredRigEnabled", gradle.startParameter.projectProperties["liveCasterLayeredRigEnabled"]?.trim() == "true")
             test.inputs.file(rootProject.file("../src/domain/__fixtures__/live2d-pose-contract.json"))
                 .withPathSensitivity(PathSensitivity.RELATIVE)
             test.inputs.file(rootProject.file("../src/domain/__fixtures__/layered-rig-package-contract.json")).withPathSensitivity(PathSensitivity.RELATIVE)
