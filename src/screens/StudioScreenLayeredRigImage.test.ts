@@ -380,6 +380,16 @@ it("loads ZIP and PSD on demand and limits ZIP freshness to the selected source"
   expect(canApplyLayeredRigImport(context, { ...request, requireSelection: true })).toBe(false);
 });
 
+it("clears the selected source's ZIP success notice when its package is removed", async () => {
+  const { clearLayeredRigImportStatus } = await import("./StudioScreen");
+  const notice = { kind: "zip", sourceKey: "selected", notice: "v1 パッケージを検証して適用しました" } as const;
+  expect(clearLayeredRigImportStatus(notice, "selected")).toBeUndefined();
+  expect(clearLayeredRigImportStatus(notice, "other")).toBe(notice);
+  const studio = readFileSync(new URL("./StudioScreen.tsx", import.meta.url), "utf8");
+  const clearHandler = studio.match(/const clearSelectedLayeredRig = [\s\S]*?\n  \};/)?.[0];
+  expect(clearHandler).toContain("clearLayeredRigImportStatus(status, selectedRigKey)");
+});
+
 it("uses complete static overrides and releases all seven inputs for normal", async () => {
   const { rigPresetPose, RigPresets } = await import("./LayeredRigControls");
   const zero = { headYaw: 0, headPitch: 0, headRoll: 0, blinkL: 0, blinkR: 0, mouthOpen: 0, breathingAmplitude: 0 };
@@ -406,4 +416,16 @@ it("omits unobserved confidence and unmeasured reconstruction, keeps measured ze
   expect(html).toContain("元画像に見つからない任意パーツ");
   expect(html).not.toContain("確度 0%");
   expect(html.match(/補完 0 px/g)).toHaveLength(1);
+});
+
+it.each([undefined, 0, 2])("shows downfit diagnostics only for positive attempts (%s)", async downfitAttempts => {
+  const { LayeredRigDiagnosticsList } = await import("./LayeredRigControls");
+  const html = renderToStaticMarkup(createElement(LayeredRigDiagnosticsList, {
+    diagnostics: { grade: "review", partCount: 0, warnings: [], parts: [], downfitAttempts }
+  }));
+  if (downfitAttempts === 2) {
+    expect(html).toContain("<dt>上限に合わせた縮小</dt><dd>2 回</dd>");
+  } else {
+    expect(html).not.toContain("上限に合わせた縮小");
+  }
 });

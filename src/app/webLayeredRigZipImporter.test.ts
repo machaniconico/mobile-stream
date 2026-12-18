@@ -41,6 +41,45 @@ it("round trips the writer bytes and composites all parts in draw order", async 
   expect(close).toHaveBeenCalledTimes(20);
 });
 
+it("yields through MessageChannel initially and after the time budget expires", async () => {
+  const postMessage = vi.spyOn(MessagePort.prototype, "postMessage");
+  const now = vi.spyOn(performance, "now").mockReturnValue(16);
+  try {
+    now.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValueOnce(15);
+    await expect(read()).resolves.toMatchObject({ packageHash: hash });
+    expect(postMessage).toHaveBeenCalledTimes(2);
+  } finally {
+    now.mockRestore();
+    postMessage.mockRestore();
+  }
+});
+
+it.each(["MessageChannel", "timer"] as const)("observes cancellation at the first %s yield", async scheduler => {
+  const controller = new AbortController();
+  const file = new File([zip], "rig.zip");
+  if (scheduler === "timer") {
+    vi.stubGlobal("MessageChannel", undefined);
+    vi.spyOn(file, "arrayBuffer").mockImplementation(async () => {
+      setTimeout(() => controller.abort(), 0);
+      return zip.buffer;
+    });
+  }
+  const originalPost = MessagePort.prototype.postMessage;
+  const postMessage = vi.spyOn(MessagePort.prototype, "postMessage");
+  if (scheduler === "MessageChannel") {
+    postMessage.mockImplementationOnce(function (this: MessagePort, message) {
+      queueMicrotask(() => controller.abort());
+      originalPost.call(this, message);
+    });
+  }
+  try {
+    await expect(importLayeredRigZipFile(file, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(createImageBitmap).not.toHaveBeenCalled();
+  } finally {
+    postMessage.mockRestore();
+  }
+});
+
 it.each([
   ["size", 16777216], ["json", 262144], ["png", 524288], ["textures", 2097152], ["total", 2359296], ["count", 21]
 ] as const)("checks inclusive %s limit", (key, limit) => {
