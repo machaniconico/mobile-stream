@@ -2,22 +2,24 @@ import { updateSource, type SceneDocument, type SceneSource } from "../domain/sc
 
 /** What a package request saw when it started. A result only applies while all of it still holds. */
 export type LayeredRigImportRequest = {
+  requireSelection?: boolean;
   sceneId: string;
   sourceId: string;
   packageId: string;
   packageHash: string;
 };
-export type LayeredRigImportContext = { scene: SceneDocument; setupLocked: boolean };
+export type LayeredRigImportContext = { scene: SceneDocument; setupLocked: boolean; selectedSourceId?: string };
 
 const isRequestTarget = (source: SceneSource, request: LayeredRigImportRequest) =>
   source.id === request.sourceId && source.kind === "layered-rig" && !source.locked &&
   source.packageId === request.packageId && source.packageHash === request.packageHash;
 
 export const canApplyLayeredRigImport = (
-  { scene, setupLocked }: LayeredRigImportContext,
+  { scene, setupLocked, selectedSourceId }: LayeredRigImportContext,
   request: LayeredRigImportRequest
 ): boolean =>
-  !setupLocked && scene.id === request.sceneId && scene.sources.some((source) => isRequestTarget(source, request));
+  !setupLocked && (!request.requireSelection || selectedSourceId === request.sourceId) &&
+  scene.id === request.sceneId && scene.sources.some((source) => isRequestTarget(source, request));
 
 export const applyLayeredRigImport = (
   scene: SceneDocument,

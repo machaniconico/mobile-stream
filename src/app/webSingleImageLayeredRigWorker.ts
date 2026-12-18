@@ -1,3 +1,4 @@
+import { LAYERED_RIG_LAYER_IDS } from "../domain/layeredRigPackageContract";
 import {
   generateLayeredRigFromSingleImage,
   type SingleImageLayeredRigGenerationReasonCode
@@ -16,6 +17,13 @@ export type SingleImageLayeredRigSynthesisRequest = {
 export type SingleImageLayeredRigDiagnostics = {
   grade: "ready" | "review" | "blocked";
   partCount: number;
+  parts?: {
+    id: typeof LAYERED_RIG_LAYER_IDS[number];
+    observedPixels: number;
+    absentOptional: boolean;
+    confidence: number;
+    reconstructedPixels?: number;
+  }[];
   reconstructedPixelsTotal?: number;
   medianRgbError?: number;
   p95RgbError?: number;
@@ -47,10 +55,16 @@ export async function synthesizeSingleImageLayeredRig({
   const result = await generateLayeredRigFromSingleImage(image, { detectorAnalysis });
   const reconstruction = result.ok ? result.reconstruction : result.diagnostics.reconstruction;
   const fidelity = result.ok ? result.fidelity : result.diagnostics.fidelity;
+  const { segmentation } = result;
   const diagnostics: SingleImageLayeredRigDiagnostics = {
     grade: result.grade,
     partCount: result.ok ? result.partCount : 0,
-    reconstructedPixelsTotal: reconstruction
+    parts: segmentation.ok ? LAYERED_RIG_LAYER_IDS.map(id => {
+      const { observedPixels, absentOptional, confidence } = segmentation.partMasks[id];
+      return { id, observedPixels, absentOptional, confidence,
+        reconstructedPixels: reconstruction?.reconstructionMeasured ? reconstruction.reconstructedPixels[id] : undefined };
+    }) : undefined,
+    reconstructedPixelsTotal: reconstruction?.reconstructionMeasured
       ? Object.values(reconstruction.reconstructedPixels).reduce((sum, count) => sum + count, 0)
       : undefined,
     medianRgbError: fidelity?.medianRgbError,

@@ -131,6 +131,15 @@ describe("single image layered rig synthesis", () => {
     expect(Buffer.from(result.zip).includes(`${result.packageId}/rig.json`)).toBe(true);
     expect(result.previewUri).toBe("data:image/png;base64,preview");
     expect(result.diagnostics).toMatchObject({ grade: "ready", partCount: 20, downfitAttempts: 0, warnings: [] });
+    const { generateLayeredRigFromSingleImage } = await import("../domain/singleImageLayeredRigGenerator");
+    const original = await generateLayeredRigFromSingleImage(portrait().image);
+    if (!original.ok) throw new Error(original.reasonCodes.join());
+    expect(result.diagnostics.parts).toEqual(result.summary.parts.map(({ id }) => {
+      const { observedPixels, confidence, absentOptional } = original.segmentation.partMasks[id];
+      return { id, observedPixels, confidence, absentOptional, reconstructedPixels: original.reconstruction.reconstructedPixels[id] };
+    }));
+    expect(result.diagnostics.reconstructedPixelsTotal).toBe(
+      result.diagnostics.parts?.reduce((sum, part) => sum + part.reconstructedPixels!, 0));
     expect(result.diagnostics.reconstructedPixelsTotal).toBeGreaterThan(0);
     expect(result.diagnostics.medianRgbError).toBeLessThanOrEqual(3);
     expect(result.diagnostics.p95RgbError).toBeLessThanOrEqual(16);
@@ -140,6 +149,8 @@ describe("single image layered rig synthesis", () => {
     const blank = { width: 64, height: 64, data: new Uint8Array(64 * 64 * 4) };
     const result = await importSingleImageLayeredRigFile(pngFile(blank));
     if (result.ok) throw new Error("A blank image must not produce a package");
+    expect(result.diagnostics.parts).toBeUndefined();
+    expect(result.diagnostics.reconstructedPixelsTotal).toBeUndefined();
     expect(result.reasonCodes).toEqual(["E_ILLUSTRATION_EMPTY"]);
     expect(result.message).toBe(getSingleImageLayeredRigErrorMessage("E_ILLUSTRATION_EMPTY"));
     expectOperatorMessage(result.message);

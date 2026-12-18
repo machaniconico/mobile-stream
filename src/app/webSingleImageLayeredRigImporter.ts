@@ -1,3 +1,4 @@
+import { inspectLayeredRigPackage, type LayeredRigPreviewAsset } from "./webLayeredRigPreviewAsset";
 import { createLayeredRigPackageZip, type LayeredRigPackageFile, type LayeredRigPreviewImage } from "../domain/layeredRigPackageWriter";
 import type { SingleImageLayeredRigGenerationReasonCode } from "../domain/singleImageLayeredRigGenerator";
 import {
@@ -22,7 +23,7 @@ type AdapterReasonCode =
 export type SingleImageLayeredRigImportReasonCode = SingleImageLayeredRigGenerationReasonCode | AdapterReasonCode;
 
 export type SingleImageLayeredRigImportResult =
-  | {
+  | (LayeredRigPreviewAsset & {
       ok: true;
       packageId: string;
       packageHash: string;
@@ -31,7 +32,7 @@ export type SingleImageLayeredRigImportResult =
       previewUri?: string;
       zip: Uint8Array<ArrayBuffer>;
       diagnostics: SingleImageLayeredRigDiagnostics;
-    }
+    })
   | {
       ok: false;
       grade: "review" | "blocked";
@@ -261,7 +262,7 @@ export async function importSingleImageLayeredRigFile(
     const { packageHash, files, preview } = result;
     const zip = await createLayeredRigPackageZip(files);
     throwIfAborted(signal);
-    return { ok: true, packageId: `rig-${packageHash}`, packageHash, files, preview, previewUri, zip, diagnostics };
+    return { ...inspectLayeredRigPackage(files), ok: true, packageId: `rig-${packageHash}`, packageHash, files, preview, previewUri, zip, diagnostics };
   } catch (error) {
     throwIfAborted(signal);
     return rejected(

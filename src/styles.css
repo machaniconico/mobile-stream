@@ -1628,6 +1628,9 @@ option {
 }
 
 .layered-rig-inspector {
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  font-family: var(--font-ui);
   display: grid;
   gap: 8px;
   min-width: 0;
@@ -1654,7 +1657,7 @@ option {
 }
 
 .layered-rig-inspector input[type="file"]::file-selector-button {
-  min-height: 42px;
+  min-height: 44px;
   margin-inline-end: 8px;
   border: 0;
   border-inline-end: 1px solid var(--edge);
@@ -1666,6 +1669,80 @@ option {
 
 .layered-rig-inspector input[type="file"]:not(:disabled)::file-selector-button {
   cursor: pointer;
+}
+
+.layered-rig-inspector :is(.field, input, .tool-button, .rig-parts) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.layered-rig-inspector :is(.tool-button, summary, input[type="file"]),
+.rig-presets button {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+}
+
+.rig-presets {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.rig-presets button {
+  padding: 4px;
+  font: 14px var(--font-ui);
+  background: var(--panel-2);
+  border: 1px solid var(--edge);
+}
+
+.rig-presets button[aria-pressed="true"] {
+  color: var(--teal);
+  background: var(--teal-bg);
+  border-color: var(--teal);
+  box-shadow: inset 0 0 0 1px var(--teal);
+  font-weight: 700;
+}
+
+.rig-parts {
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.rig-parts summary {
+  cursor: pointer;
+  padding-block: 12px;
+  color: var(--teal);
+}
+
+.rig-part-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rig-part-list li {
+  display: grid;
+  gap: 4px 8px;
+  border-block-start: 1px solid var(--line);
+  padding-block: 8px;
+}
+
+.rig-part-list bdi {
+  display: block;
+  overflow-wrap: anywhere;
+  font: 12px var(--font-num);
+}
+
+@container (min-width: 240px) {
+  .rig-presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container (min-width: 360px) {
+  .rig-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .rig-part-list li { grid-template-columns: 1fr 1.5fr; }
+  .rig-part-list li > div { text-align: end; }
 }
 
 .layered-rig-status,

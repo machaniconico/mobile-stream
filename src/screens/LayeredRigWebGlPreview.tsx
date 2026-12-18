@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { validateLayeredRigPackage } from "../domain/layeredRigPackageContract";
-import type { LayeredRigAnchors, LayeredRigPackageFile, LayeredRigRect } from "../domain/layeredRigPackageWriter";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { readLayeredRigPreviewModel, withLayeredRigBitmaps, type Layer, type LayeredRigPreviewModel } from "../app/webLayeredRigPreviewAsset";
+export { readLayeredRigPreviewModel, withLayeredRigBitmaps, type LayeredRigPreviewModel };
+import type { LayeredRigAnchors, LayeredRigPackageFile } from "../domain/layeredRigPackageWriter";
 import type { LayeredRigSource } from "../domain/scene";
 
 export type LayeredRigPreviewPose = {
@@ -12,25 +13,6 @@ export type LayeredRigPreviewPose = {
   mouthOpen: number;
   breathingAmplitude: number;
 };
-type Layer = {
-  id: string;
-  source: string;
-  side: "L" | "R" | null;
-  texture: string;
-  rect: LayeredRigRect;
-  headWeight: number;
-  depth: number;
-  vertices: number[];
-  triangles: number[];
-};
-export type LayeredRigPreviewModel = {
-  width: number;
-  height: number;
-  anchors: LayeredRigAnchors;
-  drawOrder: string[];
-  layers: Layer[];
-};
-
 const clamp = (value: number | undefined, min: number) =>
   typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(min, value)) : 0;
 
@@ -65,51 +47,6 @@ export function layeredRigExpression(
 
 export const layeredRigBreathingOffset = (seconds: number, amplitude: number) =>
   Number.isFinite(seconds) ? Math.sin((seconds % 4.8) * (2 * Math.PI / 4.8)) * amplitude * 1.5 : 0;
-
-/**
- * Accepts only packages that pass the shared v1 contract (so meshes fit Uint16 indices and every texture
- * exists). validateLayeredRigPackage is the single acceptance boundary, matching the native renderers.
- */
-export function readLayeredRigPreviewModel(files: readonly LayeredRigPackageFile[]): LayeredRigPreviewModel | null {
-  try {
-    const entries = files.map(({ name, bytes }) => ({
-      name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33)
-    }));
-    const rigJson = files.find((file) => file.name === "rig.json")?.bytes ?? null;
-    if (!rigJson || !validateLayeredRigPackage({ entries, rigJson }).ok) return null;
-    return JSON.parse(new TextDecoder().decode(rigJson)) as LayeredRigPreviewModel;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Decodes each texture once and closes every bitmap after `use`. It waits for all decodes to settle,
- * so one that resolves after a sibling has already rejected is still closed.
- */
-export async function withLayeredRigBitmaps(
-  model: LayeredRigPreviewModel,
-  files: readonly LayeredRigPackageFile[],
-  use: (bitmaps: ReadonlyMap<string, ImageBitmap>) => void
-): Promise<void> {
-  const bitmaps = new Map<string, ImageBitmap>();
-  try {
-    const textures = [...new Set(model.layers.map((layer) => layer.texture))];
-    const results = await Promise.allSettled(textures.map(async (texture) => {
-      const file = files.find((candidate) => candidate.name === texture)!;
-      bitmaps.set(texture, await createImageBitmap(new Blob([file.bytes], { type: "image/png" }), {
-        premultiplyAlpha: "premultiply",
-        colorSpaceConversion: "none"
-      }));
-    }));
-    if (results.some((result) => result.status === "rejected")) {
-      throw new Error("A layered rig texture could not be decoded.");
-    }
-    use(bitmaps);
-  } finally {
-    for (const bitmap of bitmaps.values()) bitmap.close();
-  }
-}
 
 // Verbatim port of AndroidLayeredRigGlesRenderer's GLSL ES 3.00 shaders.
 export const layeredRigVertexShader = `#version 300 es
@@ -282,6 +219,9 @@ export function createLayeredRigRenderer(
 
 export interface LayeredRigWebGlPreviewProps {
   source: LayeredRigSource;
+  model?: LayeredRigPreviewModel;
+  poseOverride?: LayeredRigPreviewPose;
+  onStatus?: (status: "loading" | "ready" | "failed") => void;
   files?: readonly LayeredRigPackageFile[];
   previewUri: string;
 }
@@ -291,22 +231,26 @@ const LayeredRigWebGlPreview = (props: LayeredRigWebGlPreviewProps) => <PosedRig
 
 export default LayeredRigWebGlPreview;
 
-const PosedRig = ({ source, files, previewUri }: LayeredRigWebGlPreviewProps) => {
+const PosedRig = ({ source, files, previewUri, poseOverride, onStatus, model: verified }: LayeredRigWebGlPreviewProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [renderer, setRenderer] = useState<LayeredRigRenderer | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
+  useEffect(() => onStatus?.(status), [status, onStatus]);
   const failed = status === "failed";
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!files || !canvas || typeof createImageBitmap !== "function") return undefined;
+    if (!files || !canvas || typeof createImageBitmap !== "function") {
+      setStatus("failed");
+      return;
+    }
     let cancelled = false;
     let created: LayeredRigRenderer | null = null;
     const onContextLost = () => setStatus("failed");
     canvas.addEventListener("webglcontextlost", onContextLost);
 
     const load = async () => {
-      const model = readLayeredRigPreviewModel(files);
+      const model = verified ?? readLayeredRigPreviewModel(files);
       if (!model) throw new Error("The layered rig package is incomplete.");
       await withLayeredRigBitmaps(model, files, (bitmaps) => {
         if (cancelled) return;
@@ -326,14 +270,15 @@ const PosedRig = ({ source, files, previewUri }: LayeredRigWebGlPreviewProps) =>
       created?.dispose(!canvas.isConnected);
       setRenderer(null);
     };
-  }, [files]);
+  }, [files, verified]);
 
   // Redraws on every pose change; only breathing needs a frame loop.
   const { headYaw, headPitch, headRoll, blinkL, blinkR, mouthOpen, breathingAmplitude } =
-    createLayeredRigPreviewPose(source);
-  useEffect(() => {
+    poseOverride ?? createLayeredRigPreviewPose(source);
+  useLayoutEffect(() => {
     if (!renderer || failed) return undefined;
-    const animate = breathingAmplitude > 0 && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let animate = false;
     let frame = 0;
     const draw = (milliseconds: number) => {
       const drawn = renderer.draw(
@@ -343,8 +288,19 @@ const PosedRig = ({ source, files, previewUri }: LayeredRigWebGlPreviewProps) =>
       setStatus(drawn ? "ready" : "failed");
       if (drawn && animate) frame = window.requestAnimationFrame(draw);
     };
-    draw(performance.now());
-    return () => window.cancelAnimationFrame(frame);
+    const refresh = () => {
+      window.cancelAnimationFrame(frame);
+      animate = breathingAmplitude > 0 && !media?.matches;
+      if (!document.hidden) draw(performance.now());
+    };
+    refresh();
+    media?.addEventListener("change", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      media?.removeEventListener("change", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [renderer, failed, headYaw, headPitch, headRoll, blinkL, blinkR, mouthOpen, breathingAmplitude]);
 
   const ready = status === "ready" && !!files;
