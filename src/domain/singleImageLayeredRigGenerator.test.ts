@@ -171,4 +171,22 @@ describe("single image layered rig generation", () => {
       if (!result.ok) expect(result.reasonCodes).toEqual(result.segmentation.reasonCodes);
     }
   });
+
+  it("exports a ready v1 package with the visible teeth and tongue in its mouth texture", async () => {
+    const result = await generate(portrait({ openSmile: true }).image);
+    if (!result.ok) throw new Error(result.reasonCodes.join());
+    expect(result.grade).toBe("ready");
+    const { files } = result;
+    const entries = files.map(({ name, bytes }) => ({
+      name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33)
+    }));
+    expect(validateLayeredRigPackage({ entries, rigJson: files[0].bytes })).toEqual({ ok: true });
+    const { schemaVersion, layers } = JSON.parse(Buffer.from(files[0].bytes).toString());
+    expect(schemaVersion).toBe(1);
+    const index = ids.indexOf("mouth");
+    const { data } = PNG.sync.read(Buffer.from(files[index + 1].bytes));
+    const texture = { rect: layers[index].rect, data };
+    expect(pixel(texture, 387, 364)).toEqual([255, 249, 243, 255]);
+    expect(pixel(texture, 390, 376)).toEqual([252, 208, 181, 255]);
+  });
 });

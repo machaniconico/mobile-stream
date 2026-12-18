@@ -131,3 +131,84 @@ describe("single illustration visible masks", () => {
       });
     });
 });
+
+describe("single illustration mouth interiors", () => {
+  it("labels the teeth and tongue as mouth with accurate, repeatable masks", () => {
+    const input = portrait({ openSmile: true });
+    const first = checkMasks(input);
+    const second = segment(input.image);
+    if (!second.ok) throw new Error(second.reasonCodes.join());
+    const mouth = code("mouth");
+    for (const i of [364 * 768 + 387, 376 * 768 + 390]) {
+      expect(input.truth[i]).toBe(mouth);
+      expect(first.ownerMap[i]).toBe(mouth);
+    }
+    let intersection = 0, union = 0;
+    for (let i = 0; i < input.truth.length; i++) {
+      const expected = input.truth[i] === mouth, actual = first.ownerMap[i] === mouth;
+      if (expected || actual) union++;
+      if (expected && actual) intersection++;
+    }
+    expect(intersection).toBe(input.truth.reduce((count, owner) => count + Number(owner === mouth), 0));
+    expect(intersection / union).toBeGreaterThanOrEqual(0.98);
+    expect(first.ownerMap.every((value, i) => value === second.ownerMap[i])).toBe(true);
+    expect(first.partMasks).toEqual(second.partMasks);
+  });
+
+  it("leaves a tongue connected to the exterior by a gap in the contour", () => {
+    const { image } = portrait({ openSmile: true });
+    for (let y = 350; y <= 376; y++) {
+      for (let x = 258; x <= 260; x++) {
+        image.data.set([255, 215, 190, 255], (y * image.width + x) * 4);
+      }
+    }
+    const result = segment(image);
+    if (!result.ok) throw new Error(result.reasonCodes.join());
+    expect(result.ownerMap[376 * 768 + 390]).toBe(code("face"));
+    expect(result.ownerMap[369 * 768 + 420]).toBe(code("mouth"));
+  });
+
+  it("fills a tongue whose only passage to the exterior is diagonal", () => {
+    const { image } = portrait({ openSmile: true });
+    for (let y = 350; y <= 374; y++) {
+      const x = 252 + y - 350;
+      image.data.set([255, 215, 190, 255], (y * image.width + x) * 4);
+    }
+    const result = segment(image);
+    if (!result.ok) throw new Error(result.reasonCodes.join());
+    expect(result.ownerMap[350 * 768 + 380]).toBe(code("face"));
+    expect(result.ownerMap[376 * 768 + 390]).toBe(code("mouth"));
+  });
+
+  it("leaves mouth interior open at the clipped canvas edge", () => {
+    const { image } = portrait({ missingMouth: true });
+    const data = new Uint8ClampedArray(768 * 768 * 4);
+    const offset = 403;
+    for (let y = 0; y < 768; y++) {
+      const from = y * image.width * 4;
+      data.set(image.data.subarray(from, from + (768 - offset) * 4), (y * 768 + offset) * 4);
+    }
+    for (let y = 353; y <= 385; y++) {
+      for (let x = 524; x < 768; x++) {
+        const radiusSquared = ((x + 0.5 - 659) / 135) ** 2 + ((y + 0.5 - 369) / 16) ** 2;
+        if (radiusSquared <= 1 && radiusSquared >= 0.78) {
+          data.set([101, 33, 61, 255], (y * 768 + x) * 4);
+        }
+      }
+    }
+    const result = segment({ width: 768, height: 768, data });
+    if (!result.ok) throw new Error(result.reasonCodes.join());
+    const bounds = result.partMasks.mouth.bounds!;
+    expect(bounds.x + bounds.width).toBe(768);
+    expect(result.ownerMap[369 * 768 + 767]).toBe(code("face"));
+    expect(result.ownerMap[369 * 768 + 659]).toBe(code("face"));
+    expect(result.ownerMap[354 * 768 + 659]).toBe(code("mouth"));
+  });
+
+  it("blocks a portrait without a mouth even when the smile option is set", () => {
+    const { image, detectorAnalysis } = portrait({ openSmile: true, missingMouth: true });
+    expect(segment({ ...image, detectorAnalysis })).toMatchObject({
+      ok: false, grade: "blocked", reasonCodes: ["E_PART_EVIDENCE"]
+    });
+  });
+});

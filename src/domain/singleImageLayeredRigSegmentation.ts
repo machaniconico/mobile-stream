@@ -448,6 +448,51 @@ function localFeatures({ u, v, d }: Frame, colors: Int32Array, queue: Int32Array
   });
 }
 
+function fillMouthHoles(owner: Uint8Array, queue: Int32Array) {
+  let left = N, right = -1, top = N, bottom = -1;
+  for (let i = 0; i < area; i++) {
+    if (owner[i] !== label.mouth) continue;
+    const x = i % N, y = Math.floor(i / N);
+    left = Math.min(left, x);
+    right = Math.max(right, x);
+    top = Math.min(top, y);
+    bottom = Math.max(bottom, y);
+  }
+  if (right - left < 2 || bottom - top < 2) return;
+
+  const width = right - left + 1, height = bottom - top + 1;
+  const exterior = new Uint8Array(width * height);
+  let count = 0;
+  function visit(x: number, y: number) {
+    const local = y * width + x;
+    if (exterior[local] || owner[(top + y) * N + left + x] === label.mouth) return;
+    exterior[local] = 1;
+    queue[count++] = local;
+  }
+  // Every non-mouth edge pixel is an exterior seed, including clipped canvas edges.
+  for (let x = 0; x < width; x++) {
+    visit(x, 0);
+    visit(x, height - 1);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    visit(0, y);
+    visit(width - 1, y);
+  }
+  for (let j = 0; j < count; j++) {
+    const x = queue[j] % width, y = Math.floor(queue[j] / width);
+    if (x > 0) visit(x - 1, y);
+    if (x < width - 1) visit(x + 1, y);
+    if (y > 0) visit(x, y - 1);
+    if (y < height - 1) visit(x, y + 1);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = (top + y) * N + left + x;
+      if (!exterior[y * width + x] && owner[i] === label.face) owner[i] = label.mouth;
+    }
+  }
+}
+
 function summarize(owner: Uint8Array, d: number, diagnostics: Diagnostics) {
   const summaries = byPart<SingleImagePartMaskSummary>(id => ({
     id, bounds: null, observedPixels: 0, confidence: 0, absentOptional: optional.has(id)
@@ -501,6 +546,7 @@ export function segmentSingleImageLayeredRig(input: SingleImageRigInput, fitScal
   if (typeof models === "string") return block(models);
   const { owner, features } = assignRegions(frame, silhouette, colors, models, queue, diagnostics);
   localFeatures(frame, colors, queue, features, owner, models.skin);
+  fillMouthHoles(owner, queue);
   // Resampling can leave disconnected pigment at the lash tips. Keep the
   // dominant iris (including its enclosed highlights) inside each opening.
   for (const side of ["L", "R"] as const) {
