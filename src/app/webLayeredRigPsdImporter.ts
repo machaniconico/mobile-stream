@@ -1,3 +1,4 @@
+import { inspectLayeredRigPackage } from "./webLayeredRigPreviewAsset";
 import type { Layer, PixelData } from "ag-psd";
 import { LAYERED_RIG_ERROR_CODES } from "../domain/layeredRigPackageContract";
 import {
@@ -200,7 +201,7 @@ export async function importLayeredRigPsdBytes(input: ArrayBuffer | Uint8Array) 
   try {
     const result = buildLayeredRigPackage(prepared);
     const packageHash = await computeLayeredRigPackageHash(result.files);
-    return { ...result, packageId: `rig-${packageHash}`, packageHash };
+    return { ...result, ...inspectLayeredRigPackage(result.files), packageId: `rig-${packageHash}`, packageHash };
   } catch (error) {
     if (error instanceof Error && "code" in error && LAYERED_RIG_ERROR_CODES.includes(error.code as PackageErrorCode)) {
       fail(error.code as PackageErrorCode);

@@ -364,3 +364,46 @@ describe("web posed layered-rig preview", () => {
     expect(loading).toContain('data-ready="false"');
   });
 });
+
+it("loads ZIP and PSD on demand and limits ZIP freshness to the selected source", async () => {
+  const studio = readFileSync(new URL("./StudioScreen.tsx", import.meta.url), "utf8");
+  for (const adapter of ["webLayeredRigPsdImporter", "webLayeredRigZipImporter"]) {
+    expect(studio).toContain(`await import("../app/${adapter}")`);
+    expect(studio).not.toMatch(new RegExp(`^import (?!type).*${adapter}`, "m"));
+  }
+  const source = rigSource();
+  const scene = { ...createDefaultScene(), sources: [source] };
+  const { canApplyLayeredRigImport } = await import("./layeredRigImportGuard");
+  const request = { ...source, sceneId: scene.id, sourceId: source.id };
+  const context = { scene, setupLocked: false, selectedSourceId: "other" };
+  expect(canApplyLayeredRigImport(context, request)).toBe(true);
+  expect(canApplyLayeredRigImport(context, { ...request, requireSelection: true })).toBe(false);
+});
+
+it("uses complete static overrides and releases all seven inputs for normal", async () => {
+  const { rigPresetPose, RigPresets } = await import("./LayeredRigControls");
+  const zero = { headYaw: 0, headPitch: 0, headRoll: 0, blinkL: 0, blinkR: 0, mouthOpen: 0, breathingAmplitude: 0 };
+  expect(rigPresetPose("normal")).toBeUndefined();
+  expect(rigPresetPose("blink")).toEqual({ ...zero, blinkL: 1, blinkR: 1 });
+  expect(rigPresetPose("mouthOpen")).toEqual({ ...zero, mouthOpen: 1 });
+  expect(rigPresetPose("turnLeft")).toEqual({ ...zero, headYaw: -0.75 });
+  expect(rigPresetPose("turnRight")).toEqual({ ...zero, headYaw: 0.75 });
+  const html = renderToStaticMarkup(createElement(RigPresets, { value: "blink", onChange: vi.fn() }));
+  expect(html.match(/aria-pressed="true"/g)).toHaveLength(1);
+  expect(html.match(/aria-pressed="false"/g)).toHaveLength(4);
+});
+
+it("omits unobserved confidence and unmeasured reconstruction, keeps measured zeros", async () => {
+  const { LayeredRigDiagnosticsList } = await import("./LayeredRigControls");
+  const html = renderToStaticMarkup(createElement(LayeredRigDiagnosticsList, {
+    diagnostics: { grade: "review", partCount: 0, warnings: [], parts: [
+      { id: "face", observedPixels: 21, absentOptional: false, confidence: 0.8679, reconstructedPixels: 0 },
+      { id: "objects", observedPixels: 0, absentOptional: true, confidence: 0 }
+    ] }
+  }));
+  expect(html).toContain("分離を確認 1 / 2");
+  expect(html).toContain("86.8%");
+  expect(html).toContain("元画像に見つからない任意パーツ");
+  expect(html).not.toContain("確度 0%");
+  expect(html.match(/補完 0 px/g)).toHaveLength(1);
+});

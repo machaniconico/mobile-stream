@@ -15,6 +15,7 @@ type WriterCode = typeof LAYERED_RIG_ERROR_CODES[number] | "E_PACKAGE_DIGEST";
 export type SingleImageLayeredRigGenerationReasonCode = SingleImageRigReasonCode | WriterCode
   | "E_OCCLUSION_UNSUPPORTED" | "E_RIG_BUDGET" | "E_SOURCE_FIDELITY";
 type Reconstruction = {
+  reconstructionMeasured: boolean;
   reconstructedPixels: Record<Part, number>;
   maxDonorDistance: number;
   exposedHoleCount: number;
@@ -215,7 +216,7 @@ export async function generateLayeredRigFromSingleImage(
   for (let attempt = 0; ; attempt++) {
     const segmentation = segmentSingleImageLayeredRig({ ...input, ...options }, scales[attempt]);
     const reconstruction: Reconstruction = {
-      downfitAttempts: attempt, exposedHoleCount: 0, maxDonorDistance: 0,
+      reconstructionMeasured: false, downfitAttempts: attempt, exposedHoleCount: 0, maxDonorDistance: 0,
       reconstructedPixels: Object.fromEntries(ids.map(id => [id, 0])) as Record<Part, number>
     };
     const diagnostics = { ...segmentation.diagnostics, reconstruction };
@@ -231,6 +232,7 @@ export async function generateLayeredRigFromSingleImage(
     const anchors = measureAnchors(segmentation);
     if (!anchors) return qualityFailure("E_OCCLUSION_UNSUPPORTED");
     const parts = prepare(segmentation, anchors, reconstruction);
+    reconstruction.reconstructionMeasured = true;
     if (reconstruction.exposedHoleCount) return qualityFailure("E_OCCLUSION_UNSUPPORTED");
     for (const step of [12, 18, 24]) {
       for (const part of parts) if (part.meshStep !== 4) part.meshStep = step;

@@ -94,6 +94,9 @@ describe("Web PSD import", () => {
       expect(web.packageHash).toBe(cli.packageHash);
       expect(web.packageId).toMatch(/^rig-[0-9a-f]{64}$/);
       expect(web.partCount).toBe(20);
+      expect(web.summary.parts.map(p => p.id)).toEqual(LAYERED_RIG_LAYER_IDS);
+      expect(web.summary.vertices).toBe(web.model.layers.reduce((n, layer) => n + layer.vertices.length / 2, 0));
+      expect(web).not.toHaveProperty("diagnostics");
       expect(web.files.map(({ name }) => name)).toEqual(["rig.json", ...LAYERED_RIG_LAYER_IDS.map((id) => `${id}.png`)]);
       for (const { name, bytes: fileBytes } of web.files) {
         expect(readFileSync(join(output, name)).equals(fileBytes), name).toBe(true);
