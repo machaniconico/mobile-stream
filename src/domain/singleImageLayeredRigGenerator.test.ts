@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 import { validateLayeredRigPackage, LAYERED_RIG_LAYER_IDS as ids } from "./layeredRigPackageContract";
@@ -188,5 +189,153 @@ describe("single image layered rig generation", () => {
     const texture = { rect: layers[index].rect, data };
     expect(pixel(texture, 387, 364)).toEqual([255, 249, 243, 255]);
     expect(pixel(texture, 390, 376)).toEqual([252, 208, 181, 255]);
+  });
+});
+
+describe("single-image segmentation backend", () => {
+  function gradient() {
+    const { image, detectorAnalysis } = portrait();
+    const foregroundProb = new Uint8Array(image.width * image.height);
+    for (let i = 0; i < foregroundProb.length; i++) {
+      foregroundProb[i] = image.data[4 * i + 3];
+      if (!foregroundProb[i]) image.data.set([i % image.width / 2, Math.floor(i / image.width) / 3, 140, 255], 4 * i);
+    }
+    const prior = { coordinateSpace: "source" as const, width: image.width, height: image.height,
+      foregroundProb, landmarks: detectorAnalysis };
+    return { image, prior };
+  }
+
+  it("rescues an opaque gradient with a foreground-only prediction through the v1 contract", async () => {
+    const { image, prior } = gradient();
+    expect(await generate(image)).toMatchObject({ ok: false, reasonCodes: ["E_FOREGROUND_AMBIGUOUS"] });
+    const predict = vi.fn(async () => prior);
+    const result = await generate(image, { segmentationBackend: { id: "matte", predict } });
+    expect(predict).toHaveBeenCalledTimes(1);
+    if (!result.ok) throw new Error(result.reasonCodes.join());
+    expect(result.grade).toBe("ready");
+    expect(result.segmentation.landmarkProvenance).toBe("semantic-detector");
+    const entries = result.files.map(({ name, bytes }) => ({
+      name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33)
+    }));
+    expect(validateLayeredRigPackage({ entries, rigJson: result.files[0].bytes })).toEqual({ ok: true });
+  });
+
+  it("reuses one prediction across both downfits without a rule-based rescue", async () => {
+    const { image, prior } = gradient();
+    const predict = vi.fn(async () => prior);
+    const original = writer.buildLayeredRigPackage;
+    let calls = 0;
+    const build = vi.spyOn(writer, "buildLayeredRigPackage").mockImplementation(input => {
+      if (++calls <= 6) throw Object.assign(new Error("Size"), { code: "E_RECT_SIZE" });
+      return original(input);
+    });
+    try {
+      const result = await generate(image, { segmentationBackend: { id: "matte", predict } });
+      expect(predict).toHaveBeenCalledTimes(1);
+      if (!result.ok) throw new Error(result.reasonCodes.join());
+      expect(result.reconstruction.downfitAttempts).toBe(2);
+    } finally {
+      build.mockRestore();
+    }
+  });
+
+  it.each(["null", "throw", "invalid", "empty", "fidelity"])("runs one clean fallback after %s", async failure => {
+    const { image, truth } = portrait();
+    const expected = await generate(image);
+    if (!expected.ok) throw new Error("Fixture blocked");
+    const predict = vi.fn(async ({ data }: Parameters<typeof generate>[0]) => {
+      data.fill(0);
+      if (failure === "throw") throw new Error("Prediction failed");
+      if (failure === "null") return null;
+      return { coordinateSpace: "canvas" as const, width: 768, height: 768,
+        foregroundProb: failure === "invalid" ? new Uint8Array(1) : truth.map(id => id && failure !== "empty" ? 255 : 0) };
+    });
+    const original = writer.buildLayeredRigPackage;
+    const build = vi.spyOn(writer, "buildLayeredRigPackage");
+    if (failure === "fidelity") build.mockImplementationOnce(input => {
+      const result = original(input);
+      result.preview.data.fill(0);
+      return result;
+    });
+    try {
+      const result = await generate(image, { segmentationBackend: { id: "fallback", predict } });
+      expect(predict).toHaveBeenCalledTimes(1);
+      expect(build).toHaveBeenCalledTimes(failure === "fidelity" ? 2 : 1);
+      expect(result.ok && result.packageId).toBe(expected.packageId);
+    } finally {
+      build.mockRestore();
+    }
+  });
+
+  it("skips prediction for invalid dimensions, data and pre-cancelled jobs", async () => {
+    const predict = vi.fn(async () => null);
+    const segmentationBackend = { id: "invalid", predict };
+    const { image } = portrait();
+    for (const input of [{ ...image, width: 4097 }, { ...image, data: new Uint8Array(1) }]) {
+      expect((await generate(input, { segmentationBackend })).grade).toBe("blocked");
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await expect(generate(image, { segmentationBackend, signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(predict).not.toHaveBeenCalled();
+  });
+
+  it("never falls back after cancellation during prediction", async () => {
+    const { image } = portrait();
+    const controller = new AbortController();
+    const predict = vi.fn(async () => { controller.abort(); return null; });
+    const build = vi.spyOn(writer, "buildLayeredRigPackage");
+    try {
+      await expect(generate(image, { signal: controller.signal, segmentationBackend: { id: "abort", predict } }))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(predict).toHaveBeenCalledWith(expect.anything(), { signal: controller.signal });
+      expect(build).not.toHaveBeenCalled();
+    } finally {
+      build.mockRestore();
+    }
+  });
+});
+
+it("packages the labeled canvas with all optional slots observed", async () => {
+  const { image, truth } = portrait({ extras: true });
+  const predict = vi.fn(async () => ({ coordinateSpace: "canvas" as const, width: 768, height: 768,
+    foregroundProb: truth.map(id => id ? 255 : 0), partLabels: truth }));
+  const result = await generate(image, { segmentationBackend: { id: "parts", predict } });
+  if (!result.ok) throw new Error(result.reasonCodes.join());
+  expect(result.partCount).toBe(20);
+  expect(result.segmentation.ownerMap.every((id, i) => id === truth[i])).toBe(true);
+  expect(ids.every(id => result.segmentation.partMasks[id].observedPixels > 0)).toBe(true);
+});
+
+// Baseline 9df91c6. Hash the complete result (including raw typed arrays) and canonical ZIP separately.
+describe("default generation bytes", () => {
+  const hash = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+  it.each([
+    [{}, "ac69fb964c084199ac8a0ccbced708aec5c490cddc99d7e46200241b639788e3",
+      "1b8d5a391cc29a4ddb0c849bc0941b7b2406b8ce93bbfd7ecfcb5fa14cb06cee"],
+    [{"opaque":true}, "f13830d0d7683abe9ff1a5e5c8a772916fa5122e0f93fd42eb90429bd6809ff7",
+      "1b8d5a391cc29a4ddb0c849bc0941b7b2406b8ce93bbfd7ecfcb5fa14cb06cee"],
+    [{"unusual":true,"angle":0.16}, "ce679e914d06886f3890aa1e4e797aa0d0c93d133c8ae6bc702b233dde6676f0",
+      "51ab22091b1c5c1e0a18ed9d9d91cb835436f103a34057e2f94c7071b98f0300"],
+    [{"extras":true}, "6d92d0d62e9e84c4f7e2fb48c8a7e36760f73c19ce0dc44ab723f223c6e896cb",
+      "f8988c12d5734eec17a3a6f643ae22a93dbfc71c1d0afbb357ed7ac661ff9b32"],
+    [{"openSmile":true}, "41a52fa0ddf80bdf1b42468fabd74a3ee20d8df39620600ebe35c924e2cb6f42",
+      "4af6d4cb0b2daefb8ca7b3cab27131f2563947ae87b200d41a9821227ee3d15e"],
+    [{"size":384}, "6f63f3f259ff82e6065802f35b006c13428eb3f7e8e401a91f53e9fefa9f0e96",
+      "2db2a1cf5ce33604788eb7473e24412fcd8bc1e3d00a08505d8de6d935e8476b"],
+    [{"size":24}, "1ca002da238cf556ce0ffe80c528395342089e41c62fcd7d33ccd5da5b5cace5",
+      null],
+    [{"missingEye":true}, "1ca002da238cf556ce0ffe80c528395342089e41c62fcd7d33ccd5da5b5cace5",
+      null],
+    [{"missingMouth":true}, "74a353f08979e0acd13f4f72a12db1251e956929683dfef3b8401ec59438c016",
+      null],
+    [{"openSmile":true,"missingMouth":true}, "74a353f08979e0acd13f4f72a12db1251e956929683dfef3b8401ec59438c016",
+      null],
+  ] as const)("matches the original fixture %j", async (options, resultHash, zipHash) => {
+    const result = await generate(portrait(options).image);
+    const serialized = JSON.stringify(result, (_, v) => ArrayBuffer.isView(v)
+      ? hash(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) : v);
+    expect(hash(serialized)).toBe(resultHash);
+    expect(result.ok ? hash(await result.createZip()) : null).toBe(zipHash);
   });
 });
