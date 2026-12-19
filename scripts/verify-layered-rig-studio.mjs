@@ -58,6 +58,24 @@ try {
     return readFile(await (await pending).path());
   };
   const zipRequested = () => requests.some(url => url.includes("webLayeredRigZipImporter"));
+  const holdZipRead = async file => {
+    await page.evaluate(name => {
+      const read = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () {
+        if (this.name !== name) return read.call(this);
+        delete File.prototype.arrayBuffer;
+        return new Promise(resolve => {
+          window.releaseRigZipRead = () => resolve(read.call(this));
+        });
+      };
+    }, file.name);
+    await zip.setInputFiles(file);
+    await page.waitForFunction(() => typeof window.releaseRigZipRead === "function");
+    return () => page.evaluate(() => {
+      window.releaseRigZipRead();
+      delete window.releaseRigZipRead;
+    });
+  };
   for (const file of files) {
     const illustration = file.name.endsWith(".png");
     await panel.locator(illustration ? 'input[accept^=".png"]' : 'input[accept^=".psd"]').setInputFiles(file);
@@ -114,8 +132,9 @@ try {
     assert.equal(await pose("右振り向き").getAttribute("aria-pressed"), "true");
     assert.ok(zipRequested());
     await panel.screenshot({ path: ".artifacts/rig-error.png" });
-    await zip.setInputFiles(stored);
+    const releaseCancelledRead = await holdZipRead(stored);
     await pose("キャンセル").click();
+    await releaseCancelledRead();
     await status.filter({ hasText: "中止" }).waitFor();
     assert.ok(await zip.evaluate(el => document.activeElement === el));
     assert.equal(await pose("右振り向き").getAttribute("aria-pressed"), "true");
@@ -131,10 +150,11 @@ try {
     await tool("ソースを表示").click();
     await stage.waitFor();
     await pose("まばたき").click();
-    await zip.setInputFiles(stored);
+    const releaseSwitchedRead = await holdZipRead(stored);
     const active = await page.locator(".source-row").evaluateAll(rows => rows.findIndex(row => row.classList.contains("selected")));
     await page.locator(".source-row:not(.selected)").first().click();
     await page.locator(".source-row").nth(active).click();
+    await releaseSwitchedRead();
     assert.ok(await zip.isEnabled());
     assert.equal(await pose("通常").getAttribute("aria-pressed"), "true");
     assert.equal((await panel.locator("summary").innerText()).includes("分離を確認"), illustration);
