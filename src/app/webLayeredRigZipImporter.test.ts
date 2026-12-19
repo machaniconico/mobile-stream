@@ -1,3 +1,4 @@
+import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { portrait } from "../domain/singleImageLayeredRigFixture";
 import { generateLayeredRigFromSingleImage } from "../domain/singleImageLayeredRigGenerator";
@@ -187,4 +188,151 @@ it("distinguishes unknown schemas and releases all images when canvas export fai
   vi.stubGlobal("document", { createElement: () => ({ getContext: () => ({ drawImage }), toDataURL: () => "data:," }) });
   await expect(read()).rejects.toThrow(/プレビュー/);
   expect(close).toHaveBeenCalledTimes(20);
+});
+
+type DeflateOptions = { flags?: number; size?: number; payload?: Uint8Array };
+
+function deflateZip(select: (index: number) => DeflateOptions | undefined) {
+  const original = new DataView(zip.buffer);
+  const end = zip.slice(-22);
+  const endView = new DataView(end.buffer);
+  let cursor = endView.getUint32(16, true);
+  let offset = 0;
+  const records: Uint8Array[] = [], directory: Uint8Array[] = [];
+  for (let index = 0; index < files.length; index++) {
+    const nameLength = original.getUint16(cursor + 28, true);
+    const localOffset = original.getUint32(cursor + 42, true);
+    const local = zip.slice(localOffset, localOffset + 30 + nameLength);
+    const entry = zip.slice(cursor, cursor + 46 + nameLength);
+    const central = new DataView(entry.buffer);
+    const options = select(index);
+    let payload: Uint8Array = files[index].bytes;
+    if (options) {
+      const header = new DataView(local.buffer);
+      payload = options.payload ?? deflateRawSync(payload);
+      const flags = options.flags ?? 0;
+      const size = options.size ?? files[index].bytes.length;
+      header.setUint16(6, flags, true);
+      header.setUint16(8, 8, true);
+      header.setUint32(18, payload.length, true);
+      header.setUint32(22, size, true);
+      central.setUint16(8, flags, true);
+      central.setUint16(10, 8, true);
+      central.setUint32(20, payload.length, true);
+      central.setUint32(24, size, true);
+    }
+    central.setUint32(42, offset, true);
+    records.push(local, payload);
+    directory.push(entry);
+    offset += local.length + payload.length;
+    cursor += entry.length;
+  }
+  endView.setUint32(16, offset, true);
+  return Uint8Array.from(Buffer.concat([...records, ...directory, end]));
+}
+
+const deflateFirst = (options: DeflateOptions = {}) => deflateZip(index => index === 0 ? options : undefined);
+
+it.each([0, 0x0002, 0x0004, 0x0006, 0x0806])("imports all entries with Deflate flags %i", async flags => {
+  const archive = deflateZip(() => ({ flags }));
+  const result = await read(archive);
+  expect(result).toMatchObject({ packageHash: hash, packageId: `rig-${hash}`, previewUri: "data:image/png;base64,preview" });
+  expect(result.files).toEqual(files);
+  expect(result.zip).toEqual(archive);
+});
+
+it("imports mixed Store and Deflate entries", async () => {
+  const result = await read(deflateZip(index => index % 2 ? { flags: 0x0004 } : undefined));
+  expect(result.packageHash).toBe(hash);
+  expect(result.files).toEqual(files);
+});
+
+it.each([-1, 1])("rejects a Deflate size declaration off by %i byte", async delta => {
+  await expect(read(deflateFirst({ size: files[0].bytes.length + delta }))).rejects.toMatchObject({ code: "invalid" });
+  expect(createImageBitmap).not.toHaveBeenCalled();
+});
+
+it("rejects a Deflate entry that expands far beyond its declared size", async () => {
+  const payload = deflateRawSync(new Uint8Array(4 * 1024 ** 2));
+  await expect(read(deflateFirst({ size: 1, payload }))).rejects.toMatchObject({ code: "invalid" });
+  expect(createImageBitmap).not.toHaveBeenCalled();
+});
+
+it("cancels open Deflate output when a chunk crosses the declared size", async () => {
+  const cancel = vi.fn();
+  vi.stubGlobal("DecompressionStream", class {
+    readonly writable = new WritableStream();
+    readonly readable = new ReadableStream({
+      start(output) {
+        output.enqueue(Uint8Array.of(0, 0));
+        output.enqueue(Uint8Array.of(0));
+      },
+      cancel
+    });
+  });
+  await expect(read(deflateFirst({ size: 2 }))).rejects.toMatchObject({ code: "invalid" });
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("checks the declared Deflate budget before creating a decompressor", async () => {
+  const decoder = vi.fn();
+  vi.stubGlobal("DecompressionStream", decoder);
+  await expect(read(deflateFirst({ size: 262145 }))).rejects.toMatchObject({ code: "budget" });
+  expect(decoder).not.toHaveBeenCalled();
+});
+
+it("rejects corrupt and truncated Deflate data", async () => {
+  const compressed = deflateRawSync(files[0].bytes);
+  for (const payload of [Uint8Array.of(0xff), compressed.subarray(0, -1)]) {
+    await expect(read(deflateFirst({ payload }))).rejects.toMatchObject({ code: "invalid" });
+  }
+  expect(createImageBitmap).not.toHaveBeenCalled();
+});
+
+it("checks the CRC of decompressed bytes", async () => {
+  const changed = files[0].bytes.slice();
+  changed[0] ^= 1;
+  await expect(read(deflateFirst({ payload: deflateRawSync(changed) }))).rejects.toMatchObject({ code: "crc" });
+  expect(createImageBitmap).not.toHaveBeenCalled();
+});
+
+it.each([0, 8])("rejects a method mismatch with central method %i", async method => {
+  const archive = method === 8 ? deflateFirst() : zip.slice();
+  new DataView(archive.buffer).setUint16(8, method === 8 ? 0 : 8, true);
+  await expect(read(archive)).rejects.toMatchObject({ code: "compression" });
+});
+
+it.each(["local", "both"] as const)("rejects an invalid compressed length in %s headers", async headers => {
+  const archive = deflateFirst();
+  const view = new DataView(archive.buffer);
+  const start = view.getUint32(archive.length - 6, true);
+  view.setUint32(18, start, true);
+  if (headers === "both") view.setUint32(start + 20, start, true);
+  await expect(read(archive)).rejects.toMatchObject({ code: "invalid" });
+});
+
+it.each([[0x0008, "format"], [0x0010, "format"], [0x0001, "encryption"], [0x0040, "encryption"], [0x2000, "encryption"]] as const)(
+  "rejects disallowed Deflate flag %i", async (flags, code) => {
+    await expect(read(deflateFirst({ flags }))).rejects.toMatchObject({ code });
+  }
+);
+
+it("reports unsupported compression when DecompressionStream is unavailable", async () => {
+  vi.stubGlobal("DecompressionStream", undefined);
+  await expect(read(deflateFirst())).rejects.toMatchObject({ code: "compression" });
+  await expect(read()).resolves.toMatchObject({ packageHash: hash });
+});
+
+it("cancels a pending Deflate read when aborted, including when cancellation rejects", async () => {
+  const controller = new AbortController();
+  const write = vi.fn(() => controller.abort());
+  const cancel = vi.fn(async () => { throw new Error("cancel failed"); });
+  vi.stubGlobal("DecompressionStream", class {
+    readonly writable = new WritableStream({ write });
+    readonly readable = new ReadableStream({ cancel });
+  });
+  await expect(read(deflateFirst(), controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(write).toHaveBeenCalledOnce();
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(createImageBitmap).not.toHaveBeenCalled();
 });
