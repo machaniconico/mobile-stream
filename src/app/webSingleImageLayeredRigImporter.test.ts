@@ -10,8 +10,29 @@ import {
   readSingleImageSize,
   type SingleImageLayeredRigImportReasonCode
 } from "./webSingleImageLayeredRigImporter";
+import type { SingleImageLayeredRigSynthesisRequest } from "./webSingleImageLayeredRigWorker";
+
+const { loadMattingBackend } = vi.hoisted(() => ({ loadMattingBackend: vi.fn() }));
+vi.mock(import("./webLayeredRigOrtMattingBackend"), async (importOriginal) => {
+  loadMattingBackend();
+  return importOriginal();
+});
 
 const { PNG } = createRequire(import.meta.url)("pngjs");
+const mlForegroundMatting = {
+  enabled: true,
+  manifest: {
+    version: "v1",
+    modelUrl: "/models/matte-v1.onnx",
+    runtimeModuleUrl: "/models/ort-v1.mjs",
+    sha256: "0".repeat(64),
+    maxBytes: 4096,
+    inputWidth: 64,
+    inputHeight: 64
+  },
+  preferWebGpu: false,
+  timeoutMs: 1000
+} satisfies NonNullable<SingleImageLayeredRigSynthesisRequest["mlForegroundMatting"]>;
 
 type Rgba = { width: number; height: number; data: Uint8Array | Uint8ClampedArray };
 
@@ -185,26 +206,73 @@ describe("cancellation and the worker boundary", () => {
       .rejects.toMatchObject({ name: "AbortError" });
   });
 
-  const stubWorker = (reply: (worker: { onmessage: ((event: unknown) => void) | null }) => void) => {
-    const instances: { terminate: ReturnType<typeof vi.fn>; postMessage: ReturnType<typeof vi.fn> }[] = [];
-    vi.stubGlobal("Worker", class {
+  const stubWorker = (reply: (
+    worker: { onmessage: ((event: unknown) => void) | null },
+    request: SingleImageLayeredRigSynthesisRequest
+  ) => void) => {
+    const instances: StubWorker[] = [];
+    class StubWorker {
       onmessage: ((event: unknown) => void) | null = null;
       terminate = vi.fn();
-      postMessage = vi.fn(() => queueMicrotask(() => reply(this)));
+      postMessage = vi.fn((request: SingleImageLayeredRigSynthesisRequest, _transfer: ArrayBuffer[]) =>
+        queueMicrotask(() => reply(this, request)));
       constructor() { instances.push(this); }
-    });
+    }
+    vi.stubGlobal("Worker", StubWorker);
     return instances;
   };
+
+  const stubSynthesizingWorker = () => stubWorker((worker, request) => {
+    void import("./webSingleImageLayeredRigWorker")
+      .then(({ synthesizeSingleImageLayeredRig }) => synthesizeSingleImageLayeredRig(request))
+      .then((data) => worker.onmessage?.({ data }), () => worker.onmessage?.({ data: null }));
+  });
+
+  it("leaves matting off without loading the backend or making requests", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const instances = stubSynthesizingWorker();
+    const result = await importSingleImageLayeredRigFile(pngFile(portrait().image));
+    const [{ postMessage }] = instances;
+    expect(result).toMatchObject({ ok: true, diagnostics: { segmentationBackend: "rules" } });
+    expect(postMessage.mock.calls[0][0]).not.toHaveProperty("mlForegroundMatting");
+    expect(loadMattingBackend).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it("transfers the RGBA buffer to the worker and terminates it on abort", async () => {
     const controller = new AbortController();
     const instances = stubWorker(() => controller.abort());
-    await expect(importSingleImageLayeredRigFile(pngFile(portrait().image), { signal: controller.signal }))
+    await expect(importSingleImageLayeredRigFile(pngFile(portrait().image), { signal: controller.signal, mlForegroundMatting }))
       .rejects.toMatchObject({ name: "AbortError" });
     const [{ postMessage, terminate }] = instances;
-    const [request, transfer] = postMessage.mock.calls[0] as unknown as [{ data: Uint8ClampedArray }, ArrayBuffer[]];
-    expect(request).toMatchObject({ width: 512, height: 768 });
+    const [request, transfer] = postMessage.mock.calls[0];
+    expect(request).toMatchObject({ width: 512, height: 768, mlForegroundMatting });
     expect(transfer).toEqual([request.data.buffer]);
+    expect(terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { sha256: "invalid", requested: false, reason: "invalid-manifest" },
+    { sha256: mlForegroundMatting.manifest.sha256, requested: true, reason: "model-fetch-failed" }
+  ])("uses rules after a matting error: $reason", async ({ sha256, requested, reason }) => {
+    const fetch = vi.fn(async () => { throw new Error("offline"); });
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("location", new URL("https://studio.example/"));
+    const instances = stubSynthesizingWorker();
+    const config = { ...mlForegroundMatting, manifest: { ...mlForegroundMatting.manifest, sha256 } };
+    const detectorAnalysis = { confidence: 0.9, source: "semantic-detector" } as const;
+    const result = await importSingleImageLayeredRigFile(pngFile(portrait().image), {
+      mlForegroundMatting: config,
+      detectLandmarks: async () => detectorAnalysis
+    });
+    const [{ postMessage, terminate }] = instances;
+    expect(result).toMatchObject({
+      ok: true,
+      diagnostics: { segmentationBackend: "ort-fallback-rules", mlFallbackReason: reason }
+    });
+    expect(postMessage.mock.calls[0][0]).toMatchObject({ detectorAnalysis, mlForegroundMatting: config });
+    expect(fetch).toHaveBeenCalledTimes(Number(requested));
     expect(terminate).toHaveBeenCalledTimes(1);
   });
 
@@ -215,9 +283,12 @@ describe("cancellation and the worker boundary", () => {
     expect(instances[0].terminate).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to direct execution when a Worker cannot be constructed", async () => {
+  it("uses rules directly when a Worker cannot be constructed even with matting enabled", async () => {
     vi.stubGlobal("Worker", class { constructor() { throw new Error("blocked by CSP"); } });
-    const result = await importSingleImageLayeredRigFile(pngFile(portrait().image));
-    expect(result.ok).toBe(true);
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const result = await importSingleImageLayeredRigFile(pngFile(portrait().image), { mlForegroundMatting });
+    expect(result).toMatchObject({ ok: true, diagnostics: { segmentationBackend: "rules" } });
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
