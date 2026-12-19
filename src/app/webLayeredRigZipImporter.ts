@@ -40,8 +40,53 @@ export function checkZipBudget(key: keyof typeof limits, value: number) {
 
 function checkFormat(flags: number, method: number) {
   if (flags & 0x2041) throw new ZipError("encryption");
-  if (method !== 0) throw new ZipError("compression");
-  if (flags & ~0x800) throw new ZipError("format");
+  if (method !== 0 && method !== 8) throw new ZipError("compression");
+  if (flags & ~(method === 8 ? 0x806 : 0x800)) throw new ZipError("format");
+}
+
+async function inflateRaw(compressed: Uint8Array<ArrayBuffer>, size: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (typeof DecompressionStream !== "function") throw new ZipError("compression");
+  let decoder: DecompressionStream;
+  try {
+    decoder = new DecompressionStream("deflate-raw");
+  } catch {
+    throw new ZipError("compression");
+  }
+
+  const bytes = new Uint8Array(size);
+  let inputOffset = 0;
+  // Limit each write because the decoder may expand a whole input chunk before yielding output.
+  const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      const end = Math.min(inputOffset + 1024, compressed.length);
+      if (end > inputOffset) controller.enqueue(compressed.subarray(inputOffset, end));
+      inputOffset = end;
+      if (end === compressed.length) controller.close();
+    }
+  });
+  const reader = input.pipeThrough(decoder, { signal }).getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    let written = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      if (value.byteLength > size - written) throw new ZipError("invalid");
+      bytes.set(value, written);
+      written += value.byteLength;
+    }
+    if (written !== size) throw new ZipError("invalid");
+    return bytes;
+  } catch (error) {
+    if (!signal?.aborted) cancel();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
 }
 
 const yieldIntervalMs = 16;
@@ -92,7 +137,7 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
   if (u16(end + 8) !== count || start + length !== end) throw new ZipError("invalid");
 
   let cursor = start, root = "", textures = 0, total = 0;
-  const records = new Map<string, { offset: number; data: number; stop: number; crc: number }>();
+  const records = new Map<string, { offset: number; data: number; stop: number; crc: number; method: number; size: number }>();
   for (let index = 0; index < count; index++) {
     const pending = pause();
     if (pending) await pending;
@@ -100,10 +145,10 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
     if (c + 46 > end || u32(c) !== 0x02014b50) throw new ZipError("invalid");
     // Local headers can be in a different order from the central directory.
     const offset = u32(c + 42), size = u32(c + 24), compressed = u32(c + 20);
-    const n = u16(c + 28), flags = u16(c + 8), crc = u32(c + 16);
+    const n = u16(c + 28), flags = u16(c + 8), method = u16(c + 10), crc = u32(c + 16);
     if ([offset, size, compressed].includes(0xffffffff) || u16(c + 34) === 0xffff) throw new ZipError("zip64");
     if (u16(c + 34)) throw new ZipError("split");
-    checkFormat(flags, u16(c + 10));
+    checkFormat(flags, method);
     const attr = u32(c + 38), kind = attr >>> 28;
     if ((attr & 0x458) || (kind !== 0 && kind !== 8)) throw new ZipError("path");
     cursor += 46 + n;
@@ -114,10 +159,11 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
       throw new ZipError("format");
     }
     checkFormat(u16(offset + 6), u16(offset + 8));
+    if (u16(offset + 8) !== method) throw new ZipError("compression");
     if ([u32(offset + 18), u32(offset + 22)].includes(0xffffffff)) throw new ZipError("zip64");
-    const data = offset + 30 + n, stop = data + size;
-    if (size !== compressed || stop > start || u16(offset + 26) !== n || u16(offset + 6) !== flags ||
-        u32(offset + 14) !== crc || u32(offset + 18) !== size || u32(offset + 22) !== size) throw new ZipError("invalid");
+    const data = offset + 30 + n, stop = data + compressed;
+    if ((method === 0 && size !== compressed) || stop > start || u16(offset + 26) !== n || u16(offset + 6) !== flags ||
+        u32(offset + 14) !== crc || u32(offset + 18) !== compressed || u32(offset + 22) !== size) throw new ZipError("invalid");
     const raw = zip.subarray(c + 46, cursor);
     if (n > 128 || raw.some((byte, i) => byte > 127 || byte !== zip[offset + 30 + i])) throw new ZipError("path");
     const path = String.fromCharCode(...raw);
@@ -130,7 +176,7 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
     total += size;
     checkZipBudget("textures", textures);
     checkZipBudget("total", total);
-    records.set(name, { offset, data, stop, crc });
+    records.set(name, { offset, data, stop, crc, method, size });
   }
   if (cursor !== end) throw new ZipError("invalid");
   // Require an exact partition: no prefix, hidden records, holes or overlapping entries.
@@ -145,8 +191,9 @@ async function unpack(zip: Uint8Array<ArrayBuffer>, signal?: AbortSignal) {
   for (const name of names) {
     const pending = pause();
     if (pending) await pending;
-    const { data, stop, crc } = records.get(name)!;
-    const bytes = zip.subarray(data, stop);
+    const { data, stop, crc, method, size } = records.get(name)!;
+    const payload = zip.subarray(data, stop);
+    const bytes = method === 8 ? await inflateRaw(payload, size, signal) : payload;
     if (crc32(bytes) !== crc) throw new ZipError("crc");
     files.push({ name, bytes });
   }
