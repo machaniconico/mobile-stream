@@ -408,6 +408,35 @@ final class LiveCasterSceneStore: NSObject, UIDocumentPickerDelegate, RCTInvalid
         )
     }
 
+    @objc(predictLayeredRigForegroundPrior:resolver:rejecter:)
+    func predictLayeredRigForegroundPrior(
+        _ requestJson: String,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard LiveCasterLayeredRigFeature.isEnabled else {
+            reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build", nil)
+            return
+        }
+        guard let operationID = registerAssetOperation(reject: reject, exclusiveLive2DImport: false) else {
+            reject("scene_store_invalidated", "The scene store was invalidated", nil)
+            return
+        }
+        sceneAssetIOQueue.async { [self] in
+            guard isAssetOperationActive(operationID) else { return }
+            do {
+                let responseJson = try LiveCasterLayeredRigMlSegmentationBridge().predictForegroundPrior(requestJson)
+                completeAssetOperation(operationID) { resolve(responseJson) }
+            } catch {
+                typealias Failure = LiveCasterLayeredRigMlSegmentationBridge.Failure
+                let failure = (error as? Failure) ?? .inferenceFailed
+                completeAssetOperation(operationID) {
+                    reject(failure.rawValue, "Layered rig foreground prior prediction failed", nil)
+                }
+            }
+        }
+    }
+
     private func pickLayeredRigSource(
         _ retainPackageIds: [Any],
         contentType: UTType,

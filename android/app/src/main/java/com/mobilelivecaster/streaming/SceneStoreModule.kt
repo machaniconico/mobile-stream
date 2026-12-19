@@ -89,6 +89,7 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
     @Volatile
     private var moduleInvalidated = false
     private var pendingPicker: PendingSceneAssetPicker? = null
+    private val layeredRigMlBridge = LayeredRigMlSegmentationBridge()
     private val layeredRigImportController by lazy {
         val filesDir = reactContext.filesDir
         val packagesRoot = LayeredRigPackageReferencePolicy.packagesRoot(filesDir)
@@ -542,6 +543,34 @@ class SceneStoreModule(private val reactContext: ReactApplicationContext) :
             return
         }
         launchLayeredRigPicker(activity, intent, requestCode, promise, "The illustration picker could not be opened")
+    }
+
+    @ReactMethod
+    fun predictLayeredRigForegroundPrior(requestJson: String, promise: Promise) {
+        if (!BuildConfig.LAYERED_RIG_ENABLED) {
+            promise.reject("layered_rig_feature_disabled", "Layered rig sources are disabled in this build")
+            return
+        }
+        val failed = LayeredRigMlSegmentationBridge.INFERENCE_FAILED
+        if (!registerAssetPromise(promise, requireExclusiveImport = false)) {
+            promise.reject(failed, failed)
+            return
+        }
+        try {
+            assetIoExecutor.execute {
+                if (moduleInvalidated) return@execute
+                val result = try {
+                    layeredRigMlBridge.predict(requestJson)
+                } catch (error: Throwable) {
+                    val code = (error as? LayeredRigMlSegmentationBridge.Rejected)?.code ?: failed
+                    settleAssetPromise(promise) { promise.reject(code, code) }
+                    return@execute
+                }
+                settleAssetPromise(promise) { promise.resolve(result) }
+            }
+        } catch (_: RejectedExecutionException) {
+            settleAssetPromise(promise) { promise.reject(failed, failed) }
+        }
     }
 
     @ReactMethod

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { MobileNativeSegmentationRequest } from "./mobileLayeredRigMlSegmentationBridge";
 
 // PR 6 acceptance tests (SPEC section 8.7, PS-1 .. PS-9): the thin native wrapper around LiveCasterSceneStore.
 // The react-native mock keeps one mutable NativeModules object; every test sets it up and loads a fresh module copy.
@@ -12,6 +13,25 @@ vi.mock("react-native", () => ({
 
 const PACKAGE_HASH = "a".repeat(64);
 const PREPARED = { packageId: `rig-${PACKAGE_HASH}`, packageHash: PACKAGE_HASH };
+const ML_REQUEST: MobileNativeSegmentationRequest = {
+  width: 1,
+  height: 1,
+  rgbaBase64: "AAAAAA==",
+  timeoutMs: 5000,
+  manifest: {
+    platform: "ios",
+    format: "coreml-mlpackage",
+    version: "1",
+    modelId: "foreground",
+    sha256: PACKAGE_HASH,
+    maxBytes: 1024,
+    inputWidth: 128,
+    inputHeight: 128,
+    preprocessingVersion: "1",
+    labelSchemaVersion: "1",
+    deliverySource: "verified-https-cache"
+  }
+};
 
 const loadStore = async () => {
   vi.resetModules();
@@ -33,6 +53,50 @@ const installNative = (options: { enabled?: unknown; sceneStore?: Record<string,
 describe("layered-rig package store", () => {
   beforeEach(() => {
     installNative();
+  });
+
+  it("gates ML segmentation first and exposes a bridge only when supported", async () => {
+    const predict = vi.fn();
+    const store = await loadStore();
+    installNative({ enabled: false, sceneStore: { predictLayeredRigForegroundPrior: predict } });
+    expect(store.createNativeLayeredRigMlSegmentationBridge()).toBeNull();
+    await expect(store.predictLayeredRigForegroundPrior(ML_REQUEST)).rejects.toMatchObject({
+      code: "layered_rig_feature_disabled"
+    });
+    expect(predict).not.toHaveBeenCalled();
+
+    for (const sceneStore of [null, { predictLayeredRigForegroundPrior: "unsupported" }]) {
+      installNative({ enabled: true, sceneStore });
+      expect(store.createNativeLayeredRigMlSegmentationBridge()).toBeNull();
+      await expect(store.predictLayeredRigForegroundPrior(ML_REQUEST)).rejects.toMatchObject({
+        code: "layered_rig_ml_segmentation_unavailable"
+      });
+    }
+  });
+
+  it("serializes native ML requests and accepts a JSON string or object response", async () => {
+    const response = {
+      space: "source", width: 1, height: 1, foregroundProbBase64: "/w==", backend: "ios-coreml", inferenceMs: 1
+    };
+    const predict = vi.fn().mockResolvedValueOnce(JSON.stringify(response)).mockResolvedValueOnce(response);
+    installNative({ enabled: true, sceneStore: { predictLayeredRigForegroundPrior: predict } });
+    const store = await loadStore();
+    const bridge = store.createNativeLayeredRigMlSegmentationBridge();
+
+    expect(bridge).not.toBeNull();
+    await expect(bridge?.predictForegroundPrior(ML_REQUEST)).resolves.toEqual(response);
+    await expect(store.predictLayeredRigForegroundPrior(ML_REQUEST)).resolves.toBe(response);
+    expect(predict.mock.calls).toEqual([[JSON.stringify(ML_REQUEST)], [JSON.stringify(ML_REQUEST)]]);
+  });
+
+  it("propagates ML rejection and rejects invalid JSON responses", async () => {
+    const rejection = Object.assign(new Error("ml_model_not_provisioned"), { code: "ml_model_not_provisioned" });
+    const predict = vi.fn().mockRejectedValueOnce(rejection).mockResolvedValueOnce("{");
+    installNative({ enabled: true, sceneStore: { predictLayeredRigForegroundPrior: predict } });
+    const store = await loadStore();
+
+    await expect(store.predictLayeredRigForegroundPrior(ML_REQUEST)).rejects.toBe(rejection);
+    await expect(store.predictLayeredRigForegroundPrior(ML_REQUEST)).rejects.toBeInstanceOf(SyntaxError);
   });
 
   it("reads the feature flag from the LiveCasterNative constants", async () => {
