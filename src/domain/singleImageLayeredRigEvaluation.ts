@@ -58,7 +58,7 @@ export interface SingleImageEvaluationResult {
   expectedOutcome: SingleImageEvaluationCase["expectedOutcome"];
   grade: SingleImageRigGrade;
   segmentationGrade: SingleImageRigGrade;
-  reasonCodes: SingleImageLayeredRigGenerationReasonCode[];
+  reasonCodes: (SingleImageLayeredRigGenerationReasonCode | "E_EVALUATION_ERROR")[];
   packageGenerated: boolean;
   foregroundIoU: number | null;
   boundaryF1: number | null;
@@ -87,6 +87,7 @@ export interface SingleImageEvaluationSummary extends SingleImageEvaluationGroup
   byBackground: Partial<Record<SingleImageEvaluationCase["backgroundType"], SingleImageEvaluationGroupSummary>>;
   byStyle: Partial<Record<SingleImageEvaluationCase["style"], SingleImageEvaluationGroupSummary>>;
   byTag: Record<string, SingleImageEvaluationGroupSummary>;
+  evaluationErrorCount: number;
   rejectCount?: number;
   rejectFalseReadyCount: number;
   rejectFalsePackageCount: number;
@@ -230,12 +231,17 @@ function fullFitRatio(fit: SingleImageFitTransform) {
 function alignPrediction(owner: Uint8Array, ratio: number) {
   if (ratio === 1) return owner;
   const projected = new Uint8Array(owner.length);
+  if (!Number.isFinite(ratio) || ratio <= 0) return projected;
   const offset = canvasSize * (1 - ratio) / 2;
   for (let y = 0; y < canvasSize; y++) {
-    const sourceRow = Math.floor((y + 0.5) * ratio + offset) * canvasSize;
+    const sourceY = Math.floor((y + 0.5) * ratio + offset);
+    if (sourceY < 0 || sourceY >= canvasSize) continue;
+    const sourceRow = sourceY * canvasSize;
     const row = y * canvasSize;
     for (let x = 0; x < canvasSize; x++) {
-      projected[row + x] = owner[sourceRow + Math.floor((x + 0.5) * ratio + offset)];
+      const sourceX = Math.floor((x + 0.5) * ratio + offset);
+      if (sourceX < 0 || sourceX >= canvasSize) continue;
+      projected[row + x] = owner[sourceRow + sourceX];
     }
   }
   return projected;
@@ -260,8 +266,9 @@ function backendFor(testCase: SingleImageEvaluationCase, strategy: SingleImageEv
   };
 }
 
-async function evaluateCase(testCase: SingleImageEvaluationCase, strategy: SingleImageEvaluationStrategy) {
-  const start = Date.now();
+async function evaluateCase(
+  testCase: SingleImageEvaluationCase, strategy: SingleImageEvaluationStrategy, start: number
+) {
   const generated = await generateLayeredRigFromSingleImage(testCase.image, {
     detectorAnalysis: strategy.useDetectorAnalysis
       ? testCase.detectorAnalysis === undefined ? testCase.image.detectorAnalysis : testCase.detectorAnalysis
@@ -343,7 +350,29 @@ export async function evaluateSingleImageLayeredRigSuite(
   const suites: SingleImageEvaluationStrategyResult[] = [];
   for (const strategy of strategies) {
     const evaluations: Evaluation[] = [];
-    for (const testCase of cases) evaluations.push(await evaluateCase(testCase, strategy));
+    for (const testCase of cases) {
+      const start = Date.now();
+      try {
+        evaluations.push(await evaluateCase(testCase, strategy, start));
+      } catch (error) {
+        if (typeof error === "object" && error !== null && "name" in error && error.name === "AbortError") throw error;
+        evaluations.push({ testCase, result: {
+          id: testCase.id,
+          expectedOutcome: testCase.expectedOutcome,
+          grade: "blocked",
+          segmentationGrade: "blocked",
+          reasonCodes: ["E_EVALUATION_ERROR"],
+          packageGenerated: false,
+          foregroundIoU: null,
+          boundaryF1: null,
+          majorFaceMeanIoU: null,
+          classIoUs: null,
+          anchorMeanErrorPx: null,
+          optionalFalsePositiveRate: null,
+          elapsedMs: Date.now() - start
+        } });
+      }
+    }
     const accepts = evaluations.filter(({ testCase }) => testCase.expectedOutcome === "accept");
     const rejects = evaluations.filter(({ testCase }) => testCase.expectedOutcome === "reject");
     suites.push({
@@ -355,6 +384,7 @@ export async function evaluateSingleImageLayeredRigSuite(
         byBackground: grouped(accepts, testCase => [testCase.backgroundType]),
         byStyle: grouped(accepts, testCase => [testCase.style]),
         byTag: grouped(accepts, testCase => testCase.tags),
+        evaluationErrorCount: evaluations.filter(({ result }) => result.reasonCodes.includes("E_EVALUATION_ERROR")).length,
         rejectCount: rejects.length,
         rejectFalseReadyCount: rejects.filter(({ result }) => result.segmentationGrade === "ready").length,
         rejectFalsePackageCount: rejects.filter(({ result }) => result.packageGenerated).length
@@ -419,6 +449,12 @@ export function evaluatePhase0GoNoGo(
     }
   }
   noRejects("reject-false-ready", candidate.rejectFalseReadyCount);
+  checks.push({
+    id: "evaluation-errors",
+    actual: baseline.evaluationErrorCount + candidate.evaluationErrorCount,
+    threshold: 0,
+    passed: baseline.evaluationErrorCount === 0 && candidate.evaluationErrorCount === 0
+  });
   return { verdict: checks.every(check => check.passed) ? "PASS" : "FAIL", checks };
 }
 

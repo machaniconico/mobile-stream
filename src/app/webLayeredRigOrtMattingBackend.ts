@@ -52,6 +52,7 @@ export interface WebOrtForegroundMattingOptions extends ModelDependencies {
   enabled: boolean;
   manifest?: WebOrtForegroundModelManifest;
   preferWebGpu?: boolean;
+  downloadTimeoutMs?: number;
   timeoutMs?: number;
   runtimeLoader?: (url: string) => Promise<OrtWebRuntimeLike>;
   hasWebGpu?: () => boolean;
@@ -59,6 +60,8 @@ export interface WebOrtForegroundMattingOptions extends ModelDependencies {
 
 const MODEL_CACHE = "web-layered-rig-ort-models-v1";
 const MAX_MODEL_BYTES = 16 * 1024 * 1024;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
+const DEFAULT_INFERENCE_TIMEOUT_MS = 15_000;
 const NORMALIZATION: Rgb = [0.5, 0.5, 0.5];
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const boundedInteger = (value: number, max: number) => Number.isSafeInteger(value) && value > 0 && value <= max;
@@ -150,6 +153,25 @@ function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) onAbort();
   });
+}
+
+async function withPhaseTimeout<T>(operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number | undefined, defaultTimeoutMs: number, callerSignal?: AbortSignal): Promise<T> {
+  if (callerSignal?.aborted) throw callerAbortError(callerSignal);
+  const controller = new AbortController();
+  const cancel = () => {
+    if (callerSignal) controller.abort(callerAbortError(callerSignal));
+  };
+  callerSignal?.addEventListener("abort", cancel, { once: true });
+  const duration = timeoutMs !== undefined && boundedInteger(timeoutMs, 2_147_483_647)
+    ? timeoutMs : defaultTimeoutMs;
+  const timer = setTimeout(() => controller.abort(new MattingFailure("timeout")), duration);
+  try {
+    return await abortable(operation(controller.signal), controller.signal);
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", cancel);
+  }
 }
 
 async function readVerifiedResponse(response: Response, url: string, manifest: WebOrtForegroundModelManifest,
@@ -321,7 +343,7 @@ interface WebOrtForegroundMattingBackend extends SingleImageSegmentationBackend 
 }
 
 export function createWebOrtForegroundMattingBackend(options: WebOrtForegroundMattingOptions): WebOrtForegroundMattingBackend {
-  async function predict(input: SingleImageRigInput, signal: AbortSignal) {
+  async function predict(input: SingleImageRigInput, callerSignal: AbortSignal | undefined) {
     const { manifest, baseOrigin, preferWebGpu = true, runtimeLoader = loadRuntime,
       hasWebGpu = () => !!(globalThis.navigator && "gpu" in globalThis.navigator && globalThis.navigator.gpu) } = options;
     if (!manifest) throw new MattingFailure("missing-manifest");
@@ -329,28 +351,30 @@ export function createWebOrtForegroundMattingBackend(options: WebOrtForegroundMa
     validateManifest(manifest);
     const runtimeUrl = assertSameOriginAssetUrl(manifest.runtimeModuleUrl, baseOrigin);
     const wasmPaths = manifest.wasmPaths === undefined ? undefined : assertSameOriginAssetUrl(manifest.wasmPaths, baseOrigin);
-    const bytes = await loadVerifiedModelBytes(manifest, options, signal);
-    signal.throwIfAborted();
-    const runtime = await withFailureReason(() => runtimeLoader(runtimeUrl), "runtime-load-failed");
-    signal.throwIfAborted();
-    runtime.env.wasm.numThreads = 1;
-    runtime.env.wasm.proxy = false;
-    if (wasmPaths !== undefined) runtime.env.wasm.wasmPaths = wasmPaths;
-    const data = preprocessRgbaToNchw(input, manifest.inputWidth, manifest.inputHeight, manifest.mean, manifest.std);
-    const tensor = new runtime.Tensor("float32", data, [1, 3, manifest.inputHeight, manifest.inputWidth]);
-    const feeds = { [manifest.inputName ?? "input"]: tensor };
-    const outputName = manifest.outputName ?? "output";
-    if (preferWebGpu && hasWebGpu()) {
-      try {
-        const prior = await predictWithProvider(runtime, bytes, feeds, outputName, input, "webgpu", signal);
-        return { prior, provider: "webgpu" as const };
-      } catch (error) {
-        signal.throwIfAborted();
-        if (isAbortError(error)) throw error;
+    const bytes = await withPhaseTimeout(signal => loadVerifiedModelBytes(manifest, options, signal),
+      options.downloadTimeoutMs, DEFAULT_DOWNLOAD_TIMEOUT_MS, callerSignal);
+    return withPhaseTimeout(async signal => {
+      const runtime = await withFailureReason(() => runtimeLoader(runtimeUrl), "runtime-load-failed");
+      signal.throwIfAborted();
+      runtime.env.wasm.numThreads = 1;
+      runtime.env.wasm.proxy = false;
+      if (wasmPaths !== undefined) runtime.env.wasm.wasmPaths = wasmPaths;
+      const data = preprocessRgbaToNchw(input, manifest.inputWidth, manifest.inputHeight, manifest.mean, manifest.std);
+      const tensor = new runtime.Tensor("float32", data, [1, 3, manifest.inputHeight, manifest.inputWidth]);
+      const feeds = { [manifest.inputName ?? "input"]: tensor };
+      const outputName = manifest.outputName ?? "output";
+      if (preferWebGpu && hasWebGpu()) {
+        try {
+          const prior = await predictWithProvider(runtime, bytes, feeds, outputName, input, "webgpu", signal);
+          return { prior, provider: "webgpu" as const };
+        } catch (error) {
+          signal.throwIfAborted();
+          if (isAbortError(error)) throw error;
+        }
       }
-    }
-    const prior = await predictWithProvider(runtime, bytes, feeds, outputName, input, "wasm", signal);
-    return { prior, provider: "wasm" as const };
+      const prior = await predictWithProvider(runtime, bytes, feeds, outputName, input, "wasm", signal);
+      return { prior, provider: "wasm" as const };
+    }, options.timeoutMs, DEFAULT_INFERENCE_TIMEOUT_MS, callerSignal);
   }
 
   const backend: WebOrtForegroundMattingBackend = {
@@ -362,14 +386,9 @@ export function createWebOrtForegroundMattingBackend(options: WebOrtForegroundMa
       backend.lastFallbackReason = undefined;
       if (!options.enabled) return null;
 
-      const timeoutMs = options.timeoutMs ?? 15_000;
-      const controller = new AbortController();
-      const cancel = () => controller.abort(signal && callerAbortError(signal));
-      signal?.addEventListener("abort", cancel, { once: true });
-      const timer = setTimeout(() => controller.abort(new MattingFailure("timeout")),
-        boundedInteger(timeoutMs, 2_147_483_647) ? timeoutMs : 15_000);
       try {
-        const { prior, provider } = await abortable(predict(input, controller.signal), controller.signal);
+        const { prior, provider } = await predict(input, signal);
+        if (signal?.aborted) throw callerAbortError(signal);
         backend.lastProvider = provider;
         return prior;
       } catch (error) {
@@ -377,9 +396,6 @@ export function createWebOrtForegroundMattingBackend(options: WebOrtForegroundMa
         if (isAbortError(error)) throw error;
         backend.lastFallbackReason = error instanceof MattingFailure ? error.reason : "inference-failed";
         return null;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", cancel);
       }
     }
   };
