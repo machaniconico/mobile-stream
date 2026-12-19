@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
 
-const usage = "Usage: npm run eval:layered-rig -- [--json] [--report-json <path>]";
+const usage = "Usage: npm run eval:layered-rig -- [--json] [--report-json <path>] [--fail-on-no-go]";
 
 // Use the same in-memory loading approach as import-layered-rig-image.mjs.
 function loadEvaluation() {
@@ -62,7 +62,8 @@ function printTable({ strategies, goNoGo }) {
 
 async function main(args) {
   const { values } = parseArgs({ args, options: {
-    help: { type: "boolean" }, json: { type: "boolean" }, "report-json": { type: "string" }
+    help: { type: "boolean" }, json: { type: "boolean" }, "report-json": { type: "string" },
+    "fail-on-no-go": { type: "boolean" }
   } });
   if (values.help) return console.log(usage);
   if (values["report-json"] === "") throw new Error("--report-json requires a path");
@@ -81,6 +82,7 @@ async function main(args) {
   if (values["report-json"]) writeFileSync(values["report-json"], json);
   if (values.json) process.stdout.write(json);
   else printTable(report);
+  if (values["fail-on-no-go"] && goNoGo.some(({ verdict }) => verdict === "FAIL")) process.exitCode = 1;
 }
 
 main(process.argv.slice(2)).catch(error => {

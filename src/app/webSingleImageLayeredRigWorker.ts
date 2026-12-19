@@ -17,6 +17,7 @@ export type SingleImageLayeredRigSynthesisRequest = {
     enabled: true;
     manifest: WebOrtForegroundModelManifest;
     preferWebGpu?: boolean;
+    downloadTimeoutMs?: number;
     timeoutMs?: number;
   } | null;
 };
@@ -69,8 +70,8 @@ export async function synthesizeSingleImageLayeredRig(
     try {
       const { createWebOrtForegroundMattingBackend } = await import("./webLayeredRigOrtMattingBackend");
       signal?.throwIfAborted();
-      const { manifest, preferWebGpu, timeoutMs } = mlForegroundMatting;
-      backend = createWebOrtForegroundMattingBackend({ enabled: true, manifest, preferWebGpu, timeoutMs });
+      const { manifest, preferWebGpu, downloadTimeoutMs, timeoutMs } = mlForegroundMatting;
+      backend = createWebOrtForegroundMattingBackend({ enabled: true, manifest, preferWebGpu, downloadTimeoutMs, timeoutMs });
     } catch {
       signal?.throwIfAborted();
       mlFallbackReason = "backend-load-failed";

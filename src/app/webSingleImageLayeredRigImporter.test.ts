@@ -31,6 +31,7 @@ const mlForegroundMatting = {
     inputHeight: 64
   },
   preferWebGpu: false,
+  downloadTimeoutMs: 2000,
   timeoutMs: 1000
 } satisfies NonNullable<SingleImageLayeredRigSynthesisRequest["mlForegroundMatting"]>;
 

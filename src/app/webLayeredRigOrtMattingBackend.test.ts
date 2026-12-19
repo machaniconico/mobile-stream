@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { validateLayeredRigPackage } from "../domain/layeredRigPackageContract";
 import { portrait } from "../domain/singleImageLayeredRigFixture";
 import { generateLayeredRigFromSingleImage as generate } from "../domain/singleImageLayeredRigGenerator";
@@ -24,6 +24,8 @@ const manifest: WebOrtForegroundModelManifest = {
 const image = { width: 2, height: 1, data: new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 0]) };
 const fetchModel = () => Promise.resolve(new Response(model));
 const signal = () => new AbortController().signal;
+
+afterEach(() => vi.useRealTimers());
 
 function fakeRuntime() {
   const wasm = { numThreads: 4, proxy: true, wasmPaths: "" };
@@ -245,12 +247,67 @@ describe("ONNX Runtime foreground backend", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back immediately when fetch ignores the timeout signal", async () => {
+  it("predicts successfully after a download that exceeds the inference budget", async () => {
+    vi.useFakeTimers();
+    const { runtime } = fakeRuntime();
+    const runtimeLoader = vi.fn(async () => runtime);
+    const fetchImpl = () => new Promise<Response>(resolve => {
+      setTimeout(() => resolve(new Response(model)), 20_000);
+    });
+    const backend = createBackend({ enabled: true, manifest, baseOrigin, fetchImpl, runtimeLoader,
+      cacheStorage: null, hasWebGpu: () => false });
+    const pending = backend.predict(image);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(runtimeLoader).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await pending)?.foregroundProb).toEqual(Float32Array.of(0, 1));
+    expect(backend.lastProvider).toBe("wasm");
+    expect(backend.lastFallbackReason).toBeUndefined();
+  });
+
+  it.each([undefined, 20])("times out an unresponsive download with option %s", async downloadTimeoutMs => {
+    vi.useFakeTimers();
     const request = vi.fn<typeof fetch>(() => new Promise(() => {}));
-    const backend = createBackend({ enabled: true, manifest, baseOrigin, fetchImpl: request, timeoutMs: 20 });
-    await expect(backend.predict(image)).resolves.toBeNull();
+    const runtimeLoader = vi.fn(async () => fakeRuntime().runtime);
+    const backend = createBackend({ enabled: true, manifest, baseOrigin, fetchImpl: request, runtimeLoader,
+      cacheStorage: null, downloadTimeoutMs, timeoutMs: 10 });
+    const pending = backend.predict(image);
+    await vi.advanceTimersByTimeAsync((downloadTimeoutMs ?? 30_000) - 1);
+    expect(request.mock.calls[0][1]?.signal?.aborted).toBe(false);
+    expect(backend.lastFallbackReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toBeNull();
     expect(backend.lastFallbackReason).toBe("timeout");
     expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(runtimeLoader).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 20])("shares the inference budget between session creation and run with option %s", async timeoutMs => {
+    vi.useFakeTimers();
+    const { runtime, create, run, release } = fakeRuntime();
+    const budget = timeoutMs ?? 15_000;
+    const started = new Promise<void>(resolve => {
+      create.mockImplementationOnce(() => {
+        resolve();
+        return new Promise(resolveSession => {
+          setTimeout(() => resolveSession({ run, release }), budget - 5);
+        });
+      });
+    });
+    run.mockImplementationOnce(() => new Promise(() => {}));
+    const backend = createBackend({ enabled: true, manifest, baseOrigin, fetchImpl: fetchModel,
+      runtimeLoader: async () => runtime, hasWebGpu: () => true, cacheStorage: null, timeoutMs });
+    const pending = backend.predict(image);
+    await started;
+    await vi.advanceTimersByTimeAsync(budget - 1);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(backend.lastFallbackReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toBeNull();
+    expect(backend.lastFallbackReason).toBe("timeout");
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it("rethrows cancellation immediately when fetch is pending and does no runtime import", async () => {
