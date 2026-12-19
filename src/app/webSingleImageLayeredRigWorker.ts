@@ -6,12 +6,19 @@ import {
 import type { LayeredRigPackageFile, LayeredRigPreviewImage } from "../domain/layeredRigPackageWriter";
 import type { AvatarIllustrationLandmarkAnalysis } from "../domain/scene";
 import { SINGLE_IMAGE_RIG_CANVAS_SIZE as canvasSize } from "../domain/singleImageLayeredRigSegmentation";
+import type { WebOrtForegroundModelManifest } from "./webLayeredRigOrtMattingBackend";
 
 export type SingleImageLayeredRigSynthesisRequest = {
   width: number;
   height: number;
   data: Uint8ClampedArray<ArrayBuffer>;
   detectorAnalysis?: AvatarIllustrationLandmarkAnalysis | null;
+  mlForegroundMatting?: {
+    enabled: true;
+    manifest: WebOrtForegroundModelManifest;
+    preferWebGpu?: boolean;
+    timeoutMs?: number;
+  } | null;
 };
 
 export type SingleImageLayeredRigDiagnostics = {
@@ -28,6 +35,8 @@ export type SingleImageLayeredRigDiagnostics = {
   medianRgbError?: number;
   p95RgbError?: number;
   downfitAttempts?: number;
+  segmentationBackend?: "rules" | "ort-webgpu" | "ort-wasm" | "ort-fallback-rules";
+  mlFallbackReason?: string;
   warnings: string[];
 };
 
@@ -48,11 +57,31 @@ export type SingleImageLayeredRigSynthesis =
       diagnostics: SingleImageLayeredRigDiagnostics;
     };
 
-export async function synthesizeSingleImageLayeredRig({
-  detectorAnalysis,
-  ...image
-}: SingleImageLayeredRigSynthesisRequest): Promise<SingleImageLayeredRigSynthesis> {
-  const result = await generateLayeredRigFromSingleImage(image, { detectorAnalysis });
+export async function synthesizeSingleImageLayeredRig(
+  { width, height, data, detectorAnalysis, mlForegroundMatting }: SingleImageLayeredRigSynthesisRequest,
+  signal?: AbortSignal
+): Promise<SingleImageLayeredRigSynthesis> {
+  signal?.throwIfAborted();
+  let backend: ReturnType<typeof import("./webLayeredRigOrtMattingBackend").createWebOrtForegroundMattingBackend> | undefined;
+  let mlFallbackReason: string | undefined;
+  const useMl = mlForegroundMatting?.enabled === true;
+  if (useMl) {
+    try {
+      const { createWebOrtForegroundMattingBackend } = await import("./webLayeredRigOrtMattingBackend");
+      signal?.throwIfAborted();
+      const { manifest, preferWebGpu, timeoutMs } = mlForegroundMatting;
+      backend = createWebOrtForegroundMattingBackend({ enabled: true, manifest, preferWebGpu, timeoutMs });
+    } catch {
+      signal?.throwIfAborted();
+      mlFallbackReason = "backend-load-failed";
+    }
+  }
+  const result = await generateLayeredRigFromSingleImage({ width, height, data }, {
+    detectorAnalysis, segmentationBackend: backend, signal
+  });
+  const provider = backend?.lastProvider;
+  const segmentationBackend = provider ? `ort-${provider}` as const : useMl ? "ort-fallback-rules" : "rules";
+  const fallbackReason = mlFallbackReason ?? backend?.lastFallbackReason;
   const reconstruction = result.ok ? result.reconstruction : result.diagnostics.reconstruction;
   const fidelity = result.ok ? result.fidelity : result.diagnostics.fidelity;
   const { segmentation } = result;
@@ -70,6 +99,8 @@ export async function synthesizeSingleImageLayeredRig({
     medianRgbError: fidelity?.medianRgbError,
     p95RgbError: fidelity?.p95RgbError,
     downfitAttempts: reconstruction?.downfitAttempts,
+    segmentationBackend,
+    ...(fallbackReason === undefined ? {} : { mlFallbackReason: fallbackReason }),
     warnings: [...result.segmentation.diagnostics.warnings]
   };
   if (result.ok) {

@@ -44,6 +44,7 @@ export type SingleImageLayeredRigImportResult =
 
 export type SingleImageLayeredRigImportOptions = {
   signal?: AbortSignal;
+  mlForegroundMatting?: SingleImageLayeredRigSynthesisRequest["mlForegroundMatting"];
   /** Optional semantic face detector. Returned points are fractions of the decoded image. */
   detectLandmarks?(
     canvas: HTMLCanvasElement,
@@ -175,7 +176,7 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promis
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(abortError());
     if (signal.aborted) onAbort();
-    signal.addEventListener("abort", onAbort, { once: true });
+    else signal.addEventListener("abort", onAbort, { once: true });
     void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
@@ -195,9 +196,10 @@ async function synthesize(
 ): Promise<SingleImageLayeredRigSynthesis> {
   const worker = createWorker();
   if (!worker) {
-    const { synthesizeSingleImageLayeredRig } = await import("./webSingleImageLayeredRigWorker");
+    const { synthesizeSingleImageLayeredRig } = await abortable(import("./webSingleImageLayeredRigWorker"), signal);
     throwIfAborted(signal);
-    return abortable(synthesizeSingleImageLayeredRig(request), signal);
+    const { width, height, data, detectorAnalysis } = request;
+    return abortable(synthesizeSingleImageLayeredRig({ width, height, data, detectorAnalysis }, signal), signal);
   }
   try {
     return await abortable(new Promise<SingleImageLayeredRigSynthesis>((resolve, reject) => {
@@ -219,7 +221,7 @@ async function synthesize(
  */
 export async function importSingleImageLayeredRigFile(
   file: File,
-  { signal, detectLandmarks }: SingleImageLayeredRigImportOptions = {}
+  { signal, detectLandmarks, mlForegroundMatting }: SingleImageLayeredRigImportOptions = {}
 ): Promise<SingleImageLayeredRigImportResult> {
   throwIfAborted(signal);
   if (file.size > MAX_SINGLE_IMAGE_BYTES) return rejected("E_IMAGE_TOO_LARGE");
@@ -250,7 +252,9 @@ export async function importSingleImageLayeredRigFile(
   }
 
   try {
-    const result = await synthesize({ width, height, data, detectorAnalysis }, signal);
+    const request: SingleImageLayeredRigSynthesisRequest = { width, height, data, detectorAnalysis };
+    if (mlForegroundMatting !== undefined) request.mlForegroundMatting = mlForegroundMatting;
+    const result = await synthesize(request, signal);
     throwIfAborted(signal);
     const previewUri = result.preview ? layeredRigPreviewDataUrl(result.preview) : undefined;
     const diagnostics = localize(result.diagnostics);
