@@ -12,6 +12,7 @@
     "test": "vitest run",
     "export:layered-rig": "node scripts/export-layered-rig-package.mjs",
     "import:layered-rig-image": "node scripts/import-layered-rig-image.mjs",
+    "eval:layered-rig": "node scripts/eval-layered-rig-segmentation.mjs",
     "import:layered-rig-psd": "node scripts/import-layered-rig-psd.mjs",
     "test:watch": "vitest",
     "e2e:android-emulator": "bash scripts/e2e-android-emulator.sh",
