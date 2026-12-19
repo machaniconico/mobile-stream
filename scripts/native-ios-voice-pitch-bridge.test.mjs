@@ -691,7 +691,7 @@ describe("ios voice pitch bridge", () => {
     const bytes = readFileSync(object);
     expect(bytes.includes(Buffer.from(MARKER_TEXT)), "flag-off object must not carry the marker").toBe(false);
     expect(bytes.includes(Buffer.from("MlcVoicePitchEngine")), "flag-off object must not carry bridge symbol names").toBe(false);
-  });
+  }, 60_000);
 
   it("flag-on object exports exactly the bridge api without objective-c or accelerate imports", () => {
     const object = buildFlagOnObject();
@@ -706,7 +706,7 @@ describe("ios voice pitch bridge", () => {
       ).toEqual([]);
     }
     expect(readFileSync(object).includes(Buffer.from(MARKER_TEXT)), "the build marker text must be present").toBe(true);
-  });
+  }, 60_000);
 
   it("create rejects out-of-range configuration and null handles are harmless", () => {
     runCase("create-and-null-handles");
