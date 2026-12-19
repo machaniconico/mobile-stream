@@ -212,3 +212,49 @@ describe("single illustration mouth interiors", () => {
     });
   });
 });
+
+describe("part priors", () => {
+  function labeled(options = {}) {
+    const input = portrait(options);
+    const maskPrior = { coordinateSpace: "canvas" as const, width: 768, height: 768,
+      foregroundProb: input.truth.map(id => id ? 255 : 0), partLabels: input.truth.slice() };
+    return { input, maskPrior };
+  }
+
+  it("uses all 20 parts even without bright sclera and fills undecided foreground only", () => {
+    const { input, maskPrior } = labeled({ extras: true, angle: 0.16 });
+    input.image.data.forEach((_, i, data) => { if (i % 4 !== 3) data[i] = 90; });
+    const face = 307 * 768 + 411;
+    maskPrior.partLabels[face] = 255;
+    maskPrior.foregroundProb[128] = 255;
+    maskPrior.partLabels[128] = code("face");
+    const result = checkMasks(input, segment(input.image, { maskPrior }));
+    expect(ids.every(id => result.partMasks[id].observedPixels > 0)).toBe(true);
+    expect(result.ownerMap[face]).toBe(code("face"));
+    expect(result.ownerMap[128]).toBe(0);
+    expect(maskPrior.partLabels[face]).toBe(255);
+    expect(result.diagnostics.ambiguityRatio).toBeGreaterThan(0);
+  });
+
+  it.each([{ missingEye: true }, { missingMouth: true }])("blocks missing evidence %j", options => {
+    const { input, maskPrior } = labeled(options);
+    expect(segment(input.image, { maskPrior }).grade).toBe("blocked");
+  });
+
+  it("blocks swapped irises, excessive uncertainty and low margins", () => {
+    const { input, maskPrior } = labeled();
+    const a = code("irides-L"), b = code("irides-R");
+    for (const patch of [
+      { partLabels: input.truth.map(id => id === a ? b : id === b ? a : id) },
+      { partLabels: input.truth.map(() => 255) },
+      { partMargin: new Uint8Array(input.truth.length) },
+      { foregroundProb: input.truth.map(id => id ? 128 : 0) }
+    ]) expect(segment(input.image, { maskPrior: { ...maskPrior, ...patch } }).grade).toBe("blocked");
+  });
+
+  it("keeps the single-subject gate for predicted foreground", () => {
+    const { input, maskPrior } = labeled({ opaque: true });
+    for (let y = 0; y < 768; y++) maskPrior.foregroundProb.fill(0, y * 768 + 382, y * 768 + 385);
+    expect(segment(input.image, { maskPrior }).reasonCodes).toEqual(["E_FOREGROUND_AMBIGUOUS"]);
+  });
+});

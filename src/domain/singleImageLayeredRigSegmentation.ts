@@ -5,8 +5,12 @@ import {
   selectAvatarIllustrationLandmarkAnalysis,
   type AvatarIllustrationLandmarkAnalysis as Analysis
 } from "./scene";
+import {
+  fullFitScale, projectMaskPriorToCanvas, SINGLE_IMAGE_RIG_CANVAS_SIZE, validateSingleImageMaskPrior,
+  type SingleImageMaskPrior
+} from "./singleImageLayeredRigMaskPrior";
 
-export const SINGLE_IMAGE_RIG_CANVAS_SIZE = 768;
+export { SINGLE_IMAGE_RIG_CANVAS_SIZE };
 export const SINGLE_IMAGE_RIG_MAX_DIMENSION = 4096;
 export const SINGLE_IMAGE_RIG_MAX_DECODED_PIXELS = 8_388_608;
 export type SingleImageRigReasonCode =
@@ -82,7 +86,7 @@ const center = (b: Rect) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
 function normalize({ width, height, data }: SingleImageRigInput, fitScale: number) {
-  const scale = Math.min(N / Math.max(width, height), 4) * fitScale;
+  const scale = fullFitScale(width, height) * fitScale;
   const fittedWidth = width * scale, fittedHeight = height * scale;
   const offsetX = (N - fittedWidth) / 2, offsetY = (N - fittedHeight) / 2;
   const fit = { sourceWidth: width, sourceHeight: height, scale, fittedWidth, fittedHeight, offsetX, offsetY };
@@ -235,6 +239,10 @@ function matte(image: ReturnType<typeof normalize>, colors: Int32Array, queue: I
       }
     }
   } else diagnostics.foregroundConfidence = 1;
+  return selectForeground(mask, queue, rgba, opaque);
+}
+
+function selectForeground(mask: Uint8Array, queue: Int32Array, rgba: Uint8ClampedArray, opaque: boolean) {
   const foreground = new Uint8Array(area);
   let largest = 0, second = 0;
   const bounds = { x: 0, y: 0, width: 0, height: 0 };
@@ -265,7 +273,7 @@ function proposal(analysis: Analysis | null | undefined, fit: SingleImageFitTran
 }
 
 function resolveEyes(input: SingleImageRigInput, fit: SingleImageFitTransform, matte: Matte,
-  rgba: Uint8ClampedArray, colors: Int32Array, queue: Int32Array) {
+  rgba: Uint8ClampedArray, colors: Int32Array, queue: Int32Array, labels?: Uint8Array) {
   const detector = proposal(input.detectorAnalysis, fit);
   const pixel = proposal(input.pixelAnalysis, fit) ?? proposal(refineStillImageAutoRigAnchors(input,
     createAvatarIllustrationLandmarkAnalysisFromPixelFeatures(input)), fit);
@@ -274,7 +282,11 @@ function resolveEyes(input: SingleImageRigInput, fit: SingleImageFitTransform, m
   // Independent sclera support prevents a mirrored detector point from passing a wink.
   const light = new Uint8Array(area);
   for (let i = 0; i < area; i++) {
-    if (matte.foreground[i] && (colors[i] >> 18) >= 218 &&
+    if (labels) {
+      const id = labels[i];
+      if (id === label["eyewhite-L"] || id === label["eyewhite-R"] ||
+        id === label["irides-L"] || id === label["irides-R"]) light[i] = 1;
+    } else if (matte.foreground[i] && (colors[i] >> 18) >= 218 &&
       Math.max(rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]) - Math.min(rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]) < 34) light[i] = 1;
   }
   const openings: (Point & { count: number; width: number })[] = [];
@@ -521,43 +533,112 @@ function summarize(owner: Uint8Array, d: number, diagnostics: Diagnostics) {
   return summaries;
 }
 
-export function segmentSingleImageLayeredRig(input: SingleImageRigInput, fitScale: 1 | 0.8 | 0.65 = 1): SingleImageSemanticSegmentationResult {
+export function singleImageInputError(input: SingleImageRigInput): SingleImageRigReasonCode | null {
+  if (!input) return "E_ILLUSTRATION_INPUT_INVALID";
+  const { data, width, height } = input;
+  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0 && n <= SINGLE_IMAGE_RIG_MAX_DIMENSION)
+    || width * height > SINGLE_IMAGE_RIG_MAX_DECODED_PIXELS) return "E_ILLUSTRATION_DIMENSIONS";
+  if (!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) || data.length !== width * height * 4)
+    return "E_ILLUSTRATION_INPUT_INVALID";
+  return null;
+}
+
+function priorMatte(projected: ReturnType<typeof projectMaskPriorToCanvas>, rgba: Uint8ClampedArray,
+  colors: Int32Array, queue: Int32Array, diagnostics: Diagnostics) {
+  const { foregroundProb, partLabels, partMargin } = projected;
+  const mask = new Uint8Array(area);
+  let ambiguous = 0;
+  const nearThreshold = (p: number) => p >= 0.4 && p <= Math.fround(0.6);
+  for (let i = 0; i < area; i++) {
+    const p = foregroundProb[i];
+    if (nearThreshold(p)) ambiguous++;
+    if (p < 0.5) continue;
+    mask[i] = 1;
+    if (!partLabels) colors[i] = color(rgba, i);
+  }
+  const matte = selectForeground(mask, queue, rgba, false);
+  if (typeof matte === "string") return matte;
+  diagnostics.foregroundConfidence = 1 - unit(ambiguous / matte.largest);
+  if (partLabels) {
+    let count = 0;
+    for (let i = 0; i < area; i++) {
+      if (!matte.foreground[i]) { partLabels[i] = 0; continue; }
+      const known = partLabels[i] !== 0 && partLabels[i] !== 255;
+      if (known) queue[count++] = i;
+      if (!nearThreshold(foregroundProb[i]) && (!known || (partMargin && partMargin[i] < 0.1))) ambiguous++;
+    }
+    if (count < matte.largest * 0.9) return "E_PART_EVIDENCE";
+    // Multi-source flood uses the same eight-neighbor connectivity as components().
+    for (let j = 0; j < count && count < matte.largest; j++) {
+      const i = queue[j], x = i % N;
+      for (let row = i - N; row <= i + N; row += N) {
+        for (let k = row - 1; k <= row + 1; k++) {
+          if (!matte.foreground[k] || Math.abs(x - k % N) > 1 || (partLabels[k] && partLabels[k] !== 255)) continue;
+          partLabels[k] = partLabels[i];
+          queue[count++] = k;
+        }
+      }
+    }
+    if (count !== matte.largest) return "E_PART_EVIDENCE";
+  }
+  diagnostics.ambiguityRatio = unit(ambiguous / matte.largest);
+  return matte;
+}
+
+type FitScale = 1 | 0.8 | 0.65;
+type SegmentationOptions = { maskPrior?: SingleImageMaskPrior | null };
+
+export function segmentSingleImageLayeredRig(input: SingleImageRigInput,
+  scaleOrOptions: FitScale | SegmentationOptions = 1, options: SegmentationOptions = {}): SingleImageSemanticSegmentationResult {
+  const fitScale = typeof scaleOrOptions === "number" ? scaleOrOptions : 1;
+  const { maskPrior } = typeof scaleOrOptions === "number" ? options : scaleOrOptions;
   const diagnostics: Diagnostics = { foregroundConfidence: 0, landmarkCorroboration: 0, colorModelSeparability: 0,
     perPartConfidence: byPart(() => 0), weakestPartScore: 0, ambiguityRatio: 0, warnings: [] };
   const block = (reason: SingleImageRigReasonCode): SingleImageSemanticSegmentationResult =>
     ({ ok: false, grade: "blocked", reasonCodes: [reason], diagnostics });
-  if (!input) return block("E_ILLUSTRATION_INPUT_INVALID");
-  const { data, width, height } = input;
-  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0 && n <= SINGLE_IMAGE_RIG_MAX_DIMENSION)
-    || width * height > SINGLE_IMAGE_RIG_MAX_DECODED_PIXELS) return block("E_ILLUSTRATION_DIMENSIONS");
-  if (!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) || data.length !== width * height * 4)
-    return block("E_ILLUSTRATION_INPUT_INVALID");
+  const error = singleImageInputError(input);
+  if (error) return block(error);
+  const { width, height } = input;
+  if (maskPrior != null && !validateSingleImageMaskPrior(maskPrior, width, height)) return block("E_PART_EVIDENCE");
+  if (maskPrior?.landmarks) input = { ...input, detectorAnalysis: maskPrior.landmarks };
   const image = normalize(input, fitScale);
   const { fit, rgba } = image;
   const colors = new Int32Array(area), queue = new Int32Array(area);
-  const silhouette = matte(image, colors, queue, diagnostics,
-    proposal(input.detectorAnalysis, fit) ?? proposal(input.pixelAnalysis, fit));
+  const projected = maskPrior && projectMaskPriorToCanvas(maskPrior, fit, rgba);
+  const labels = projected?.partLabels;
+  const silhouette = projected ? priorMatte(projected, rgba, colors, queue, diagnostics)
+    : matte(image, colors, queue, diagnostics, proposal(input.detectorAnalysis, fit) ?? proposal(input.pixelAnalysis, fit));
   if (typeof silhouette === "string") return block(silhouette);
   if (Math.min(width, height) < 32) return block("E_LANDMARKS_UNSUPPORTED");
-  const eyes = resolveEyes(input, fit, silhouette, rgba, colors, queue);
+  const eyes = resolveEyes(input, fit, silhouette, rgba, colors, queue, labels);
   if (!eyes) return block("E_LANDMARKS_UNSUPPORTED");
   const frame = faceSpace(eyes);
-  const models = materials(frame, silhouette, colors, diagnostics);
-  if (typeof models === "string") return block(models);
-  const { owner, features } = assignRegions(frame, silhouette, colors, models, queue, diagnostics);
-  localFeatures(frame, colors, queue, features, owner, models.skin);
-  fillMouthHoles(owner, queue);
-  // Resampling can leave disconnected pigment at the lash tips. Keep the
-  // dominant iris (including its enclosed highlights) inside each opening.
-  for (const side of ["L", "R"] as const) {
-    const iris = label[`irides-${side}`], lash = label[`eyelash-${side}`];
-    for (let i = 0; i < area; i++) features[i] = Number(owner[i] === iris);
-    let largest = new Int32Array(0);
-    components(features, queue, (_, count) => {
-      if (count > largest.length) largest = queue.slice(0, count);
-      for (let k = 0; k < count; k++) owner[queue[k]] = lash;
-    });
-    for (const i of largest) owner[i] = iris;
+  let owner: Uint8Array;
+  if (labels) {
+    owner = labels;
+    fillMouthHoles(owner, queue);
+  } else {
+    const priorAmbiguity = diagnostics.ambiguityRatio;
+    const models = materials(frame, silhouette, colors, diagnostics);
+    if (typeof models === "string") return block(models);
+    const regions = assignRegions(frame, silhouette, colors, models, queue, diagnostics);
+    owner = regions.owner;
+    const { features } = regions;
+    if (projected) diagnostics.ambiguityRatio = unit(diagnostics.ambiguityRatio + priorAmbiguity);
+    localFeatures(frame, colors, queue, features, owner, models.skin);
+    fillMouthHoles(owner, queue);
+    // Resampling can leave disconnected pigment at the lash tips. Keep the
+    // dominant iris (including its enclosed highlights) inside each opening.
+    for (const side of ["L", "R"] as const) {
+      const iris = label[`irides-${side}`], lash = label[`eyelash-${side}`];
+      for (let i = 0; i < area; i++) features[i] = Number(owner[i] === iris);
+      let largest = new Int32Array(0);
+      components(features, queue, (_, count) => {
+        if (count > largest.length) largest = queue.slice(0, count);
+        for (let k = 0; k < count; k++) owner[queue[k]] = lash;
+      });
+      for (const i of largest) owner[i] = iris;
+    }
   }
   const partMasks = summarize(owner, eyes.d, diagnostics);
   if (diagnostics.weakestPartScore < 0.4 || diagnostics.ambiguityRatio > 0.35) return block("E_PART_EVIDENCE");
@@ -567,13 +648,26 @@ export function segmentSingleImageLayeredRig(input: SingleImageRigInput, fitScal
     - (mouth.x - frame.midpoint.x * N) * Math.sin(frame.tilt);
   if (gap < 0.35 * eyes.d || gap > 1.25 * eyes.d || neck.y < face.y + 16 ||
     partMasks.mouth.bounds!.width < 4 * fit.scale) return block("E_LANDMARKS_UNSUPPORTED");
+  if (labels) {
+    if (mouth.x <= eyes.r.x || mouth.x >= eyes.l.x || neck.y <= mouth.y ||
+      Math.abs(neck.x - face.x) > eyes.d) return block("E_LANDMARKS_UNSUPPORTED");
+    for (const side of ["L", "R"] as const) {
+      const eye = side === "L" ? eyes.l : eyes.r;
+      const white = partMasks[`eyewhite-${side}`].bounds!;
+      const iris = anchor(`irides-${side}`);
+      if (iris.x < white.x || iris.x >= white.x + white.width || iris.y < white.y ||
+        iris.y >= white.y + white.height || distance(iris, eye) > eyes.d * 0.25 ||
+        distance(anchor(`eyelash-${side}`), eye) > eyes.d * 0.45 ||
+        anchor(`eyebrow-${side}`).y >= eye.y) return block("E_LANDMARKS_UNSUPPORTED");
+    }
+  }
   const seed = eyes.seed;
   const matched = seed && distance(seed.mouth, mouth) <= eyes.d * 0.22;
   diagnostics.landmarkCorroboration = Math.min(...(["L", "R"] as const).map(side =>
     unit(1 - distance(anchor(`eyewhite-${side}`), side === "L" ? eyes.l : eyes.r) / eyes.d)));
   if (diagnostics.landmarkCorroboration < 0.74) return block("E_LANDMARKS_UNSUPPORTED");
   const normalized = (p: Point) => ({ x: p.x / N, y: p.y / N });
-  const score = Math.min(diagnostics.weakestPartScore, diagnostics.colorModelSeparability,
+  const score = Math.min(diagnostics.weakestPartScore, labels ? 1 : diagnostics.colorModelSeparability,
     diagnostics.landmarkCorroboration, diagnostics.foregroundConfidence, 1 - diagnostics.ambiguityRatio);
   if (score < 0.75) diagnostics.warnings.push("Low visible mask confidence");
   return {
