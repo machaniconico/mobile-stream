@@ -15,6 +15,11 @@ import {
   type LayeredRigImportRequest,
   type LayeredRigPublicationDeps
 } from "./layeredRigAssetWorkflow";
+import {
+  createMobileNativeSegmentationBackend,
+  type MobileMlSegmentationModelManifest,
+  type MobileNativeLayeredRigSegmentationBridge
+} from "./mobileLayeredRigMlSegmentationBridge";
 
 type GenerationPhase = "picking" | "generating" | "staging";
 
@@ -23,11 +28,20 @@ interface SingleImageLayeredRigDeps extends LayeredRigPublicationDeps {
   stage(zipBytes: Uint8Array, retainPackageIds: readonly string[]): Promise<unknown>;
   setPhase(phase: GenerationPhase): void;
   yieldToUi?(): Promise<void>;
+  mlSegmentation?: {
+    enabled: boolean;
+    manifest?: MobileMlSegmentationModelManifest;
+    bridge?: MobileNativeLayeredRigSegmentationBridge | null;
+    timeoutMs?: number;
+  };
 }
 
 const yieldToUi = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-const generateZip = async (picked: ReturnType<typeof validateLayeredRigIllustration>) => {
+const generateZip = async (
+  picked: ReturnType<typeof validateLayeredRigIllustration>,
+  options: Parameters<typeof generateLayeredRigFromSingleImage>[1]
+) => {
   const { width, height, rgbaBase64 } = picked;
   let data: Uint8Array;
   try {
@@ -39,7 +53,7 @@ const generateZip = async (picked: ReturnType<typeof validateLayeredRigIllustrat
 
   let generated: Awaited<ReturnType<typeof generateLayeredRigFromSingleImage>>;
   try {
-    generated = await generateLayeredRigFromSingleImage({ width, height, data }, { sha256 });
+    generated = await generateLayeredRigFromSingleImage({ width, height, data }, options);
   } catch {
     throw layeredRigGenerationError("E_IMAGE_SYNTHESIS_FAILED");
   }
@@ -77,7 +91,20 @@ export const runSingleImageLayeredRigAssetWorkflow = async (
     await (deps.yieldToUi ?? yieldToUi)();
     const beforeGenerate = interruption();
     if (beforeGenerate) return beforeGenerate;
-    const { zip, hash } = await generateZip(image);
+    let options: Parameters<typeof generateLayeredRigFromSingleImage>[1] = { sha256 };
+    if (deps.mlSegmentation?.enabled === true) {
+      const nativeImageHandle = typeof picked === "object" && picked !== null && "nativeImageHandle" in picked
+        && typeof picked.nativeImageHandle === "string" && picked.nativeImageHandle.length > 0
+        ? picked.nativeImageHandle : undefined;
+      options = { sha256, segmentationBackend: createMobileNativeSegmentationBackend({
+        ...deps.mlSegmentation,
+        nativeImageHandle,
+        rgbaBase64: image.rgbaBase64,
+        operationGeneration: request.generation,
+        isCurrent: () => deps.isCurrent(request.generation)
+      }) };
+    }
+    const { zip, hash } = await generateZip(image, options);
 
     const afterGenerate = interruption();
     if (afterGenerate) return afterGenerate;
