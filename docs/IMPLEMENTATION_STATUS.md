@@ -267,6 +267,8 @@ To record evidence, run the physical-device preflight and runbook (`npm run veri
 
 - PR #80 adds an offline Phase 0 benchmark (`npm run eval:layered-rig`) that compares rule-based and oracle-prior strategies on synthetic fixtures. With `--fail-on-no-go`, any failed Go/No-Go check sets the exit status to 1.
 - PR #81 adds a Phase 2 ONNX Runtime Web foreground matting proof of concept in the Web Studio Worker, disabled by default. It uses same-origin assets, verifies model bytes with SHA-256, and falls back from WebGPU to single-threaded WASM. No weights are bundled. Evaluation on physical devices and with real model weights is still pending.
+- PR #84 adds the Phase 3 mobile native ML segmentation bridge contract and manifest validation (`src/mobile/mobileLayeredRigMlSegmentationBridge.ts`) with optional default-OFF wiring in `src/mobile/singleImageLayeredRigAssetWorkflow.ts`, covering iOS Core ML (`coreml-mlpackage`) and Android ORT Mobile / LiteRT (`onnx-ort-mobile`, `tflite-litert`, `minApiLevel >= 24`) manifests, 64-hex SHA-256 and 15 MiB caps, `nativeImageHandle` preference, timeout/generation/AbortSignal handling, and fixed privacy-safe fallback codes.
+- PR #85 adds default-OFF iOS (`LiveCasterLayeredRigMlSegmentationBridge.swift`, host target only) and Android (`LayeredRigMlSegmentationBridge.kt`) native ML segmentation bridge skeletons with React Native store wiring (`predictLayeredRigForegroundPrior`), fail-closed `ml_model_not_provisioned` defaults, zero bundled weights or new native SDK dependencies, and Kotlin/Swift cross-platform parity tests.
 
 ## Not Implemented Yet
 
