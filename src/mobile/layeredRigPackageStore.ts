@@ -8,6 +8,10 @@ import {
   validateLayeredRigIllustration,
   type LayeredRigIllustration
 } from "./layeredRigAssetWorkflow";
+import type {
+  MobileNativeLayeredRigSegmentationBridge,
+  MobileNativeSegmentationRequest
+} from "./mobileLayeredRigMlSegmentationBridge";
 
 // Thin wrapper around the native layered-rig package entry points (PR 6 SPEC §5.1).
 // Both platforms expose them on LiveCasterSceneStore; the feature flag comes from the
@@ -23,6 +27,7 @@ interface LayeredRigSceneStoreModule {
   pickLayeredRigPackage?(retainPackageIds: string[]): Promise<unknown>;
   pickLayeredRigZipPackage?(retainPackageIds: string[]): Promise<unknown>;
   pickLayeredRigIllustration?(): Promise<unknown>;
+  predictLayeredRigForegroundPrior?(requestJson: string): Promise<unknown>;
   stageGeneratedLayeredRigZip?(zipBase64: string, retainPackageIds: string[]): Promise<unknown>;
   prepareLayeredRigPackage?(sourceUri: string, retainPackageIds: string[]): Promise<unknown>;
   discardLayeredRigPackage?(packageId: string): Promise<unknown>;
@@ -83,6 +88,23 @@ const requireLayeredRigGenerationEnabled = (): void => {
     throw Object.assign(new Error("Layered rig is disabled"), { code: "layered_rig_feature_disabled" });
   }
 };
+
+export const predictLayeredRigForegroundPrior = async (request: MobileNativeSegmentationRequest): Promise<unknown> => {
+  requireLayeredRigGenerationEnabled();
+  const store = sceneStoreModule();
+  if (typeof store?.predictLayeredRigForegroundPrior !== "function") {
+    throw Object.assign(new Error("Layered rig ML segmentation is unavailable"), {
+      code: "layered_rig_ml_segmentation_unavailable"
+    });
+  }
+  const result = await store.predictLayeredRigForegroundPrior(JSON.stringify(request));
+  return typeof result === "string" ? JSON.parse(result) : result;
+};
+
+export const createNativeLayeredRigMlSegmentationBridge = (): MobileNativeLayeredRigSegmentationBridge | null =>
+  isMobileLayeredRigEnabled() && typeof sceneStoreModule()?.predictLayeredRigForegroundPrior === "function"
+    ? { predictForegroundPrior: predictLayeredRigForegroundPrior }
+    : null;
 
 export const pickLayeredRigIllustration = async (): Promise<LayeredRigIllustration | null> => {
   requireLayeredRigGenerationEnabled();
