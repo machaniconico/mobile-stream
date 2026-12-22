@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "poseOrder": ["headYaw", "headPitch", "headRoll"],
+  "uniformOrder": ["dx", "dy", "rootY", "invSpan"],
+  "neck": [160, 120],
+  "layers": [
+    {"id": "front-hair","depth": 0,"rect": {"x": 80,"y": 20,"width": 200,"height": 96}},
+    {"id": "back-hair","depth": 1,"rect": {"x": 100,"y": 48,"width": 180,"height": 120}},
+    {"id": "topwear","depth": 0.5,"rect": {"x": 90,"y": 90,"width": 190,"height": 40}},
+    {"id": "face","depth": 0.5,"rect": {"x": 100,"y": 40,"width": 180,"height": 180}}
+  ],
+  "sequences": [
+    {
+      "name": "impulse-and-convergence",
+      "frames": [
+        {"nowUs": 0,"pose": [0.5,-0.25,0.125],"expected": {"sway": [0,0],"velocity": [0,0],"input": [0.53125,-0.25],"steps": 0,"remainder": 0,"lastTimestampUs": 0,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 0,"pose": [-1,1,-1],"expected": {"sway": [0,0],"velocity": [18,-15.0],"input": [-1,1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 0,"settled": false,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 8333,"pose": [-1,1,-1],"expected": {"sway": [0,0],"velocity": [18,-15.0],"input": [-1,1.0],"steps": 0,"remainder": 999960,"lastTimestampUs": 8333,"settled": false,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 8334,"pose": [-1,1,-1],"expected": {"sway": [0.13,-0.10833333333333334],"velocity": [15.6,-13.0],"input": [-1,1.0],"steps": 1,"remainder": 80,"lastTimestampUs": 8334,"settled": false,"uniformBits": {"front-hair": [1065688760,3204028826,1101004800,1009429163],"back-hair": [3213172408,1054727646,1111490560,1007192201],"topwear": [1052728361,3193368303,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 16666,"pose": [1,-1,1],"expected": {"sway": [0.13,-0.10833333333333334],"velocity": [-8.4,11.0],"input": [1,-1.0],"steps": 0,"remainder": 999920,"lastTimestampUs": 16666,"settled": false,"uniformBits": {"front-hair": [1065688760,3204028826,1101004800,1009429163],"back-hair": [3213172408,1054727646,1111490560,1007192201],"topwear": [1052728361,3193368303,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 16667,"pose": [1,-1,1],"expected": {"sway": [0.06803333333333333,-0.027805555555555556],"velocity": [-7.436,9.663333333333334],"input": [1,-1.0],"steps": 1,"remainder": 40,"lastTimestampUs": 16667,"settled": false,"uniformBits": {"front-hair": [1057707279,3187679429,1101004800,1009429163],"back-hair": [3205190927,1038338170,1111490560,1007192201],"topwear": [1044924998,3176966710,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 266666,"pose": [1,-1,1],"expected": {"sway": [-0.07822632315451816,0.10287645636127006],"velocity": [1.0887021187483448,-1.5225929698635592],"input": [1,-1.0],"steps": 29,"remainder": 999920,"lastTimestampUs": 266666,"settled": false,"uniformBits": {"front-hair": [3206559007,1055721217,1101004800,1009429163],"back-hair": [1059075359,3201478884,1111490560,1007192201],"topwear": [3194375261,1045175133,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 516666,"pose": [1,-1,1],"expected": {"sway": [0.009705211257097798,-0.013619214951729922],"velocity": [-0.04501786423746878,0.07317592225497174],"input": [1,-1.0],"steps": 30,"remainder": 999920,"lastTimestampUs": 516666,"settled": false,"uniformBits": {"front-hair": [1033831067,3178956677,1101004800,1009429163],"back-hair": [3181314715,1029645089,1111490560,1007192201],"topwear": [1021612991,3168283144,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 766667,"pose": [1,-1,1],"expected": {"sway": [-0.00035561028029378657,0.0005932704768635751],"velocity": [-0.00826812748982098,0.010063779182507811],"input": [1,-1.0],"steps": 30,"remainder": 999920,"lastTimestampUs": 766667,"settled": false,"uniformBits": {"front-hair": [3141169460,992933484,1101004800,1009429163],"back-hair": [993685812,3139143093,1111490560,1007192201],"topwear": [3129344350,982952328,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 1016667,"pose": [1,-1,1],"expected": {"sway": [-8.041361470484867e-05,9.901073611907213e-05],"velocity": [0.0018286361619007274,-0.002476926740046747],"input": [1,-1.0],"steps": 30,"remainder": 999920,"lastTimestampUs": 1016667,"settled": false,"uniformBits": {"front-hair": [3123225531,971610235,1101004800,1009429163],"back-hair": [975741883,3117392892,1111490560,1007192201],"topwear": [3111283549,961095388,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 1266667,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [0,0],"input": [1,-1.0],"steps": 8,"remainder": 0,"lastTimestampUs": 1266667,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 1516667,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [0,0],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 1516667,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 1766667,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [0,0],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 1766667,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 2016667,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [0,0],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 2016667,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 7000000,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [0,0],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 7000000,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 7000000,"pose": [0.12123456789,0.345678901,-0.1859876543],"expected": {"sway": [0,0],"velocity": [11.10314816236496,-16.148146748542786],"input": [0.07473765313625336,0.3456788957118988],"steps": 0,"remainder": 0,"lastTimestampUs": 7000000,"settled": false,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 7033333,"pose": [0.12123456789,0.345678901,-0.1859876543],"expected": {"sway": [0.20693231943391538,-0.3009572971890745],"velocity": [6.965679255695475,-10.130713305755984],"input": [0.07473765313625336,0.3456788957118988],"steps": 3,"remainder": 999960,"lastTimestampUs": 7033333,"settled": false,"uniformBits": {"front-hair": [1070851601,3215809014,1101004800,1009429163],"back-hair": [3218335249,1067063059,1111490560,1007192201],"topwear": [1058557276,3205842523,1123024896,1023410176],"face": [0,0,0,0]}}}
+      ]
+    },
+    {
+      "name": "pause-and-new-input",
+      "frames": [
+        {"nowUs": 0,"pose": [0,0,0],"expected": {"sway": [0,0],"velocity": [0,0],"input": [0.0,0.0],"steps": 0,"remainder": 0,"lastTimestampUs": 0,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 5000,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [-12.0,12.0],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 5000,"settled": false,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 4000,"pose": [-1,1,-1],"expected": {"sway": [0,0],"velocity": [-12.0,12.0],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 5000,"settled": false,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 1004999,"pose": [1,-1,1],"expected": {"sway": [-0.11306356119751487,0.11306356119751487],"velocity": [1.8460236127198166,-1.8460236127198166],"input": [1,-1.0],"steps": 30,"remainder": 0,"lastTimestampUs": 1004999,"settled": false,"uniformBits": {"front-hair": [3211234782,1057112013,1101004800,1009429163],"back-hair": [1063751134,3202846174,1111490560,1007192201],"topwear": [3198578168,1046499695,1123024896,1023410176],"face": [0,0,0,0]}}},
+        {"nowUs": 2004999,"pose": [-1,1,-1],"expected": {"sway": [0,0],"velocity": [0,0],"input": [-1,1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 2004999,"settled": true,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 4004999,"pose": [1,-1,1],"expected": {"sway": [0,0],"velocity": [-18,18],"input": [1,-1.0],"steps": 0,"remainder": 0,"lastTimestampUs": 4004999,"settled": false,"uniformBits": {"front-hair": [0,0,0,0],"back-hair": [0,0,0,0],"topwear": [0,0,0,0],"face": [0,0,0,0]}}},
+        {"nowUs": 4013333,"pose": [1,-1,1],"expected": {"sway": [-0.13,0.13],"velocity": [-15.6,15.6],"input": [1,-1.0],"steps": 1,"remainder": 80,"lastTimestampUs": 4013333,"settled": false,"uniformBits": {"front-hair": [3213172408,1058390671,1101004800,1009429163],"back-hair": [1065688760,3204783800,1111490560,1007192201],"topwear": [3200212009,1048638915,1123024896,1023410176],"face": [0,0,0,0]}}}
+      ]
+    }
+  ]
+}
