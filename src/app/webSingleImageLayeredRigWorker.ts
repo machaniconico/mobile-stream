@@ -1,3 +1,4 @@
+import type { AnchorEditorDiagnostics, SingleImageManualAnchors } from "../domain/singleImageManualAnchors";
 import { LAYERED_RIG_LAYER_IDS } from "../domain/layeredRigPackageContract";
 import {
   generateLayeredRigFromSingleImage,
@@ -12,6 +13,8 @@ export type SingleImageLayeredRigSynthesisRequest = {
   width: number;
   height: number;
   data: Uint8ClampedArray<ArrayBuffer>;
+  manualAnchors?: SingleImageManualAnchors | null;
+  includeAnchorEditorData?: boolean;
   detectorAnalysis?: AvatarIllustrationLandmarkAnalysis | null;
   mlForegroundMatting?: {
     enabled: true;
@@ -24,6 +27,7 @@ export type SingleImageLayeredRigSynthesisRequest = {
 
 export type SingleImageLayeredRigDiagnostics = {
   grade: "ready" | "review" | "blocked";
+  anchorEditor?: AnchorEditorDiagnostics;
   partCount: number;
   parts?: {
     id: typeof LAYERED_RIG_LAYER_IDS[number];
@@ -59,7 +63,7 @@ export type SingleImageLayeredRigSynthesis =
     };
 
 export async function synthesizeSingleImageLayeredRig(
-  { width, height, data, detectorAnalysis, mlForegroundMatting }: SingleImageLayeredRigSynthesisRequest,
+  { width, height, data, detectorAnalysis, mlForegroundMatting, manualAnchors, includeAnchorEditorData }: SingleImageLayeredRigSynthesisRequest,
   signal?: AbortSignal
 ): Promise<SingleImageLayeredRigSynthesis> {
   signal?.throwIfAborted();
@@ -77,9 +81,12 @@ export async function synthesizeSingleImageLayeredRig(
       mlFallbackReason = "backend-load-failed";
     }
   }
+  let anchorEditor: AnchorEditorDiagnostics | undefined;
   const result = await generateLayeredRigFromSingleImage({ width, height, data }, {
+    manualAnchors, onAnchorDiagnostics: includeAnchorEditorData ? data => { anchorEditor = data; } : undefined,
     detectorAnalysis, segmentationBackend: backend, signal
   });
+  signal?.throwIfAborted();
   const provider = backend?.lastProvider;
   const segmentationBackend = provider ? `ort-${provider}` as const : useMl ? "ort-fallback-rules" : "rules";
   const fallbackReason = mlFallbackReason ?? backend?.lastFallbackReason;
@@ -87,6 +94,7 @@ export async function synthesizeSingleImageLayeredRig(
   const fidelity = result.ok ? result.fidelity : result.diagnostics.fidelity;
   const { segmentation } = result;
   const diagnostics: SingleImageLayeredRigDiagnostics = {
+    ...(anchorEditor && { anchorEditor }),
     grade: result.grade,
     partCount: result.ok ? result.partCount : 0,
     parts: segmentation.ok ? LAYERED_RIG_LAYER_IDS.map(id => {

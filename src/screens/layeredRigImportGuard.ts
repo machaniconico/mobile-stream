@@ -3,6 +3,7 @@ import { updateSource, type SceneDocument, type SceneSource } from "../domain/sc
 /** What a package request saw when it started. A result only applies while all of it still holds. */
 export type LayeredRigImportRequest = {
   requireSelection?: boolean;
+  zipNotice?: boolean;
   sceneId: string;
   sourceId: string;
   packageId: string;
@@ -10,9 +11,12 @@ export type LayeredRigImportRequest = {
 };
 export type LayeredRigImportContext = { scene: SceneDocument; setupLocked: boolean; selectedSourceId?: string };
 
-const isRequestTarget = (source: SceneSource, request: LayeredRigImportRequest) =>
-  source.id === request.sourceId && source.kind === "layered-rig" && !source.locked &&
+export const sameRigTarget = (source: SceneSource, request: LayeredRigImportRequest) =>
+  source.id === request.sourceId && source.kind === "layered-rig" &&
   source.packageId === request.packageId && source.packageHash === request.packageHash;
+
+const isRequestTarget = (source: SceneSource, request: LayeredRigImportRequest) =>
+  !source.locked && sameRigTarget(source, request);
 
 export const canApplyLayeredRigImport = (
   { scene, setupLocked, selectedSourceId }: LayeredRigImportContext,
@@ -54,6 +58,6 @@ export async function runLayeredRigImport<T>({
     const value = await produce();
     if (isCurrent()) settle(value, canApplyLayeredRigImport(context(), request));
   } catch (error) {
-    if (isCurrent()) fail(error);
+    if (isCurrent() && canApplyLayeredRigImport(context(), request)) fail(error);
   }
 }

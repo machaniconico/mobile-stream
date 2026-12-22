@@ -1,7 +1,9 @@
+import { LayeredRigAnchorEditor } from "./LayeredRigAnchorEditor";
 import { readFileSync } from "node:fs";
+import * as React from "react";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LAYERED_RIG_LAYER_IDS, validateLayeredRigPackage } from "../domain/layeredRigPackageContract";
 import type { LayeredRigSecondaryMotion } from "../domain/layeredRigSecondaryMotion";
 import { createDefaultScene, createSource, type SceneDocument, type SceneSource } from "../domain/scene";
@@ -9,6 +11,7 @@ import { portrait } from "../domain/singleImageLayeredRigFixture";
 import { generateLayeredRigFromSingleImage } from "../domain/singleImageLayeredRigGenerator";
 import {
   applyLayeredRigImport,
+  sameRigTarget,
   runLayeredRigImport,
   type LayeredRigImportContext,
   type LayeredRigImportRequest
@@ -25,6 +28,8 @@ import LayeredRigWebGlPreview, {
   type LayeredRigPreviewModel,
   type LayeredRigRenderer
 } from "./LayeredRigWebGlPreview";
+
+vi.mock("react", { spy: true });
 
 const oldHash = "a".repeat(64);
 const next = { packageId: `rig-${"b".repeat(64)}`, packageHash: "b".repeat(64) };
@@ -569,5 +574,257 @@ it.each([undefined, 0, 2])("shows downfit diagnostics only for positive attempts
     expect(html).toContain("<dt>上限に合わせた縮小</dt><dd>2 回</dd>");
   } else {
     expect(html).not.toContain("上限に合わせた縮小");
+  }
+});
+
+
+describe("A2-06 to A2-08 anchor inspector", () => {
+  const props = {
+    preview: { url: "blob:test", width: 512, height: 768 }, automaticAnchors: { mouth: { x: 0.5, y: 0.48 } },
+    value: {}, pending: false, locked: false, onChange: vi.fn(), onRegenerate: vi.fn()
+  };
+  const html = (patch: Partial<Parameters<typeof LayeredRigAnchorEditor>[0]>) =>
+    renderToStaticMarkup(createElement(LayeredRigAnchorEditor, { ...props, ...patch }));
+
+  it("distinguishes placeholders, automatic points and invalid manual pairs", () => {
+    const result = html({ value: { eyeL: { x: 0.3, y: 0.4 }, eyeR: { x: 0.6, y: 0.4 } } });
+    expect(result.match(/aria-invalid="true"/g)).toHaveLength(4);
+    expect(result.match(/aria-describedby="[^"]+-errors"/g)).toHaveLength(4);
+    expect(result.match(/>手動</g)).toHaveLength(2);
+    expect(result).toContain("未検出");
+    expect(result).toContain("自動");
+    expect(result).toContain("50% / 48%");
+    expect(result).toMatch(/disabled="">この位置で再生成/);
+    expect(result).toContain('aria-label="調整する部位"');
+    expect(result.match(/のピン /g)).toHaveLength(4);
+  });
+  it.each([{ locked: true }, { pending: true }])("disables every action %j", patch => {
+    expect(html(patch).match(/disabled=""/g)).toHaveLength(10);
+  });
+  it("retains the session across locks and same-hash apply only while the target matches", () => {
+    const source = rigSource();
+    const scene = { ...createDefaultScene(), sources: [source] };
+    const request = { ...source, sceneId: scene.id, sourceId: source.id, requireSelection: true };
+    expect(sameRigTarget({ ...source, locked: true }, request)).toBe(true);
+    expect(sameRigTarget(applyLayeredRigImport(scene, request, source).sources[0], request)).toBe(true);
+    expect(sameRigTarget({ ...source, ...next }, request)).toBe(false);
+    expect(sameRigTarget({ ...source, packageId: "", packageHash: "" }, request)).toBe(false);
+  });
+  it.each([true, false])("ignores late success or failure after supersession %s", async success => {
+    const source = rigSource();
+    const scene = { ...createDefaultScene(), sources: [source] };
+    const request = { ...source, sceneId: scene.id, sourceId: source.id, requireSelection: true };
+    let current = true;
+    const settle = vi.fn(), fail = vi.fn();
+    let release!: () => void;
+    const task = runLayeredRigImport({
+      request, context: () => ({ scene, selectedSourceId: source.id, setupLocked: false }),
+      isCurrent: () => current, settle, fail,
+      produce: () => new Promise((resolve, reject) => { release = () => success ? resolve(next) : reject(new Error()); })
+    });
+    current = false;
+    release();
+    await task;
+    expect(settle).not.toHaveBeenCalled();
+    expect(fail).not.toHaveBeenCalled();
+  });
+});
+
+describe("anchor editor interactions", () => {
+  function mountEditor() {
+    // The Node suite drives the rendered handlers and layout effects without a browser dependency.
+    const slots: unknown[] = [];
+    const cleanups = new Map<number, () => void>();
+    let layoutEffects: (() => void)[] = [];
+    let cursor = 0;
+    vi.mocked(React.useId).mockReturnValue("anchor-editor");
+    vi.mocked(React.useRef).mockImplementation(initial => {
+      const index = cursor++;
+      slots[index] ??= { current: initial };
+      return slots[index] as { current: unknown };
+    });
+    vi.mocked(React.useState).mockImplementation((initial?: unknown) => {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = initial;
+      return [slots[index], next => { slots[index] = next; }];
+    });
+    vi.mocked(React.useLayoutEffect).mockImplementation((effect, deps) => {
+      const index = cursor++;
+      const previous = slots[index] as typeof deps;
+      if (deps && previous && deps.length === previous.length && deps.every((dep, i) => Object.is(dep, previous[i]))) return;
+      slots[index] = deps;
+      layoutEffects.push(() => {
+        cleanups.get(index)?.();
+        cleanups.delete(index);
+        const cleanup = effect();
+        if (cleanup) cleanups.set(index, cleanup);
+      });
+    });
+
+    const body = { isConnected: true, matches: () => false };
+    const doc = Object.assign(new EventTarget(), { body, activeElement: body as typeof body | null });
+    const win = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+    const image = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) };
+    const regenerate = { disabled: false, ownerDocument: doc, focus: vi.fn() };
+    const props: Parameters<typeof LayeredRigAnchorEditor>[0] = {
+      preview: { url: "blob:test", width: 4096, height: 768 }, automaticAnchors: { mouth: { x: 0.5, y: 0.5 } },
+      value: {}, pending: false, locked: false, onChange: vi.fn(value => { props.value = value; }), onRegenerate: vi.fn()
+    };
+    type NodeProps = {
+      children?: React.ReactNode;
+      className?: string;
+      disabled?: boolean;
+      ref?: { current: unknown };
+      "data-part"?: string;
+      "aria-pressed"?: boolean;
+      onClick?: () => void;
+      onKeyDown?: (event: { key: string; preventDefault: () => void }) => void;
+      onPointerDown?: (event: { pointerId: number; isPrimary: boolean; button: number; clientX: number; clientY: number }) => void;
+      onPointerUp?: NodeProps["onPointerDown"];
+    };
+    function nodes(node: React.ReactNode): React.ReactElement<NodeProps>[] {
+      return React.Children.toArray(node).filter(React.isValidElement<NodeProps>)
+        .flatMap(child => [child, ...nodes(child.props.children)]);
+    }
+    function render(patch: Partial<typeof props> = {}) {
+      Object.assign(props, patch);
+      cursor = 0;
+      layoutEffects = [];
+      const tree = nodes(LayeredRigAnchorEditor(props));
+      const byClass = (className: string) => tree.find(node => node.props.className?.split(" ").includes(className))!.props;
+      const picture = tree.find(node => node.type === "img")!.props;
+      const regenerateButton = byClass("rig-anchor-regenerate");
+      picture.ref!.current = image;
+      regenerate.disabled = !!regenerateButton.disabled;
+      regenerateButton.ref!.current = regenerate;
+      layoutEffects.forEach(run => run());
+      return {
+        picture, live: byClass("rig-anchor-live").children,
+        mouth: tree.find(node => node.props["data-part"] === "mouth")!.props,
+        placeMouth: tree.filter(node => typeof node.props["aria-pressed"] === "boolean")[2].props
+      };
+    }
+    return { doc, win, props, render, regenerate, unmount: () => cleanups.forEach(cleanup => cleanup()) };
+  }
+
+  afterEach(() => {
+    vi.mocked(React.useId).mockReset();
+    vi.mocked(React.useRef).mockReset();
+    vi.mocked(React.useState).mockReset();
+    vi.mocked(React.useLayoutEffect).mockReset();
+    vi.unstubAllGlobals();
+  });
+
+  it("updates the live message after both one-pixel moves on a 4096px image", () => {
+    const { render, props } = mountEditor();
+    const right = { key: "ArrowRight", preventDefault: vi.fn() };
+    render().mouth.onKeyDown!(right);
+    const first = render();
+    first.mouth.onKeyDown!(right);
+    const second = render();
+
+    expect(props.value.mouth?.x).toBe(2050 / 4096);
+    expect(first.live).toBe("口 50.0% / 50.0% (2049, 384 px)");
+    expect(second.live).toBe("口 50.0% / 50.0% (2050, 384 px)");
+  });
+
+  it("updates the live message after each of five one-pixel moves from the center of a 1129px image", () => {
+    const { render, props } = mountEditor();
+    const right = { key: "ArrowRight", preventDefault: vi.fn() };
+    let editor = render({ preview: { ...props.preview, width: 1129 } });
+    const seen = [];
+    for (let step = 0; step < 5; step++) {
+      editor.mouth.onKeyDown!(right);
+      editor = render();
+      seen.push(editor.live);
+    }
+
+    expect(seen).toEqual([
+      "口 50.1% / 50.0% (566, 384 px)",
+      "口 50.2% / 50.0% (567, 384 px)",
+      "口 50.3% / 50.0% (568, 384 px)",
+      "口 50.4% / 50.0% (569, 384 px)",
+      "口 50.4% / 50.0% (570, 384 px)"
+    ]);
+  });
+
+  it("preserves focus on another enabled control when regeneration ends", () => {
+    const { doc, regenerate, render } = mountEditor();
+    render({ pending: true });
+    const otherButton = { isConnected: true, matches: () => false };
+    doc.activeElement = otherButton;
+    render({ pending: false });
+
+    expect(regenerate.focus).not.toHaveBeenCalled();
+    expect(doc.activeElement).toBe(otherButton);
+  });
+
+  it.each([
+    ["the body after the cancel button disappears", undefined],
+    ["absent", null],
+    ["detached", { isConnected: false, matches: () => false }],
+    ["disabled", { isConnected: true, matches: () => true }]
+  ])("returns focus to regeneration when the active element is %s", (_description, activeElement) => {
+    const { doc, regenerate, render } = mountEditor();
+    render({ pending: true });
+    doc.activeElement = activeElement === undefined ? doc.body : activeElement;
+    render({ pending: false });
+
+    expect(regenerate.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["pointerup", "pointercancel"])("discards a placement press after an outside %s", outsideEvent => {
+    const { win, props, render, unmount } = mountEditor();
+    const press = { pointerId: 1, isPrimary: true, button: 0, clientX: 60, clientY: 70 };
+    try {
+      render().placeMouth.onClick!();
+      const { picture } = render();
+      picture.onPointerDown!(press);
+      win.dispatchEvent(Object.assign(new Event(outsideEvent), { pointerId: 1 }));
+
+      // Another press began outside the image and reused the mouse pointer ID.
+      picture.onPointerUp!(press);
+      expect(props.onChange).not.toHaveBeenCalled();
+
+      picture.onPointerDown!(press);
+      picture.onPointerUp!(press);
+      expect(props.onChange).toHaveBeenCalledExactlyOnceWith({ mouth: { x: 0.6, y: 0.7 } });
+    } finally {
+      unmount();
+    }
+  });
+
+  it.each(["mode exit", "unmount"])("removes placement listeners on %s", end => {
+    const { win, render, unmount } = mountEditor();
+    const added = vi.spyOn(win, "addEventListener");
+    const removed = vi.spyOn(win, "removeEventListener");
+    render().placeMouth.onClick!();
+    const { placeMouth } = render();
+    if (end === "mode exit") {
+      placeMouth.onClick!();
+      render();
+    } else unmount();
+
+    expect(added.mock.calls.map(([type]) => type)).toEqual(["pointerup", "pointercancel"]);
+    expect(removed.mock.calls).toEqual(added.mock.calls);
+  });
+});
+
+it("A2-07 discards rejected jobs after a context change even before ticket cleanup", async () => {
+  const source = rigSource();
+  const scene = { ...createDefaultScene(), sources: [source] };
+  const request = { ...source, sceneId: scene.id, sourceId: source.id, requireSelection: true };
+  const context = { scene, selectedSourceId: source.id, setupLocked: false };
+  for (const patch of [{ selectedSourceId: "other" }, { setupLocked: true }, { scene: { ...scene, id: "other" } },
+    { scene: { ...scene, sources: [] } }, { scene: { ...scene, sources: [{ ...source, locked: true }] } },
+    { scene: { ...scene, sources: [{ ...source, ...next }] } }]) {
+    const fail = vi.fn();
+    await runLayeredRigImport({
+      request, context: () => ({ ...context, ...patch }), isCurrent: () => true,
+      produce: async () => { throw new Error("late image failure"); }, settle: vi.fn(), fail
+    });
+    expect(fail).not.toHaveBeenCalled();
   }
 });

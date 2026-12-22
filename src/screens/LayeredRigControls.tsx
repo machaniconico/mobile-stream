@@ -39,7 +39,7 @@ const partNames: Record<Summary["parts"][number]["id"], string> = {
   "eyewhite-L": "左の白目", "eyewhite-R": "右の白目", "irides-L": "左の虹彩", "irides-R": "右の虹彩",
   "eyebrow-L": "左眉", "eyebrow-R": "右眉", "eyelash-L": "左まつ毛", "eyelash-R": "右まつ毛", "front-hair": "前髪"
 };
-const percent = new Intl.NumberFormat("ja-JP", { style: "percent", maximumFractionDigits: 1 });
+export const rigPercent = new Intl.NumberFormat("ja-JP", { style: "percent", maximumFractionDigits: 1 });
 const count = (value: number) => value.toLocaleString("ja-JP");
 
 export function LayeredRigDiagnosticsList({ diagnostics, summary }: {
@@ -73,7 +73,7 @@ export function LayeredRigDiagnosticsList({ diagnostics, summary }: {
             {part && <>
               <div>{part.observedPixels > 0 ? "分離を確認" : part.absentOptional ? "元画像に見つからない任意パーツ" : "画素の割り当てなし"}</div>
               <div>観測 {count(part.observedPixels)} px</div>
-              {!part.absentOptional && <div>確度 {percent.format(part.confidence)}</div>}
+              {!part.absentOptional && <div>確度 {rigPercent.format(part.confidence)}</div>}
               {part.reconstructedPixels !== undefined && <div>補完 {count(part.reconstructedPixels)} px</div>}
             </>}
           </div>
