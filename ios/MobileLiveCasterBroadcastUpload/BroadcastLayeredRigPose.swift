@@ -102,7 +102,9 @@ struct BroadcastLayeredRigFrameUniforms {
     }
 
     // CPU reference for the MSL vertex path, using original bind coordinates for the warp weights.
-    func deform(_ position: SIMD2<Float>, layer: BroadcastLayeredRigLayerUniforms) -> SIMD2<Float> {
+    func deform(
+        _ position: SIMD2<Float>, layer: BroadcastLayeredRigLayerUniforms, sway: SIMD4<Float> = .zero
+    ) -> SIMD2<Float> {
         let expression = layer.expression
         var p = position
         p.y = expression.x + (p.y - expression.x) * expression.y + expression.z
@@ -122,6 +124,11 @@ struct BroadcastLayeredRigFrameUniforms {
         p -= neck
         p = neck + SIMD2(c * p.x - s * p.y, s * p.x + c * p.y)
         p.y += pose.w * layer.motion.z * (1 - smoothstep(neck.y, neck.y + 280, position.y))
+        if sway.x != 0 || sway.y != 0 {
+            let t = min(1, max(0, (position.y - sway.z) * sway.w))
+            let weight = t * t * (3 - 2 * t)
+            p += SIMD2(sway.x, sway.y) * weight
+        }
         return p
     }
 

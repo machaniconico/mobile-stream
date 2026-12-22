@@ -23,6 +23,7 @@ const registrations = [
   ["BroadcastLayeredRigPoseChannel.swift", upload, true, true],
   ["BroadcastLayeredRigMemoryPolicy.swift", upload, false, true],
   ["BroadcastLayeredRigFrameCoordinator.swift", upload, false, true],
+  ["BroadcastLayeredRigSecondaryMotion.swift", upload, false, true],
   ["BroadcastLayeredRigMetalBackend.swift", upload, false, true],
   ["LiveCasterLayeredRigPackageStaging.swift", host, true, false],
   ["LiveCasterLayeredRigBroadcastHandoff.swift", host, true, false]

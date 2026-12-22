@@ -36,10 +36,10 @@ final class BroadcastLayeredRigMetalBackend: BroadcastLayeredRigFrameBackend {
         }
     }
 
-    func render(pose: BroadcastLayeredRigPoseValues, seconds: Double) throws -> CGImage {
+    func render(pose: BroadcastLayeredRigPoseValues, seconds: Double, sway: SIMD2<Double>? = nil) throws -> CGImage {
         let frame: BroadcastLayeredRigFrame?
         do {
-            frame = try renderer.render(pose: Self.pose(from: pose), seconds: seconds)
+            frame = try renderer.render(pose: Self.pose(from: pose), seconds: seconds, sway: sway)
         } catch {
             throw BroadcastLayeredRigFailure(code: Self.failureCode(for: error, phase: .render))
         }

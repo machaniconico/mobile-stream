@@ -25,7 +25,7 @@ internal interface LayeredRigFrameBackend<F : Any> {
     fun load(model: AndroidLayeredRigModel)
 
     /** Returns a new, immutable frame on every call. */
-    fun render(pose: AndroidLayeredRigPose, seconds: Double): F
+    fun render(pose: AndroidLayeredRigPose, seconds: Double, sway: RigSway = RigSway.zero): F
 
     fun destroy()
 }
@@ -34,14 +34,14 @@ internal fun interface LayeredRigFrameBackendFactory<F : Any> {
     fun create(width: Int, height: Int, eglGeneration: Long): LayeredRigFrameBackend<F>
 }
 
-/** Published frame plus the slot token it was rendered for. Read through one volatile field only. */
+/** Published frame plus the source token it was rendered for. Read through one volatile field only. */
 internal class LayeredRigPublishedFrame<F : Any>(val token: Long, val frame: F)
 
 internal class LayeredRigFrameSource<F : Any> internal constructor(
     private val coordinator: AndroidLayeredRigFrameCoordinator<F>,
     private val token: Long,
 ) {
-    /** Lock-free and non-blocking: a single volatile read. Null once the slot is replaced, failed or released. */
+    /** Lock-free and non-blocking: a single volatile read. Null once the source is replaced, failed or released. */
     fun latestFrame(): F? = coordinator.publishedFrame()?.takeIf { it.token == token }?.frame
 }
 
@@ -72,10 +72,20 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
     private val discardFrame: (F) -> Unit = {},
     private val lock: Any = Any(),
     private val beforePass: () -> Unit = {},
+    private val nowUs: () -> Long = { nowMs() * 1_000L },
 ) {
-    private class Slot(val token: Long, val binding: LayeredRigBinding) {
+    private class Slot(
+        val token: Long,
+        val binding: LayeredRigBinding,
+        var sourceId: String?,
+        var renderToken: Long,
+    ) {
         var model: AndroidLayeredRigModel? = null
         var pendingPose: AndroidLayeredRigPose? = null
+        var continuationPose: AndroidLayeredRigPose? = null
+        var motion = AndroidLayeredRigSecondaryMotion()
+        var motionEglGeneration = 0L
+        var hasCanvasRequest = false
         var failedAtMs: Long? = null
         var firstFramePublished = false
 
@@ -85,8 +95,8 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
 
     private class Schedule(val generation: Long, val delayMs: Long, val delayedAfterRenderMs: Long? = null)
 
-    /** Identity of one worker pass: release generation, slot token and failure attempt it was started for. */
-    private class Pass(val generation: Long, val token: Long, val attempt: Long)
+    /** The render token tracks source changes independently of the load and failure attempt. */
+    private class Pass(val generation: Long, val token: Long, val attempt: Long, val renderToken: Long)
 
     @Volatile
     private var listener: (() -> Unit)? = null
@@ -108,6 +118,7 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
     private var slot: Slot? = null
     private var retired = false
     private var nextToken = 0L
+    private var nextRenderToken = 0L
     private var scheduled = false
 
     /** The pass running on the worker. Requests for its slot made meanwhile are scheduled by [finishPass]. */
@@ -133,11 +144,11 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         this.listener = listener
     }
 
-    fun modelFor(binding: LayeredRigBinding): AndroidLayeredRigModel? {
+    fun modelFor(binding: LayeredRigBinding, sourceId: String? = null): AndroidLayeredRigModel? {
         val schedule: Schedule
         synchronized(lock) {
             if (retired) return null
-            val current = slotFor(binding)
+            val current = slotFor(binding, sourceId)
             current.model?.let { return it }
             if (!admit(current) || scheduled || isRunning(current)) return null
             scheduled = true
@@ -147,13 +158,16 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         return null
     }
 
-    fun submit(binding: LayeredRigBinding, pose: AndroidLayeredRigPose): LayeredRigFrameSource<F> {
+    fun submit(
+        binding: LayeredRigBinding, pose: AndroidLayeredRigPose, sourceId: String? = null,
+    ): LayeredRigFrameSource<F> {
         val token: Long
         var schedule: Schedule? = null
         synchronized(lock) {
             if (retired) return LayeredRigFrameSource(this, 0L)
-            val current = slotFor(binding)
-            token = current.token
+            val current = slotFor(binding, sourceId)
+            current.hasCanvasRequest = true
+            token = current.renderToken
             if (admit(current)) {
                 if (current.pendingPose != null) coalescedPoseCount += 1
                 current.pendingPose = pose
@@ -167,6 +181,23 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         }
         schedule?.let(::enqueue)
         return LayeredRigFrameSource(this, token)
+    }
+
+    fun clearCanvasSource() {
+        synchronized(lock) {
+            if (slot?.hasCanvasRequest != true) return
+            slot = null
+            slotToken = 0L
+            published = null
+            status = "idle"
+            failureCode = "none"
+        }
+    }
+
+    fun canvasSnapshot(binding: LayeredRigBinding, sourceId: String): F? = synchronized(lock) {
+        val current = slot ?: return null
+        if (current.binding != binding || current.sourceId != sourceId) return null
+        published?.takeIf { it.token == current.renderToken }?.frame
     }
 
     fun notifyEglContextLost() {
@@ -188,7 +219,7 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
             status = status,
             failureCode = failureCode,
             modelLoaded = current?.model != null,
-            framePublished = current != null && published?.token == current.token,
+            framePublished = current != null && published?.token == current.renderToken,
             loadAttemptCount = loadAttemptCount,
             renderAttemptCount = renderAttemptCount,
             renderSuccessCount = renderSuccessCount,
@@ -227,10 +258,24 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
 
     // ---- lock helpers -------------------------------------------------------------------------
 
-    private fun slotFor(binding: LayeredRigBinding): Slot {
-        slot?.takeIf { it.binding == binding }?.let { return it }
+    private fun slotFor(binding: LayeredRigBinding, sourceId: String?): Slot {
+        val previous = slot?.takeIf { it.binding == binding }
+        if (previous != null) {
+            if (previous.sourceId != sourceId) {
+                previous.sourceId = sourceId
+                previous.renderToken = ++nextRenderToken
+                previous.pendingPose = null
+                previous.continuationPose = null
+                previous.motion = AndroidLayeredRigSecondaryMotion()
+                previous.motionEglGeneration = 0L
+                previous.hasCanvasRequest = false
+                previous.firstFramePublished = false
+                published = null
+            }
+            return previous
+        }
         nextToken += 1
-        val created = Slot(nextToken, binding)
+        val created = Slot(nextToken, binding, sourceId, ++nextRenderToken)
         slot = created
         slotToken = created.token
         published = null
@@ -254,9 +299,11 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         val transition = status != "failed"
         current.model = null
         current.pendingPose = null
+        current.continuationPose = null
+        current.motion = AndroidLayeredRigSecondaryMotion()
         current.failedAtMs = nowMs()
         current.attempt += 1
-        if (published?.token == current.token) published = null
+        if (published?.token == current.renderToken) published = null
         status = "failed"
         failureCode = code
         return transition
@@ -279,6 +326,8 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         slot?.takeIf {
             generation == pass.generation && it.token == pass.token && it.attempt == pass.attempt && it.failedAtMs == null
         }
+
+    private fun isCurrentRender(pass: Pass): Slot? = isCurrent(pass)?.takeIf { it.renderToken == pass.renderToken }
 
     // ---- worker -------------------------------------------------------------------------------
 
@@ -311,10 +360,10 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
             scheduled = false
             val current = slot ?: return
             if (current.failedAtMs != null) return
-            pass = Pass(schedule.generation, current.token, current.attempt)
+            pass = Pass(schedule.generation, current.token, current.attempt, current.renderToken)
             binding = current.binding
             model = current.model
-            pose = current.pendingPose
+            pose = current.pendingPose ?: current.continuationPose
             current.pendingPose = null
             if (model == null) loadAttemptCount += 1
             passEglGeneration = eglGeneration
@@ -332,12 +381,12 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         }
     }
 
-    /** Schedules the follow-up for poses submitted while this pass ran, honouring the minimum render interval. */
+    /** Schedules a new pose or remaining sway at the existing minimum render interval. */
     private fun finishPass(pass: Pass) {
         val schedule = synchronized(lock) {
             if (running === pass) running = null
             val current = isCurrent(pass) ?: return
-            if (current.pendingPose == null || scheduled) return
+            if ((current.pendingPose == null && current.continuationPose == null) || scheduled) return
             scheduled = true
             scheduleRender()
         }
@@ -385,6 +434,7 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         pose: AndroidLayeredRigPose,
         delayedAfterRenderMs: Long?,
     ) {
+        synchronized(lock) { if (isCurrentRender(pass) == null) return }
         var frameEglGeneration = 0L
         try {
             var current = backend
@@ -394,7 +444,7 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
             }
             if (current == null) {
                 val created = synchronized(lock) {
-                    if (isCurrent(pass) == null) return
+                    if (isCurrentRender(pass) == null) return
                     eglGeneration += 1
                     eglGeneration
                 }
@@ -411,9 +461,10 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
                 current.load(model)
                 backendModel = model
             }
-            val start = nowMs()
-            synchronized(lock) {
-                val slot = isCurrent(pass) ?: return
+            val timestampUs = nowUs()
+            val start = timestampUs / 1_000L
+            val motion = synchronized(lock) {
+                val slot = isCurrentRender(pass) ?: return
                 val previousStart = lastRenderStartMs
                 // A positive executor delay already enforces the interval for the draw it was calculated from.
                 // Zero-delay model loads carry no such guarantee, even if a pose joins before they run.
@@ -425,9 +476,11 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
                 }
                 lastRenderStartMs = start
                 renderAttemptCount += 1
+                if (slot.motionEglGeneration == frameEglGeneration) slot.motion else AndroidLayeredRigSecondaryMotion()
             }
-            val frame = current.render(pose, start / 1000.0)
-            publishOrDiscard(pass, frame, frameEglGeneration)
+            val nextMotion = motion.advance(pose, timestampUs.toDouble())
+            val frame = current.render(pose, start / 1000.0, nextMotion.sway)
+            publishOrDiscard(pass, frame, frameEglGeneration, pose, nextMotion)
         } catch (error: Throwable) {
             destroyBackend()
             val code = (error as? LayeredRigGpuException)?.code ?: "E_RIG_GPU_FAILED"
@@ -435,12 +488,18 @@ internal class AndroidLayeredRigFrameCoordinator<F : Any>(
         }
     }
 
-    private fun publishOrDiscard(pass: Pass, frame: F, frameEglGeneration: Long) {
+    private fun publishOrDiscard(
+        pass: Pass, frame: F, frameEglGeneration: Long, pose: AndroidLayeredRigPose,
+        motion: AndroidLayeredRigSecondaryMotion,
+    ) {
         var notify = false
         val stale = synchronized(lock) {
-            val current = isCurrent(pass)
+            val current = isCurrentRender(pass)
             if (current != null && eglGeneration == frameEglGeneration) {
-                published = LayeredRigPublishedFrame(pass.token, frame)
+                current.motion = motion
+                current.motionEglGeneration = frameEglGeneration
+                current.continuationPose = pose.takeUnless { motion.settled }
+                published = LayeredRigPublishedFrame(pass.renderToken, frame)
                 renderSuccessCount += 1
                 status = "ready"
                 if (!current.firstFramePublished) {

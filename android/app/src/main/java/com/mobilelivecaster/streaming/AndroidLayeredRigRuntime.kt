@@ -46,14 +46,22 @@ internal object AndroidLayeredRigRuntime {
         this.listener = listener
     }
 
-    fun modelFor(context: Context, binding: LayeredRigBinding): AndroidLayeredRigModel? =
-        coordinator().modelFor(binding)
+    fun modelFor(context: Context, binding: LayeredRigBinding, sourceId: String): AndroidLayeredRigModel? =
+        coordinator().modelFor(binding, sourceId)
 
     fun canvasFrameSource(
         context: Context,
         binding: LayeredRigBinding,
         pose: AndroidLayeredRigPose,
-    ): LayeredRigFrameSource<Bitmap> = coordinator().submit(binding, pose)
+        sourceId: String,
+    ): LayeredRigFrameSource<Bitmap> = coordinator().submit(binding, pose, sourceId)
+
+    fun clearCanvasSource() {
+        coordinator?.clearCanvasSource()
+    }
+
+    fun canvasSnapshot(binding: LayeredRigBinding, sourceId: String): Bitmap? =
+        coordinator?.canvasSnapshot(binding, sourceId)
 
     /** The session a new RootEncoder filter belongs to; pass it back to [reportRootEncoderGpuState]. */
     fun rootEncoderGpuSession(): Long = gpuSession
@@ -86,6 +94,8 @@ internal object AndroidLayeredRigRuntime {
     fun filterGl(): LayeredRigGl = filterGlOverride ?: AndroidLayeredRigGl
 
     fun nowMs(): Long = clockOverride?.invoke() ?: SystemClock.elapsedRealtime()
+
+    fun nowUs(): Long = clockOverride?.invoke()?.times(1_000L) ?: SystemClock.elapsedRealtimeNanos() / 1_000L
 
     fun release() {
         val worker = synchronized(lock) {
@@ -142,6 +152,7 @@ internal object AndroidLayeredRigRuntime {
                 discardFrame = { frame -> frame.recycle() },
                 lock = lock,
                 beforePass = ::destroyReleasedBackends,
+                nowUs = ::nowUs,
             ).also { created ->
                 created.setFrameReadyListener(::notifyListener)
                 coordinator = created

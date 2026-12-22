@@ -7,6 +7,7 @@ import android.opengl.GLES30 as GL
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.CRC32
 import java.util.zip.DeflaterOutputStream
 import org.junit.Assert.assertArrayEquals
@@ -108,8 +109,128 @@ class AndroidLayeredRigGlesDeviceTest {
         }
     }
 
-    private fun render(renderer: AndroidLayeredRigGlesRenderer, pose: AndroidLayeredRigPose, seconds: Double = 0.0): ByteArray {
-        checkNotNull(renderer.draw(pose, seconds))
+    @Test
+    fun swayPixelsMoveAndTheFinalZeroFrameMatchesStaticPixelsExactly() = withGles3 {
+        val model = syntheticModel(withSwayArt = true)
+        val renderer = AndroidLayeredRigGlesRenderer()
+        renderer.load(model, SIZE, SIZE)
+        try {
+            val pose = AndroidLayeredRigPose(headYaw = 0.8f, headPitch = -0.3f, headRoll = -0.75f,
+                eyeBlinkL = 0.9f, mouthOpen = 0.7f, breath = 1f)
+            val base = render(renderer, pose, 1.2)
+            val moving = render(renderer, pose, 1.2, RigSway(1.0, -1.0))
+            assertFalse(base.contentEquals(moving))
+            assertPixel(base, 220, 170, 170, 90, 40, 255)
+            assertPixel(moving, 220, 170, 170, 90, 40, 255)
+            for (zero in listOf(RigSway.zero, RigSway(-0.0, -0.0), RigSway(Double.NaN, 1.0))) {
+                assertArrayEquals(base, render(renderer, pose, 1.2, zero))
+            }
+            assertEquals(GL.GL_NO_ERROR, GL.glGetError())
+        } finally {
+            renderer.release()
+        }
+    }
+
+    @Test
+    fun transformFeedbackMatchesCpuSwayAtRootsMidpointsAndTips() = withGles3 {
+        val model = syntheticModel()
+        val pose = AndroidLayeredRigPose(headYaw = -0.6f, headPitch = 0.7f, headRoll = 0.8f, breath = 1f)
+        val sway = RigSway(0.875, -0.72)
+        val vertex = AndroidLayeredRigGlesRenderer.vertexSource
+            .replace("out vec2 texCoord;", "out vec2 texCoord;\nout vec2 bindPixels;")
+            .replace("texCoord = uv;", "texCoord = uv;\n    bindPixels = p;")
+        val program = transformFeedbackProgram(vertex)
+        val buffers = IntArray(2)
+        GL.glGenBuffers(2, buffers, 0)
+        val vao = IntArray(1)
+        GL.glGenVertexArrays(1, vao, 0)
+        try {
+            GL.glUseProgram(program)
+            GL.glBindVertexArray(vao[0])
+            GL.glEnableVertexAttribArray(0)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, buffers[0])
+            GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, false, 0, 0)
+            GL.glBindBuffer(GL.GL_TRANSFORM_FEEDBACK_BUFFER, buffers[1])
+            GL.glBufferData(GL.GL_TRANSFORM_FEEDBACK_BUFFER, 24, null, GL.GL_STREAM_READ)
+            GL.glBindBufferBase(GL.GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1])
+            GL.glEnable(GL.GL_RASTERIZER_DISCARD)
+            fun location(name: String) = GL.glGetUniformLocation(program, name)
+            GL.glUniform4f(location("frame"), 0f, 0f, 768f, 768f)
+            GL.glUniform2f(location("face"), model.anchors.face.x, model.anchors.face.y)
+            GL.glUniform2f(location("neck"), model.anchors.neck.x, model.anchors.neck.y)
+            GL.glUniform3f(location("pose"), pose.headYaw, pose.headPitch, pose.rollRadians)
+            GL.glUniform1f(location("breathe"), pose.breathingOffset(1.2))
+            for ((id, depth) in listOf("front-hair" to 0.0, "back-hair" to 1.0, "topwear" to 1.0, "face" to 0.0)) {
+                val original = model.layers.first { it.id == id }
+                val rect = if (id == "topwear") RigRect(240, 346, 160, 12) else RigRect(240, 100, 160, 96)
+                val layer = original.copy(rect = rect, motion = original.motion.copy(depth = depth.toFloat()), swayDepth = depth)
+                val (dx, dy, rootY, invSpan) = computeRigLayerSway(id, depth, rect, model.anchors.swayNeckY, sway)
+                val sampleRoot = if (id == "topwear") 350f else rect.y.toFloat()
+                val sampleSpan = if (id == "topwear") 32f else rect.height.toFloat()
+                val points = listOf(RigPoint(280f, sampleRoot), RigPoint(300f, sampleRoot + sampleSpan / 2),
+                    RigPoint(320f, sampleRoot + sampleSpan))
+                val data = ByteBuffer.allocateDirect(24).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                for ((x, y) in points) data.put(x).put(y)
+                data.rewind()
+                GL.glBufferData(GL.GL_ARRAY_BUFFER, 24, data, GL.GL_STREAM_DRAW)
+                val expression = pose.expression(layer.motion, model.anchors)
+                GL.glUniform4f(location("expression"), expression.pivot, expression.scale, expression.drop, expression.opacity)
+                GL.glUniform3f(location("layer"), layer.motion.headWeight, layer.motion.depth, layer.motion.followsBreath)
+                GL.glUniform4f(location("sway"), dx, dy, rootY, invSpan)
+                GL.glBeginTransformFeedback(GL.GL_POINTS)
+                GL.glDrawArrays(GL.GL_POINTS, 0, 3)
+                GL.glEndTransformFeedback()
+                val output = (GL.glMapBufferRange(GL.GL_TRANSFORM_FEEDBACK_BUFFER, 0, 24, GL.GL_MAP_READ_BIT) as ByteBuffer)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                for ((i, position) in points.withIndex()) {
+                    val expected = deformRigVertex(position, layer, model.anchors, pose, 1.2, sway)
+                    assertEquals("$id sample $i X", expected.x, output.get(), 0.001f)
+                    assertEquals("$id sample $i Y", expected.y, output.get(), 0.001f)
+                }
+                assertTrue(GL.glUnmapBuffer(GL.GL_TRANSFORM_FEEDBACK_BUFFER))
+                assertEquals(GL.GL_NO_ERROR, GL.glGetError())
+            }
+        } finally {
+            GL.glDisable(GL.GL_RASTERIZER_DISCARD)
+            GL.glBindVertexArray(0)
+            GL.glBindBufferBase(GL.GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0)
+            GL.glUseProgram(0)
+            GL.glDeleteVertexArrays(1, vao, 0)
+            GL.glDeleteBuffers(2, buffers, 0)
+            GL.glDeleteProgram(program)
+        }
+    }
+
+    private fun transformFeedbackProgram(vertex: String): Int {
+        fun compile(type: Int, source: String): Int {
+            val shader = GL.glCreateShader(type)
+            GL.glShaderSource(shader, source)
+            GL.glCompileShader(shader)
+            val status = IntArray(1)
+            GL.glGetShaderiv(shader, GL.GL_COMPILE_STATUS, status, 0)
+            check(status[0] == GL.GL_TRUE) { GL.glGetShaderInfoLog(shader) }
+            return shader
+        }
+        val vert = compile(GL.GL_VERTEX_SHADER, vertex)
+        val frag = compile(GL.GL_FRAGMENT_SHADER, AndroidLayeredRigGlesRenderer.fragmentSource)
+        val program = GL.glCreateProgram()
+        GL.glAttachShader(program, vert)
+        GL.glAttachShader(program, frag)
+        GL.glDeleteShader(vert)
+        GL.glDeleteShader(frag)
+        GL.glTransformFeedbackVaryings(program, arrayOf("bindPixels"), GL.GL_INTERLEAVED_ATTRIBS)
+        GL.glLinkProgram(program)
+        val status = IntArray(1)
+        GL.glGetProgramiv(program, GL.GL_LINK_STATUS, status, 0)
+        check(status[0] == GL.GL_TRUE) { GL.glGetProgramInfoLog(program) }
+        return program
+    }
+
+    private fun render(
+        renderer: AndroidLayeredRigGlesRenderer, pose: AndroidLayeredRigPose,
+        seconds: Double = 0.0, sway: RigSway = RigSway.zero,
+    ): ByteArray {
+        checkNotNull(renderer.draw(pose, seconds, sway))
         return checkNotNull(renderer.readRgbaTopDown())
     }
 
@@ -164,7 +285,7 @@ class AndroidLayeredRigGlesDeviceTest {
         }
     }
 
-    private fun syntheticModel(): AndroidLayeredRigModel {
+    private fun syntheticModel(withSwayArt: Boolean = false): AndroidLayeredRigModel {
         val ids = LAYERED_RIG_LAYER_IDS
         val textures = mutableMapOf<String, ByteArray>()
         val empty = png(1, 1) { byteArrayOf(0, 0, 0, 0) }
@@ -179,6 +300,7 @@ class AndroidLayeredRigGlesDeviceTest {
                 "eyewhite-L" -> RigRect(97, 160, 32, 32)
                 "eyewhite-R" -> RigRect(240, 160, 32, 32)
                 "mouth" -> RigRect(160, 256, 32, 32)
+                "front-hair" -> if (withSwayArt) RigRect(400, 248, 96, 128) else RigRect(0, 0, 1, 1)
                 else -> RigRect(0, 0, 1, 1)
             }
             val texture = "$id.png"
@@ -193,6 +315,7 @@ class AndroidLayeredRigGlesDeviceTest {
                 }
                 "eyewhite-R" -> png(width, height) { byteArrayOf(20, 40, 240.toByte(), 255.toByte()) }
                 "mouth" -> png(width, height) { byteArrayOf(30, 200.toByte(), 70, 255.toByte()) }
+                "front-hair" -> if (withSwayArt) png(width, height) { byteArrayOf(170.toByte(), 90, 40, 255.toByte()) } else empty
                 else -> empty
             }
             """

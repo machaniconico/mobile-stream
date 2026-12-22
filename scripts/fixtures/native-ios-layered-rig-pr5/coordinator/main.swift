@@ -3,7 +3,7 @@ import CoreGraphics
 
 // Behavioral harness for SPEC section 7.7 (memory policy, frame coordinator, placement).
 // Each case prints exactly one line: `PASS <id>` or `FAIL <id> <detail>`.
-// Input: argv[1] = path to a context JSON written by the Node test.
+// Inputs: context JSON written by the Node test and shared secondary motion vectors.
 
 typealias Pose = BroadcastLayeredRigPoseValues
 typealias Binding = BroadcastLayeredRigBinding
@@ -15,6 +15,7 @@ typealias Failure = BroadcastLayeredRigFailure
 typealias Tracker = BroadcastLayeredRigMemoryTierTracker
 typealias Tier = BroadcastLayeredRigMemoryTier
 typealias PublishedFrame = BroadcastLayeredRigPublishedFrame
+typealias SecondaryMotion = BroadcastLayeredRigSecondaryMotion
 
 struct Fail: Error { let message: String }
 struct Boom: Error {}
@@ -41,10 +42,10 @@ func report(_ id: String, _ body: () throws -> Void) {
 
 // MARK: - context
 
-guard CommandLine.arguments.count >= 2,
+guard CommandLine.arguments.count == 3,
       let contextData = FileManager.default.contents(atPath: CommandLine.arguments[1]),
       let context = (try? JSONSerialization.jsonObject(with: contextData)) as? [String: Any] else {
-    FileHandle.standardError.write(Data("usage: coordinator-harness <context.json>\n".utf8))
+    FileHandle.standardError.write(Data("usage: coordinator-harness <context.json> <motion-vectors.json>\n".utf8))
     exit(2)
 }
 
@@ -105,6 +106,7 @@ final class Rig {
     var renderStarts: [UInt64] = []
     var renderPoses: [Pose] = []
     var renderSeconds: [Double] = []
+    var renderSways: [SIMD2<Double>?] = []
     var rendersAtResize: [Int] = []
     var loadDirectories: [String] = []
     var availableCalls = 0
@@ -258,13 +260,14 @@ final class FakeBackend: BroadcastLayeredRigFrameBackend {
         rig.hook("resize")
     }
 
-    func render(pose: Pose, seconds: Double) throws -> CGImage {
+    func render(pose: Pose, seconds: Double, sway: SIMD2<Double>?) throws -> CGImage {
         let start = rig.now
         let delay: Double = rig.locked {
             rig.ops.append("render")
             rig.renderStarts.append(start)
             rig.renderPoses.append(pose)
             rig.renderSeconds.append(seconds)
+            rig.renderSways.append(sway)
             rig.inFlightRenders += 1
             rig.maxInFlightRenders = max(rig.maxInFlightRenders, rig.inFlightRenders)
             return rig.renderDelayMs
@@ -963,22 +966,56 @@ report("SW-F22") {
     try check(evString(coordinator, "layeredRigFailureCode") == "E_RIG_GPU_UNSUPPORTED", "code \(String(describing: evString(coordinator, "layeredRigFailureCode")))")
 }
 
-report("SW-F23") {
+func verifyRenderFailureBackoff(changeSource: Bool) throws {
     let rig = Rig()
     rig.renderError = Boom()
     let coordinator = makeCoordinator(rig)
     coordinator.activate(binding: bindingA, sourceID: sourceID)
+    if changeSource {
+        rig.setHook("render") {
+            rig.setHook("render", nil)
+            coordinator.activate(binding: bindingA, sourceID: "second")
+        }
+    }
     _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
     rig.advance(0)
+    try check(coordinator.evidence().status == "failed", "the binding lost the render failure")
     try check(evString(coordinator, "layeredRigFailureCode") == "E_RIG_GPU_FAILED", "code \(String(describing: evString(coordinator, "layeredRigFailureCode")))")
     try check(rig.count("release") == 1, "release count \(rig.count("release"))")
     try check(rig.count("makeBackend") == 1, "backends \(rig.count("makeBackend"))")
     rig.renderError = nil
-    rig.advance(3_000)
+    rig.advance(2_999)
+    _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
+    rig.advance(0)
+    try check(rig.count("makeBackend") == 1, "retried before 3,000 ms from the render failure")
+    rig.advance(1)
     _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
     rig.advance(0)
     try check(rig.count("makeBackend") == 2, "no new backend after the retry delay, backends=\(rig.count("makeBackend"))")
     try check(rig.countPrefix("load") == 2, "the new backend was not loaded")
+}
+
+report("SW-F23") {
+    try verifyRenderFailureBackoff(changeSource: false)
+    try verifyRenderFailureBackoff(changeSource: true)
+
+    let rig = Rig()
+    rig.renderError = Boom()
+    let coordinator = makeCoordinator(rig)
+    coordinator.activate(binding: bindingA, sourceID: sourceID)
+    rig.setHook("render") {
+        rig.setHook("render", nil)
+        coordinator.activate(binding: bindingB, sourceID: sourceID)
+        coordinator.activate(binding: bindingA, sourceID: "second")
+    }
+    _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
+    rig.advance(0)
+    try check(coordinator.evidence().failureCode == "none", "a stale failure reached the reactivated binding")
+    try check(coordinator.evidence().staleDiscardCount == 1, "the stale failure was not discarded")
+    rig.renderError = nil
+    _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
+    rig.advance(66)
+    try check(coordinator.frame(for: bindingA, fallbackPose: fallbackPose) != nil, "the reactivated binding did not publish")
 }
 
 report("SW-F24") {
@@ -1328,6 +1365,331 @@ report("SW-F41") {
     try check(empty == nil, "0x100 gave \(String(describing: empty))")
     let notANumber = BroadcastLayeredRigPlacement.containRect(sourceWidth: 384, sourceHeight: 384, in: rect(0, 0, .nan, 100))
     try check(notANumber == nil, "NaN width gave \(String(describing: notANumber))")
+}
+
+struct SharedMotionVectors: Decodable {
+    struct Layer: Decodable {
+        struct Rect: Decodable {
+            let y: Int
+            let height: Int
+        }
+        let id: String
+        let depth: Double
+        let rect: Rect
+    }
+    struct Sequence: Decodable {
+        struct Frame: Decodable {
+            struct Expected: Decodable {
+                let sway: [Double]
+                let velocity: [Double]
+                let input: [Double]
+                let lastTimestampUs: Double?
+                let remainder: Int
+                let steps: Int
+                let settled: Bool
+                let uniformBits: [String: [UInt32]]
+            }
+            let nowUs: Double
+            let pose: [Double]
+            let expected: Expected
+        }
+        let name: String
+        let frames: [Frame]
+    }
+    let neck: [Double]
+    let sequences: [Sequence]
+    let layers: [Layer]
+}
+
+func advance(_ state: SecondaryMotion, _ nowUs: Double, _ head: SIMD3<Double> = .zero) -> SecondaryMotion {
+    state.advanced(yaw: head.x, pitch: head.y, roll: head.z, nowUs: nowUs)
+}
+
+func positiveZero(_ state: SecondaryMotion) -> Bool {
+    state.settled && state.remainder == 0 &&
+        [state.sway.x, state.sway.y, state.velocity.x, state.velocity.y].allSatisfy { $0.bitPattern == 0 }
+}
+
+report("SW-S1") {
+    let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+    let vectors = try JSONDecoder().decode(SharedMotionVectors.self, from: data)
+    for sequence in vectors.sequences {
+        var state = SecondaryMotion()
+        for frame in sequence.frames {
+            state = advance(state, frame.nowUs, SIMD3(frame.pose[0], frame.pose[1], frame.pose[2]))
+            let expected = frame.expected
+            let context = "\(sequence.name) at \(frame.nowUs) µs"
+            for (actual, values) in [(state.sway, expected.sway), (state.velocity, expected.velocity), (state.input, expected.input)] {
+                try check(abs(actual.x - values[0]) <= 1e-9 && abs(actual.y - values[1]) <= 1e-9, context)
+            }
+            try check(state.lastTimestampUs == expected.lastTimestampUs && state.remainder == expected.remainder, context)
+            try check(state.steps == expected.steps && state.settled == expected.settled, context)
+            if expected.settled { try check(positiveZero(state), context) }
+            for layer in vectors.layers {
+                let uniform = SecondaryMotion.layerUniform(
+                    id: layer.id, depth: layer.depth, rectY: layer.rect.y, rectHeight: layer.rect.height,
+                    neckY: vectors.neck[1], sway: state.sway
+                )
+                let bits = [uniform.x, uniform.y, uniform.z, uniform.w].map(\.bitPattern)
+                try check(bits == expected.uniformBits[layer.id], "\(context), layer \(layer.id)")
+            }
+        }
+    }
+}
+
+report("SW-S2") {
+    let neutral = advance(SecondaryMotion(), 0)
+    let head = SIMD3<Double>(1, -1, 0)
+    let active = advance(neutral, 0, head)
+    try check(active.velocity == SIMD2(-12, 12) && active.sway == .zero && active.steps == 0)
+    try check(advance(active, 0, head) == active)
+    for invalid: Double in [-1, .nan, .infinity, -.infinity, 0.5, 9_007_199_254_740_992] {
+        try check(advance(active, invalid) == active)
+    }
+    try check(advance(advance(active, 1, head), 0) == advance(active, 1, head))
+    try check(advance(SecondaryMotion(), 0, SIMD3(.nan, .infinity, -.infinity)).input == .zero)
+    let clamped = advance(SecondaryMotion(), 0, SIMD3(2, -2, 2))
+    try check(clamped.input == SIMD2(1, -1))
+    try check(advance(clamped, 0, -head).velocity == SIMD2(18, -18))
+    let beforeStep = advance(active, 8_333, head)
+    try check(beforeStep.steps == 0 && beforeStep.remainder == 999_960)
+    let afterStep = advance(beforeStep, 8_334)
+    try check(afterStep.steps == 1 && afterStep.remainder == 80)
+    try check(abs(afterStep.velocity.x - 1.6) <= 1e-9 && abs(afterStep.sway.x + 0.08666666666666667) <= 1e-9)
+    for (elapsed, steps, remainder) in [(249_999.0, 29, 999_880), (250_000, 30, 0), (250_001, 30, 0), (999_999, 30, 0)] {
+        let result = advance(active, elapsed, head)
+        try check(result.steps == steps && result.remainder == remainder && !result.settled)
+    }
+    for elapsed: Double in [1_000_000, 1_000_001] {
+        let result = advance(active, elapsed, -head)
+        try check(positiveZero(result) && result.input == SIMD2(-1, 1) && result.lastTimestampUs == elapsed)
+    }
+    var corrupt = active
+    corrupt.sway.y = .nan
+    try check(positiveZero(advance(corrupt, 8_334, head)))
+    var limit = active
+    limit.sway = SIMD2(0.99, -0.99)
+    limit.velocity = SIMD2(18, -18)
+    let outward = advance(limit, 8_334, head)
+    try check(outward.sway == SIMD2(1, -1) && outward.velocity == .zero)
+    limit = outward
+    limit.velocity = SIMD2(-1, 1)
+    let inward = advance(limit, 16_667, head)
+    try check(abs(inward.sway.x - 0.9827777777777778) <= 1e-9 && inward.sway.x == -inward.sway.y)
+    try check(abs(inward.velocity.x + 2.066666666666667) <= 1e-9 && inward.velocity.x == -inward.velocity.y)
+    for (position, speed, settled) in [(0.00009999999, 0.00099999999, true), (0.0001, 0.001, true),
+                                        (0.00010000001, 0.001, false), (0.0001, 0.00100000001, false)] {
+        let h = 1.0 / 120
+        let prePosition = position - speed * h
+        let preSpeed = (speed + 144 * prePosition * h) / (1 - 16 * h)
+        var probe = neutral
+        probe.settled = false
+        probe.sway = SIMD2(prePosition, -prePosition)
+        probe.velocity = SIMD2(preSpeed, -preSpeed)
+        let result = advance(probe, 8_334)
+        try check(result.settled == settled, "threshold: \(position), \(speed)")
+        if settled { try check(positiveZero(result)) }
+    }
+}
+
+report("SW-S3") {
+    let inputs: [Double: SIMD3<Double>] = [
+        0: SIMD3(-0.4, 0.3, 0), 222_222: SIMD3(0.7, -0.35, 0.1),
+        355_556: SIMD3(-0.9, -0.35, 0.8), 588_889: SIMD3(0.4, 0.1, -0.6)
+    ]
+    let common = Set(inputs.keys).union((0...20).map { Double($0 * 100_000) })
+    func replay(_ interval: Double) -> [SecondaryMotion] {
+        var schedule = common
+        for frame in 1...Int((2_000_000 / interval).rounded(.down)) {
+            schedule.insert((Double(frame) * interval).rounded(.down))
+        }
+        var state = SecondaryMotion()
+        var head = SIMD3<Double>.zero
+        var totalSteps = 0
+        var checkpoints: [SecondaryMotion] = []
+        for nowUs in schedule.sorted() {
+            head = inputs[nowUs] ?? head
+            state = advance(state, nowUs, head)
+            totalSteps += state.steps
+            if common.contains(nowUs) {
+                var snapshot = state
+                snapshot.steps = totalSteps
+                checkpoints.append(snapshot)
+            }
+        }
+        return checkpoints
+    }
+    let expected = replay(1_000_000 / 120.0)
+    for interval in [1_000_000 / 60.0, 1_000_000 / 30.0, 66_000, 133_000] {
+        try check(replay(interval) == expected, "motion changed at interval \(interval)")
+    }
+}
+
+report("SW-S4") {
+    let (rig, coordinator) = try loaded()
+    let fixed = pose(1, -1, 1)
+    run(rig, coordinator, ms: 132, step: 66, pose: fixed)
+    try check(rig.renderSways.count == 3 && rig.renderSways[0] == .zero && rig.renderSways[1] == .zero)
+    try check(rig.renderSways[2] != .zero, "a held head pose did not animate")
+    run(rig, coordinator, ms: 1_980, step: 66, pose: fixed)
+    try check(rig.renderSways.last == Optional(.zero), "the final zero frame was not rendered")
+    let renders = rig.renderSways.count
+    let schedules = rig.scheduleCount
+    rig.advance(500)
+    try check(rig.scheduleCount == schedules && rig.renderSways.count == renders, "idle pass scheduled itself")
+    run(rig, coordinator, ms: 264, step: 66, pose: fixed)
+    try check(rig.renderSways.count == renders, "the still frame was not reused")
+    run(rig, coordinator, ms: 264, step: 66, pose: pose(1, -1, 1, mouth: 1, blinkR: 1, breathing: 1))
+    let expressionFrames = rig.renderSways.dropFirst(renders)
+    try check(expressionFrames.count >= 2 && expressionFrames.allSatisfy { $0 == .zero })
+}
+
+func verifySourceSwitchDuringLoad() throws {
+    let rig = Rig()
+    let coordinator = makeCoordinator(rig)
+    let nextPose = pose(-1)
+    coordinator.activate(binding: bindingA, sourceID: sourceID)
+    rig.setSample(sequence: 1, pose: pose(1))
+    rig.setHook("load") {
+        rig.setHook("load", nil)
+        coordinator.activate(binding: bindingA, sourceID: "src-2")
+    }
+    _ = coordinator.frame(for: bindingA, fallbackPose: pose(1))
+    rig.advance(0)
+    try check(backendOps(rig) == ["load(384)"], "source switch discarded the in-flight backend")
+    try check(rig.count("render") == 0, "the outgoing pass rendered after the source switch")
+    try check(coordinator.frame(for: bindingA, fallbackPose: nextPose) == nil, "old output was published")
+    rig.advance(0)
+    try check(backendOps(rig) == ["load(384)"], "the new source reloaded the package")
+    try check(rig.renderPoses == [nextPose], "the new source did not render its own pose")
+    try check(rig.renderSways == [.zero], "the new source did not start from rest")
+    try check(coordinator.frame(for: bindingA, fallbackPose: nextPose) != nil, "the new source did not publish")
+}
+
+func verifyLoadInvalidation() throws {
+    let invalidations: [(String, (Coord) -> Void)] = [
+        ("binding switch", { $0.activate(binding: bindingB, sourceID: sourceID) }),
+        ("deactivation", { $0.activate(binding: nil, sourceID: nil) }),
+        ("release", { $0.releaseResources() })
+    ]
+    for (reason, invalidate) in invalidations {
+        let rig = Rig()
+        let coordinator = makeCoordinator(rig)
+        coordinator.activate(binding: bindingA, sourceID: sourceID)
+        rig.setHook("load") {
+            rig.setHook("load", nil)
+            invalidate(coordinator)
+            coordinator.activate(binding: bindingA, sourceID: "src-2")
+        }
+        _ = coordinator.frame(for: bindingA, fallbackPose: pose(1))
+        rig.advance(0)
+        try check(backendOps(rig) == ["load(384)", "release"], "\(reason) did not discard the in-flight backend")
+        try check(rig.count("render") == 0, "the invalidated pass rendered after \(reason)")
+        try check(coordinator.frame(for: bindingA, fallbackPose: .neutral) == nil)
+        rig.advance(0)
+        try check(backendOps(rig) == ["load(384)", "release", "load(384)"], "\(reason) did not force a fresh load")
+        try check(coordinator.frame(for: bindingA, fallbackPose: .neutral) != nil, "no frame after \(reason)")
+    }
+}
+
+report("SW-S5") {
+    try verifySourceSwitchDuringLoad()
+    try verifyLoadInvalidation()
+    let (rig, coordinator) = try loaded()
+    let fixed = pose(1)
+    run(rig, coordinator, ms: 132, step: 66, pose: fixed)
+    try check(rig.renderSways.last != Optional(.zero))
+    rig.setHook("render") {
+        rig.setHook("render", nil)
+        coordinator.activate(binding: bindingA, sourceID: "src-2")
+    }
+    run(rig, coordinator, ms: 66, step: 66, pose: fixed)
+    try check(coordinator.evidence().staleDiscardCount == 1)
+    try check(coordinator.frame(for: bindingA, fallbackPose: pose(-1)) == nil)
+    rig.advance(66)
+    try check(rig.renderSways.last == Optional(.zero), "same-binding source inherited motion")
+    try check(rig.countPrefix("load") == 1, "same-binding source reloaded the package")
+
+    rig.available = 8 * MiB
+    rig.setHook("resize") {
+        rig.setHook("resize", nil)
+        coordinator.activate(binding: bindingA, sourceID: "src-3")
+    }
+    run(rig, coordinator, ms: 133, step: 133, pose: fixed)
+    try check(coordinator.frame(for: bindingA, fallbackPose: fixed) == nil)
+    rig.advance(133)
+    try check(rig.count("resize(256)") == 1, "the new source repeated a completed backend resize")
+    try check(coordinator.frame(for: bindingA, fallbackPose: fixed)?.edge == 256)
+}
+
+report("SW-S6") {
+    let (rig, coordinator) = try loaded()
+    let fixed = pose(1, -1)
+    run(rig, coordinator, ms: 132, step: 66, pose: fixed)
+    rig.available = 8 * MiB
+    run(rig, coordinator, ms: 133, step: 133, pose: fixed)
+    try check(rig.count("resize(256)") == 1 && rig.renderSways.last != Optional(.zero), "resize lost active motion")
+    rig.available = 512 * MiB
+    rig.renderError = Boom()
+    run(rig, coordinator, ms: 133, step: 133, pose: fixed)
+    try check(coordinator.evidence().status == "failed")
+    rig.renderError = nil
+    run(rig, coordinator, ms: 11_000, step: 133, pose: fixed)
+    try check(rig.countPrefix("load") == 2 && rig.renderSways.last == Optional(.zero), "retry inherited motion")
+
+    run(rig, coordinator, ms: 132, step: 66, pose: pose(-1))
+    coordinator.handleMemoryPressure(.critical)
+    try check(coordinator.frame(for: bindingA, fallbackPose: fixed) == nil)
+    coordinator.handleMemoryPressure(.normal)
+    run(rig, coordinator, ms: 12_000, step: 133, pose: fixed)
+    try check(rig.countPrefix("load") == 3 && rig.renderSways.last == Optional(.zero), "stop recovery inherited motion")
+}
+
+report("SW-S7") {
+    let (rig, coordinator) = try loaded()
+    let fixed = pose(1, -1)
+    var held = coordinator.frame(for: bindingA, fallbackPose: fixed)
+    rig.advance(66)
+    try check(held != nil && rig.renderSways.count == 2)
+    run(rig, coordinator, ms: 66, step: 66, pose: pose(-1))
+    try check(rig.renderSways.count == 2 && coordinator.evidence().outputBusySkipCount > 0)
+    held = nil
+    run(rig, coordinator, ms: 66, step: 66, pose: fixed)
+    try check(rig.renderSways.count == 3)
+    var expected = advance(SecondaryMotion(), Double(rig.renderStarts[0]) * 1_000, SIMD3(0.1, 0, 0))
+    for now in rig.renderStarts.dropFirst() {
+        expected = advance(expected, Double(now) * 1_000, SIMD3(1, -1, 0))
+    }
+    try check(rig.renderSways[2] == expected.sway, "motion incorporated an unpublished busy-frame pose")
+}
+
+report("SW-S8") {
+    let rig = Rig()
+    let coordinator = makeCoordinator(rig)
+    coordinator.activate(binding: bindingA, sourceID: sourceID)
+    rig.loadError = Failure(code: "E_PNG_DECODE")
+    rig.setHook("load") {
+        rig.setHook("load", nil)
+        coordinator.activate(binding: bindingA, sourceID: "second")
+        rig.advance(100)
+    }
+    _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
+    rig.advance(0)
+    try check(backendOps(rig) == ["load(384)", "release"], "the failed backend was not released")
+    try check(coordinator.evidence().status == "failed", "the replacement source lost the load failure")
+    try check(coordinator.evidence().failureCode == "E_PNG_DECODE", "the load failure code changed")
+
+    rig.loadError = nil
+    rig.advance(2_999)
+    _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
+    rig.advance(0)
+    try check(rig.countPrefix("load") == 1, "retried before 3,000 ms from the failure")
+
+    rig.advance(1)
+    _ = coordinator.frame(for: bindingA, fallbackPose: fallbackPose)
+    rig.advance(0)
+    try check(rig.countPrefix("load") == 2, "did not retry 3,000 ms after the failure")
+    try check(coordinator.frame(for: bindingA, fallbackPose: fallbackPose) != nil, "the retry did not publish")
 }
 
 print("coordinator-harness-done")

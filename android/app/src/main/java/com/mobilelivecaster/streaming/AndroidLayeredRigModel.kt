@@ -7,7 +7,10 @@ import org.json.JSONObject
 
 internal data class RigPoint(val x: Float, val y: Float)
 internal data class RigEye(val lashLine: RigPoint, val lashDrop: Float)
-internal data class RigAnchors(val face: RigPoint, val neck: RigPoint, val mouth: RigPoint, val left: RigEye, val right: RigEye)
+internal data class RigAnchors(
+    val face: RigPoint, val neck: RigPoint, val mouth: RigPoint, val left: RigEye, val right: RigEye,
+    val swayNeckY: Double = neck.y.toDouble(),
+)
 internal data class RigRect(val x: Int, val y: Int, val width: Int, val height: Int)
 internal data class RigLayerMotion(val source: String, val side: String?, val headWeight: Float, val depth: Float) {
     val followsBreath = if (headWeight > 0f || source == "topwear" || source == "handwear") 1f else 0f
@@ -19,6 +22,7 @@ internal data class RigLayer(
     val vertices: FloatArray,
     val indices: ShortArray,
     val rgba: ByteArray,
+    val swayDepth: Double = motion.depth.toDouble(),
 )
 
 internal class LayeredRigLoadException(val code: String) : IllegalArgumentException(code)
@@ -49,9 +53,11 @@ internal class AndroidLayeredRigModel private constructor(
             val root = JSONObject(rigJson.toString(Charsets.UTF_8))
             val rawAnchors = root.getJSONObject("anchors")
             val eyes = rawAnchors.getJSONObject("eyes")
+            val neck = rawAnchors.getJSONArray("neck")
             val anchors = RigAnchors(
-                rawAnchors.getJSONArray("face").point(), rawAnchors.getJSONArray("neck").point(),
+                rawAnchors.getJSONArray("face").point(), neck.point(),
                 rawAnchors.getJSONArray("mouth").point(), eyes.getJSONObject("L").eye(), eyes.getJSONObject("R").eye(),
+                neck.getDouble(1),
             )
             val order = root.getJSONArray("drawOrder").let { array -> List(array.length(), array::getString) }
             val byId = root.getJSONArray("layers").let { array ->
@@ -81,14 +87,16 @@ internal class AndroidLayeredRigModel private constructor(
                     vertices[offset + 3] = ((y - rect.y) / rect.height).toFloat()
                 }
                 val triangles = raw.getJSONArray("triangles")
+                val depth = raw.getDouble("depth")
                 RigLayer(
                     id, rect,
                     RigLayerMotion(
                         raw.getString("source"), if (raw.isNull("side")) null else raw.getString("side"),
-                        raw.getDouble("headWeight").toFloat(), raw.getDouble("depth").toFloat(),
+                        raw.getDouble("headWeight").toFloat(), depth.toFloat(),
                     ),
                     vertices, ShortArray(triangles.length()) { triangles.getInt(it).toShort() },
                     straightArgbToPremultipliedRgba(decoded.argb),
+                    depth,
                 )
             }
             return AndroidLayeredRigModel(root.getInt("width"), root.getInt("height"), anchors, order, layers)

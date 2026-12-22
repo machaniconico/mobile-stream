@@ -64,6 +64,7 @@
 		C20000000000000000000001 /* BroadcastAvatarIllustrationMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */; };
 		C20100000000000000000001 /* BroadcastLayeredRigPackageContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000002 /* BroadcastLayeredRigPackageContract.swift */; };
 		C20100000000000000000003 /* BroadcastLayeredRigPose.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000004 /* BroadcastLayeredRigPose.swift */; };
+		C20100000000000000000036 /* BroadcastLayeredRigSecondaryMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000037 /* BroadcastLayeredRigSecondaryMotion.swift */; };
 		C20100000000000000000005 /* BroadcastLayeredRigModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000006 /* BroadcastLayeredRigModel.swift */; };
 		C20100000000000000000007 /* BroadcastLayeredRigMetalRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000008 /* BroadcastLayeredRigMetalRenderer.swift */; };
 		C20100000000000000000009 /* BroadcastLayeredRigPackageContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20100000000000000000002 /* BroadcastLayeredRigPackageContract.swift */; };
@@ -192,6 +193,7 @@
 		C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastAvatarIllustrationMesh.swift; sourceTree = "<group>"; };
 		C20100000000000000000002 /* BroadcastLayeredRigPackageContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPackageContract.swift; sourceTree = "<group>"; };
 		C20100000000000000000004 /* BroadcastLayeredRigPose.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPose.swift; sourceTree = "<group>"; };
+		C20100000000000000000037 /* BroadcastLayeredRigSecondaryMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigSecondaryMotion.swift; sourceTree = "<group>"; };
 		C20100000000000000000006 /* BroadcastLayeredRigModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigModel.swift; sourceTree = "<group>"; };
 		C20100000000000000000008 /* BroadcastLayeredRigMetalRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigMetalRenderer.swift; sourceTree = "<group>"; };
 		C20100000000000000000012 /* BroadcastLayeredRigPackageDigest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastLayeredRigPackageDigest.swift; sourceTree = "<group>"; };
@@ -347,6 +349,7 @@
 				C20000000000000000000003 /* BroadcastAvatarIllustrationMesh.swift */,
 				C20100000000000000000002 /* BroadcastLayeredRigPackageContract.swift */,
 				C20100000000000000000004 /* BroadcastLayeredRigPose.swift */,
+				C20100000000000000000037 /* BroadcastLayeredRigSecondaryMotion.swift */,
 				C20100000000000000000006 /* BroadcastLayeredRigModel.swift */,
 				C20100000000000000000008 /* BroadcastLayeredRigMetalRenderer.swift */,
 				C20100000000000000000012 /* BroadcastLayeredRigPackageDigest.swift */,
@@ -681,6 +684,7 @@
 				C20000000000000000000001 /* BroadcastAvatarIllustrationMesh.swift in Sources */,
 				C20100000000000000000001 /* BroadcastLayeredRigPackageContract.swift in Sources */,
 				C20100000000000000000003 /* BroadcastLayeredRigPose.swift in Sources */,
+				C20100000000000000000036 /* BroadcastLayeredRigSecondaryMotion.swift in Sources */,
 				C20100000000000000000005 /* BroadcastLayeredRigModel.swift in Sources */,
 				C20100000000000000000007 /* BroadcastLayeredRigMetalRenderer.swift in Sources */,
 				C20100000000000000000011 /* BroadcastLayeredRigPackageDigest.swift in Sources */,

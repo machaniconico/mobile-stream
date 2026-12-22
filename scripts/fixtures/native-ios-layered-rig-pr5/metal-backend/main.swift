@@ -83,6 +83,7 @@ func makePackage(at directory: URL) throws {
         case "eyewhite-L": rect = (418, 238, 24, 24)
         case "eyewhite-R": rect = (326, 238, 24, 24)
         case "mouth": rect = (364, 300, 40, 48)
+        case "front-hair": rect = (64, 80, 64, 96)
         default: rect = (0, 0, 2, 2)
         }
         let name = id + ".png"
@@ -94,6 +95,7 @@ func makePackage(at directory: URL) throws {
             case "objects": return SIMD4(0, 0, 255, 128)
             case "eyewhite-L", "eyewhite-R": return SIMD4(255, 255, 255, 255)
             case "mouth": return SIMD4(255, 200, 0, 255)
+            case "front-hair": return SIMD4(255, 255, 255, 128)
             default: return .zero
             }
         }
@@ -201,6 +203,28 @@ func failureCode(_ error: Error) -> String? {
 // MARK: - Cases
 
 func runCases(device: MTLDevice, scratch: URL) {
+    report("SW-G9") {
+        let package = try stagePackage(scratch: scratch, case: "g9")
+        let backend = try BroadcastLayeredRigMetalBackend(device: device)
+        try backend.load(directory: package, outputEdge: 384)
+        var pose = BroadcastLayeredRigPoseValues.neutral
+        pose.headYaw = 0.7
+        pose.headPitch = -0.3
+        pose.headRoll = 0.6
+        pose.mouthOpen = 0.8
+        pose.blinkL = 1
+        pose.breathing = 0.9
+        func pixels(_ sway: SIMD2<Double>?) throws -> Data {
+            let image = try backend.render(pose: pose, seconds: 1.2, sway: sway)
+            return try unwrapped(image.dataProvider?.data as Data?, "packed Metal frame")
+        }
+        let original = try pixels(nil)
+        let moved = try pixels(SIMD2(1, 1))
+        let returned = try pixels(SIMD2(-0.0, 0))
+        try check(moved != original, "backend dropped the sway uniform")
+        try check(returned == original, "backend kept previous motion when sway reached zero")
+    }
+
     report("SW-G1") {
         let package = try stagePackage(scratch: scratch, case: "g1")
         let backend = try BroadcastLayeredRigMetalBackend(device: device)
