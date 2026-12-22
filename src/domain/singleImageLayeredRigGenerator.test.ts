@@ -1,3 +1,4 @@
+import * as segmentation from "./singleImageLayeredRigSegmentation";
 import type { AnchorEditorDiagnostics, SingleImageManualAnchors } from "./singleImageManualAnchors";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -438,4 +439,237 @@ it("A2-03 never builds a package from closed eyes, absent parts, background or m
   }
   for (const eyeL of [{ x: 0.9, y: 0.02 }, { x: 0.62, y: 0.15 }])
     expect((await generate(portrait().image, { manualAnchors: { ...pins, eyeL } })).ok).toBe(false);
+});
+
+describe("A3 hidden RGB reconstruction", () => {
+  const N = 768, index = (x: number, y: number) => y * N + x;
+  const code = (id: segmentation.SingleImageLayeredPartId) => ids.indexOf(id) + 1;
+  const { image } = portrait();
+  const template = segmentation.segmentSingleImageLayeredRig(image);
+
+  // Isolate a material at the segmentation/writer boundary. The real FIFO,
+  // median filter, crop and diagnostics still run for each synthetic input.
+  function patch(id: "face" | "back-hair" = "face") {
+    if (!template.ok) throw new Error("Missing reference anchors");
+    const ownerMap = new Uint8Array(N * N), canvasRgba = new Uint8ClampedArray(N * N * 4);
+    const frame = { ...template.normalizedAnchors.faceFrame, tilt: NaN };
+    const partMasks = structuredClone(template.partMasks);
+    for (const part of ids) partMasks[part].absentOptional = part !== id;
+    partMasks[id].bounds = { x: 0, y: 0, width: N, height: N };
+    ownerMap[index(384, 445)] = code("neck");
+    const masks = { ...template, ownerMap, canvasRgba, partMasks,
+      normalizedAnchors: { ...template.normalizedAnchors, faceFrame: frame } };
+    const hidden = id === "face" ? "front-hair" : "face";
+    function set(x: number, y: number, v: number, part: segmentation.SingleImageLayeredPartId = id, alpha = 255) {
+      const p = index(x, y);
+      ownerMap[p] = code(part);
+      canvasRgba.set([v, v, v, alpha], 4 * p);
+    }
+    async function paint() {
+      partMasks[id].observedPixels = ownerMap.reduce((n, v) => n + Number(v === code(id)), 0);
+      const segment = vi.spyOn(segmentation, "segmentSingleImageLayeredRig").mockReturnValue(masks);
+      const build = vi.spyOn(writer, "buildLayeredRigPackage").mockImplementation(() => {
+        throw Object.assign(new Error("Captured textures"), { code: "E_PACKAGE_DIGEST" });
+      });
+      try {
+        const result = await generate(image);
+        const data = build.mock.calls[0]?.[0].parts.find(p => p.id === id)?.image.data;
+        return { result, data, at: (x: number, y: number) => [...data!.subarray(4 * index(x, y), 4 * index(x, y) + 4)] };
+      } finally {
+        segment.mockRestore();
+        build.mockRestore();
+      }
+    }
+    return { frame, ownerMap, canvasRgba, set, paint, hidden } as const;
+  }
+
+  // Frozen pre-A3 face reference for opaque, median-eligible patches within
+  // the fringe margin. Preserve wave order and in-place smoothing/rounding.
+  function legacy({ ownerMap, canvasRgba }: ReturnType<typeof patch>) {
+    const distance = new Int16Array(N * N).fill(-1), queue: number[] = [];
+    const rgb = new Uint8ClampedArray(canvasRgba.length);
+    ownerMap.forEach((v, i) => {
+      if (v !== code("face")) return;
+      queue.push(i);
+      distance[i] = 0;
+      rgb.set(canvasRgba.subarray(4 * i, 4 * i + 4), 4 * i);
+    });
+    const seeds = queue.length, steps = [-N, -1, 1, N];
+    function blend(i: number, smooth: boolean) {
+      const neighbors = steps.map(s => i + s).filter(j => distance[j] >= 0 && (smooth || distance[j] === distance[i] - 1));
+      for (let c = 0; c < 3; c++) rgb[4 * i + c] = neighbors.reduce((n, j) => n + rgb[4 * j + c], 0) / neighbors.length;
+      rgb[4 * i + 3] = 255;
+    }
+    for (const i of queue) for (const step of steps) {
+      const j = i + step;
+      if (distance[j] >= 0 || ownerMap[j] !== code("front-hair") || distance[i] >= 10) continue;
+      distance[j] = distance[i] + 1;
+      queue.push(j);
+      blend(j, false);
+    }
+    for (const i of queue.slice(seeds)) blend(i, true);
+    return rgb;
+  }
+
+  function errors(data: Uint8Array | Uint8ClampedArray, truth: Map<number, number>) {
+    const values: number[] = [];
+    for (const [i, v] of truth) {
+      expect(data[4 * i + 3]).toBe(255);
+      for (const c of [0, 1, 2]) values.push(Math.abs(data[4 * i + c] - v));
+    }
+    return { mae: values.reduce((a, b) => a + b) / values.length, max: Math.max(...values) };
+  }
+
+  it("recovers four waves of 4/px skin gradient without reflection", async () => {
+    const p = patch(), truth = new Map<number, number>();
+    for (let x = 100; x < 160; x++) for (let d = -6; d <= 4; d++) {
+      const v = 140 + d * 4;
+      p.set(x, 100 + d, v);
+      if (d <= 0) continue;
+      if (x >= 110 && x < 150) truth.set(index(x, 100 + d), v);
+      p.set(x, 100 + d, 35, p.hidden);
+    }
+    const old = errors(legacy(p), truth), current = errors((await p.paint()).data!, truth);
+    expect(old).toEqual({ mae: 10, max: 16 });
+    expect(current.mae).toBeLessThanOrEqual(Math.min(1, old.mae * 0.5));
+    expect(current.max).toBeLessThanOrEqual(Math.min(2, old.max * 0.5));
+  });
+
+  it.each([0, 0.25])("recovers a symmetric cheek at tilt %f", async tilt => {
+    const p = patch(), truth = new Map<number, number>();
+    p.frame.midpoint = { x: 384 / N, y: 270 / N };
+    const u = -83.5 * Math.cos(tilt) + 54.5 * Math.sin(tilt);
+    for (let y = 250; y < 385; y++) for (let x = 270; x < 500; x++) {
+      const r = Math.min(Math.hypot(x - 300, y - 324),
+        Math.hypot(x - 300 + 2 * Math.cos(tilt) * u, y - 324 + 2 * Math.sin(tilt) * u));
+      const v = 160 + Math.round(10 * Math.max(0, 1 - (r / 4) ** 2));
+      p.set(x, y, v);
+      if (Math.max(Math.abs(x - 300), Math.abs(y - 324)) <= 3) {
+        if (r <= 1.5) truth.set(index(x, y), v);
+        p.set(x, y, 30, p.hidden);
+      }
+    }
+    const old = errors(legacy(p), truth), alone = errors((await p.paint()).data!, truth);
+    p.frame.tilt = tilt;
+    const current = errors((await p.paint()).data!, truth);
+    expect(current.mae).toBeLessThanOrEqual(old.mae * 0.65);
+    expect(current.max).toBeLessThanOrEqual(old.max * 0.75);
+    expect(current.mae).toBeLessThan(alone.mae);
+  });
+
+  it.each(["shade", "inconsistent", "other", "translucent", "filled", "outside", "sparse", "edge"])(
+    "rejects %s reflections", async kind => {
+      const p = patch();
+      p.frame.midpoint = { x: (kind === "outside" ? 21 : 200.5) / N, y: 100 / N };
+      for (let y = 88; y <= 112; y++) for (let x = 88; x <= 112; x++) {
+        p.set(x, y, 130);
+        if (kind !== "sparse" || Math.hypot(x - 100, y - 100) < 3)
+          p.set(400 - x, y, kind === "inconsistent" ? 146 : 130);
+      }
+      p.set(100, 100, 30, p.hidden);
+      p.set(300, 100, kind === "shade" ? 148 : 140, kind === "other" ? "ears" :
+        kind === "filled" ? p.hidden : "face", kind === "translucent" ? 254 : 255);
+      if (kind === "edge") p.set(301, 100, 100);
+      const gradient = (await p.paint()).at(100, 100);
+      p.frame.tilt = 0;
+      expect((await p.paint()).at(100, 100)).toEqual(gradient);
+      expect(gradient).toEqual([130, 130, 130, 255]);
+    });
+
+  it("rejects reflections supported only by pixels on the symmetry axis", async () => {
+    const p = patch("face");
+    p.frame.midpoint = { x: 200.5 / N, y: 100 / N };
+    p.frame.tilt = 0;
+    for (let y = 80; y <= 120; y++) {
+      for (let x = 88; x < 200; x++) p.set(x, y, 146);
+      p.set(200, y, 130);
+      for (let x = 201; x <= 212; x++) p.set(x, y, 30, "front-hair");
+    }
+    expect((await p.paint()).at(204, 100)).toEqual([130, 130, 130, 255]);
+  });
+
+  it("stops at the row boundary, third materials, isolated pixels and fringe limit", async () => {
+    const p = patch();
+    p.set(767, 40, 120);
+    p.set(0, 41, 60, p.hidden);
+    p.set(60, 60, 60, p.hidden);
+    p.set(100, 100, 120);
+    for (let x = 101; x <= 111; x++) p.set(x, 100, 20, p.hidden);
+    p.set(100, 101, 40, "ears");
+    p.set(100, 102, 40, p.hidden);
+    const { at } = await p.paint();
+    expect(at(110, 100)).toEqual([120, 120, 120, 255]);
+    for (const [x, y] of [[0, 41], [60, 60], [111, 100], [100, 101], [100, 102]]) expect(at(x, y)[3]).toBe(0);
+    const empty = patch();
+    empty.set(80, 80, 30, "mouth");
+    expect((await empty.paint()).result).toMatchObject({ ok: false, reasonCodes: ["E_OCCLUSION_UNSUPPORTED"],
+      diagnostics: { reconstruction: { exposedHoleCount: 1 } } });
+  });
+
+  it("limits the correction to 24 and fades to the smoothed baseline by wave 16", async () => {
+    const p = patch("back-hair");
+    for (let x = 90; x <= 110; x++) for (let d = -2; d <= 18; d++) {
+      if (d <= 0) p.set(x, 100 + d, 120 + d * 8);
+      else p.set(x, 100 + d, 25, p.hidden);
+    }
+    const { at } = await p.paint();
+    expect([3, 4, 5, 16, 18].map(d => at(100, 100 + d)[0])).toEqual([144, 144, 142, 120, 120]);
+  });
+
+  it("blends rear hair with reduced weight above a ten-level difference", async () => {
+    const p = patch("back-hair");
+    p.frame.midpoint = { x: 200.5 / N, y: 100 / N };
+    p.frame.tilt = 0;
+    for (let y = 88; y <= 112; y++) for (let x = 88; x <= 112; x++) {
+      p.set(x, y, 120);
+      p.set(400 - x, y, 120);
+    }
+    p.set(100, 100, 30, p.hidden);
+    p.set(300, 100, 134);
+    expect((await p.paint()).at(100, 100)).toEqual([124, 124, 124, 255]);
+  });
+
+  it("weights vertical hair 2:1, falls back on conflict and clamps saturated predictions", async () => {
+    const p = patch("back-hair");
+    for (const [x, v, h] of [[100, 6, -3], [150, 8, -8], [200, 8, 8]]) {
+      const base = x === 200 ? 252 : 120;
+      for (let d = 0; d < 3; d++) for (const lane of [0, 1]) {
+        p.set(x + lane, 99 - d, base - d * v);
+        p.set(x - 1 - d, 100 + lane, base - d * h);
+      }
+      p.set(x, 100, 60, p.hidden);
+    }
+    const { at } = await p.paint();
+    expect(at(100, 100)).toEqual([123, 123, 123, 255]);
+    expect(at(150, 100)).toEqual([120, 120, 120, 255]);
+    expect(at(200, 100)).toEqual([255, 255, 255, 255]);
+  });
+});
+
+it("A3 preserves the hidden skin ramp in deterministic v1 painterly packages", async () => {
+  const { image, detectorAnalysis, truth } = portrait({ painterly: true });
+  const predict = async () => ({ coordinateSpace: "canvas" as const, width: 768, height: 768,
+    foregroundProb: truth.map(id => id ? 255 : 0), partLabels: truth });
+  const options = { detectorAnalysis, segmentationBackend: { id: "painted-parts", predict } };
+  const first = await generate(image, options), second = await generate(image, options);
+  if (!first.ok || !second.ok) throw new Error("Painterly package blocked");
+  expect(first.reconstruction.exposedHoleCount).toBe(0);
+  expect(first.fidelity.medianRgbError).toBeLessThanOrEqual(3);
+  expect(first.fidelity.p95RgbError).toBeLessThanOrEqual(16);
+  const entries = first.files.map(({ name, bytes }) => ({
+    name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33)
+  }));
+  expect(validateLayeredRigPackage({ entries, rigJson: first.files[0].bytes })).toEqual({ ok: true });
+  const { layers } = JSON.parse(Buffer.from(first.files[0].bytes).toString());
+  const face = ids.indexOf("face");
+  const texture = { rect: layers[face].rect, data: PNG.sync.read(Buffer.from(first.files[face + 1].bytes)).data };
+  for (let d = 1; d <= 4; d++) {
+    expect(first.segmentation.ownerMap[(360 + d) * 768 + 387]).toBe(ids.indexOf("mouth") + 1);
+    const shade = 14 + 4 * d;
+    expect(pixel(texture, 387, 360 + d)).toEqual([244 - shade, 207 - shade, 182 - shade, 255]);
+  }
+  expect(first.packageId).toBe(second.packageId);
+  expect(first.files.map(f => f.name)).toEqual(second.files.map(f => f.name));
+  for (const [i, f] of first.files.entries()) expect(Buffer.from(f.bytes).equals(second.files[i].bytes)).toBe(true);
+  expect(Buffer.from(await first.createZip()).equals(await second.createZip())).toBe(true);
 });

@@ -1,3 +1,4 @@
+import { portrait } from "./singleImageLayeredRigFixture";
 import { describe, expect, it, vi } from "vitest";
 import { LAYERED_RIG_LAYER_IDS } from "./layeredRigPackageContract";
 import {
@@ -292,6 +293,24 @@ describe("single-image evaluation suite", () => {
   });
 });
 
+it("projects the wide portrait's visible labels and subject-relative landmarks at pixel centers", () => {
+  const wide = createDefaultSingleImageEvaluationSuite().find(item => item.id === "tilted-wide-complex")!;
+  const { partLabels, foregroundProb } = portrait({ wide: true, angle: 0.30, painterly: true });
+  expect(wide.image).toMatchObject({ width: 1024, height: 640 });
+  expect(wide.truthOwnerMap).toHaveLength(768 ** 2);
+  expect(wide.truthOwnerMap!.every((v, i) => {
+    const row = Math.floor((Math.floor(i / 768) + 0.5 - 144) / 0.75);
+    const col = Math.floor((i % 768 + 0.5) / 0.75);
+    const j = row * 1024 + col;
+    return v === (foregroundProb[j] ? partLabels[j] : 0);
+  })).toBe(true);
+  const { leftEye, rightEye, mouthCenter } = wide.truthAnchors!;
+  expect(leftEye.x).toBeGreaterThan(rightEye.x);
+  expect(Math.atan2(leftEye.y - rightEye.y, leftEye.x - rightEye.x)).toBeCloseTo(0.30, 8);
+  const at = ({ x, y }: { x: number; y: number }) => wide.truthOwnerMap![Math.floor(y * 768) * 768 + Math.floor(x * 768)];
+  expect([at(leftEye), at(rightEye), at(mouthCenter)]).toEqual([label("irides-L"), label("irides-R"), label("mouth")]);
+});
+
 it("rescues the gradient with an oracle foreground prior and rejects unsupported inputs across all presets", async () => {
   const suite = createDefaultSingleImageEvaluationSuite();
   const strategies = createDefaultEvaluationStrategies();
@@ -299,19 +318,45 @@ it("rescues the gradient with an oracle foreground prior and rejects unsupported
   expect(results.map(result => result.id)).toEqual([
     "rules-only", "rules+landmarks", "oracle-fg-prior", "oracle-part-prior"
   ]);
-  const [rulesOnly, , oracleForeground] = results;
+  expect(suite.map(c => c.id)).toEqual(["transparent", "solid", "gradient", "open-smile", "unusual", "extras",
+    "missing-eye", "missing-mouth", "two-figures", "empty", "painterly-gradient", "pastel-low-contrast",
+    "asymmetric-narrow-eyes", "glasses-accessories", "shaded-sclera", "tilted-wide-complex"]);
+  const [rulesOnly, , oracleForeground, oracleParts] = results;
+  const added = suite.slice(10).filter(c => c.expectedOutcome === "accept");
+  expect(added).toHaveLength(5);
+  for (const { id } of added) {
+    expect(oracleParts.results.find(r => r.id === id)).toMatchObject({ grade: "ready", packageGenerated: true });
+  }
+  const challenging = added.filter(c => ["gradient", "complex"].includes(c.backgroundType));
+  expect(challenging).toHaveLength(3);
+  expect(challenging.filter(c => oracleForeground.results.find(r => r.id === c.id)?.packageGenerated).length)
+    .toBeGreaterThanOrEqual(2);
   expect(rulesOnly.results.find(result => result.id === "gradient")).toMatchObject({
     grade: "blocked", reasonCodes: expect.arrayContaining(["E_FOREGROUND_AMBIGUOUS"]), packageGenerated: false
   });
   expect(oracleForeground.results.find(result => result.id === "gradient")).toMatchObject({
     grade: "ready", packageGenerated: true
   });
+  for (const strategy of [oracleForeground, oracleParts]) {
+    expect(strategy.results.find(result => result.id === "glasses-accessories"), strategy.id).toMatchObject({
+      grade: "blocked", reasonCodes: ["E_LANDMARKS_UNSUPPORTED"], packageGenerated: false
+    });
+  }
   for (const { summary, results: cases } of results) {
     expect(summary).toMatchObject({ rejectFalseReadyCount: 0, rejectFalsePackageCount: 0, evaluationErrorCount: 0 });
     expect(summary.acceptCount).toBeGreaterThanOrEqual(6);
+    expect(summary).toMatchObject({ acceptCount: 11, rejectCount: 5,
+      byStyle: { cel: { acceptCount: 8 }, impasto: { acceptCount: 2 }, watercolor: { acceptCount: 1 } },
+      byBackground: { gradient: { acceptCount: 3, maskTruthCount: 3 }, complex: { acceptCount: 1, maskTruthCount: 1 } }
+    });
+    for (const tag of ["skin-gradient", "symmetric-highlight", "hair-strands", "pastel", "low-contrast",
+      "asymmetric-fringe", "narrow-eyes", "shaded-sclera", "cel-shadow", "strong-tilt", "wide-aspect", "complex-background"]) {
+      expect(summary.byTag[tag]?.acceptCount).toBe(1);
+    }
+    expect(summary.byTag.glasses).toBeUndefined();
     expect(summary.readyCount + summary.reviewCount + summary.blockedCount).toBe(summary.acceptCount);
     expect(cases.length - summary.acceptCount).toBeGreaterThanOrEqual(4);
-    for (const id of ["missing-eye", "missing-mouth", "two-figures", "empty"]) {
+    for (const id of ["missing-eye", "missing-mouth", "two-figures", "empty", "glasses-accessories"]) {
       const result = cases.find(item => item.id === id);
       expect(result).toMatchObject({ packageGenerated: false });
       expect(result?.grade).toMatch(/^(blocked|review)$/);

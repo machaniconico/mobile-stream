@@ -1,3 +1,4 @@
+import { projectAnchor } from "./singleImageManualAnchors";
 import { LAYERED_RIG_LAYER_IDS as layerIds } from "./layeredRigPackageContract";
 import type { AvatarIllustrationLandmarkAnalysis } from "./scene";
 import { portrait } from "./singleImageLayeredRigFixture";
@@ -471,20 +472,24 @@ function portraitCase(
     backgroundType?: Background; expectedOutcome?: SingleImageEvaluationCase["expectedOutcome"];
   } = {}
 ): SingleImageEvaluationCase {
-  const { image, truth, detectorAnalysis } = portrait(options);
-  if (backgroundType === "gradient") {
-    for (let i = 0; i < image.width * image.height; i++) {
-      if (!image.data[4 * i + 3]) {
-        image.data.set([i % image.width / 2, Math.floor(i / image.width) / 3, 140, 255], 4 * i);
-      }
+  const { image, truth, detectorAnalysis, fit, foregroundProb } = portrait(options);
+  if (backgroundType === "gradient" || backgroundType === "complex") {
+    for (let i = 0; i < foregroundProb.length; i++) {
+      if (foregroundProb[i]) continue;
+      const x = i % image.width, y = Math.floor(i / image.width);
+      const shape = backgroundType === "complex" && (x + y * 0.43 < 234 ||
+        (x - image.width * 0.88) ** 2 + (y - 172) ** 2 < 117 ** 2 || x - 0.76 * y > 509);
+      image.data.set(shape ? [193, 119, 83, 255] : options.pastel
+        ? [225 + x / 22, 198 + y / 28, 222, 255] : [x / 2, y / 3, 140, 255], 4 * i);
     }
   }
-  const canvasPoint = ({ x, y }: Point) => ({
-    x: ((canvasSize - image.width) / 2 + x * image.width) / canvasSize,
-    y: ((canvasSize - image.height) / 2 + y * image.height) / canvasSize
-  });
+  const canvasPoint = (point: Point) => {
+    const { x, y } = projectAnchor(point, fit);
+    return { x: x / canvasSize, y: y / canvasSize };
+  };
   return {
-    id, label, expectedOutcome, backgroundType, style: "cel", tags: ["portrait", ...tags],
+    id, label, expectedOutcome, backgroundType, style: options.pastel ? "watercolor" : options.painterly ? "impasto" : "cel",
+    tags: ["portrait", ...tags],
     provenance: provenance("procedural-portrait"),
     image,
     truthOwnerMap: truth,
@@ -537,7 +542,18 @@ export function createDefaultSingleImageEvaluationSuite(): SingleImageEvaluation
       id: "empty", label: "Empty image", expectedOutcome: "reject", backgroundType: "transparent",
       style: "cel", tags: ["empty"], provenance: provenance("empty"),
       image: { width, height, data: new Uint8Array(width * height * 4) }, truthOwnerMap: new Uint8Array(width * height)
-    }
+    },
+    portraitCase("painterly-gradient", "Shaded portrait with hair strands", { painterly: true },
+      ["skin-gradient", "symmetric-highlight", "hair-strands"], { backgroundType: "gradient" }),
+    portraitCase("pastel-low-contrast", "Low contrast pastel", { pastel: true },
+      ["pastel", "low-contrast"], { backgroundType: "gradient" }),
+    portraitCase("asymmetric-narrow-eyes", "Swept bangs and narrow eyes", { narrow: true },
+      ["asymmetric-fringe", "narrow-eyes"]),
+    portraitCase("glasses-accessories", "Opaque decorative lens", { glasses: true },
+      ["glasses", "accessories", "occluded-eye"], { expectedOutcome: "reject" }),
+    portraitCase("shaded-sclera", "Shaded sclera", { shaded: true }, ["shaded-sclera", "cel-shadow"]),
+    portraitCase("tilted-wide-complex", "Tilted wide portrait", { wide: true, angle: 0.30, painterly: true },
+      ["strong-tilt", "wide-aspect", "complex-background"], { backgroundType: "complex" })
   ];
 }
 
