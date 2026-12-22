@@ -1,3 +1,4 @@
+import { createAnchorEditor, startRegeneration } from "./layeredRigAnchorEditorModel";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { normalizeNativeLayeredRigComposition, type NativeLayeredRigComposition } from "../domain/layeredRigRuntime";
@@ -849,5 +850,89 @@ describe("single-illustration import panel", () => {
     expect(importHandler.indexOf("runSingleImageLayeredRigAssetWorkflow(")).toBeGreaterThan(beginOperation);
     const lockInitializer = screen.slice(screen.indexOf("const beginAssetOperation"), screen.indexOf("const isAssetOperationCurrent"));
     expect(lockInitializer).toContain("assetOperationActiveRef.current = true;");
+  });
+});
+
+
+describe("illustration anchor panel", () => {
+  const request = { sceneId: "main", sourceId: SOURCE_ID, generation: 4, expectedPackageId: "" };
+  const error = describeLayeredRigGenerationError(new Error("E_RIG_GENERATION_BLOCKED"));
+  const size = { width: 100, height: 150 };
+  const data = { sourceSize: size, preview: { ...size, uri: "png" }, picked: { ...size, rgbaBase64: "private" },
+    issues: [], automaticAnchors: {}, reasonCodes: ["E_PART_EVIDENCE" as const] };
+  const editor = createAnchorEditor(request, { status: "failed", editor: data, error })!;
+  const input = { sceneId: "main", generationSupported: true, editor,
+    operation: { ...request, phase: "failed", method: "illustration", error } } as const;
+  it("opens on part failure and gives regeneration priority over picking", () => {
+    const panel = model(input);
+    expect(panel.editor?.toggleState).toEqual({ expanded: true, disabled: false, busy: false });
+    expect(panel.editor?.pins[0].selected).toBe(true);
+    expect(panel.editor?.canRegenerate).toBe(true);
+    expect(panel.actions[0]).toMatchObject({ label: "別のイラストを選ぶ", variant: "default" });
+    expect(panel.statusRole).toBe("alert");
+    expect(JSON.stringify(panel)).not.toContain("private");
+    const panelSource = readSource("./LayeredRigImportPanel.tsx");
+    expect(panelSource).toContain("コード：{model.errorCode}");
+    expect(panelSource).toContain("コード：${model.errorCode}");
+    const mobile = readSource("./LayeredRigAnchorEditorMobile.tsx");
+    expect(mobile).toContain('accessibilityRole="alert"');
+    expect(mobile).toContain('primary label="この位置で再生成"');
+    expect(mobile).toContain("onPress={onRegenerate}");
+    expect(mobile).toContain("hitSlop={8}");
+    expect(readSource("./MobileStudioScreen.tsx")).toContain('onRegenerate: () => void importSelectedLayeredRigPackage("illustration", true)');
+  });
+  it("routes regeneration and replacement to separate handlers", async () => {
+    vi.doMock("react-native", () => ({
+      ActivityIndicator: "ActivityIndicator", Pressable: "Pressable", Text: "Text", View: "View",
+      StyleSheet: { create: <T>(styles: T) => styles }
+    }));
+    try {
+      const { LayeredRigImportPanel } = await import("./LayeredRigImportPanel");
+      const { Children, isValidElement } = await import("react");
+      const onRegenerate = vi.fn(), onImportIllustration = vi.fn(), onImport = vi.fn();
+      const tree = LayeredRigImportPanel({ model: model(input), onImportIllustration, onImport,
+        onRemove: vi.fn(), onBreathingChange: vi.fn(),
+        editorHandlers: { onRegenerate, onEdit: vi.fn(), onCancel: vi.fn() } });
+      type Props = { children?: Parameters<typeof Children.toArray>[0]; action?: { id: string };
+        onPress?: () => void; onRegenerate?: () => void };
+      function invoke(node: unknown, regenerate: boolean) {
+        if (!isValidElement<Props>(node)) return;
+        if (regenerate) node.props.onRegenerate?.();
+        else if (node.props.action?.id === "retry-illustration") node.props.onPress?.();
+        Children.forEach(node.props.children, child => invoke(child, regenerate));
+      }
+      invoke(tree, true);
+      expect(onRegenerate).toHaveBeenCalledOnce();
+      expect(onImportIllustration).not.toHaveBeenCalled();
+      invoke(tree, false);
+      expect(onImportIllustration).toHaveBeenCalledOnce();
+      expect(onRegenerate).toHaveBeenCalledOnce();
+      expect(onImport).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("react-native");
+      vi.resetModules();
+    }
+  });
+  it("requires a supported, editable image for this scene and matching operation", () => {
+    for (const change of [{ featureEnabled: false }, { generationSupported: false }, { setupLocked: true },
+      { source: makeRig({ locked: true }) }, { source: withPackage() }, { sceneId: "other" },
+      { operation: { ...input.operation, method: "zip" as const } }, { operation: { ...input.operation, generation: 3 } }]) {
+      expect(model({ ...input, ...change }).editor).toBeNull();
+    }
+    expect(model({ ...input, sceneId: "other" }).state).toBe("empty");
+    for (const change of [{ preview: null }, { sourceSize: { ...size, width: 31 } }]) {
+      expect(createAnchorEditor(request, { status: "failed", error, editor: { ...data, ...change } })).toBeNull();
+    }
+  });
+  it("blocks duplicate regeneration and shows the saving and busy phases", () => {
+    const pending = startRegeneration(editor, 5);
+    for (const phase of ["generating","staging"] as const) {
+      const panel = model({ ...input, editor: pending, assetOperationPending: true,
+        operation: { ...request, phase, method: "illustration", generation: 5 } });
+      expect(panel.editor?.toggleState).toEqual({ expanded: true, disabled: true, busy: true });
+      expect(panel.editor?.canRegenerate).toBe(false);
+      expect(panel.statusText).toContain(phase === "generating" ? "再生成中" : "保存");
+      expect(panel.actions.every(action => action.disabled)).toBe(true);
+    }
   });
 });

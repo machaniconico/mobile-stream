@@ -1,3 +1,4 @@
+import { anchorEditorView, editorForTarget, type AnchorEditor } from "./layeredRigAnchorEditorModel";
 import type { NativeLayeredRigComposition } from "../domain/layeredRigRuntime";
 import type { LayeredRigSource, SourceKind } from "../domain/scene";
 import type { LayeredRigImportError } from "./layeredRigAssetWorkflow";
@@ -25,16 +26,19 @@ export type LayeredRigImportPanelState = "unavailable" | "empty" | "importing" |
 export type LayeredRigImportMethod = "folder" | "zip" | "illustration";
 
 export type LayeredRigImportPhase = "importing" | "picking" | "generating" | "staging";
-type PendingLayeredRigImport = { phase: LayeredRigImportPhase; sourceId: string; method?: LayeredRigImportMethod };
+type OperationIdentity = { sourceId: string; sceneId?: string; generation?: number; method?: LayeredRigImportMethod };
+type PendingLayeredRigImport = OperationIdentity & { phase: LayeredRigImportPhase };
 export type LayeredRigImportOperation =
   | PendingLayeredRigImport
-  | { phase: "succeeded"; sourceId: string }
-  | { phase: "failed"; sourceId: string; error: LayeredRigImportError; method?: LayeredRigImportMethod };
+  | (OperationIdentity & { phase: "succeeded" })
+  | (OperationIdentity & { phase: "failed"; error: LayeredRigImportError });
 
 export const isLayeredRigImportPending = (operation: LayeredRigImportOperation | null): operation is PendingLayeredRigImport =>
   operation !== null && operation.phase !== "succeeded" && operation.phase !== "failed";
 
 export interface LayeredRigImportPanelInput {
+  sceneId?: string;
+  editor?: AnchorEditor | null;
   source: LayeredRigSource;
   featureEnabled: boolean;
   importSupported: boolean;
@@ -42,6 +46,7 @@ export interface LayeredRigImportPanelInput {
   generationSupported?: boolean;
   setupLocked: boolean;
   assetOperationPending: boolean;
+  interruptionMessage?: string;
   operation: LayeredRigImportOperation | null;
   streamStatus: string;
   runtime: NativeLayeredRigComposition | undefined;
@@ -80,6 +85,7 @@ export interface LayeredRigRuntimeBadge {
 }
 
 export interface LayeredRigImportPanelModel {
+  editor: ReturnType<typeof anchorEditorView> | null;
   state: LayeredRigImportPanelState;
   statusText: string;
   statusTone: "neutral" | "pending" | "success" | "error";
@@ -320,9 +326,10 @@ export const nextLayeredRigBreathingAmplitude = (value: number, direction: -1 | 
 
 export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInput): LayeredRigImportPanelModel => {
   const { source } = input;
-  const operation = input.operation && input.operation.sourceId === source.id ? input.operation : null;
+  const operation = input.operation && input.operation.sourceId === source.id &&
+    (!input.operation.sceneId || input.operation.sceneId === input.sceneId) ? input.operation : null;
   const hasPackage = source.packageId !== "";
-  const locked = input.setupLocked || input.assetOperationPending;
+  const locked = input.setupLocked || source.locked || input.assetOperationPending;
   const zipSupported = input.zipImportSupported === true;
   const generationSupported = input.generationSupported === true;
   const methods: LayeredRigImportMethod[] = [];
@@ -357,6 +364,12 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
     statusText = LAYERED_RIG_IMPORT_PHASE_TEXT[operation.phase];
     statusTone = "pending";
     actions = packageActions(true, effectiveMethod);
+  } else if (input.interruptionMessage) {
+    state = "error";
+    statusText = input.interruptionMessage;
+    statusTone = "error";
+    statusRole = "alert";
+    actions = packageActions(locked);
   } else if (operation?.phase === "failed") {
     const { error } = operation;
     const message = ERROR_MESSAGES[effectiveMethod]?.[error.kind] ?? error.message;
@@ -393,8 +406,21 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
     actions = packageActions(locked);
   }
 
+  const current = editorForTarget(input.editor ?? null, input.sceneId ? {
+    sceneId: input.sceneId, sourceId: source.id, expectedPackageId: source.packageId
+  } : null, input.setupLocked || source.locked);
+  const editor = current && input.featureEnabled && generationSupported &&
+    (!operation || (operation.method === "illustration" && operation.generation === current.generation))
+    ? anchorEditorView(locked ? { ...current, locked: true } : current) : null;
+  if (editor?.state.open) {
+    if (operation?.phase === "generating") statusText = "この位置で再生成中…";
+    actions = actions.map(action => action.id.endsWith("-illustration")
+      ? createAction(action.id, RETRY_COPY.illustration.pickAnother, ILLUSTRATION_PICK_HINT, "default", locked)
+      : action);
+  }
   const breathingValue = source.breathingAmplitude;
   return {
+    editor,
     state,
     statusText,
     statusTone,
@@ -402,7 +428,7 @@ export const createLayeredRigImportPanelModel = (input: LayeredRigImportPanelInp
     packageLabel: formatLayeredRigPackageLabel(source.packageId),
     packageAccessibilityLabel: formatPackageAccessibilityLabel(source.packageId),
     errorCode,
-    lockedReason: input.setupLocked ? COPY.locked : null,
+    lockedReason: input.setupLocked ? COPY.locked : source.locked ? "ソースのロックを解除してください。" : null,
     actions,
     breathing: {
       visible: state !== "unavailable",

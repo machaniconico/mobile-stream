@@ -1,3 +1,4 @@
+import { LayeredRigAnchorEditorMobile, type EditorHandlers } from "./LayeredRigAnchorEditorMobile";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   nextLayeredRigBreathingAmplitude,
@@ -13,6 +14,7 @@ import {
 
 interface LayeredRigImportPanelProps {
   model: LayeredRigImportPanelModel;
+  editorHandlers?: EditorHandlers;
   onImport(): void;
   onImportZip?(): void;
   onImportIllustration?(): void;
@@ -72,6 +74,7 @@ const RuntimeBadge = ({ badge }: { badge: LayeredRigRuntimeBadge }) => (
 
 export const LayeredRigImportPanel = ({
   model,
+  editorHandlers,
   onImport,
   onImportZip,
   onImportIllustration,
@@ -121,7 +124,7 @@ export const LayeredRigImportPanel = ({
         accessibilityRole={model.statusRole === "alert" ? "alert" : "text"}
         accessibilityLiveRegion="polite"
         accessibilityState={{ busy: model.statusTone === "pending" }}
-        accessibilityLabel={model.errorCode !== null ? `${model.statusText} コード: ${model.errorCode}` : model.statusText}
+        accessibilityLabel={model.errorCode !== null ? `${model.statusText} コード：${model.errorCode}` : model.statusText}
       >
         <View style={styles.statusLine}>
           {model.statusTone === "pending" ? <ActivityIndicator size="small" color="#a1a1aa" style={styles.statusIndicator} /> : null}
@@ -137,12 +140,16 @@ export const LayeredRigImportPanel = ({
         </View>
         {model.errorCode !== null ? (
           <Text style={styles.codeText} selectable>
-            コード: {model.errorCode}
+            コード：{model.errorCode}
           </Text>
         ) : null}
       </View>
 
       {model.lockedReason !== null ? <Text style={styles.caption}>{model.lockedReason}</Text> : null}
+
+      {model.editor && editorHandlers ? (
+        <LayeredRigAnchorEditorMobile key={model.editor.state.session.sessionId} view={model.editor} {...editorHandlers} />
+      ) : null}
 
       {model.actions.length > 0 ? (
         <View style={styles.actions}>

@@ -313,6 +313,7 @@ export const describeLayeredRigImportError = (error: unknown): LayeredRigImportE
 };
 
 const GENERATION_ERRORS = {
+  E_MANUAL_ANCHORS_INVALID: ["manual-anchors-invalid", "目・口・首の位置と並び順を確認してください。"],
   E_IMAGE_FORMAT: ["image-format", "PNG または JPEG のイラストを選んでください。"],
   E_IMAGE_TOO_LARGE: ["image-too-large", "イラストが大きすぎます。解像度またはファイルサイズを下げてください。"],
   E_IMAGE_DECODE_FAILED: ["image-decode", "イラストを読み込めませんでした。別のイラストを選んでください。"],
@@ -381,7 +382,7 @@ export const describeLayeredRigGenerationError = (error: unknown): LayeredRigImp
   for (const candidate of [code, detail]) {
     if (candidate && Object.prototype.hasOwnProperty.call(GENERATION_ERRORS, candidate)) {
       const [kind, message] = GENERATION_ERRORS[candidate as GenerationErrorCode];
-      return { kind, code: candidate, message, recovery: "pick-another" };
+      return { kind, code: candidate, message, recovery: kind === "manual-anchors-invalid" ? "retry" : "pick-another" };
     }
   }
   if (detail && Object.prototype.hasOwnProperty.call(STAGING_DETAIL_KINDS, detail)) {
