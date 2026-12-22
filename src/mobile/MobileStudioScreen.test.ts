@@ -1,6 +1,243 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { qualityFrameRateOptions } from "../domain/profiles";
+import { isValidElement, type ComponentProps } from "react";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDefaultAudioRouteState } from "../domain/audioRoute";
+import { createAvatarRuntimeState } from "../domain/avatar";
+import { createDefaultChatReaderState } from "../domain/chatReader";
+import { createUncheckedEncoderCompatibility } from "../domain/encoderCompatibility";
+import { createUnavailableEvidencePersistenceSnapshot } from "../domain/evidencePersistence";
+import { createFaceTrackingRuntimeState } from "../domain/faceTracking";
+import { createDefaultLiveCaptionState } from "../domain/liveCaption";
+import { createDefaultPlatformChatSettings } from "../domain/platformChat";
+import { createDefaultPlatformChatAuthSession, createPlatformChatConnectionState } from "../domain/platformChatConnection";
+import { createDefaultPlatformChatOAuthSettings, createEmptyPlatformChatOAuthCredentialStore } from "../domain/platformChatOAuth";
+import { createDefaultStudioProfile, qualityFrameRateOptions } from "../domain/profiles";
+import { createReadinessReport } from "../domain/readiness";
+import { createDefaultScene, createSource, defaultSceneTransitionSettings } from "../domain/scene";
+import { initialStreamState } from "../domain/streamState";
+import type { LayeredRigImportPanel } from "./LayeredRigImportPanel";
+import { createLayeredRigImportError } from "./layeredRigAssetWorkflow";
+import type { runSingleImageLayeredRigAssetWorkflow } from "./singleImageLayeredRigAssetWorkflow";
+
+describe("MobileStudioScreen layered rig operations", () => {
+  type Screen = typeof import("./MobileStudioScreen").MobileStudioScreen;
+  type Props = ComponentProps<Screen>;
+  type PanelProps = ComponentProps<typeof LayeredRigImportPanel>;
+  let Screen: Screen;
+  let RigPanel: typeof LayeredRigImportPanel;
+  const pickFolder = vi.fn();
+  const pickZip = vi.fn();
+  const alert = vi.fn();
+  const generate = vi.fn<typeof runSingleImageLayeredRigAssetWorkflow>();
+  let hooks: ReturnType<typeof createScreenHooks>;
+
+  beforeAll(async () => {
+    vi.doMock("react", async (importOriginal) => ({
+      ...await importOriginal<typeof import("react")>(),
+      useState: <T>(initial: T | (() => T)) => hooks.useState(initial),
+      useRef: <T>(initial: T) => hooks.useRef(initial),
+      useEffect: (...args: Parameters<typeof hooks.useEffect>) => hooks.useEffect(...args),
+      useLayoutEffect: (...args: Parameters<typeof hooks.useLayoutEffect>) => hooks.useLayoutEffect(...args)
+    }));
+    vi.doMock("react-native", () => ({
+      AccessibilityInfo: undefined,
+      ActivityIndicator: "ActivityIndicator",
+      Alert: { alert },
+      BackHandler: {},
+      Image: "Image",
+      NativeModules: {
+        LiveCasterNative: { layeredRigEnabled: true },
+        LiveCasterSceneStore: {
+          pickLayeredRigPackage: pickFolder,
+          pickLayeredRigZipPackage: pickZip,
+          pickLayeredRigIllustration: vi.fn(),
+          stageGeneratedLayeredRigZip: vi.fn(),
+          discardLayeredRigPackage: vi.fn()
+        }
+      },
+      Platform: { OS: "ios" },
+      Pressable: "Pressable",
+      ScrollView: "ScrollView",
+      Share: {},
+      StyleSheet: { create: <T>(styles: T) => styles },
+      Text: "Text",
+      TextInput: "TextInput",
+      View: "View",
+      useWindowDimensions: () => ({ width: 400, height: 800, fontScale: 1 })
+    }));
+    vi.doMock("react-native-safe-area-context", () => ({ SafeAreaView: "SafeAreaView" }));
+    vi.doMock("./singleImageLayeredRigAssetWorkflow", () => ({ runSingleImageLayeredRigAssetWorkflow: generate }));
+    ({ MobileStudioScreen: Screen } = await import("./MobileStudioScreen"));
+    ({ LayeredRigImportPanel: RigPanel } = await import("./LayeredRigImportPanel"));
+  });
+
+  afterAll(() => {
+    vi.doUnmock("react");
+    vi.doUnmock("react-native");
+    vi.doUnmock("react-native-safe-area-context");
+    vi.doUnmock("./singleImageLayeredRigAssetWorkflow");
+  });
+
+  beforeEach(() => {
+    hooks = createScreenHooks();
+    vi.resetAllMocks();
+  });
+
+  function fixture() {
+    const source = createSource("layered-rig");
+    const scene = { ...createDefaultScene(), sources: [source] };
+    const profile = createDefaultStudioProfile();
+    const onSceneChange = vi.fn<Props["onSceneChange"]>();
+    const props = {
+      scene, scenes: [scene], profile, onSceneChange,
+      activeSceneId: scene.id,
+      selectedSourceId: source.id,
+      sceneTransitionSettings: defaultSceneTransitionSettings(),
+      sceneTransitionPreview: null,
+      snapshot: { platform: "ios", state: initialStreamState, health: initialStreamState.health, nativeRuntime: null },
+      readiness: createReadinessReport(scene, profile),
+      streamSessionEvents: [], streamHealthSamples: [], streamSessionSummaries: [],
+      streamSessionSummaryPending: false, streamSessionMicExpected: false, audioLevelSamples: [], streamValidationRuns: [],
+      evidencePersistence: createUnavailableEvidencePersistenceSnapshot(),
+      operationStatus: null, encoderCompatibility: createUncheckedEncoderCompatibility(profile),
+      streamAnnouncementPromptNonce: 0, streamAnnouncementAutoPostStatus: "", streamAnnouncementWebhookStorageNotice: "",
+      chatReader: createDefaultChatReaderState(), chatReadoutStopStatus: "idle",
+      liveCaption: createDefaultLiveCaptionState(), liveCaptionCues: [],
+      platformChat: createDefaultPlatformChatSettings(), platformChatAuth: createDefaultPlatformChatAuthSession(),
+      platformChatOAuth: createDefaultPlatformChatOAuthSettings(),
+      platformChatOAuthCredentials: createEmptyPlatformChatOAuthCredentialStore(),
+      platformChatOAuthFlow: null, twitchDeviceOAuthFlow: null,
+      platformChatOAuthStatus: "", platformStreamKeyStatus: "", platformPublishingStatus: "", platformApiOperationLabel: null,
+      platformChatConnection: createPlatformChatConnectionState(), audioRoute: createDefaultAudioRouteState(),
+      avatarRuntime: createAvatarRuntimeState(), faceTrackingRuntime: createFaceTrackingRuntimeState()
+    } satisfies Omit<Props, `on${string}` | "qualityAutomationDecision"> & Pick<Props, "onSceneChange">;
+    const render = (overrides: Partial<Props> = {}) => {
+      const tree = hooks.render(() => Screen({ ...props, ...overrides } as Props));
+      const panel = findRigPanel(tree);
+      if (!panel) throw new Error("Layered Rig panel is missing");
+      return panel;
+    };
+    return { scene, source, onSceneChange, render };
+  }
+
+  function findRigPanel(node: unknown): PanelProps | undefined {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const panel = findRigPanel(child);
+        if (panel) return panel;
+      }
+    }
+    if (isValidElement<{ children?: unknown }>(node)) {
+      if (node.type === RigPanel) return node.props as PanelProps;
+      return findRigPanel(node.props.children);
+    }
+  }
+
+  const lockMessage = "配信設定がロックされたため、シーン素材の更新を中止しました。";
+
+  it("aborts illustration regeneration, discards its editor and retains the lock reason", async () => {
+    const { render, onSceneChange } = fixture();
+    const error = createLayeredRigImportError("io");
+    const size = { width: 100, height: 100 };
+    generate.mockResolvedValueOnce({ status: "failed", error, editor: {
+      sourceSize: size, preview: { ...size, uri: "preview" }, picked: { ...size, rgbaBase64: "" },
+      issues: [], automaticAnchors: {}, reasonCodes: ["E_PART_EVIDENCE"]
+    } });
+    let finish!: (value: Awaited<ReturnType<typeof generate>>) => void;
+    generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+
+    render().onImportIllustration?.();
+    await vi.waitFor(() => expect(render().model.editor?.canRegenerate).toBe(true));
+    render().editorHandlers?.onRegenerate();
+    expect(render().model.editor?.toggleState.busy).toBe(true);
+    const [deps] = generate.mock.calls[1];
+    const locked = render({ platformApiOperationLabel: "locked" }).model;
+    expect(deps.signal?.aborted).toBe(true);
+    expect(locked).toMatchObject({ editor: null, statusText: lockMessage, statusRole: "alert" });
+    expect(locked.actions.every(action => action.disabled && !action.accessibilityState.busy)).toBe(true);
+
+    finish({ status: "failed", error });
+    await Promise.resolve();
+    expect(render().model).toMatchObject({ editor: null, statusText: lockMessage });
+    expect(onSceneChange).not.toHaveBeenCalled();
+  });
+
+  it.each(["folder", "zip"] as const)("retains the lock reason during a pending %s import", (method) => {
+    const { render } = fixture();
+    const picker = method === "folder" ? pickFolder : pickZip;
+    picker.mockReturnValueOnce(new Promise(() => {}));
+    const panel = render();
+    (method === "folder" ? panel.onImport : panel.onImportZip)?.();
+    expect(picker).toHaveBeenCalledOnce();
+    expect(render().model.statusTone).toBe("pending");
+    expect(render({ platformApiOperationLabel: "locked" }).model).toMatchObject({ statusText: lockMessage, statusRole: "alert" });
+  });
+
+  it("imports into and removes the package from the first source when the selected ID is missing", async () => {
+    const { scene, source, render, onSceneChange } = fixture();
+    const packageHash = "a".repeat(64);
+    const packageId = `rig-${packageHash}`;
+    pickZip.mockResolvedValueOnce({ packageId, packageHash });
+    const selectedSourceId = "missing-source";
+    render({ selectedSourceId }).onImportZip?.();
+    await vi.waitFor(() => expect(onSceneChange).toHaveBeenCalledOnce());
+    const imported = onSceneChange.mock.calls[0][0];
+    expect(imported.sources[0]).toMatchObject({ id: source.id, packageId });
+    const panel = render({ scene: imported, scenes: [imported], selectedSourceId });
+    expect(panel.model.statusText).toBe("パッケージを取り込みました。配信に使用できます。");
+    panel.onRemove();
+    expect(alert).toHaveBeenCalledOnce();
+    const [, , buttons] = alert.mock.calls[0];
+    buttons.find((button: { style: string }) => button.style === "destructive").onPress();
+    expect(onSceneChange).toHaveBeenLastCalledWith({
+      ...scene, sources: [expect.objectContaining({ id: source.id, packageId: "" })]
+    });
+  });
+});
+
+// Commit layout effects before passive effects so tests exercise the screen's invalidation order.
+function createScreenHooks() {
+  const slots: unknown[] = [];
+  const layoutEffects: Array<() => void> = [];
+  const effects: Array<() => void> = [];
+  let index = 0;
+  let changed = false;
+  function useEffect(queue: Array<() => void>, effect: () => void, deps?: readonly unknown[]) {
+    const slot = index++;
+    const previous = slots[slot] as readonly unknown[] | undefined;
+    if (deps && previous && deps.every((dep, i) => Object.is(dep, previous[i]))) return;
+    slots[slot] = deps;
+    queue.push(effect);
+  }
+  return {
+    useState<T>(initial: T | (() => T)) {
+      const slot = index++;
+      if (!(slot in slots)) slots[slot] = typeof initial === "function" ? (initial as () => T)() : initial;
+      return [slots[slot] as T, (update: T | ((value: T) => T)) => {
+        const value = typeof update === "function" ? (update as (value: T) => T)(slots[slot] as T) : update;
+        changed ||= !Object.is(slots[slot], value);
+        slots[slot] = value;
+      }] as const;
+    },
+    useRef<T>(initial: T) {
+      const slot = index++;
+      return (slots[slot] ??= { current: initial }) as { current: T };
+    },
+    useEffect: (effect: () => void, deps?: readonly unknown[]) => useEffect(effects, effect, deps),
+    useLayoutEffect: (effect: () => void, deps?: readonly unknown[]) => useEffect(layoutEffects, effect, deps),
+    render<T>(component: () => T): T {
+      for (let pass = 0; pass < 10; pass++) {
+        index = 0;
+        changed = false;
+        const tree = component();
+        layoutEffects.splice(0).forEach(effect => effect());
+        effects.splice(0).forEach(effect => effect());
+        if (!changed) return tree;
+      }
+      throw new Error("Screen did not settle");
+    }
+  };
+}
 
 describe("MobileStudioScreen scene publication", () => {
   it("publishes local edits through the synchronous latest-scene coordinator", () => {
