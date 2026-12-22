@@ -108,11 +108,146 @@ function interfaceFor(id: Part, anchors: LayeredRigAnchors) {
   }
 }
 
+const directionWeight = (id: Part, step: number) => id === "back-hair" && Math.abs(step) === N ? 2 : 1;
+const adjacent = (i: number, j: number) => j >= 0 && j < area && Math.abs(i % N - j % N) <= 1;
+const channels = [0, 1, 2];
+const attenuation = (d: number) => Math.max(0, Math.min(1, (16 - d) / 12));
+const clampDelta = (v: number, limit: number) => Math.max(-limit, Math.min(limit, v));
+
+// A zero distance already certifies ownership, opacity and the median filter.
+// Require two consistent intervals in both lanes before propagating a slope.
+function startsGradient(p: number, step: number, distance: Int16Array, rgba: Uint8ClampedArray) {
+  function slope(i: number) {
+    const j = i + step, k = j + step;
+    if (!adjacent(i, j) || !adjacent(j, k) || distance[i] !== 0 || distance[j] !== 0 || distance[k] !== 0) return false;
+    let peak = 0;
+    for (const c of channels) {
+      const a = rgba[4 * i + c] - rgba[4 * j + c], b = rgba[4 * j + c] - rgba[4 * k + c];
+      const other = rgba[4 * p + c] - rgba[4 * (p + step) + c];
+      if (a * b < 0 || a * other < 0 || Math.abs(a - b) > 3 || Math.abs(a - other) > 3 ||
+          Math.abs(b) > 8 || Math.abs(rgba[4 * i + c] - rgba[4 * p + c]) > 12) return false;
+      peak = Math.max(peak, Math.min(Math.abs(a), Math.abs(b)));
+      if (Math.abs(a) > 8) return false;
+    }
+    return peak >= 2;
+  }
+  const lane = Math.abs(step) === N ? 1 : N;
+  return slope(p) && ((adjacent(p, p - lane) && slope(p - lane)) ||
+    (adjacent(p, p + lane) && slope(p + lane)));
+}
+
+function mirrorSampler({ fit, canvasRgba: rgba, normalizedAnchors: { faceFrame } }: Masks, distance: Int16Array) {
+  const { midpoint, tilt } = faceFrame;
+  const mx = midpoint.x * N, my = midpoint.y * N, cos = Math.cos(tilt), sin = Math.sin(tilt);
+  if (!(mx >= 0 && mx < N && my >= 0 && my < N && Number.isFinite(tilt) && Number.isFinite(faceFrame.d) && faceFrame.d > 0)) return null;
+
+  const radiusPx = Math.ceil(fit.scale);
+  const axisOffset = (x: number, y: number) => (x + 0.5 - mx) * cos + (y + 0.5 - my) * sin;
+  function sample(x: number, y: number, interior: boolean) {
+    const u = axisOffset(x, y);
+    const rx = x - 2 * cos * u, ry = y - 2 * sin * u;
+    if (rx < 0 || ry < 0 || rx > N - 1 || ry > N - 1) return null;
+    const rgb = [0, 0, 0];
+    let variation = 0;
+    for (let j = Math.floor(ry); j <= Math.ceil(ry); j++) {
+      for (let i = Math.floor(rx); i <= Math.ceil(rx); i++) {
+        const p = j * N + i;
+        if (distance[p] !== 0) return null;
+        if (interior) for (const step of offsets) {
+          let q = p;
+          for (let r = 0; r < radiusPx; r++) {
+            if (!adjacent(q, q + step) || distance[q + step] !== 0) return null;
+            q += step;
+          }
+          for (const c of channels) variation = Math.max(variation, Math.abs(rgba[4 * p + c] - rgba[4 * (p + step) + c]));
+          if (variation > 24) return null;
+        }
+        const weight = (1 - Math.abs(i - rx)) * (1 - Math.abs(j - ry));
+        for (const c of channels) rgb[c] += weight * rgba[4 * p + c];
+      }
+    }
+    // On upscaled art, blending a flat patch into a resampled feature edge
+    // only changes antialiasing. Require actual detail in the donor footprint.
+    return interior && fit.scale > 1 && !variation ? null : rgb;
+  }
+  return (i: number, g: number[], fade: number) => {
+    const x = i % N, y = Math.floor(i / N);
+    const m = sample(x, y, true);
+    if (!m) return;
+    const diff = (rgb: number[], index = -1) =>
+      Math.max(...channels.map(c => Math.abs(rgb[c] - (index >= 0 ? rgba[4 * index + c] : g[c]))));
+    const delta = diff(m);
+    if (delta >= 18 || delta === 0) return;
+    const errors: number[] = [];
+    for (const radius of [4, 8]) {
+      for (const dx of [-radius, 0, radius]) for (const dy of [-radius, 0, radius]) {
+        const a = x + dx, b = y + dy, p = b * N + a;
+        if (a < 0 || a >= N || b < 0 || b >= N || distance[p] !== 0 || Math.abs(axisOffset(a, b)) < 1) continue;
+        const opposite = sample(a, b, false);
+        if (opposite) errors.push(diff(opposite, p));
+      }
+    }
+    if (errors.length < 3) return;
+    errors.sort((a, b) => a - b);
+    const mid = errors.length >> 1;
+    if ((errors[mid] + errors[(errors.length - 1) >> 1]) / 2 > 12) return;
+    const weight = fade * 0.5 * Math.min(1, (18 - delta) / 8);
+    for (const c of channels) g[c] += weight * (m[c] - g[c]);
+  };
+}
+
+// Keep floating-point gradient colors separate from the rounded, mirrored
+// texture. Only accepted directions can seed the next FIFO wave.
+function refineUnderpaint(id: Part, masks: Masks, pixels: Uint8ClampedArray, distance: Int16Array,
+  queue: Int32Array, seeds: number, end: number, slots: Int32Array) {
+  if (end === seeds || id === "neck" || id === "topwear") return;
+  const mirror = id === "face" || id === "back-hair" ? mirrorSampler(masks, distance) : null;
+  const rgba = masks.canvasRgba;
+  const waves = new Float32Array((end - seeds) * 4);
+  const read = (i: number, c: number) => distance[i] === 0 ? rgba[4 * i + c] : waves[slots[i] + c];
+  for (let k = seeds; k < end; k++) {
+    const i = queue[k], d = distance[i], fade = attenuation(d);
+    if (!fade) break;
+    const slot = slots[i] = (k - seeds) * 4;
+    const g = [0, 0, 0], low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    let sum = 0, directions = 0;
+    for (const [axis, step] of offsets.entries()) {
+      const p = i + step, prev = p + step;
+      if (!adjacent(i, p) || distance[p] !== d - 1 || !adjacent(p, prev) ||
+          distance[prev] !== Math.max(0, d - 2)) continue;
+      if (d === 1 ? !startsGradient(p, step, distance, rgba) : !(waves[slots[p] + 3] & (1 << axis))) continue;
+      directions |= 1 << axis;
+      const w = directionWeight(id, step);
+      sum += w;
+      for (const c of channels) {
+        const parent = read(p, c);
+        const prediction = parent + fade * clampDelta(parent - read(prev, c), 8);
+        g[c] += prediction * w;
+        low[c] = Math.min(low[c], prediction);
+        high[c] = Math.max(high[c], prediction);
+      }
+    }
+    if (channels.some(c => high[c] - low[c] > 12)) sum = 0;
+    waves[slot + 3] = sum ? directions : 0;
+    for (const c of channels) {
+      const base = pixels[4 * i + c];
+      g[c] = waves[slot + c] = sum
+        ? Math.max(0, Math.min(255, base + clampDelta(fade * (g[c] / sum - base), 24))) : base;
+    }
+    mirror?.(i, g, fade);
+    for (const c of channels) {
+      const base = pixels[4 * i + c];
+      pixels[4 * i + c] = base + clampDelta(g[c] - base, 24);
+    }
+  }
+}
+
 function prepare(masks: Masks, anchors: LayeredRigAnchors, stats: Reconstruction) {
   const { ownerMap, canvasRgba: rgba, partMasks } = masks;
   const pixels = new Uint8ClampedArray(area * 4);
   const distance = new Int16Array(area);
   const queue = new Int32Array(area);
+  const slots = new Int32Array(area);
 
   function paint(id: Part, bounds: LayeredRigRect) {
     const rule = interfaceFor(id, anchors);
@@ -151,9 +286,9 @@ function prepare(masks: Masks, anchors: LayeredRigAnchors, stats: Reconstruction
       let r = 0, g = 0, b = 0, sum = 0;
       for (const delta of offsets) {
         const j = i + delta;
-        if (j < 0 || j >= area || Math.abs(i % N - j % N) > 1 || distance[j] < 0) continue;
+        if (!adjacent(i, j) || distance[j] < 0) continue;
         if (!smooth && distance[j] !== distance[i] - 1) continue;
-        const w = id === "back-hair" && Math.abs(delta) === N ? 2 : 1;
+        const w = directionWeight(id, delta);
         r += pixels[4 * j] * w;
         g += pixels[4 * j + 1] * w;
         b += pixels[4 * j + 2] * w;
@@ -167,7 +302,7 @@ function prepare(masks: Masks, anchors: LayeredRigAnchors, stats: Reconstruction
         const i = queue[k], d = distance[i] + 1;
         for (const delta of offsets) {
           const j = i + delta, x = j % N;
-          if (j < 0 || j >= area || Math.abs(i % N - x) > 1 || distance[j] >= 0 || rgba[j * 4 + 3] !== 255) continue;
+          if (!adjacent(i, j) || distance[j] >= 0 || rgba[j * 4 + 3] !== 255) continue;
           const o = ownerMap[j];
           if (rule.required(o)) {
             if (d > limit) continue;
@@ -183,6 +318,7 @@ function prepare(masks: Masks, anchors: LayeredRigAnchors, stats: Reconstruction
         }
       }
       for (let k = seeds; k < end; k++) blend(queue[k], true);
+      refineUnderpaint(id, masks, pixels, distance, queue, seeds, end, slots);
     }
     stats.exposedHoleCount += missing;
     stats.reconstructedPixels[id] = end - seeds;
