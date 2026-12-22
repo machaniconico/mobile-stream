@@ -237,6 +237,45 @@ class AndroidLayeredRigGlFilterCoreTest {
         assertSame(b, core.latestInput())
     }
 
+    @Test
+    fun integratesOncePerVisibleFrameAndResetsOnEglRecreation() {
+        val gl = FakeGl()
+        var time = 0L
+        var clockReads = 0
+        val core = newCore(gl, input = input(pose = AndroidLayeredRigPose.neutral), nowUs = {
+            clockReads += 1
+            time
+        })
+        core.onInit()
+        val before = gl.snapshot()
+        fun drawHasSway(): Boolean {
+            gl.draws.clear()
+            core.compositeOnto(31, 1280, 720)
+            return gl.draws.any { it.count == 9 && it.uniforms.getValue("sway").take(2).any { axis -> axis != 0f } }
+        }
+        assertFalse(drawHasSway())
+        val right = input(pose = AndroidLayeredRigPose(headYaw = 1f))
+        core.update(right)
+        assertFalse(drawHasSway())
+        time += 8_334
+        assertTrue(drawHasSway())
+        assertEquals(3, clockReads)
+        assertEquals(before, gl.snapshot())
+
+        core.onInit()
+        assertFalse(drawHasSway())
+        core.update(input(pose = AndroidLayeredRigPose(headYaw = -1f)))
+        assertFalse(drawHasSway())
+        time += 66_000
+        assertTrue(drawHasSway())
+        repeat(30) {
+            time += 66_000
+            drawHasSway()
+        }
+        assertFalse(drawHasSway())
+        assertEquals(before, gl.snapshot())
+    }
+
     // ---------------------------------------------------------------------------------------------
     // K-11
     // ---------------------------------------------------------------------------------------------
@@ -481,7 +520,8 @@ class AndroidLayeredRigGlFilterCoreTest {
         gl: FakeGl,
         input: LayeredRigFrameInput = input(),
         states: MutableList<LayeredRigGpuState>? = null,
-    ) = AndroidLayeredRigGlFilterCore(gl, packageModel(), input, { 1.2 }) { states?.add(it) }
+        nowUs: () -> Long = { 1_200_000L },
+    ) = AndroidLayeredRigGlFilterCore(gl, packageModel(), input, nowUs) { states?.add(it) }
 
     private fun input(
         pose: AndroidLayeredRigPose = AndroidLayeredRigPose(headYaw = 0.5f),

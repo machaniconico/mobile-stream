@@ -264,7 +264,9 @@ object AndroidSceneCompositor {
         overlays.forEach { node ->
             val overlay = if (node.kind == LayeredRigSourcePayload.KIND) {
                 // Only the first rig by order is live; later ones are skipped with E_RIG_SOURCE_LIMIT.
-                if (node === rigTarget) createLayeredRigCanvasOverlay(context, node).also { rigAttempt = it }.overlay else null
+                if (node === rigTarget) {
+                    createLayeredRigCanvasOverlay(context, node, outgoing).also { rigAttempt = it }.overlay
+                } else null
             } else {
                 createCanvasOverlay(context, node, stillImageEvidence, outgoing)
             }
@@ -278,6 +280,9 @@ object AndroidSceneCompositor {
             canvasOverlays.add(overlay)
             appliedCount += 1
             appliedKinds.add(resolveAppliedKind(node))
+        }
+        if (!outgoing && rigAttempt?.parse !is LayeredRigSourceParse.Valid) {
+            AndroidLayeredRigRuntime.clearCanvasSource()
         }
         val missingStillImageNodes = stillImageNodes.filter { node ->
             stillImageEvidence[assetEvidenceKey(node)]?.loaded != true
@@ -492,13 +497,13 @@ object AndroidSceneCompositor {
         AndroidLayeredRigRuntime.rootEncoderGpuFailure(binding, AndroidLayeredRigRuntime.nowMs())?.let { code ->
             return LayeredRigFilterAttempt(valid, null, code)
         }
-        val model = AndroidLayeredRigRuntime.modelFor(context, binding)
+        val model = AndroidLayeredRigRuntime.modelFor(context, binding, node.id)
             ?: return LayeredRigFilterAttempt(valid, null, null)
         val core = AndroidLayeredRigGlFilterCore(
             gl = AndroidLayeredRigRuntime.filterGl(),
             model = model,
             initialInput = LayeredRigFrameInput(valid.pose, resolveLayeredRigTransform(node), outputWidth, outputHeight),
-            nowSeconds = { SystemClock.elapsedRealtime() / 1000.0 },
+            nowUs = AndroidLayeredRigRuntime::nowUs,
             onStateChanged = { state -> AndroidLayeredRigRuntime.reportRootEncoderGpuState(gpuSession, binding, state) }
         )
         return LayeredRigFilterAttempt(valid, AndroidLayeredRigFilterRender(core), null)
@@ -537,11 +542,16 @@ object AndroidSceneCompositor {
     }
 
     /** Parse, then submit the pose and take whatever frame is already published. Never waits for the worker. */
-    private fun createLayeredRigCanvasOverlay(context: Context, node: RenderGraphNode): LayeredRigCanvasAttempt {
+    private fun createLayeredRigCanvasOverlay(
+        context: Context, node: RenderGraphNode, outgoing: Boolean,
+    ): LayeredRigCanvasAttempt {
         val parse = parseLayeredRig(context, node)
         val valid = parse as? LayeredRigSourceParse.Valid ?: return LayeredRigCanvasAttempt(parse, null)
-        val source = AndroidLayeredRigRuntime.canvasFrameSource(context, valid.binding, valid.pose)
-        val frame = source.latestFrame() ?: return LayeredRigCanvasAttempt(parse, null)
+        val source = if (outgoing) null else AndroidLayeredRigRuntime.canvasFrameSource(
+            context, valid.binding, valid.pose, node.id,
+        )
+        val frame = (if (outgoing) AndroidLayeredRigRuntime.canvasSnapshot(valid.binding, node.id) else source?.latestFrame())
+            ?: return LayeredRigCanvasAttempt(parse, null)
         val overlay = CanvasOverlayItem(
             bitmap = frame,
             transform = resolveLayeredRigTransform(node),

@@ -81,10 +81,32 @@ internal fun AndroidLayeredRigPose.expression(layer: RigLayerMotion, anchors: Ri
 /** CPU reference for the vertex shader. Positions are in the rig's top-left coordinate space. */
 internal fun deformRigVertex(
     position: RigPoint,
+    layer: RigLayer,
+    anchors: RigAnchors,
+    pose: AndroidLayeredRigPose,
+    seconds: Double,
+    sway: RigSway = RigSway.zero,
+): RigPoint = deformRigVertex(
+    position, layer.motion, anchors, pose, seconds,
+    computeRigLayerSway(layer.id, layer.swayDepth, layer.rect, anchors.swayNeckY, sway),
+)
+
+/** CPU reference for the vertex shader. Positions are in the rig's top-left coordinate space. */
+internal fun deformRigVertex(
+    position: RigPoint,
     layer: RigLayerMotion,
     anchors: RigAnchors,
     pose: AndroidLayeredRigPose,
     seconds: Double,
+): RigPoint = deformRigVertex(position, layer, anchors, pose, seconds, RigSwayUniform.zero)
+
+private fun deformRigVertex(
+    position: RigPoint,
+    layer: RigLayerMotion,
+    anchors: RigAnchors,
+    pose: AndroidLayeredRigPose,
+    seconds: Double,
+    sway: RigSwayUniform,
 ): RigPoint {
     val expression = pose.expression(layer, anchors)
     val (face, neck) = anchors
@@ -103,10 +125,12 @@ internal fun deformRigVertex(
     val s = sin(roll)
     val breath = pose.breathingOffset(seconds) * layer.followsBreath *
         (1f - smoothstep(neck.y, neck.y + 280f, position.y))
-    return RigPoint(
-        neck.x + (c * (x - neck.x) - s * (y - neck.y)),
-        neck.y + (s * (x - neck.x) + c * (y - neck.y)) + breath,
-    )
+    val resultX = neck.x + (c * (x - neck.x) - s * (y - neck.y))
+    val resultY = neck.y + (s * (x - neck.x) + c * (y - neck.y)) + breath
+    if (sway.isZero) return RigPoint(resultX, resultY)
+    val t = ((position.y - sway.rootY) * sway.invSpan).coerceIn(0f, 1f)
+    val weight = t * t * (3f - 2f * t)
+    return RigPoint(resultX + sway.dx * weight, resultY + sway.dy * weight)
 }
 
 private fun smoothstep(start: Float, end: Float, value: Float): Float {

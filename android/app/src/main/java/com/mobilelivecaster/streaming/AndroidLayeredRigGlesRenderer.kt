@@ -8,7 +8,8 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
     data class Frame(val texture: Int, val width: Int, val height: Int)
 
     private data class Layer(
-        val motion: RigLayerMotion, val vao: Int, val texture: Int, val count: Int,
+        val id: String, val rect: RigRect, val motion: RigLayerMotion, val swayDepth: Double,
+        val vao: Int, val texture: Int, val count: Int,
     )
 
     private class Resources(val context: Any) {
@@ -76,7 +77,7 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
         resources = candidate
     }
 
-    fun draw(pose: AndroidLayeredRigPose, seconds: Double = 0.0): Frame? {
+    fun draw(pose: AndroidLayeredRigPose, seconds: Double = 0.0, sway: RigSway = RigSway.zero): Frame? {
         val current = resources ?: return null
         current.requireContext()
         current.rendered = false
@@ -101,7 +102,7 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
                     gl.blendEquation(GL.GL_FUNC_ADD, GL.GL_FUNC_ADD)
                     gl.blendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
                     gl.clearColorBuffer()
-                    drawLayers(current, pose, seconds)
+                    drawLayers(current, pose, seconds, sway)
                     gl.checkError("Drawing layered rig")
                 } finally {
                     gl.bindSampler(sampler)
@@ -202,7 +203,7 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
         gl.bufferData(GL.GL_ELEMENT_ARRAY_BUFFER, indexBytes, indices)
         val texture = texture(layer.rect.width, layer.rect.height, layer.rgba)
         gl.checkError("Uploading layered rig layer ${layer.id}")
-        return Layer(layer.motion, vao, texture, layer.indices.size)
+        return Layer(layer.id, layer.rect, layer.motion, layer.swayDepth, vao, texture, layer.indices.size)
     }
 
     private fun initializeUniforms(current: Resources, width: Int, height: Int) {
@@ -216,18 +217,25 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
         gl.checkError("Initializing layered rig uniforms")
     }
 
-    private fun drawLayers(current: Resources, pose: AndroidLayeredRigPose, seconds: Double) {
+    private fun drawLayers(current: Resources, pose: AndroidLayeredRigPose, seconds: Double, sway: RigSway) {
         val u = current.uniforms
         val anchors = current.anchors
         gl.useProgram(current.program)
         gl.uniform3f(u.getValue("pose"), pose.headYaw, pose.headPitch, pose.rollRadians)
         gl.uniform1f(u.getValue("breathe"), pose.breathingOffset(seconds))
-        gl.uniform4f(u.getValue("sway"), 0f, 0f, 0f, 0f)
+        val swayLocation = u.getValue("sway")
+        val activeSway = sway.isFinite && !sway.isZero
+        if (!activeSway) gl.uniform4f(swayLocation, 0f, 0f, 0f, 0f)
         for (layer in current.layers) {
             val motion = layer.motion
             val expression = pose.expression(motion, anchors)
             gl.uniform3f(u.getValue("layer"), motion.headWeight, motion.depth, motion.followsBreath)
             gl.uniform4f(u.getValue("expression"), expression.pivot, expression.scale, expression.drop, expression.opacity)
+            if (activeSway) {
+                val (dx, dy, rootY, invSpan) =
+                    computeRigLayerSway(layer.id, layer.swayDepth, layer.rect, anchors.swayNeckY, sway)
+                gl.uniform4f(swayLocation, dx, dy, rootY, invSpan)
+            }
             gl.bind(GL.GL_TEXTURE_2D, layer.texture)
             gl.bindVertexArray(layer.vao)
             gl.drawElements(layer.count, GL.GL_UNSIGNED_SHORT)

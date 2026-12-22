@@ -180,6 +180,20 @@ class AndroidLayeredRigCanvasDrawTest {
         assertColorNear(expected, draw(incoming, 100, 100).getPixel(50, 50))
     }
 
+    @Test
+    fun outgoingFadeRetainsItsFrameWhenTheIncomingSceneRemovesTheRig() {
+        install()
+        val graph = rigGraph(yaw = 0.0)
+        val old = prepareReady(graph)
+        val previousSource = checkNotNull(rigOverlays(old).single().rigFrameSource)
+        val outgoing = AndroidSceneCompositor.prepareCanvas(context, rigGraph(yaw = 1.0), outgoing = true)
+        val incoming = AndroidSceneCompositor.prepareCanvas(context, graph())
+        val expected = colorFor("rig-a", AndroidLayeredRigPose.neutral)
+        assertColorNear(expected, draw(outgoing, 100, 100).getPixel(50, 50))
+        assertColorNear(Color.BLACK, draw(incoming, 100, 100).getPixel(50, 50))
+        assertEquals(null, previousSource.latestFrame())
+    }
+
     // ---------------------------------------------------------------------------------------------
     // N-8
     // ---------------------------------------------------------------------------------------------
@@ -382,7 +396,7 @@ class AndroidLayeredRigCanvasDrawTest {
                     directory = loader.directoryOf(model)
                 }
 
-                override fun render(pose: AndroidLayeredRigPose, seconds: Double): Bitmap {
+                override fun render(pose: AndroidLayeredRigPose, seconds: Double, sway: RigSway): Bitmap {
                     renderCount.incrementAndGet()
                     poses.add(pose)
                     renderEntered.countDown()

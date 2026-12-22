@@ -31,6 +31,7 @@ final class BroadcastLayeredRigMetalRenderer {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let swayPipeline: MTLRenderPipelineState
     private let decodePNG: (Data) -> CGImage?
     private var resources: Resources?
 
@@ -59,6 +60,12 @@ final class BroadcastLayeredRigMetalRenderer {
         color.sourceAlphaBlendFactor = .one
         color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        let swayLibrary = try device.makeLibrary(source: Self.swayShaderSource, options: nil)
+        guard let swayVertex = swayLibrary.makeFunction(name: "layeredRigSwayVertex") else {
+            throw BroadcastLayeredRigError.gpuAllocation("sway shader function")
+        }
+        descriptor.vertexFunction = swayVertex
+        swayPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
     /// The package directory is supplied by the caller. The default matches the extension's 384 px budget.
@@ -128,6 +135,12 @@ final class BroadcastLayeredRigMetalRenderer {
     }
 
     func render(pose: BroadcastLayeredRigPose = .neutral, seconds: Double = 0) throws -> BroadcastLayeredRigFrame? {
+        try render(pose: pose, seconds: seconds, sway: nil)
+    }
+
+    func render(
+        pose: BroadcastLayeredRigPose = .neutral, seconds: Double = 0, sway: SIMD2<Double>?
+    ) throws -> BroadcastLayeredRigFrame? {
         guard let resources else { return nil }
         let target = resources.target
         let model = resources.model
@@ -146,7 +159,20 @@ final class BroadcastLayeredRigMetalRenderer {
             size: SIMD2(Float(model.width), Float(model.height)), anchors: model.anchors, pose: pose, seconds: seconds
         )
         encoder.setVertexBytes(&frame, length: MemoryLayout<BroadcastLayeredRigFrameUniforms>.stride, index: 1)
+        var usesSwayPipeline = false
         for layer in model.layers {
+            var layerSway = BroadcastLayeredRigSecondaryMotion.layerUniform(
+                id: layer.id, depth: layer.depth, rectY: layer.rect.y, rectHeight: layer.rect.height,
+                neckY: model.neckY, sway: sway
+            )
+            let applySway = layerSway != .zero
+            if applySway != usesSwayPipeline {
+                encoder.setRenderPipelineState(applySway ? swayPipeline : pipeline)
+                usesSwayPipeline = applySway
+            }
+            if applySway {
+                encoder.setVertexBytes(&layerSway, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            }
             var uniforms = BroadcastLayeredRigLayerUniforms(motion: layer.motion, anchors: model.anchors, pose: pose)
             let length = MemoryLayout<BroadcastLayeredRigLayerUniforms>.stride
             encoder.setVertexBuffer(layer.vertices, offset: 0, index: 0)
@@ -254,6 +280,27 @@ final class BroadcastLayeredRigMetalRenderer {
     ) {
         constexpr sampler artSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         return art.sample(artSampler, in.uv) * layer.expression.w;
+    }
+    """
+
+    static let swayShaderSource = shaderSource + """
+
+    float2 layeredRigApplySway(float2 p, float2 position, constant float4 &sway) {
+        float t = clamp((position.y - sway.z) * sway.w, 0.0f, 1.0f);
+        float weight = t * t * (3.0f - 2.0f * t);
+        return p + sway.xy * weight;
+    }
+
+    vertex RigVaryings layeredRigSwayVertex(
+        const device RigVertex *vertices [[buffer(0)]],
+        constant RigFrame &frame [[buffer(1)]],
+        constant RigLayer &layer [[buffer(2)]],
+        constant float4 &sway [[buffer(3)]],
+        uint id [[vertex_id]]
+    ) {
+        float2 position = vertices[id].position;
+        float2 p = layeredRigApplySway(layeredRigDeform(position, frame, layer), position, sway);
+        return { float4(layeredRigProject(p, frame), 0.0f, 1.0f), vertices[id].uv };
     }
     """
 }

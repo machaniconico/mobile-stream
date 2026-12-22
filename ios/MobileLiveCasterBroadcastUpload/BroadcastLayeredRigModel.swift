@@ -18,7 +18,17 @@ struct BroadcastLayeredRigVertex {
 }
 
 struct BroadcastLayeredRigModel {
+    struct Rect: Decodable {
+        let x: Int
+        let y: Int
+        let width: Int
+        let height: Int
+    }
+
     struct Layer {
+        let id: String
+        let rect: Rect
+        let depth: Double
         let motion: BroadcastLayeredRigLayerMotion
         let vertices: MTLBuffer
         let indices: MTLBuffer
@@ -29,6 +39,7 @@ struct BroadcastLayeredRigModel {
     let width: Int
     let height: Int
     let anchors: BroadcastLayeredRigAnchors
+    let neckY: Double
     let layers: [Layer]
 
     static let bgraBitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -78,7 +89,10 @@ struct BroadcastLayeredRigModel {
                 return try upload(layer, image: image, device: device)
             }
         }
-        return Self(width: rig.width, height: rig.height, anchors: rig.anchors.value, layers: layers)
+        return Self(
+            width: rig.width, height: rig.height, anchors: rig.anchors.value,
+            neckY: rig.anchors.neck[1].precise, layers: layers
+        )
     }
 
     private static func requireValid(_ result: BroadcastLayeredRigPackageContract.ValidationResult) throws {
@@ -166,9 +180,10 @@ struct BroadcastLayeredRigModel {
             throw BroadcastLayeredRigError.gpuAllocation(layer.id)
         }
         let motion = BroadcastLayeredRigLayerMotion(
-            source: layer.source, side: layer.side, headWeight: layer.headWeight, depth: layer.depth
+            source: layer.source, side: layer.side, headWeight: layer.headWeight, depth: layer.depth.render
         )
         return Layer(
+            id: layer.id, rect: rect, depth: layer.depth.precise,
             motion: motion, vertices: vertexBuffer, indices: indexBuffer,
             indexCount: layer.triangles.count, texture: texture
         )
@@ -183,6 +198,18 @@ struct BroadcastLayeredRigModel {
 }
 
 private struct Manifest: Decodable {
+    /// Keep the original Float32 decode for the static uniforms and the manifest precision for sway.
+    struct SwayCoordinate: Decodable {
+        let render: Float
+        let precise: Double
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            render = try value.decode(Float.self)
+            precise = try value.decode(Double.self)
+        }
+    }
+
     struct Anchors: Decodable {
         struct Eye: Decodable {
             let lashLine: [Float]
@@ -199,33 +226,26 @@ private struct Manifest: Decodable {
         }
 
         let face: [Float]
-        let neck: [Float]
+        let neck: [SwayCoordinate]
         let mouth: [Float]
         let eyes: Eyes
 
         var value: BroadcastLayeredRigAnchors {
             BroadcastLayeredRigAnchors(
-                face: SIMD2(face[0], face[1]), neck: SIMD2(neck[0], neck[1]),
+                face: SIMD2(face[0], face[1]), neck: SIMD2(neck[0].render, neck[1].render),
                 mouth: SIMD2(mouth[0], mouth[1]), left: eyes.L.value, right: eyes.R.value
             )
         }
     }
 
     struct Layer: Decodable {
-        struct Rect: Decodable {
-            let x: Int
-            let y: Int
-            let width: Int
-            let height: Int
-        }
-
         let id: String
         let source: String
         let side: String?
         let texture: String
-        let rect: Rect
+        let rect: BroadcastLayeredRigModel.Rect
         let headWeight: Float
-        let depth: Float
+        let depth: SwayCoordinate
         let vertices: [Double]
         let triangles: [UInt16]
     }

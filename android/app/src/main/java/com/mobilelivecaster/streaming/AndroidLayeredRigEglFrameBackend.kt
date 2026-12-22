@@ -41,10 +41,10 @@ internal class AndroidLayeredRigEglFrameBackend(
         }
     }
 
-    override fun render(pose: AndroidLayeredRigPose, seconds: Double): Bitmap {
+    override fun render(pose: AndroidLayeredRigPose, seconds: Double, sway: RigSway): Bitmap {
         makeCurrent()
         val rgba = try {
-            checkNotNull(renderer.draw(pose, seconds)) { "Layered rig backend has no model" }
+            checkNotNull(renderer.draw(pose, seconds, sway)) { "Layered rig backend has no model" }
             checkNotNull(renderer.readRgbaTopDown()) { "Layered rig readback failed" }
         } catch (error: Throwable) {
             throw translate(error)

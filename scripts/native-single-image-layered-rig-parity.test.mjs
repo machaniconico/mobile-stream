@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +12,12 @@ import { generateLayeredRigFromSingleImage } from "../src/domain/singleImageLaye
 import { computeLayeredRigCanonicalDigest, LAYERED_RIG_PACKAGE_FILE_NAMES } from "./export-layered-rig-package.mjs";
 
 const upload = fileURLToPath(new URL("../ios/MobileLiveCasterBroadcastUpload/", import.meta.url));
+const hasSwiftToolchain = process.platform === "darwin"
+  && spawnSync("xcrun", ["--sdk", "macosx", "--find", "swiftc"]).status === 0;
 const sources = [
   "BroadcastLayeredRigPackageContract.swift",
   "BroadcastLayeredRigPose.swift",
+  "BroadcastLayeredRigSecondaryMotion.swift",
   "BroadcastLayeredRigModel.swift",
   "BroadcastLayeredRigMetalRenderer.swift",
   "BroadcastLayeredRigSourcePayload.swift",
@@ -203,7 +206,7 @@ describe("single-image LayeredRig v1 package parity", () => {
   });
 
   if (process.platform === "darwin") {
-    describe("production Swift digest and Metal backend on macOS", () => {
+    describe.skipIf(!hasSwiftToolchain)("production Swift digest and Metal backend on macOS", () => {
       const options = { encoding: "utf8", timeout: 240_000 };
       let executable;
 

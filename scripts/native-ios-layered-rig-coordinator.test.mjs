@@ -1,7 +1,7 @@
 // PR 5 acceptance tests (SPEC section 7.7): layered-rig memory policy and frame coordinator.
 //
 // The Swift harness (scripts/fixtures/native-ios-layered-rig-pr5/coordinator/main.swift) is compiled together with the
-// four production Swift files below (no Metal) and executed once. It prints one `PASS <id>` / `FAIL <id> <detail>`
+// production Swift files below (no Metal) and executed once. It prints one `PASS <id>` / `FAIL <id> <detail>`
 // line per case; every id is registered here as its own `it`, and the id set is checked for exact equality.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,10 +13,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const upload = join(root, "ios", "MobileLiveCasterBroadcastUpload");
 const harness = join(root, "scripts", "fixtures", "native-ios-layered-rig-pr5", "coordinator", "main.swift");
-const sources = ["SourcePayload", "PoseChannel", "MemoryPolicy", "FrameCoordinator"].map(
+const sources = ["SourcePayload", "PoseChannel", "MemoryPolicy", "FrameCoordinator", "SecondaryMotion"].map(
   (part) => join(upload, `BroadcastLayeredRig${part}.swift`)
 );
+const hasSwiftToolchain = process.platform === "darwin"
+  && spawnSync("xcrun", ["--sdk", "macosx", "--find", "swiftc"]).status === 0;
 const contractFixture = join(root, "src", "domain", "__fixtures__", "layered-rig-package-contract.json");
+const secondaryMotionFixture = join(root, "src", "domain", "__fixtures__", "layered-rig-secondary-motion.json");
 
 const cases = [
   ["SW-M1", "memory: estimates a typical package"],
@@ -75,18 +78,26 @@ const cases = [
   ["SW-F38", "coordinator: passes the monotonic time in seconds to render"],
   ["SW-F39", "coordinator: maps unexpected errors by phase"],
   ["SW-F40", "coordinator: probes memory at most once per second while stopped"],
-  ["SW-F41", "placement: fits the rig inside the destination rect"]
+  ["SW-F41", "placement: fits the rig inside the destination rect"],
+  ["SW-S1", "sway: matches the shared Double states and Float32 uniforms"],
+  ["SW-S2", "sway: preserves timestamp, clamp, and convergence boundaries"],
+  ["SW-S3", "sway: agrees across intermediate display rates"],
+  ["SW-S4", "coordinator sway: renders motion and a final zero on demand"],
+  ["SW-S5", "coordinator sway: drops in-flight output on a same-package source switch"],
+  ["SW-S6", "coordinator sway: preserves motion on resize and resets on backend loss"],
+  ["SW-S7", "coordinator sway: skips busy output without committing an unseen pose"],
+  ["SW-S8", "coordinator: keeps the load failure retry delay across a same-binding source switch"]
 ];
 const expectedIds = cases.map(([id]) => id);
 
 // Always registered on every OS: guards that every SPEC id has a case in the harness source.
 describe("native iOS layered-rig coordinator harness sources", () => {
-  it("contains a harness case for every SPEC id (SW-M1..M16, SW-F1..F41)", () => {
+  it("contains a harness case for every registered id", () => {
     expect(existsSync(harness), `missing harness: ${harness}`).toBe(true);
     const source = readFileSync(harness, "utf8");
     const missing = expectedIds.filter((id) => !source.includes(`report("${id}"`));
     expect(missing).toEqual([]);
-    const declared = [...source.matchAll(/report\("(SW-[MF]\d+)"/g)].map((match) => match[1]);
+    const declared = [...source.matchAll(/report\("(SW-[MFS]\d+)"/g)].map((match) => match[1]);
     expect(new Set(declared).size).toBe(declared.length);
     expect([...declared].sort()).toEqual([...expectedIds].sort());
     expect(expectedIds.filter((id) => id.startsWith("SW-M"))).toHaveLength(16);
@@ -123,7 +134,7 @@ function buildMeasureContext(scratch) {
 }
 
 if (process.platform === "darwin") {
-  describe("native iOS layered-rig coordinator", () => {
+  describe.skipIf(!hasSwiftToolchain)("native iOS layered-rig coordinator", () => {
     let scratch;
     let status;
     let results = new Map();
@@ -146,7 +157,7 @@ if (process.platform === "darwin") {
       }
       const contextPath = join(scratch, "context.json");
       writeFileSync(contextPath, JSON.stringify(buildMeasureContext(scratch)));
-      const execution = run(executable, [contextPath], { timeout: 180_000, killSignal: "SIGKILL" });
+      const execution = run(executable, [contextPath, secondaryMotionFixture], { timeout: 180_000, killSignal: "SIGKILL" });
       status = execution.status;
       runOutput = `${execution.stdout}\n${execution.stderr}`;
       for (const line of execution.stdout.split("\n")) {

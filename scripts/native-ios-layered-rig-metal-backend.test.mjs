@@ -1,7 +1,7 @@
-// PR 5 SPEC section 7.8 (SW-G1 .. SW-G8): the Metal frame backend, exercised on a real Metal device.
+// The Metal frame backend, exercised on a real Metal device.
 // The Swift harness (scripts/fixtures/native-ios-layered-rig-pr5/metal-backend/main.swift) prints one
 // `PASS <id>` / `FAIL <id> <detail>` line per case; this file registers one `it` per id.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,10 +12,12 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const upload = join(root, "ios", "MobileLiveCasterBroadcastUpload");
 const harness = join(root, "scripts", "fixtures", "native-ios-layered-rig-pr5", "metal-backend", "main.swift");
 
-// SPEC 7.8: PR 3's four files, the section 7.7 four files, the digest, and the Metal backend.
+const hasSwiftToolchain = process.platform === "darwin"
+  && spawnSync("xcrun", ["--sdk", "macosx", "--find", "swiftc"]).status === 0;
 const sources = [
   "BroadcastLayeredRigPackageContract.swift",
   "BroadcastLayeredRigPose.swift",
+  "BroadcastLayeredRigSecondaryMotion.swift",
   "BroadcastLayeredRigModel.swift",
   "BroadcastLayeredRigMetalRenderer.swift",
   "BroadcastLayeredRigSourcePayload.swift",
@@ -34,7 +36,8 @@ const cases = [
   ["SW-G5", "backend: inspection refuses symlinked parent directories"],
   ["SW-G6", "backend: maps renderer errors to failure codes"],
   ["SW-G7", "backend: maps pose values onto the renderer pose"],
-  ["SW-G8", "backend: releases and reloads"]
+  ["SW-G8", "backend: releases and reloads"],
+  ["SW-G9", "backend: forwards active sway and restores byte-identical static pixels at zero"]
 ];
 
 describe("native iOS layered-rig Metal backend", () => {
@@ -46,8 +49,10 @@ describe("native iOS layered-rig Metal backend", () => {
     }
     expect(source).toContain("MTLCreateSystemDefaultDevice");
   });
+});
 
-  if (process.platform === "darwin") {
+if (process.platform === "darwin") {
+  describe.skipIf(!hasSwiftToolchain)("native iOS layered-rig Metal backend on macOS", () => {
     const results = new Map();
     const reported = [];
     let directory;
@@ -99,5 +104,5 @@ describe("native iOS layered-rig Metal backend", () => {
     it("reports exactly the expected case ids, each once", () => {
       expect([...reported].sort()).toEqual(cases.map(([id]) => id).sort());
     });
-  }
-});
+  });
+}

@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const sources = ["PackageContract", "Pose", "Model", "MetalRenderer"].map((part) => `BroadcastLayeredRig${part}.swift`);
+const hasSwiftToolchain = process.platform === "darwin"
+  && spawnSync("xcrun", ["--sdk", "macosx", "--find", "swiftc"]).status === 0;
+const sources = ["PackageContract", "Pose", "SecondaryMotion", "Model", "MetalRenderer"].map((part) => `BroadcastLayeredRig${part}.swift`);
 const upload = join(root, "ios", "MobileLiveCasterBroadcastUpload");
 const harness = join(root, "scripts", "fixtures", "native-ios-layered-rig", "main.swift");
 const testName = "scripts/native-ios-layered-rig-renderer.test.mjs";
@@ -39,21 +42,30 @@ describe("native iOS layered-rig renderer", () => {
     expect(behavioralCommand?.split(/\s+/)).toContain(testName);
   });
 
-  if (process.platform === "darwin") {
-    it("compiles and exercises pose, loading, and real Metal rendering", () => {
-      const directory = mkdtempSync(join(tmpdir(), "mlc-layered-rig-metal-"));
-      try {
-        const executable = join(directory, "layered-rig-test");
-        const options = { encoding: "utf8", timeout: 90_000 };
-        const sdk = execFileSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"], options).trim();
-        execFileSync("xcrun", [
-          "--sdk", "macosx", "swiftc", "-sdk", sdk, "-module-cache-path", join(directory, "modules"),
-          ...sources.map((name) => join(upload, name)), harness, "-o", executable
-        ], options);
-        expect(execFileSync(executable, [directory], options)).toContain("layered-rig-metal-ok");
-      } finally {
-        rmSync(directory, { recursive: true, force: true });
-      }
-    }, 190_000);
-  }
+  it("preserves the original static Metal shader source byte for byte", () => {
+    const renderer = readFileSync(join(upload, "BroadcastLayeredRigMetalRenderer.swift"), "utf8");
+    const source = renderer.match(/static let shaderSource = """\n([\s\S]+?)\n    """/)?.[1];
+    expect(source).toBeDefined();
+    expect(createHash("sha256").update(source).digest("hex"))
+      .toBe("1988dac43c382cd174aa740ebfaf35676527695166fd1197848053d2faea7b44");
+  });
+
+});
+
+describe.skipIf(!hasSwiftToolchain)("native iOS layered-rig renderer on macOS", () => {
+  it("compiles and exercises pose, loading, and real Metal rendering", () => {
+    const directory = mkdtempSync(join(tmpdir(), "mlc-layered-rig-metal-"));
+    try {
+      const executable = join(directory, "layered-rig-test");
+      const options = { encoding: "utf8", timeout: 90_000 };
+      const sdk = execFileSync("xcrun", ["--sdk", "macosx", "--show-sdk-path"], options).trim();
+      execFileSync("xcrun", [
+        "--sdk", "macosx", "swiftc", "-sdk", sdk, "-module-cache-path", join(directory, "modules"),
+        ...sources.map((name) => join(upload, name)), harness, "-o", executable
+      ], options);
+      expect(execFileSync(executable, [directory], options)).toContain("layered-rig-metal-ok");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 190_000);
 });

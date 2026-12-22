@@ -49,6 +49,7 @@ func verifyPoseAndLayout() {
     verifyLayout(Frame.self, size: 48, alignment: 16)
     verifyLayout(Layer.self, size: 32, alignment: 16)
     verifyLayout(Vertex.self, size: 16, alignment: 8)
+    verifyLayout(SIMD4<Float>.self, size: 16, alignment: 16)
     require([MemoryLayout<Frame>.offset(of: \.frame), MemoryLayout<Frame>.offset(of: \.face),
              MemoryLayout<Frame>.offset(of: \.neck), MemoryLayout<Frame>.offset(of: \.pose)] == [0, 16, 24, 32],
             "MSL frame offsets")
@@ -60,15 +61,20 @@ func verifyPoseAndLayout() {
 
 func verifyShader(device: MTLDevice) throws {
     // Exercise the same MSL deformation and projection functions as the production vertex entry point.
-    let source = BroadcastLayeredRigMetalRenderer.shaderSource + """
+    let source = BroadcastLayeredRigMetalRenderer.swayShaderSource + """
 
     static_assert(sizeof(RigFrame) == 48 && alignof(RigFrame) == 16, "frame ABI");
     static_assert(sizeof(RigLayer) == 32 && alignof(RigLayer) == 16, "layer ABI");
     static_assert(sizeof(RigVertex) == 16 && alignof(RigVertex) == 8, "vertex ABI");
+    static_assert(sizeof(float4) == 16 && alignof(float4) == 16, "sway ABI");
 
     kernel void probe(constant float2 &position [[buffer(0)]], constant RigFrame &frame [[buffer(1)]],
-                      constant RigLayer &layer [[buffer(2)]], device float4 &result [[buffer(3)]]) {
+                      constant RigLayer &layer [[buffer(2)]], constant float4 &sway [[buffer(3)]],
+                      device float4 &result [[buffer(4)]]) {
         float2 p = layeredRigDeform(position, frame, layer);
+        if (any(sway.xy != float2(0.0f))) {
+            p = layeredRigApplySway(p, position, sway);
+        }
         result = float4(p, layeredRigProject(p, frame));
     }
     """
@@ -76,6 +82,30 @@ func verifyShader(device: MTLDevice) throws {
     let pipeline = try device.makeComputePipelineState(function: unwrap(library.makeFunction(name: "probe"), "Metal probe"))
     let queue = unwrap(device.makeCommandQueue(), "compute queue")
     let buffer = unwrap(device.makeBuffer(length: 16, options: .storageModeShared), "compute readback")
+    func probe(
+        _ position: SIMD2<Float>, _ frame: BroadcastLayeredRigFrameUniforms,
+        _ layer: BroadcastLayeredRigLayerUniforms, _ sway: SIMD4<Float> = .zero
+    ) -> SIMD4<Float> {
+        var point = position
+        var frame = frame
+        var layer = layer
+        var sway = sway
+        let command = unwrap(queue.makeCommandBuffer(), "probe command")
+        let encoder = unwrap(command.makeComputeCommandEncoder(), "probe encoder")
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBytes(&point, length: 8, index: 0)
+        encoder.setBytes(&frame, length: 48, index: 1)
+        encoder.setBytes(&layer, length: 32, index: 2)
+        encoder.setBytes(&sway, length: 16, index: 3)
+        encoder.setBuffer(buffer, offset: 0, index: 4)
+        let one = MTLSize(width: 1, height: 1, depth: 1)
+        encoder.dispatchThreadgroups(one, threadsPerThreadgroup: one)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        require(command.status == .completed, command.error?.localizedDescription ?? "compute did not complete")
+        return buffer.contents().load(as: SIMD4<Float>.self)
+    }
     let anchors = BroadcastLayeredRigAnchors(
         face: SIMD2(384, 240), neck: SIMD2(384, 400), mouth: SIMD2(384, 324),
         left: BroadcastLayeredRigEye(lashLine: SIMD2(430, 250), lashDrop: 6),
@@ -106,34 +136,56 @@ func verifyShader(device: MTLDevice) throws {
     ]
     for (name, pose, source, side, input, expected) in cases {
         let motion = BroadcastLayeredRigLayerMotion(source: source, side: side, headWeight: 0.7, depth: 0.6)
-        var frame = BroadcastLayeredRigFrameUniforms(size: SIMD2(768, 768), anchors: anchors, pose: pose, seconds: 1.2)
-        var layer = BroadcastLayeredRigLayerUniforms(motion: motion, anchors: anchors, pose: pose)
+        let frame = BroadcastLayeredRigFrameUniforms(size: SIMD2(768, 768), anchors: anchors, pose: pose, seconds: 1.2)
+        let layer = BroadcastLayeredRigLayerUniforms(motion: motion, anchors: anchors, pose: pose)
         let cpu = frame.deform(input, layer: layer)
         let ndc = frame.project(cpu)
         require(frame.project(.zero) == SIMD2(-1, 1) && frame.project(SIMD2(768, 768)) == SIMD2(1, -1),
                 "top-down projection")
         near(cpu.x, expected.x, "\(name) CPU X")
         near(cpu.y, expected.y, "\(name) CPU Y")
+        let cpuZero = frame.deform(input, layer: layer, sway: SIMD4(0, -0.0, 0, 0))
+        require(cpu.x.bitPattern == cpuZero.x.bitPattern && cpu.y.bitPattern == cpuZero.y.bitPattern,
+                "\(name) signed-zero CPU vertex bits")
 
-        var point = input
-        let command = unwrap(queue.makeCommandBuffer(), "probe command")
-        let encoder = unwrap(command.makeComputeCommandEncoder(), "probe encoder")
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBytes(&point, length: 8, index: 0)
-        encoder.setBytes(&frame, length: 48, index: 1)
-        encoder.setBytes(&layer, length: 32, index: 2)
-        encoder.setBuffer(buffer, offset: 0, index: 3)
-        let one = MTLSize(width: 1, height: 1, depth: 1)
-        encoder.dispatchThreadgroups(one, threadsPerThreadgroup: one)
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        require(command.status == .completed, command.error?.localizedDescription ?? "compute did not complete")
-        let gpu = buffer.contents().load(as: SIMD4<Float>.self)
+        let gpu = probe(input, frame, layer)
         near(gpu.x, cpu.x, "\(name) Metal X")
         near(gpu.y, cpu.y, "\(name) Metal Y")
         near(gpu.z, ndc.x, tolerance: 0.000001, "\(name) Metal NDC X")
         near(gpu.w, ndc.y, tolerance: 0.000001, "\(name) Metal NDC Y")
+        let explicitZero = probe(input, frame, layer, SIMD4(0, -0.0, 0, 0))
+        require([gpu.x, gpu.y, gpu.z, gpu.w].map(\.bitPattern) ==
+                [explicitZero.x, explicitZero.y, explicitZero.z, explicitZero.w].map(\.bitPattern),
+                "\(name) signed-zero GPU vertex bits")
+    }
+    let posed = BroadcastLayeredRigPose(yaw: 0.7, pitch: -0.4, roll: 0.5, blinkL: 1, mouth: 0.8, breathing: 0.5)
+    let frame = BroadcastLayeredRigFrameUniforms(size: SIMD2(768, 768), anchors: anchors, pose: posed, seconds: 1.2)
+    for (id, depth, rectY, height, root, span, tip) in [
+        ("front-hair", 0.0, 100, 80, 100.0, 80.0, SIMD2<Float>(4, 2.25)),
+        ("front-hair", 1.0, 100, 80, 100.0, 80.0, SIMD2<Float>(4.5, 2.5)),
+        ("back-hair", 0.0, 100, 80, 100.0, 80.0, SIMD2<Float>(-2.5, -1.125)),
+        ("back-hair", 1.0, 100, 80, 100.0, 80.0, SIMD2<Float>(-4, -2)),
+        ("topwear", 1.0, 380, 36, 400.0, 32.0, SIMD2<Float>(1.5, 1)),
+        ("face", 0.5, 100, 80, 100.0, 80.0, SIMD2<Float>.zero)
+    ] {
+        let sway = BroadcastLayeredRigSecondaryMotion.layerUniform(
+            id: id, depth: depth, rectY: rectY, rectHeight: height, neckY: 400, sway: SIMD2(0.5, 0.5)
+        )
+        let motion = BroadcastLayeredRigLayerMotion(source: id, side: nil, headWeight: 0.7, depth: Float(depth))
+        let layer = BroadcastLayeredRigLayerUniforms(motion: motion, anchors: anchors, pose: posed)
+        for (y, weight) in [(root, 0.0), (root + span / 2, 0.5), (root + span, 1)] {
+            let input = SIMD2(418.0, Float(y))
+            let cpu = frame.deform(input, layer: layer, sway: sway)
+            let expected = frame.deform(input, layer: layer) + tip * Float(weight)
+            near(cpu.x, expected.x, "\(id) sway reference X at \(y)")
+            near(cpu.y, expected.y, "\(id) sway reference Y at \(y)")
+            let gpu = probe(input, frame, layer, sway)
+            near(gpu.x, cpu.x, tolerance: 0.001, "\(id) sway Metal X at \(y)")
+            near(gpu.y, cpu.y, tolerance: 0.001, "\(id) sway Metal Y at \(y)")
+            let ndc = frame.project(cpu)
+            near(gpu.z, ndc.x, tolerance: 0.000003, "\(id) sway Metal NDC X")
+            near(gpu.w, ndc.y, tolerance: 0.000003, "\(id) sway Metal NDC Y")
+        }
     }
     for source in ["topwear", "handwear", "back-hair"] {
         let motion = BroadcastLayeredRigLayerMotion(source: source, side: nil, headWeight: 0, depth: 1)
@@ -181,6 +233,8 @@ func makePackage(at directory: URL) throws {
         case "eyewhite-L": rect = (418, 238, 24, 24)
         case "eyewhite-R": rect = (326, 238, 24, 24)
         case "mouth": rect = (364, 300, 40, 48)
+        case "front-hair": rect = (64, 80, 64, 96)
+        case "back-hair": rect = (192, 80, 64, 96)
         default: rect = (0, 0, 2, 2)
         }
         let (x, y, w, h) = rect
@@ -194,6 +248,7 @@ func makePackage(at directory: URL) throws {
             case "objects": return SIMD4(0, 0, 255, 128)
             case "eyewhite-L", "eyewhite-R": return SIMD4(255, 255, 255, 255)
             case "mouth": return SIMD4(255, 200, 0, 255)
+            case "front-hair", "back-hair": return SIMD4(255, 255, 255, 128)
             default: return .zero
             }
         }
@@ -321,6 +376,43 @@ func verifyRenderer(device: MTLDevice, scratch: URL) throws {
         require(scaled.bgra[i] <= alpha && scaled.bgra[i + 1] <= alpha && scaled.bgra[i + 2] <= alpha,
                 "every filtered or composed channel must be <= alpha")
     }
+
+    let swung = try unwrap(renderer.render(sway: SIMD2(1, 1)), "swung frame")
+    require(swung.bgra != scaled.bgra, "active sway did not change pixels")
+    // Compare premultiplied interior hair and face samples.
+    for (x, y) in [(47, 42), (47, 60), (47, 83), (111, 42), (111, 60), (111, 83), (180, 100)] {
+        let staticPixel = pixel(scaled, x, y)
+        let movedPixel = pixel(swung, x, y)
+        for channel in 0..<4 {
+            require(abs(Int(staticPixel[channel]) - Int(movedPixel[channel])) <= 1, "interior pixel \(x), \(y)")
+        }
+    }
+    func coveredX(_ frame: BroadcastLayeredRigFrame, y: Int, search: Range<Int>) -> [Int] {
+        search.filter { pixel(frame, $0, y).w >= 64 }
+    }
+    for (y, front, back) in [(42, 32...63, 96...127), (83, 36...67, 92...123)] {
+        for (search, expected) in [(20..<80, front), (80..<140, back)] {
+            let actual = coveredX(swung, y: y, search: search)
+            require(!actual.isEmpty, "missing hair coverage at row \(y)")
+            require(abs(actual.first! - expected.lowerBound) <= 1 && abs(actual.last! - expected.upperBound) <= 1,
+                    "hair contour at row \(y): \(actual.first!)...\(actual.last!) vs \(expected)")
+        }
+    }
+
+    let combined = BroadcastLayeredRigPose(yaw: 0.7, pitch: -0.3, roll: 0.6, blinkL: 1, mouth: 0.8, breathing: 0.9)
+    let omitted = try unwrap(renderer.render(pose: combined, seconds: 1.2), "omitted sway")
+    for sway: SIMD2<Double> in [.zero, SIMD2(0, -0.0), SIMD2(.nan, 0.3), SIMD2(0.3, .infinity)] {
+        let explicit = try unwrap(renderer.render(pose: combined, seconds: 1.2, sway: sway), "explicit zero sway")
+        require(explicit.bgra == omitted.bgra, "zero or invalid sway changed the static pixels")
+    }
+    var motion = BroadcastLayeredRigSecondaryMotion().advanced(yaw: 0, pitch: 0, roll: 0, nowUs: 0)
+    motion = motion.advanced(yaw: 0.7, pitch: -0.3, roll: 0.6, nowUs: 0)
+    for frame in 1...240 {
+        motion = motion.advanced(yaw: 0.7, pitch: -0.3, roll: 0.6, nowUs: ceil(Double(frame) * 1_000_000 / 120))
+    }
+    require(motion.settled && motion.sway.x.bitPattern == 0 && motion.sway.y.bitPattern == 0, "steady sway did not settle")
+    let final = try unwrap(renderer.render(pose: combined, seconds: 1.2, sway: motion.sway), "settled render")
+    require(final.bgra == omitted.bgra, "settled render did not restore all static pixels")
 
     try renderer.load(directory: package, width: 383, height: 385)
     let unaligned = try unwrap(renderer.render(), "unaligned row readback")

@@ -26,7 +26,7 @@ struct BroadcastLayeredRigPackageInspection: Equatable {
 protocol BroadcastLayeredRigFrameBackend: AnyObject {
     func load(directory: URL, outputEdge: Int) throws
     func resizeOutput(edge: Int) throws
-    func render(pose: BroadcastLayeredRigPoseValues, seconds: Double) throws -> CGImage
+    func render(pose: BroadcastLayeredRigPoseValues, seconds: Double, sway: SIMD2<Double>?) throws -> CGImage
     func release()
 }
 
@@ -120,6 +120,7 @@ final class BroadcastLayeredRigFrameCoordinator {
     private struct PassSnapshot {
         let generation: Int
         let slotToken: UInt64
+        let bindingToken: UInt64
         let binding: BroadcastLayeredRigBinding
     }
 
@@ -143,6 +144,7 @@ final class BroadcastLayeredRigFrameCoordinator {
     // All fields below are guarded by `lock`.
     private var generation = 0
     private var slotToken: UInt64 = 0
+    private var bindingToken: UInt64 = 0
     private var backendEpoch: UInt64 = 0
     private var binding: BroadcastLayeredRigBinding?
     private var sourceID: String?
@@ -154,6 +156,7 @@ final class BroadcastLayeredRigFrameCoordinator {
     private var passReserved = false
     private var lastRenderStartMs: UInt64?
     private var lastRenderedPose: BroadcastLayeredRigPoseValues?
+    private var secondaryMotion = BroadcastLayeredRigSecondaryMotion()
     private var lastProbeMs: UInt64?
     private var backend: BroadcastLayeredRigFrameBackend?
     private var backendBinding: BroadcastLayeredRigBinding?
@@ -188,19 +191,23 @@ final class BroadcastLayeredRigFrameCoordinator {
 
     func activate(binding newBinding: BroadcastLayeredRigBinding?, sourceID newSourceID: String?) {
         let released: BroadcastLayeredRigFrameBackend? = locked {
-            guard newBinding != binding else {
-                sourceID = newSourceID
-                return nil
-            }
+            let bindingChanged = newBinding != binding
+            let sameSource = newSourceID.map { sourceID?.utf8.elementsEqual($0.utf8) ?? false } ?? (sourceID == nil)
+            guard bindingChanged || !sameSource else { return nil }
+            // A different source can share its model with the previous source but owns a new playback.
             slotToken &+= 1
             passReserved = false
             binding = newBinding
             sourceID = newSourceID
-            retirePublishedLocked()
-            lastRenderedPose = nil
+            resetPlaybackLocked()
+            guard bindingChanged else { return nil }
+            bindingToken &+= 1
             failureCode = nil
             failedAtMs = nil
-            return newBinding == nil ? detachBackendLocked() : nil
+            if newBinding == nil { return detachBackendLocked() }
+            // Invalidate an in-flight load even if its binding is activated again before it finishes.
+            if backend == nil { backendEpoch &+= 1 }
+            return nil
         }
         if let released {
             environment.schedule(0) { released.release() }
@@ -221,7 +228,7 @@ final class BroadcastLayeredRigFrameCoordinator {
                 passReserved = true
                 reservation = (
                     reservationDelayLocked(now: now),
-                    PassSnapshot(generation: generation, slotToken: slotToken, binding: current)
+                    PassSnapshot(generation: generation, slotToken: slotToken, bindingToken: bindingToken, binding: current)
                 )
             }
             return published
@@ -282,8 +289,7 @@ final class BroadcastLayeredRigFrameCoordinator {
             passReserved = false
             binding = nil
             sourceID = nil
-            retirePublishedLocked()
-            lastRenderedPose = nil
+            resetPlaybackLocked()
             failureCode = nil
             failedAtMs = nil
             poseStale = false
@@ -359,7 +365,9 @@ final class BroadcastLayeredRigFrameCoordinator {
                 return
             }
             locked {
-                guard isCurrentLocked(snapshot), backendEpoch == epoch else { return }
+                // A source change can keep this backend. Record its actual output size even
+                // when the old source's pass can no longer publish.
+                guard backendEpoch == epoch, backendBinding == snapshot.binding else { return }
                 loadedEdge = resizeEdge
             }
         }
@@ -368,13 +376,18 @@ final class BroadcastLayeredRigFrameCoordinator {
         let rawSample = environment.readPoseSample()
         let now = environment.nowMs()
         var reschedule: UInt64?
-        let plan: (pose: BroadcastLayeredRigPoseValues, edge: Int)? = locked {
+        let plan: (pose: BroadcastLayeredRigPoseValues, edge: Int, motion: BroadcastLayeredRigSecondaryMotion)? = locked {
             guard isCurrentLocked(snapshot), backendEpoch == epoch, tracker.tier < .stopped else { return nil }
             _ = receiver.offer(rawSample, nowMs: now)
             let resolved = receiver.resolve(activeSourceID: sourceID, fallback: fallbackPose, nowMs: now)
             poseStale = resolved.stale
+            let motion = secondaryMotion.advanced(
+                yaw: resolved.pose.headYaw, pitch: resolved.pose.headPitch, roll: resolved.pose.headRoll,
+                nowUs: Double(now) * 1_000
+            )
             if let published, published.edge == loadedEdge, lastRenderedPose == resolved.pose,
-               resolved.pose.breathing == 0 {
+               resolved.pose.breathing == 0, motion.settled, secondaryMotion.settled,
+               motion.sway == secondaryMotion.sway {
                 return nil
             }
             if outstandingFrameCountLocked() >= limits.maxOutstandingFrames {
@@ -391,7 +404,7 @@ final class BroadcastLayeredRigFrameCoordinator {
             }
             lastRenderStartMs = now
             renderAttemptCount += 1
-            return (resolved.pose, loadedEdge)
+            return (resolved.pose, loadedEdge, motion)
         }
         if let reschedule {
             environment.schedule(reschedule) { [weak self] in self?.runPass(snapshot) }
@@ -400,7 +413,7 @@ final class BroadcastLayeredRigFrameCoordinator {
 
         let image: CGImage
         do {
-            image = try activeBackend.render(pose: plan.pose, seconds: Double(now) / 1000)
+            image = try activeBackend.render(pose: plan.pose, seconds: Double(now) / 1000, sway: plan.motion.sway)
         } catch {
             // C-7: the retry backoff counts from when the failure is known, not from when the render started.
             handleRenderFailure(snapshot, epoch: epoch, error: error, now: environment.nowMs())
@@ -416,6 +429,7 @@ final class BroadcastLayeredRigFrameCoordinator {
             retirePublishedLocked()
             published = frame
             lastRenderedPose = plan.pose
+            secondaryMotion = plan.motion
             renderSuccessCount += 1
             failureCode = nil
             failedAtMs = nil
@@ -428,6 +442,12 @@ final class BroadcastLayeredRigFrameCoordinator {
         }
         published = nil
         retiredFrames.removeAll { $0.frame == nil }
+    }
+
+    private func resetPlaybackLocked() {
+        retirePublishedLocked()
+        lastRenderedPose = nil
+        secondaryMotion = BroadcastLayeredRigSecondaryMotion()
     }
 
     /// The published frame plus every retired frame a consumer still holds.
@@ -479,7 +499,7 @@ final class BroadcastLayeredRigFrameCoordinator {
             let code = (error as? BroadcastLayeredRigFailure)?.code ?? "E_RIG_LOAD_IO"
             let now = environment.nowMs()
             locked {
-                guard isCurrentLocked(snapshot), backendEpoch == epoch else { return }
+                guard canCompleteLoadLocked(snapshot, epoch: epoch) else { return }
                 failureCode = code
                 failedAtMs = now
             }
@@ -487,27 +507,27 @@ final class BroadcastLayeredRigFrameCoordinator {
         }
 
         guard let backend = created else { return nil }
-        let adopted: Bool = locked {
-            // A stop or a new slot while loading discards the result (an in-flight load finishes, C-9).
-            guard isCurrentLocked(snapshot), backendEpoch == epoch, self.backend == nil, tracker.tier < .stopped else {
-                return false
-            }
+        let currentSlot: Bool? = locked {
+            // A source switch can reuse this backend. Only the current source's pass may render.
+            guard canCompleteLoadLocked(snapshot, epoch: epoch) else { return nil }
             self.backend = backend
             backendBinding = snapshot.binding
             loadedEdge = limits.outputEdge
-            return true
+            return isCurrentLocked(snapshot)
         }
-        if !adopted {
+        guard let currentSlot else {
             backend.release()
             return nil
         }
-        return backend
+        return currentSlot ? backend : nil
     }
 
     private func handleRenderFailure(_ snapshot: PassSnapshot, epoch: UInt64, error: Error, now: UInt64) {
         let code = (error as? BroadcastLayeredRigFailure)?.code ?? "E_RIG_GPU_FAILED"
         let released: BroadcastLayeredRigFrameBackend? = locked {
-            guard isCurrentLocked(snapshot), backendEpoch == epoch else {
+            // A source switch keeps the binding's backend and its failure backoff.
+            guard generation == snapshot.generation, bindingToken == snapshot.bindingToken,
+                  backendEpoch == epoch, backendBinding == snapshot.binding else {
                 staleDiscardCount += 1
                 return nil
             }
@@ -528,6 +548,11 @@ final class BroadcastLayeredRigFrameCoordinator {
 
     private func isCurrentLocked(_ snapshot: PassSnapshot) -> Bool {
         generation == snapshot.generation && slotToken == snapshot.slotToken && binding == snapshot.binding
+    }
+
+    private func canCompleteLoadLocked(_ snapshot: PassSnapshot, epoch: UInt64) -> Bool {
+        generation == snapshot.generation && binding == snapshot.binding &&
+            backendEpoch == epoch && backend == nil && tracker.tier < .stopped
     }
 
     private func renderIntervalLocked() -> UInt64 {
@@ -554,8 +579,7 @@ final class BroadcastLayeredRigFrameCoordinator {
     /// on the worker.
     private func detachBackendLocked() -> BroadcastLayeredRigFrameBackend? {
         backendEpoch &+= 1
-        retirePublishedLocked()
-        lastRenderedPose = nil
+        resetPlaybackLocked()
         let detached = backend
         backend = nil
         backendBinding = nil

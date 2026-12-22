@@ -140,6 +140,27 @@ class AndroidLayeredRigCompositorPathTest {
         assertEquals(0.6f, pose.eyeBlinkR, 1e-6f)
     }
 
+    @Test
+    fun canvasNodeReplacementWithSamePackageStartsAtRest() {
+        install()
+        fun scene(id: String, yaw: Double) =
+            graph(rigNode(id = id, entries = rigEntries("rig-a", pose = arrayOf("headYaw" to yaw))))
+        val first = prepareReady(scene("first", 0.0))
+        val source = checkNotNull(rigOverlays(first).single().rigFrameSource)
+        clock.addAndGet(66L)
+        AndroidSceneCompositor.prepareCanvas(context, scene("first", 1.0))
+        awaitTrue("first head movement rendered") { backend.poses.lastOrNull()?.headYaw == 1f }
+        clock.addAndGet(66L)
+        awaitTrue("sway follow-up rendered") { backend.sways.any { !it.isZero } }
+
+        clock.addAndGet(66L)
+        prepareReady(scene("second", -1.0))
+        assertNull(source.latestFrame())
+        assertEquals(listOf("rig-a"), loader.directories.toList())
+        assertEquals(RigSway.zero, backend.sways.last())
+        assertEquals(-1f, backend.poses.last().headYaw, 0f)
+    }
+
     // ---------------------------------------------------------------------------------------------
     // L-5
     // ---------------------------------------------------------------------------------------------
@@ -201,6 +222,38 @@ class AndroidLayeredRigCompositorPathTest {
         assertTrue(gl.calls.toString(), gl.calls.isEmpty())
         assertEquals(0.75f, filter.core.latestInput().pose.headYaw, 1e-6f)
         assertTrue(result.appliedKinds.contains("layered-rig"))
+    }
+
+    @Test
+    fun filterPathNodeReplacementWithSamePackageStartsAtRest() {
+        val stub = StubGl()
+        install(filterGl = stub)
+        val gl = FakeGlInterface()
+        fun scene(id: String, yaw: Double) =
+            graph(rigNode(id = id, entries = rigEntries("rig-a", pose = arrayOf("headYaw" to yaw))))
+        val first = attachRig(gl, scene("first", 0.0)).core
+        first.onInit()
+        first.compositeOnto(31, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+
+        AndroidSceneCompositor.applyToGlInterface(context, gl.proxy, scene("first", 1.0), OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        first.compositeOnto(31, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        clock.addAndGet(66L)
+        stub.swayOffsets.clear()
+        first.compositeOnto(31, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        assertTrue(stub.swayOffsets.any { (x, y) -> x != 0f || y != 0f })
+
+        gl.reset()
+        AndroidSceneCompositor.applyToGlInterface(context, gl.proxy, scene("second", -1.0), OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        val replacement = gl.addedFilters.filterIsInstance<AndroidLayeredRigFilterRender>().single().core
+        assertNotSame(first, replacement)
+        assertEquals(listOf("rig-a"), loader.directories.toList())
+        first.onRelease()
+        replacement.onInit()
+        stub.swayOffsets.clear()
+        clock.addAndGet(66L)
+        replacement.compositeOnto(31, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        assertEquals(-1f, replacement.latestInput().pose.headYaw, 0f)
+        assertEquals(listOf(0f to 0f), stub.swayOffsets)
     }
 
     @Test
@@ -769,6 +822,7 @@ class AndroidLayeredRigCompositorPathTest {
         val destroyCount = AtomicInteger(0)
         val renderCount = AtomicInteger(0)
         val poses = CopyOnWriteArrayList<AndroidLayeredRigPose>()
+        val sways = CopyOnWriteArrayList<RigSway>()
         @Volatile var renderGate: CountDownLatch? = null
         val renderEntered = CountDownLatch(1)
 
@@ -781,8 +835,9 @@ class AndroidLayeredRigCompositorPathTest {
                     directory = loader.directoryOf(model)
                 }
 
-                override fun render(pose: AndroidLayeredRigPose, seconds: Double): Bitmap {
+                override fun render(pose: AndroidLayeredRigPose, seconds: Double, sway: RigSway): Bitmap {
                     renderCount.incrementAndGet()
+                    sways.add(sway)
                     poses.add(pose)
                     renderEntered.countDown()
                     renderGate?.await()
@@ -802,6 +857,8 @@ class AndroidLayeredRigCompositorPathTest {
         private val handle = Any()
         private var next = 100
         private var locations = 0
+        private val swayLocations = mutableSetOf<Int>()
+        val swayOffsets = mutableListOf<Pair<Float, Float>>()
 
         override fun context(): Any? = handle
         override fun supportsGles3() = gles3
@@ -832,12 +889,18 @@ class AndroidLayeredRigCompositorPathTest {
         override fun clearColorBuffer() = Unit
         override fun blendEquation(rgb: Int, alpha: Int) = Unit
         override fun blendFunc(srcRgb: Int, dstRgb: Int, srcAlpha: Int, dstAlpha: Int) = Unit
-        override fun uniformLocation(program: Int, name: String) = locations++
+        override fun uniformLocation(program: Int, name: String): Int {
+            val location = locations++
+            if (name == "sway") swayLocations.add(location)
+            return location
+        }
         override fun uniform1i(location: Int, value: Int) = Unit
         override fun uniform1f(location: Int, value: Float) = Unit
         override fun uniform2f(location: Int, x: Float, y: Float) = Unit
         override fun uniform3f(location: Int, x: Float, y: Float, z: Float) = Unit
-        override fun uniform4f(location: Int, x: Float, y: Float, z: Float, w: Float) = Unit
+        override fun uniform4f(location: Int, x: Float, y: Float, z: Float, w: Float) {
+            if (location in swayLocations) swayOffsets.add(x to y)
+        }
         override fun drawElements(count: Int, type: Int) = Unit
         override fun readPixels(width: Int, height: Int, out: ByteBuffer) = Unit
     }

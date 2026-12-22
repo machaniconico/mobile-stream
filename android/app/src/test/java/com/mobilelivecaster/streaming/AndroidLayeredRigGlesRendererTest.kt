@@ -133,6 +133,66 @@ class AndroidLayeredRigGlesRendererTest {
     }
 
     @Test
+    fun appliesSwayAfterPoseAtTheTipAndKeepsBindSpaceRootsFixed() {
+        val model = packageData().load()
+        val front = model.layers.first { it.id == "front-hair" }.copy(rect = RigRect(80, 100, 160, 96))
+        val back = model.layers.first { it.id == "back-hair" }.copy(rect = front.rect, swayDepth = 1.0)
+        val topwear = model.layers.first { it.id == "topwear" }.copy(rect = RigRect(80, 388, 160, 24))
+        val face = model.layers.first { it.id == "face" }
+        val pose = AndroidLayeredRigPose(0.8f, -0.5f, 0.6f, eyeBlinkR = 1f, mouthOpen = 0.7f, breath = 1f)
+        val sway = RigSway(0.5, -0.5)
+        for (layer in listOf(front, back, topwear, face)) {
+            val offsets = computeRigLayerSway(layer.id, layer.swayDepth, layer.rect, model.anchors.swayNeckY, sway)
+            val root = RigPoint(140f, offsets.rootY)
+            assertEquals(deformRigVertex(root, layer, model.anchors, pose, 1.2),
+                deformRigVertex(root, layer, model.anchors, pose, 1.2, sway))
+            if (layer === face) assertTrue(offsets.isZero)
+            for (weight in listOf(0.5f, 1f)) {
+                val y = if (offsets.isZero) 220f else offsets.rootY + weight / offsets.invSpan
+                val point = RigPoint(140f, y)
+                val base = deformRigVertex(point, layer.motion, model.anchors, pose, 1.2)
+                val actual = deformRigVertex(point, layer, model.anchors, pose, 1.2, sway)
+                assertPoint(RigPoint(base.x + offsets.dx * weight, base.y + offsets.dy * weight), actual)
+                for (invalid in listOf(RigSway.zero, RigSway(-0.0, -0.0), RigSway(Double.NaN, 1.0))) {
+                    val still = deformRigVertex(point, layer, model.anchors, pose, 1.2, invalid)
+                    assertEquals(base.x.toRawBits(), still.x.toRawBits())
+                    assertEquals(base.y.toRawBits(), still.y.toRawBits())
+                }
+            }
+        }
+        assertTrue(computeRigLayerSway(front.id, 0.0, front.rect, 400.0, sway).dx > 0)
+        assertTrue(computeRigLayerSway(back.id, 0.0, back.rect, 400.0, sway).dx < 0)
+        assertEquals(RigSwayUniform(2.5f, -1.75f, 400f, 1f / 32),
+            computeRigLayerSway(topwear.id, 1.0, topwear.rect, 400.0, RigSway(1.0, -1.0)))
+    }
+
+    @Test
+    fun uploadsSwayByLayerIdAndClearsEveryLayerOnTheNextStaticDraw() {
+        val gl = FakeGl()
+        val before = gl.state()
+        val renderer = AndroidLayeredRigGlesRenderer(gl)
+        val model = packageData().load()
+        renderer.load(model)
+        val pose = AndroidLayeredRigPose(0.6f, 0.4f, -0.9f, eyeBlinkL = 1f, mouthOpen = 0.8f, breath = 1f)
+        val sway = RigSway(0.75, -0.5)
+        renderer.draw(pose, 1.2, sway)
+        assertEquals(before, gl.state())
+        for ((draw, layer) in gl.draws.zip(model.layers)) {
+            val (dx, dy, rootY, invSpan) =
+                computeRigLayerSway(layer.id, layer.swayDepth, layer.rect, model.anchors.swayNeckY, sway)
+            assertEquals(layer.id, listOf(dx, dy, rootY, invSpan), draw.uniforms.getValue("sway"))
+        }
+        assertEquals(3, gl.draws.count { draw -> draw.uniforms.getValue("sway").any { it != 0f } })
+        for (static in listOf(RigSway.zero, RigSway(-0.0, -0.0), RigSway(1.0, Double.NEGATIVE_INFINITY))) {
+            gl.draws.clear()
+            renderer.draw(pose, 1.2, static)
+            assertTrue(gl.draws.all { it.uniforms.getValue("sway") == listOf(0f, 0f, 0f, 0f) })
+            assertEquals(before, gl.state())
+        }
+        renderer.release()
+    }
+
+    @Test
     fun drawsAllLayersInPackageOrderWithStaticUnsignedShortIndicesAndCorrectUniforms() {
         val gl = FakeGl()
         val before = gl.state()

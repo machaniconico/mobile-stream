@@ -104,12 +104,15 @@ class AndroidLayeredRigFrameCoordinatorTest {
         h.manual.clearDelays()
         h.coordinator.submit(bindingA, pose(2))
         assertEquals(listOf(56L), h.manual.delays.toList())
-        h.manual.runAll() // second render starts at t=1010
+        assertTrue(h.manual.runNext()) // second render starts at t=1010
+        assertEquals(listOf(56L, 66L), h.manual.delays.toList())
 
         h.clock.set(1_100L)
         h.manual.clearDelays()
         h.coordinator.submit(bindingA, pose(3))
-        assertEquals(listOf(0L), h.manual.delays.toList())
+        assertTrue(h.manual.delays.isEmpty()) // the existing delayed pass picks up the new pose
+        assertTrue(h.manual.runNext())
+        assertEquals(0.3f, h.factory.renderPoses.last().headYaw, 0f)
     }
 
     @Test
@@ -120,13 +123,13 @@ class AndroidLayeredRigFrameCoordinatorTest {
         h.manual.runAll()
         h.clock.set(1_010L)
         h.coordinator.submit(bindingA, pose(2))
-        h.manual.runAll()
+        assertTrue(h.manual.runNext())
         h.clock.set(1_011L)
         h.coordinator.submit(bindingA, pose(3))
-        h.manual.runAll()
+        assertTrue(h.manual.runNext())
         h.clock.set(1_100L)
         h.coordinator.submit(bindingA, pose(4))
-        h.manual.runAll()
+        assertTrue(h.manual.runNext())
 
         assertTrue("delays=${h.manual.delays}", h.manual.delays.isNotEmpty())
         assertTrue("delays=${h.manual.delays}", h.manual.delays.none { it >= 180L })
@@ -149,8 +152,8 @@ class AndroidLayeredRigFrameCoordinatorTest {
         awaitTrue("second render") { h.factory.renderPoses.size >= 2 }
         Thread.sleep(300)
 
-        assertEquals(2, h.factory.renderPoses.size)
-        assertEquals(0.6f, h.factory.renderPoses.last().headYaw, 0.0001f)
+        assertEquals(0.1f, h.factory.renderPoses.first().headYaw, 0f)
+        assertTrue(h.factory.renderPoses.drop(1).all { it.headYaw == 0.6f })
         assertEquals(4L, h.coordinator.evidence().coalescedPoseCount)
     }
 
@@ -332,7 +335,7 @@ class AndroidLayeredRigFrameCoordinatorTest {
         for (k in 2..5) {
             h.clock.addAndGet(100L)
             h.coordinator.submit(bindingA, pose(k))
-            h.manual.runAll()
+            assertTrue(h.manual.runNext())
         }
         assertEquals(5, h.factory.renderPoses.size)
         assertNotNull(source.latestFrame())
@@ -385,6 +388,39 @@ class AndroidLayeredRigFrameCoordinatorTest {
     }
 
     @Test
+    fun sourceReplacementKeepsGpuLoadBackoff() {
+        val h = Harness()
+        h.factory.onLoad = {
+            h.factory.onLoad = null
+            h.coordinator.submit(bindingA, pose(2), "second")
+            throw LayeredRigGpuException("E_RIG_GPU_FAILED")
+        }
+        h.coordinator.submit(bindingA, pose(1), "first")
+        h.manual.runAll()
+
+        assertEquals("failed", h.coordinator.evidence().status)
+        assertEquals("E_RIG_GPU_FAILED", h.coordinator.evidence().failureCode)
+        assertEquals(1, h.factory.createCount)
+        assertEquals(1, h.factory.loadCount.get())
+        assertEquals(1, h.factory.destroyCount.get())
+
+        h.clock.addAndGet(2_999L)
+        val second = h.coordinator.submit(bindingA, pose(2), "second")
+        h.manual.runAll()
+        assertEquals(1, h.factory.createCount)
+        assertEquals(1, h.factory.loadCount.get())
+        assertNull(second.latestFrame())
+
+        h.clock.incrementAndGet()
+        h.coordinator.submit(bindingA, pose(2), "second")
+        h.manual.runAll()
+        assertEquals(2, h.factory.createCount)
+        assertEquals(2, h.factory.loadCount.get())
+        assertEquals("ready", h.coordinator.evidence().status)
+        assertNotNull(second.latestFrame())
+    }
+
+    @Test
     fun retriesOnlyAfterBackoff() {
         val h = Harness()
         val base = 10_000L
@@ -408,6 +444,38 @@ class AndroidLayeredRigFrameCoordinatorTest {
         h.manual.runAll()
         assertEquals("ready", h.coordinator.evidence().status)
         assertNotNull(source.latestFrame())
+    }
+
+    @Test
+    fun sourceReplacementKeepsModelLoadBackoff() {
+        val h = Harness()
+        val base = 10_000L
+        h.clock.set(base)
+        h.loader.failure = LayeredRigLoadException("E_FS_SYMLINK")
+        val first = h.coordinator.submit(bindingA, pose(1), "first")
+        h.manual.runAll()
+
+        val second = h.coordinator.submit(bindingA, pose(2), "second")
+        assertEquals("failed", h.coordinator.evidence().status)
+        assertEquals("E_FS_SYMLINK", h.coordinator.evidence().failureCode)
+        assertEquals(0, h.manual.pendingCount)
+
+        h.clock.set(base + 2_999L)
+        h.coordinator.submit(bindingA, pose(3), "second")
+        h.manual.runAll()
+        assertEquals(1L, h.coordinator.evidence().loadAttemptCount)
+        assertNull(second.latestFrame())
+
+        h.clock.set(base + 3_000L)
+        h.loader.failure = null
+        val retryPose = pose(4)
+        h.coordinator.submit(bindingA, retryPose, "second")
+        h.manual.runAll()
+        assertEquals(2L, h.coordinator.evidence().loadAttemptCount)
+        assertEquals(listOf(retryPose), h.factory.renderPoses.toList())
+        assertEquals(listOf(RigSway.zero), h.factory.renderSways.toList())
+        assertNull(first.latestFrame())
+        assertNotNull(second.latestFrame())
     }
 
     @Test
@@ -490,6 +558,42 @@ class AndroidLayeredRigFrameCoordinatorTest {
         assertEquals(listOf("/pkg/a"), h.loader.loadedPaths.toList())
     }
 
+    @Test
+    fun modelForReusesLoadedModelForReplacementSource() {
+        val h = Harness()
+        assertNull(h.coordinator.modelFor(bindingA, "first"))
+        h.manual.runAll()
+
+        assertSame(modelA, h.coordinator.modelFor(bindingA, "second"))
+        assertEquals("ready", h.coordinator.evidence().status)
+        h.manual.runAll()
+
+        assertEquals(listOf("/pkg/a"), h.loader.loadedPaths.toList())
+        assertEquals(0, h.factory.createCount)
+    }
+
+    @Test
+    fun sourceReplacementDuringLoadRendersOnlyTheNewSourceAtRest() {
+        val h = Harness()
+        val secondPose = pose(2)
+        lateinit var second: LayeredRigFrameSource<String>
+        var cancelled = true
+        h.loader.behavior = { _, isCancelled ->
+            second = h.coordinator.submit(bindingA, secondPose, "second")
+            cancelled = isCancelled()
+        }
+
+        val first = h.coordinator.submit(bindingA, pose(1), "first")
+        h.manual.runAll()
+
+        assertFalse(cancelled)
+        assertEquals(1L, h.coordinator.evidence().loadAttemptCount)
+        assertEquals(listOf(secondPose), h.factory.renderPoses.toList())
+        assertEquals(listOf(RigSway.zero), h.factory.renderSways.toList())
+        assertNull(first.latestFrame())
+        assertNotNull(second.latestFrame())
+    }
+
     // ---------------------------------------------------------------- H-25 .. H-27
 
     @Test
@@ -507,7 +611,7 @@ class AndroidLayeredRigFrameCoordinatorTest {
         for (k in 2..6) {
             h.clock.addAndGet(100L)
             h.coordinator.submit(bindingA, pose(k))
-            h.manual.runAll()
+            assertTrue(h.manual.runNext())
         }
         assertEquals(6, h.factory.renderPoses.size)
         assertEquals(2, h.notifications.get())
@@ -530,11 +634,99 @@ class AndroidLayeredRigFrameCoordinatorTest {
 
         h.clock.addAndGet(100L)
         h.coordinator.submit(bindingA, pose(2))
-        h.manual.runAll()
+        assertTrue(h.manual.runNext())
 
         assertEquals(2, h.factory.renderPoses.size)
         assertNotNull(source.latestFrame())
         assertEquals("ready", h.coordinator.evidence().status)
+    }
+
+    @Test
+    fun drawsResidualSwayAtWorkerCadenceAndPublishesFinalZero() {
+        val h = Harness()
+        val source = h.coordinator.submit(bindingA, pose(0))
+        h.manual.runAll()
+        h.clock.addAndGet(66L)
+        h.coordinator.submit(bindingA, pose(10))
+        assertTrue(h.manual.runNext())
+        assertTrue(h.factory.renderSways.last().isZero) // a pose change queues the impulse
+        assertEquals(1, h.manual.pendingCount)
+
+        h.clock.addAndGet(66L)
+        val latest = AndroidLayeredRigPose(headYaw = 1f, eyeBlinkL = 0.9f)
+        h.coordinator.submit(bindingA, latest)
+        assertTrue(h.manual.runNext())
+        assertSame(latest, h.factory.renderPoses.last())
+        assertTrue(h.factory.renderSways.last().x < 0)
+        repeat(30) {
+            if (h.manual.pendingCount != 0) {
+                h.clock.addAndGet(66L)
+                assertTrue(h.manual.runNext())
+            }
+        }
+        assertEquals(0, h.manual.pendingCount)
+        assertEquals(RigSway.zero, h.factory.renderSways.last())
+        assertFalse(h.factory.renderSways[h.factory.renderSways.lastIndex - 1].isZero)
+        assertEquals("a#${h.factory.renderCount.get()}", source.latestFrame())
+        assertTrue(h.manual.delays.none { it > 66L })
+    }
+
+    @Test
+    fun replacesSourceDuringActiveSwayAndClearsPlaybackWhenSourceIsRemoved() {
+        val h = Harness()
+        val first = h.coordinator.submit(bindingA, pose(0), "first")
+        h.manual.runAll()
+        h.clock.addAndGet(66L)
+        h.coordinator.submit(bindingA, pose(10), "first")
+        assertTrue(h.manual.runNext())
+        h.clock.addAndGet(66L)
+        h.factory.onRender = {
+            h.coordinator.submit(bindingA, pose(3), "second")
+            h.factory.onRender = null
+        }
+        assertTrue(h.manual.runNext())
+        assertFalse(h.factory.renderSways.last().isZero)
+        assertNull(first.latestFrame())
+        assertEquals(1L, h.coordinator.evidence().staleDiscardCount)
+
+        h.clock.addAndGet(66L)
+        h.manual.runAll()
+        val second = h.coordinator.submit(bindingA, pose(3), "second")
+        assertNotNull(second.latestFrame())
+        assertEquals(RigSway.zero, h.factory.renderSways.last())
+        h.coordinator.clearCanvasSource()
+        assertNull(second.latestFrame())
+        h.clock.addAndGet(66L)
+        val restored = h.coordinator.submit(bindingA, pose(10), "second")
+        h.manual.runAll()
+        assertNotNull(restored.latestFrame())
+        assertEquals(RigSway.zero, h.factory.renderSways.last())
+    }
+
+    @Test
+    fun discardsActiveSwayOnEglLossAndRetriesAtRest() {
+        val h = Harness()
+        val source = h.coordinator.submit(bindingA, pose(0))
+        h.manual.runAll()
+        h.clock.addAndGet(66L)
+        h.coordinator.submit(bindingA, pose(10))
+        assertTrue(h.manual.runNext())
+        h.clock.addAndGet(66L)
+        assertTrue(h.manual.runNext())
+        assertFalse(h.factory.renderSways.last().isZero)
+
+        h.coordinator.notifyEglContextLost()
+        h.manual.runAll()
+        assertNull(source.latestFrame())
+        assertEquals(1, h.factory.destroyCount.get())
+        assertEquals(0, h.manual.pendingCount)
+
+        h.clock.addAndGet(3_000L)
+        h.coordinator.submit(bindingA, pose(-10))
+        h.manual.runAll()
+        assertEquals(2, h.factory.createCount)
+        assertEquals(RigSway.zero, h.factory.renderSways.last())
+        assertNotNull(source.latestFrame())
     }
 
     @Test
@@ -718,6 +910,10 @@ class AndroidLayeredRigFrameCoordinatorTest {
         val destroyCount = AtomicInteger()
         val renderCount = AtomicInteger()
         val renderPoses = CopyOnWriteArrayList<AndroidLayeredRigPose>()
+        val renderSways = CopyOnWriteArrayList<RigSway>()
+
+        @Volatile
+        var onLoad: (() -> Unit)? = null
 
         @Volatile
         var onRender: ((AndroidLayeredRigPose) -> Unit)? = null
@@ -738,11 +934,13 @@ class AndroidLayeredRigFrameCoordinatorTest {
 
             override fun load(model: AndroidLayeredRigModel) {
                 loadCount.incrementAndGet()
+                onLoad?.invoke()
                 this.model = model
             }
 
-            override fun render(pose: AndroidLayeredRigPose, seconds: Double): String {
+            override fun render(pose: AndroidLayeredRigPose, seconds: Double, sway: RigSway): String {
                 renderPoses.add(pose)
+                renderSways.add(sway)
                 val sequence = renderCount.incrementAndGet()
                 onRender?.invoke(pose)
                 renderFailure?.let { throw it }

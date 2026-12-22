@@ -70,7 +70,7 @@ internal class AndroidLayeredRigGlFilterCore(
     private val gl: LayeredRigGl,
     private val model: AndroidLayeredRigModel,
     initialInput: LayeredRigFrameInput,
-    private val nowSeconds: () -> Double,
+    private val nowUs: () -> Long,
     private val onStateChanged: (LayeredRigGpuState) -> Unit = {},
 ) {
     private class Resources(val context: Any, val generation: Long) {
@@ -79,6 +79,7 @@ internal class AndroidLayeredRigGlFilterCore(
         var vertexArray = 0
         var vertexBuffer = 0
         var opacityLocation = -1
+        var motion = AndroidLayeredRigSecondaryMotion()
     }
 
     private class SavedState(
@@ -164,7 +165,10 @@ internal class AndroidLayeredRigGlFilterCore(
             if (status == FAILED || status == RELEASED) return
             val current = input
             val opacity = current.transform.opacity
-            if (!(opacity > 0f)) return
+            if (!(opacity > 0f)) {
+                resources?.motion = AndroidLayeredRigSecondaryMotion()
+                return
+            }
             val corners = AndroidLayeredRigPlacementMath.corners(
                 current.transform, model.width, model.height, width, height,
             ) ?: return
@@ -274,7 +278,12 @@ internal class AndroidLayeredRigGlFilterCore(
         width: Int,
         height: Int,
     ) {
-        val frame = checkNotNull(renderer.draw(input.pose, nowSeconds())) { "Layered rig renderer is not loaded" }
+        val timestampUs = nowUs()
+        current.motion = current.motion.advance(input.pose, timestampUs.toDouble())
+        val seconds = (timestampUs / 1_000L) / 1_000.0
+        val frame = checkNotNull(renderer.draw(input.pose, seconds, current.motion.sway)) {
+            "Layered rig renderer is not loaded"
+        }
         gl.bind(GL.GL_DRAW_FRAMEBUFFER, framebuffer)
         gl.viewport(0, 0, width, height)
         gl.colorMask(true, true, true, true)
