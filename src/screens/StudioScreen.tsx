@@ -1,4 +1,5 @@
 import {
+  ChevronDown,
   Activity,
   ArrowDown,
   ArrowUp,
@@ -182,7 +183,8 @@ import {
 } from "../domain/supportBundle";
 import { LiveSetupScreen } from "./LiveSetupScreen";
 import { StillImageAvatarPreview } from "./StillImageAvatarPreview";
-import { canApplyLayeredRigImport, applyLayeredRigImport, runLayeredRigImport, type LayeredRigImportRequest } from "./layeredRigImportGuard";
+import { LayeredRigAnchorEditor, type LayeredRigAnchorEditorProps } from "./LayeredRigAnchorEditor";
+import { sameRigTarget, canApplyLayeredRigImport, applyLayeredRigImport, runLayeredRigImport, type LayeredRigImportRequest } from "./layeredRigImportGuard";
 import type { LayeredRigPackageFile } from "../domain/layeredRigPackageWriter";
 import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
@@ -345,6 +347,11 @@ type LayeredRigSessionAsset = LayeredRigPreviewAsset & {
   zip: Uint8Array<ArrayBuffer>;
   files: LayeredRigPackageFile[];
   diagnostics?: SingleImageLayeredRigDiagnostics;
+};
+type AnchorSession = Pick<LayeredRigAnchorEditorProps, "preview" | "automaticAnchors" | "value" | "issues"> & {
+  request: LayeredRigImportRequest;
+  file: File;
+  open: boolean;
 };
 type LayeredRigImportKind = "psd" | "image" | "zip";
 type LayeredRigImportState = { sourceKey: string; kind: LayeredRigImportKind } & (
@@ -803,6 +810,12 @@ export const StudioScreen = ({
   const [layeredRigImport, setLayeredRigImport] = useState<LayeredRigImportState>();
   const layeredRigImportRef = useRef<AbortController | null>(null);
   const layeredRigImageInputRef = useRef<HTMLInputElement>(null);
+  const [editor, setEditor] = useState<AnchorSession>();
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const url = editor?.preview.url;
+    return () => { if (url) URL.revokeObjectURL(url); };
+  }, [editor?.preview.url]);
   const zipInput = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const [preset, setPreset] = useState<{ key: string; value: RigPreset }>();
@@ -811,16 +824,21 @@ export const StudioScreen = ({
   const committing = useRef(false);
   useLayoutEffect(() => {
     latestRigContext.current = { scene, setupLocked, selectedSourceId: selectedSource.id };
-    if (!committing.current && layeredRigImport?.kind === "zip" && "pending" in layeredRigImport &&
+    if (committing.current) return;
+    if (editor && (scene.id !== editor.request.sceneId || !sameRigTarget(selectedSource, editor.request))) {
+      setEditor(undefined);
+      if (layeredRigImport?.kind === "image") setLayeredRigImport(undefined);
+    }
+    if (layeredRigImport && layeredRigImport.kind !== "psd" && "pending" in layeredRigImport &&
         !canApplyLayeredRigImport(latestRigContext.current, layeredRigImport.request)) {
       layeredRigImportRef.current?.abort();
       layeredRigImportRef.current = null;
       const { sourceKey, request } = layeredRigImport;
-      setLayeredRigImport(scene.id === request.sceneId && selectedSource.id === request.sourceId
+      setLayeredRigImport(layeredRigImport.kind === "zip" && scene.id === request.sceneId && selectedSource.id === request.sourceId
         ? { kind: "zip", sourceKey, notice: "ZIP の読み込みを中止しました" }
         : undefined);
     }
-  }, [scene, setupLocked, selectedSource.id, layeredRigImport]);
+  }, [scene, setupLocked, selectedSource, layeredRigImport, editor]);
   useLayoutEffect(() => () => {
     layeredRigImportRef.current?.abort();
     layeredRigImportRef.current = null;
@@ -1148,13 +1166,19 @@ export const StudioScreen = ({
     onSelectSource(source.id);
   };
 
-  const startLayeredRigImport = (kind: LayeredRigImportKind) => {
+  useLayoutEffect(() => {
+    if (rigPendingKind === "image" && editor) cancelButton.current?.focus();
+  }, [rigPendingKind, editor]);
+
+  const startLayeredRigImport = (kind: LayeredRigImportKind, retry = false) => {
     if (setupLocked || selectedSource.kind !== "layered-rig" || selectedSource.locked || layeredRigImportRef.current) return null;
     const ticket = new AbortController();
+    if (!retry) setEditor(undefined);
     layeredRigImportRef.current = ticket;
     const sourceKey = selectedRigKey;
     const request: LayeredRigImportRequest = {
-      requireSelection: kind === "zip",
+      requireSelection: kind !== "psd",
+      zipNotice: kind === "zip",
       sceneId: scene.id,
       sourceId: selectedSource.id,
       packageId: selectedSource.packageId,
@@ -1170,7 +1194,7 @@ export const StudioScreen = ({
       finish: () => {
         if (layeredRigImportRef.current !== ticket) return;
         layeredRigImportRef.current = null;
-        setLayeredRigImport((status) => status && "pending" in status ? undefined : status);
+        setLayeredRigImport((status) => status && "pending" in status && status.request === request ? undefined : status);
       }
     };
   };
@@ -1200,9 +1224,10 @@ export const StudioScreen = ({
       if (!next.has(key)) next.set(key, { ...asset, diagnostics: undefined });
       return next.set(rigInstanceKey(sourceKey, ref), asset);
     });
-    if (request.requireSelection) {
+    if (request.zipNotice) {
       setLayeredRigImport({ kind: "zip", sourceKey, notice: "v1 パッケージを検証して適用しました" });
     }
+    return { ...request, ...ref };
   };
 
   const importSelectedLayeredRig = async (file: File, kind: "psd" | "zip" = "psd") => {
@@ -1238,8 +1263,8 @@ export const StudioScreen = ({
     job.finish();
   };
 
-  const generateSelectedLayeredRig = async (file: File) => {
-    const job = startLayeredRigImport("image");
+  const generateSelectedLayeredRig = async (file: File, retry?: AnchorSession) => {
+    const job = startLayeredRigImport("image", !!retry);
     if (!job) return;
     const reportFailure = (error: string, detail?: { previewUri?: string; diagnostics?: SingleImageLayeredRigDiagnostics }) =>
       setLayeredRigImport({ ...detail, sourceKey: job.sourceKey, kind: "image", error });
@@ -1247,19 +1272,38 @@ export const StudioScreen = ({
       ...job,
       produce: async () => {
         const importer = await import("../app/webSingleImageLayeredRigImporter");
+        job.signal.throwIfAborted();
         return importer.importSingleImageLayeredRigFile(file, {
+          includeAnchorEditorData: true,
+          manualAnchors: retry && { ...retry.value },
           signal: job.signal,
           detectLandmarks: detectBrowserAvatarLandmarkAnalysis
         });
       },
       settle: (result, fresh) => {
+        if (!fresh) return;
+        const { diagnostics, sourcePreview, previewUri } = result;
+        const { anchorEditor, ...measurements } = diagnostics;
+        let request = job.request;
         if (!result.ok) {
-          reportFailure(result.message, { previewUri: result.previewUri, diagnostics: result.diagnostics });
-        } else if (!fresh) {
-          reportFailure("生成中に配信や編集の状態が変わったため、適用しませんでした。もう一度お試しください。");
+          reportFailure(result.message, { previewUri, diagnostics: measurements });
         } else {
-          const { packageId, packageHash, zip, files, previewUri, diagnostics, model, summary } = result;
-          applyLayeredRigAsset(job.request, packageHash, { packageId, zip, files, previewUri, diagnostics, model, summary });
+          const { packageId, packageHash, zip, files, model, summary } = result;
+          const applied = applyLayeredRigAsset(request, packageHash,
+            { packageId, zip, files, previewUri, diagnostics: measurements, model, summary });
+          if (!applied) return;
+          request = applied;
+        }
+        const issues = anchorEditor?.issues;
+        if (retry) {
+          setEditor({ ...retry, request, issues });
+        } else if (sourcePreview) {
+          const { blob, width, height } = sourcePreview;
+          const automaticAnchors = Object.fromEntries(Object.entries(anchorEditor?.detectedAnchors ?? {})
+            .map(([key, diagnostic]) => [key, diagnostic.point]));
+          setEditor({ file, request, automaticAnchors, value: {}, issues,
+            open: !result.ok && result.reasonCodes.some(code => code === "E_LANDMARKS_UNSUPPORTED" || code === "E_PART_EVIDENCE"),
+            preview: { width, height, url: URL.createObjectURL(blob) } });
         }
       },
       fail: () => reportFailure("一枚絵からの生成に失敗しました。もう一度お試しください。")
@@ -1270,6 +1314,7 @@ export const StudioScreen = ({
   const cancelLayeredRigImport = () => {
     layeredRigImportRef.current?.abort();
     layeredRigImportRef.current = null;
+    setEditor(undefined);
     const isZip = rigPendingKind === "zip";
     const input = isZip ? zipInput.current : layeredRigImageInputRef.current;
     flushSync(() => setLayeredRigImport(isZip
@@ -1279,6 +1324,7 @@ export const StudioScreen = ({
   };
 
   const clearSelectedLayeredRig = () => {
+    setEditor(undefined);
     onSceneChange(updateSource(scene, selectedSource.id, (source) => source.kind === "layered-rig"
       ? { ...source, packageId: "", packageHash: "" }
       : source));
@@ -1870,6 +1916,19 @@ export const StudioScreen = ({
                 <p id={`${rigImportStatusId}-hint`} className="layered-rig-hint">
                   正面向き・1人の立ち絵向けです。背景は透過か単色にしてください。画像はこの端末内で処理します。
                 </p>
+                {editor && scene.id === editor.request.sceneId && selectedSource.id === editor.request.sourceId && <>
+                  <button type="button" className="tool-button rig-anchor-toggle" aria-expanded={editor.open}
+                    aria-controls={rigImportStatusId + "-anchors"} disabled={setupLocked || selectedSource.locked || rigImportPending}
+                    onClick={() => setEditor({ ...editor, open: !editor.open })}>アンカー位置を調整<ChevronDown size={16} aria-hidden="true" /></button>
+                  <div id={rigImportStatusId + "-anchors"} hidden={!editor.open}>
+                    {editor.open && <LayeredRigAnchorEditor key={editor.preview.url}
+                      preview={editor.preview} automaticAnchors={editor.automaticAnchors}
+                      value={editor.value} issues={editor.issues}
+                      pending={rigImportPending} locked={setupLocked || selectedSource.locked}
+                      onChange={value => setEditor({ ...editor, value, issues: undefined })}
+                      onRegenerate={() => void generateSelectedLayeredRig(editor.file, editor)} />}
+                  </div>
+                </>}
                 <label className="field" aria-busy={selectedRigPending && rigPendingKind === "zip"}>
                   <span>v1 パッケージ ZIP を読み込んで検証</span>
                   <input ref={zipInput} type="file" accept=".zip,application/zip"
@@ -1896,7 +1955,7 @@ export const StudioScreen = ({
                     : null}
                 </div>
                 {rigPendingKind === "image" || (selectedRigPending && rigPendingKind === "zip") ? (
-                  <button className="tool-button" type="button" onClick={cancelLayeredRigImport}>
+                  <button className="tool-button" type="button" ref={cancelButton} onClick={cancelLayeredRigImport}>
                     キャンセル
                   </button>
                 ) : null}

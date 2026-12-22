@@ -1,3 +1,9 @@
+import {
+  anchorKeys, projectAnchor, sourceAnchor, validateManualAnchors, type AnchorEditorDiagnostics,
+  type AnchorOptions, type SingleImageManualAnchorKey as Key, type SingleImageManualAnchors as Pins
+} from "./singleImageManualAnchors";
+export type { SingleImageManualAnchors, SingleImageManualAnchorKey, SingleImageSourcePoint,
+  AnchorDiagnostic, AnchorEditorDiagnostics } from "./singleImageManualAnchors";
 import { refineStillImageAutoRigAnchors } from "../app/stillImageAutoRigFallback";
 import { LAYERED_RIG_LAYER_IDS as ids } from "./layeredRigPackageContract";
 import {
@@ -15,7 +21,7 @@ export const SINGLE_IMAGE_RIG_MAX_DIMENSION = 4096;
 export const SINGLE_IMAGE_RIG_MAX_DECODED_PIXELS = 8_388_608;
 export type SingleImageRigReasonCode =
   | "E_ILLUSTRATION_INPUT_INVALID" | "E_ILLUSTRATION_DIMENSIONS" | "E_ILLUSTRATION_EMPTY"
-  | "E_FOREGROUND_AMBIGUOUS" | "E_LANDMARKS_UNSUPPORTED" | "E_PART_EVIDENCE";
+  | "E_MANUAL_ANCHORS_INVALID" | "E_FOREGROUND_AMBIGUOUS" | "E_LANDMARKS_UNSUPPORTED" | "E_PART_EVIDENCE";
 export type SingleImageRigGrade = "ready" | "review" | "blocked";
 export type SingleImageLayeredPartId = (typeof ids)[number];
 type Part = SingleImageLayeredPartId;
@@ -265,20 +271,60 @@ function proposal(analysis: Analysis | null | undefined, fit: SingleImageFitTran
   const valid = (n: number) => Number.isFinite(n) && n >= 0 && n <= 1;
   if (!analysis || !a || !b || !m || !valid(analysis.confidence)
     || ![a, b, m, analysis.faceCenter].every(p => !p || (valid(p.x) && valid(p.y)))) return null;
-  const map = (p: Point) => ({ x: fit.offsetX + p.x * fit.fittedWidth, y: fit.offsetY + p.y * fit.fittedHeight });
+  const map = (p: Point) => projectAnchor(p, fit);
   const [r, l] = [map(a), map(b)].sort((x, y) => x.x - y.x);
   const mouth = map(m), d = distance(l, r);
   if (l.x - r.x < 0.85 * d || mouth.x <= r.x || mouth.x >= l.x || mouth.y <= Math.max(l.y, r.y)) return null;
   return { analysis, l, r, mouth };
 }
 
+type Opening = Point & { count: number; width: number };
+type EyePair = { l: Point; r: Point; d: number; seed: ReturnType<typeof proposal>; dim?: Uint8Array };
+
+// Sample along the tilted eye axis. A pale run on each side of dark pigment
+// and a separate upper rim must be visible within the opening.
+function dimOpening(frame: ReturnType<typeof faceAxes>, side: number, matte: Matte, colors: Int32Array, rgba: Uint8ClampedArray) {
+  const { d, index } = frame;
+  const pixels = new Set<number>();
+  let supported = 0, rim = false;
+  for (let row = -Math.floor(d * 0.3); row <= d * 0.3; row++) {
+    const pale: number[] = [], scan: number[] = [];
+    let dark = 0;
+    for (let col = -Math.floor(d * 0.45); col <= d * 0.45; col++) {
+      const i = index(side + col / d, row / d);
+      scan.push(i);
+      if (!matte.foreground[i]) continue;
+      const luma = colors[i] >> 18;
+      if (luma < 120) dark++;
+      const k = 4 * i, r = rgba[k], g = rgba[k + 1], b = rgba[k + 2];
+      if (luma >= 170 && Math.max(r, g, b) - Math.min(r, g, b) < 60) pale.push(i);
+    }
+    if (row < 0 && dark > 0.35 * d) rim = true;
+    if (pale.length < 4) continue;
+    const first = scan.indexOf(pale[0]), last = scan.lastIndexOf(pale[pale.length - 1]);
+    if (last - first < d * 0.15) continue;
+    // Count only continuous pigment bracketed by observed low-chroma pixels.
+    let run = 0;
+    const threshold = Math.min(colors[scan[first]] >> 18, colors[scan[last]] >> 18) - 24;
+    for (let j = first + 1; j < last; j++) {
+      const i = scan[j];
+      run = matte.foreground[i] && (colors[i] >> 18) <= threshold ? run + 1 : 0;
+      if (run >= d * 0.05) { supported++; break; }
+    }
+    for (const i of pale) pixels.add(i);
+  }
+  return rim && supported >= 0.05 * d && pixels.size >= 0.023 * d * d ? pixels : undefined;
+}
+
 function resolveEyes(input: SingleImageRigInput, fit: SingleImageFitTransform, matte: Matte,
-  rgba: Uint8ClampedArray, colors: Int32Array, queue: Int32Array, labels?: Uint8Array) {
+  rgba: Uint8ClampedArray, colors: Int32Array, queue: Int32Array, pins: Pins,
+  propose: (seed: ReturnType<typeof proposal>) => void, labels?: Uint8Array): EyePair | undefined {
   const detector = proposal(input.detectorAnalysis, fit);
   const pixel = proposal(input.pixelAnalysis, fit) ?? proposal(refineStillImageAutoRigAnchors(input,
     createAvatarIllustrationLandmarkAnalysisFromPixelFeatures(input)), fit);
   const preferred = selectAvatarIllustrationLandmarkAnalysis(detector?.analysis, pixel?.analysis);
   const candidates = preferred === detector?.analysis ? [detector, pixel] : [pixel, detector];
+  propose(candidates.find(Boolean) ?? null);
   // Independent sclera support prevents a mirrored detector point from passing a wink.
   const light = new Uint8Array(area);
   for (let i = 0; i < area; i++) {
@@ -289,7 +335,7 @@ function resolveEyes(input: SingleImageRigInput, fit: SingleImageFitTransform, m
     } else if (matte.foreground[i] && (colors[i] >> 18) >= 218 &&
       Math.max(rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]) - Math.min(rgba[4 * i], rgba[4 * i + 1], rgba[4 * i + 2]) < 34) light[i] = 1;
   }
-  const openings: (Point & { count: number; width: number })[] = [];
+  const openings: Opening[] = [];
   const { bounds } = matte;
   components(light, queue, (box, count) => {
     if (count >= 12 && box.width >= 5 * fit.scale && box.height >= 3 * fit.scale &&
@@ -297,6 +343,35 @@ function resolveEyes(input: SingleImageRigInput, fit: SingleImageFitTransform, m
       openings.push({ ...center(box), count, width: box.width });
     }
   });
+  if (pins.eyeL || pins.eyeR) {
+    const automatic = [...openings].sort((a, b) => b.count - a.count).slice(0, 32);
+    const choices = (pin?: Point) => pin ? [pin] : automatic;
+    const pairs: { pair: EyePair; a?: Opening; b?: Opening; error: number; score: number }[] = [];
+    for (const l of choices(pins.eyeL)) for (const r of choices(pins.eyeR)) {
+      const d = distance(l, r);
+      if (l.x <= r.x || l.x - r.x < d * 0.88 || d < 18 * fit.scale || d > bounds.width * 0.68) continue;
+      const nearest = (p: Point) => openings.filter(o => o.width >= d * 0.15 && o.width <= d * 0.89 &&
+        distance(o, p) <= d * 0.25).sort((a, b) => distance(a, p) - distance(b, p) || b.count - a.count)[0];
+      const a = nearest(l), b = nearest(r);
+      if ((!a && (!pins.eyeL || labels)) || (!b && (!pins.eyeR || labels))) continue;
+      if (a && b && Math.min(a.count, b.count) < Math.max(a.count, b.count) * 0.22) continue;
+      const seed = candidates.find(p => p && Math.max(distance(l, p.l), distance(r, p.r)) < d * 0.3) ?? null;
+      const support = a && b ? Math.min(a.count, b.count) : a?.count ?? b?.count ?? 0;
+      pairs.push({ pair: { l, r, d, seed }, a, b, error: (a ? distance(a, l) : N) + (b ? distance(b, r) : N),
+        score: support * (seed ? 2 : 1) * (1 - Math.abs(l.y - r.y) / d) });
+    }
+    for (const { pair, a, b } of pairs.sort((x, y) => x.error - y.error || y.score - x.score)) {
+      if (a && b) return pair;
+      const frame = faceAxes(pair);
+      const left = !a && dimOpening(frame, 0.5, matte, colors, rgba);
+      const right = !b && dimOpening(frame, -0.5, matte, colors, rgba);
+      if ((!a && !left) || (!b && !right)) continue;
+      const dim = new Uint8Array(area);
+      for (const set of [left, right]) if (set) for (const i of set) dim[i] = 1;
+      return { ...pair, dim };
+    }
+    return;
+  }
   openings.sort((a, b) => b.count - a.count);
   let best = 0, pair: { l: Point; r: Point; d: number; seed: ReturnType<typeof proposal> } | undefined;
   for (const l of openings.slice(0, 32)) for (const r of openings.slice(0, 32)) {
@@ -312,9 +387,26 @@ function resolveEyes(input: SingleImageRigInput, fit: SingleImageFitTransform, m
 }
 
 type Eyes = NonNullable<ReturnType<typeof resolveEyes>>;
-function faceSpace({ l, r, d }: Eyes) {
+function faceAxes({ l, r, d }: Eyes) {
   const mx = (l.x + r.x) / 2, my = (l.y + r.y) / 2;
   const cos = (l.x - r.x) / d, sin = (l.y - r.y) / d;
+  function local(p: Point) {
+    const dx = p.x - mx, dy = p.y - my;
+    return { x: (dx * cos + dy * sin) / d, y: (dy * cos - dx * sin) / d };
+  }
+  function canvas(x: number, y: number) {
+    return { x: mx + (x * cos - y * sin) * d, y: my + (y * cos + x * sin) * d };
+  }
+  function index(x: number, y: number) {
+    const col = Math.floor(mx + (x * cos - y * sin) * d);
+    const row = Math.floor(my + (y * cos + x * sin) * d);
+    return col < 0 || col >= N || row < 0 || row >= N ? -1 : row * N + col;
+  }
+  return { mx, my, cos, sin, index, local, canvas, midpoint: { x: mx / N, y: my / N }, tilt: Math.atan2(sin, cos), d };
+}
+function faceSpace(eyes: Eyes) {
+  const axes = faceAxes(eyes);
+  const { mx, my, cos, sin, d } = axes;
   // Local units are interocular distances. Positive u points to package L.
   const u = new Float32Array(area), v = new Float32Array(area);
   for (let i = 0; i < area; i++) {
@@ -322,16 +414,29 @@ function faceSpace({ l, r, d }: Eyes) {
     u[i] = (dx * cos + dy * sin) / d;
     v[i] = (dy * cos - dx * sin) / d;
   }
-  function index(x: number, y: number) {
-    const col = Math.floor(mx + (x * cos - y * sin) * d);
-    const row = Math.floor(my + (y * cos + x * sin) * d);
-    return col < 0 || col >= N || row < 0 || row >= N ? -1 : row * N + col;
-  }
-  return { u, v, index, midpoint: { x: mx / N, y: my / N }, tilt: Math.atan2(sin, cos), d };
+  return { ...axes, u, v };
 }
 type Frame = ReturnType<typeof faceSpace>;
 
-function materials({ u, v, index, d }: Frame, matte: Matte, colors: Int32Array, diagnostics: Diagnostics) {
+function findJaw({ d, index }: Frame, target: number | undefined,
+  above: (i: number) => boolean, below: (i: number) => boolean, allowNarrowing = false) {
+  let best = 0, score = 0, error = Infinity;
+  for (let row = Math.ceil(0.74 * d); row < 1.65 * d; row++) {
+    const y = row / d, diff = target == null ? 0 : Math.abs(y - target);
+    if (diff > 0.1 || diff > error) continue;
+    let support = 0;
+    for (const x of [-0.18, -0.09, 0, 0.09, 0.18]) {
+      if (above(index(x, (row - 1) / d)) && below(index(x, y))) support++;
+    }
+    const narrows = allowNarrowing && [-0.39, 0.39].every(x => above(index(x, y - 0.06)) && !above(index(x, y)));
+    if (narrows && above(index(0, y - 0.06)) && above(index(0, y))) support++;
+    if (support && (diff < error || support > score)) { best = y; error = diff; score = support; }
+  }
+  return best;
+}
+
+function materials(frame: Frame, matte: Matte, colors: Int32Array, diagnostics: Diagnostics, target?: number) {
+  const { u, v, index, d } = frame;
   const cheek: number[] = [], crown: number[] = [], rear: number[] = [], torso: number[] = [];
   let cheekArea = 0, torsoArea = 0;
   for (let i = 0; i < area; i++) {
@@ -363,6 +468,10 @@ function materials({ u, v, index, d }: Frame, matte: Matte, colors: Int32Array, 
     }
     if (support >= 4) jaw = row / d;
   }
+  if (target != null) jaw = findJaw(frame, target,
+    i => !!matte.foreground[i] && delta(colors[i], skin) < 25,
+    i => !!matte.foreground[i] && delta(colors[i], skin) >= 25 && delta(colors[i], skin) < 100 &&
+      Math.min(delta(colors[i], front), delta(colors[i], back), delta(colors[i], shirt)) > 30, true);
   if (!jaw) return "E_PART_EVIDENCE";
   return { skin, front, back, shirt, jaw };
 }
@@ -417,22 +526,27 @@ function assignRegions(frame: Frame, matte: Matte, colors: Int32Array, models: M
   return { owner, features };
 }
 
+function featureBounds(u: Float32Array, v: Float32Array, queue: Int32Array, count: number) {
+  let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+  for (let j = 0; j < count; j++) {
+    const i = queue[j];
+    left = Math.min(left, u[i]); right = Math.max(right, u[i]);
+    top = Math.min(top, v[i]); bottom = Math.max(bottom, v[i]);
+  }
+  const x = (left + right) / 2, y = (top + bottom) / 2, width = right - left, height = bottom - top;
+  return { x, y, width, height, top };
+}
+
 function localFeatures({ u, v, d }: Frame, colors: Int32Array, queue: Int32Array,
-  features: Uint8Array, owner: Uint8Array, skin: number) {
+  features: Uint8Array, owner: Uint8Array, skin: number, manualMouth: boolean, dim?: Uint8Array) {
   // Opening and rim form one component. A separate elongated stroke above it is a brow.
   components(features, queue, (_, count) => {
     if (count < Math.max(3, d * d * 0.0006)) return;
-    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-    for (let j = 0; j < count; j++) {
-      const i = queue[j];
-      left = Math.min(left, u[i]); right = Math.max(right, u[i]);
-      top = Math.min(top, v[i]); bottom = Math.max(bottom, v[i]);
-    }
-    const x = (left + right) / 2, y = (top + bottom) / 2, width = right - left, height = bottom - top;
+    const { x, y, width, height, top } = featureBounds(u, v, queue, count);
     const side = x > 0 ? "L" : "R";
     let id: Part;
     if (Math.abs(x) < 0.26 && y > 0.16 && y < 0.55 && width < 0.19) id = "nose";
-    else if (Math.abs(x) < 0.28 && y > 0.36 && width > 0.12 && width > height) id = "mouth";
+    else if (!manualMouth && Math.abs(x) < 0.28 && y > 0.36 && width > 0.12 && width > height) id = "mouth";
     else if (Math.abs(Math.abs(x) - 0.5) < 0.22 && width > 0.14 && width < 0.9) {
       if (y < -0.2 && width > 1.6 * height) id = `eyebrow-${side}`;
       else if (Math.abs(y) < 0.16 && height > 0.08 && height < 0.7) {
@@ -441,9 +555,9 @@ function localFeatures({ u, v, d }: Frame, colors: Int32Array, queue: Int32Array
         const white = label[`eyewhite-${side}`], iris = label[`irides-${side}`], lash = label[`eyelash-${side}`];
         for (let j = 0; j < count; j++) {
           const i = queue[j], row = Math.floor(i / N), luma = colors[i] >> 18;
-          if (luma < (skin >> 18) - 32 && (v[i] < top + 0.23 * height || Math.abs(u[i] - x) > 0.39 * width)) {
+          if (!dim?.[i] && luma < (skin >> 18) - 32 && (v[i] < top + 0.23 * height || Math.abs(u[i] - x) > 0.39 * width)) {
             owner[i] = lash;
-          } else if (luma >= 218) owner[i] = white;
+          } else if (dim?.[i] || luma >= 218) owner[i] = white;
           else {
             owner[i] = iris;
             min[row] = Math.min(min[row], i); max[row] = Math.max(max[row], i);
@@ -458,6 +572,27 @@ function localFeatures({ u, v, d }: Frame, colors: Int32Array, queue: Int32Array
     } else return;
     for (let j = 0; j < count; j++) owner[queue[j]] = label[id];
   });
+}
+
+function selectMouth(frame: Frame, pin: Point, models: Materials, colors: Int32Array,
+  owner: Uint8Array, features: Uint8Array, queue: Int32Array) {
+  const { u, v, local } = frame;
+  const target = local(pin);
+  for (let i = 0; i < area; i++) {
+    features[i] = Number(owner[i] === label.face && v[i] > 0 && v[i] < models.jaw &&
+      Math.abs(u[i] - target.x) <= 0.35 && Math.abs(v[i] - target.y) <= 0.15 &&
+      delta(colors[i], models.skin) >= 16);
+  }
+  let best = Infinity, selected = new Int32Array(0);
+  components(features, queue, (box, count) => {
+    const { width, height } = featureBounds(u, v, queue, count);
+    const error = distance(center(box), pin);
+    if (width > 0.12 && width > height && error < best) {
+      best = error;
+      selected = queue.slice(0, count);
+    }
+  });
+  for (const i of selected) owner[i] = label.mouth;
 }
 
 function fillMouthHoles(owner: Uint8Array, queue: Int32Array) {
@@ -586,46 +721,94 @@ function priorMatte(projected: ReturnType<typeof projectMaskPriorToCanvas>, rgba
 }
 
 type FitScale = 1 | 0.8 | 0.65;
-type SegmentationOptions = { maskPrior?: SingleImageMaskPrior | null };
+type SegmentationOptions = AnchorOptions & { maskPrior?: SingleImageMaskPrior | null };
 
 export function segmentSingleImageLayeredRig(input: SingleImageRigInput,
   scaleOrOptions: FitScale | SegmentationOptions = 1, options: SegmentationOptions = {}): SingleImageSemanticSegmentationResult {
   const fitScale = typeof scaleOrOptions === "number" ? scaleOrOptions : 1;
-  const { maskPrior } = typeof scaleOrOptions === "number" ? options : scaleOrOptions;
+  const { maskPrior, manualAnchors, onAnchorDiagnostics } = typeof scaleOrOptions === "number" ? options : scaleOrOptions;
   const diagnostics: Diagnostics = { foregroundConfidence: 0, landmarkCorroboration: 0, colorModelSeparability: 0,
     perPartConfidence: byPart(() => 0), weakestPartScore: 0, ambiguityRatio: 0, warnings: [] };
-  const block = (reason: SingleImageRigReasonCode): SingleImageSemanticSegmentationResult =>
-    ({ ok: false, grade: "blocked", reasonCodes: [reason], diagnostics });
+  const editor: AnchorEditorDiagnostics = { detectedAnchors: {} };
+  const block = (reason: SingleImageRigReasonCode, ...keys: Key[]): SingleImageSemanticSegmentationResult => {
+    if (keys.length) editor.issues = [{ keys, reason: "unsupported" }];
+    onAnchorDiagnostics?.(editor);
+    return { ok: false, grade: "blocked", reasonCodes: [reason], diagnostics };
+  };
   const error = singleImageInputError(input);
   if (error) return block(error);
+  const { anchors, issues } = validateManualAnchors(manualAnchors);
+  if (issues.length) {
+    editor.issues = issues;
+    return block("E_MANUAL_ANCHORS_INVALID");
+  }
   const { width, height } = input;
   if (maskPrior != null && !validateSingleImageMaskPrior(maskPrior, width, height)) return block("E_PART_EVIDENCE");
   if (maskPrior?.landmarks) input = { ...input, detectorAnalysis: maskPrior.landmarks };
   const image = normalize(input, fitScale);
   const { fit, rgba } = image;
+  const pins: Partial<Record<Key, Point>> = {};
+  for (const key of anchorKeys) if (anchors?.[key]) pins[key] = projectAnchor(anchors[key], fit);
+  function observe(key: Key, p: Point, semantic = false, proposal = false) {
+    const point = sourceAnchor(p, fit);
+    if (point) editor.detectedAnchors[key] = { point, evidence: proposal ? "proposal" : "observed",
+      provenance: !proposal && pins[key] ? "manual" : semantic ? "semantic-detector" : "pixel-features" };
+  }
   const colors = new Int32Array(area), queue = new Int32Array(area);
   const projected = maskPrior && projectMaskPriorToCanvas(maskPrior, fit, rgba);
   const labels = projected?.partLabels;
+  const initialSeed = proposal(input.detectorAnalysis, fit) ?? proposal(input.pixelAnalysis, fit);
+  function recordProposal(seed: ReturnType<typeof proposal>) {
+    if (!seed) return;
+    const semantic = seed.analysis === input.detectorAnalysis;
+    observe("eyeL", seed.l, semantic, true);
+    observe("eyeR", seed.r, semantic, true);
+    observe("mouth", seed.mouth, semantic, true);
+  }
+  recordProposal(initialSeed);
   const silhouette = projected ? priorMatte(projected, rgba, colors, queue, diagnostics)
-    : matte(image, colors, queue, diagnostics, proposal(input.detectorAnalysis, fit) ?? proposal(input.pixelAnalysis, fit));
+    : matte(image, colors, queue, diagnostics, initialSeed);
   if (typeof silhouette === "string") return block(silhouette);
   if (Math.min(width, height) < 32) return block("E_LANDMARKS_UNSUPPORTED");
-  const eyes = resolveEyes(input, fit, silhouette, rgba, colors, queue, labels);
-  if (!eyes) return block("E_LANDMARKS_UNSUPPORTED");
+  for (const key of anchorKeys) {
+    const pin = pins[key];
+    if (!pin) continue;
+    const x = Math.floor(pin.x), y = Math.floor(pin.y);
+    if (x < 0 || y < 0 || x >= N || y >= N || !silhouette.foreground[y * N + x])
+      return block(key === "neck" ? "E_PART_EVIDENCE" : "E_LANDMARKS_UNSUPPORTED", key);
+  }
+  const eyes = resolveEyes(input, fit, silhouette, rgba, colors, queue, pins, recordProposal, labels);
+  if (!eyes) return block("E_LANDMARKS_UNSUPPORTED", "eyeL", "eyeR");
   const frame = faceSpace(eyes);
+  const semantic = !!eyes.seed && eyes.seed.analysis === input.detectorAnalysis;
+  observe("eyeL", eyes.l, semantic);
+  observe("eyeR", eyes.r, semantic);
+  const neckPin = pins.neck && frame.local(pins.neck);
+  const mouthPin = pins.mouth && frame.local(pins.mouth);
+  if (pins.mouth && (pins.mouth.y <= Math.max(eyes.l.y, eyes.r.y) || mouthPin!.y <= 0))
+    return block("E_LANDMARKS_UNSUPPORTED", "mouth", "eyeL", "eyeR");
+  if (neckPin && (Math.abs(neckPin.x) > 0.35 || neckPin.y < 0.74 || neckPin.y >= 1.65))
+    return block("E_LANDMARKS_UNSUPPORTED", "neck");
+  let jaw = 0;
   let owner: Uint8Array;
   if (labels) {
     owner = labels;
+    jaw = findJaw(frame, neckPin?.y, i => labels[i] === label.face, i => labels[i] === label.neck);
+    if (neckPin && !jaw) return block("E_PART_EVIDENCE", "neck");
+    if (jaw) observe("neck", frame.canvas(0, jaw));
     fillMouthHoles(owner, queue);
   } else {
     const priorAmbiguity = diagnostics.ambiguityRatio;
-    const models = materials(frame, silhouette, colors, diagnostics);
-    if (typeof models === "string") return block(models);
+    const models = materials(frame, silhouette, colors, diagnostics, neckPin?.y);
+    if (typeof models === "string") return block(models, ...(neckPin ? ["neck" as const] : []));
+    jaw = models.jaw;
+    observe("neck", frame.canvas(0, jaw));
     const regions = assignRegions(frame, silhouette, colors, models, queue, diagnostics);
     owner = regions.owner;
     const { features } = regions;
     if (projected) diagnostics.ambiguityRatio = unit(diagnostics.ambiguityRatio + priorAmbiguity);
-    localFeatures(frame, colors, queue, features, owner, models.skin);
+    localFeatures(frame, colors, queue, features, owner, models.skin, !!pins.mouth, eyes.dim);
+    if (pins.mouth) selectMouth(frame, pins.mouth, models, colors, owner, features, queue);
     fillMouthHoles(owner, queue);
     // Resampling can leave disconnected pigment at the lash tips. Keep the
     // dominant iris (including its enclosed highlights) inside each opening.
@@ -641,16 +824,32 @@ export function segmentSingleImageLayeredRig(input: SingleImageRigInput,
     }
   }
   const partMasks = summarize(owner, eyes.d, diagnostics);
-  if (diagnostics.weakestPartScore < 0.4 || diagnostics.ambiguityRatio > 0.35) return block("E_PART_EVIDENCE");
+  if (partMasks.mouth.bounds) {
+    const measured = center(partMasks.mouth.bounds), local = frame.local(measured);
+    if (mouthPin && (Math.abs(local.x - mouthPin.x) > 0.35 || Math.abs(local.y - mouthPin.y) > 0.15 ||
+      (jaw && mouthPin.y >= jaw))) return block("E_LANDMARKS_UNSUPPORTED", "mouth");
+    observe("mouth", measured, semantic && distance(eyes.seed!.mouth, measured) <= eyes.d * 0.22);
+    if (anchors && (measured.y <= Math.max(eyes.l.y, eyes.r.y) ||
+      (pins.neck && (pins.neck.y <= measured.y || neckPin!.y <= local.y)) || (jaw && local.y >= jaw)))
+      return block("E_LANDMARKS_UNSUPPORTED", "mouth", "neck");
+  } else if (anchors) return block("E_LANDMARKS_UNSUPPORTED", "mouth");
+  if (diagnostics.weakestPartScore < 0.4 || diagnostics.ambiguityRatio > 0.35) {
+    const weak = anchorKeys.filter(key => {
+      if (key === "mouth" || key === "neck") return partMasks[key].confidence < 0.4;
+      const side = key === "eyeL" ? "L" : "R";
+      return Math.min(partMasks[`eyewhite-${side}`].confidence, partMasks[`irides-${side}`].confidence) < 0.4;
+    });
+    return block("E_PART_EVIDENCE", ...weak);
+  }
   const anchor = (id: Part) => center(partMasks[id].bounds!);
   const mouth = anchor("mouth"), neck = anchor("neck"), face = anchor("face");
   const gap = (mouth.y - frame.midpoint.y * N) * Math.cos(frame.tilt)
     - (mouth.x - frame.midpoint.x * N) * Math.sin(frame.tilt);
   if (gap < 0.35 * eyes.d || gap > 1.25 * eyes.d || neck.y < face.y + 16 ||
-    partMasks.mouth.bounds!.width < 4 * fit.scale) return block("E_LANDMARKS_UNSUPPORTED");
+    partMasks.mouth.bounds!.width < 4 * fit.scale) return block("E_LANDMARKS_UNSUPPORTED", "mouth", "neck");
   if (labels) {
     if (mouth.x <= eyes.r.x || mouth.x >= eyes.l.x || neck.y <= mouth.y ||
-      Math.abs(neck.x - face.x) > eyes.d) return block("E_LANDMARKS_UNSUPPORTED");
+      Math.abs(neck.x - face.x) > eyes.d) return block("E_LANDMARKS_UNSUPPORTED", "mouth", "neck");
     for (const side of ["L", "R"] as const) {
       const eye = side === "L" ? eyes.l : eyes.r;
       const white = partMasks[`eyewhite-${side}`].bounds!;
@@ -658,18 +857,19 @@ export function segmentSingleImageLayeredRig(input: SingleImageRigInput,
       if (iris.x < white.x || iris.x >= white.x + white.width || iris.y < white.y ||
         iris.y >= white.y + white.height || distance(iris, eye) > eyes.d * 0.25 ||
         distance(anchor(`eyelash-${side}`), eye) > eyes.d * 0.45 ||
-        anchor(`eyebrow-${side}`).y >= eye.y) return block("E_LANDMARKS_UNSUPPORTED");
+        anchor(`eyebrow-${side}`).y >= eye.y) return block("E_LANDMARKS_UNSUPPORTED", side === "L" ? "eyeL" : "eyeR");
     }
   }
   const seed = eyes.seed;
   const matched = seed && distance(seed.mouth, mouth) <= eyes.d * 0.22;
   diagnostics.landmarkCorroboration = Math.min(...(["L", "R"] as const).map(side =>
     unit(1 - distance(anchor(`eyewhite-${side}`), side === "L" ? eyes.l : eyes.r) / eyes.d)));
-  if (diagnostics.landmarkCorroboration < 0.74) return block("E_LANDMARKS_UNSUPPORTED");
+  if (diagnostics.landmarkCorroboration < 0.74) return block("E_LANDMARKS_UNSUPPORTED", "eyeL", "eyeR");
   const normalized = (p: Point) => ({ x: p.x / N, y: p.y / N });
   const score = Math.min(diagnostics.weakestPartScore, labels ? 1 : diagnostics.colorModelSeparability,
     diagnostics.landmarkCorroboration, diagnostics.foregroundConfidence, 1 - diagnostics.ambiguityRatio);
   if (score < 0.75) diagnostics.warnings.push("Low visible mask confidence");
+  onAnchorDiagnostics?.(editor);
   return {
     ok: true, grade: score >= 0.75 ? "ready" : "review", reasonCodes: [], diagnostics,
     fit, canvasRgba: rgba, foregroundMask: silhouette.foreground, ownerMap: owner, partMasks,

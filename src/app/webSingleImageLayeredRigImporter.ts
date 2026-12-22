@@ -22,7 +22,8 @@ type AdapterReasonCode =
   | "E_IMAGE_TOO_LARGE" | "E_IMAGE_FORMAT" | "E_IMAGE_DECODE_FAILED" | "E_IMAGE_SYNTHESIS_FAILED";
 export type SingleImageLayeredRigImportReasonCode = SingleImageLayeredRigGenerationReasonCode | AdapterReasonCode;
 
-export type SingleImageLayeredRigImportResult =
+type SourcePreview = { blob: Blob; width: number; height: number };
+export type SingleImageLayeredRigImportResult = { sourcePreview?: SourcePreview } & (
   | (LayeredRigPreviewAsset & {
       ok: true;
       packageId: string;
@@ -40,9 +41,10 @@ export type SingleImageLayeredRigImportResult =
       reasonCodes: SingleImageLayeredRigImportReasonCode[];
       previewUri?: string;
       diagnostics: SingleImageLayeredRigDiagnostics;
-    };
+    });
 
-export type SingleImageLayeredRigImportOptions = {
+export type SingleImageLayeredRigImportOptions = Pick<SingleImageLayeredRigSynthesisRequest,
+  "manualAnchors" | "includeAnchorEditorData"> & {
   signal?: AbortSignal;
   mlForegroundMatting?: SingleImageLayeredRigSynthesisRequest["mlForegroundMatting"];
   /** Optional semantic face detector. Returned points are fractions of the decoded image. */
@@ -58,6 +60,7 @@ const writerMessage = "この画像からパッケージを作成できません
 
 const messages: Record<SingleImageRigReasonCode | AdapterReasonCode, string> &
   Partial<Record<SingleImageLayeredRigGenerationReasonCode, string>> = {
+  E_MANUAL_ANCHORS_INVALID: "目・口・首の位置と並び順を確認してください。",
   E_IMAGE_TOO_LARGE: "画像ファイルは16 MiB以下にしてください。",
   E_IMAGE_FORMAT: "PNG・WebP・JPEGの画像を選んでください。",
   E_IMAGE_DECODE_FAILED: "画像を読み込めませんでした。ファイルが壊れていないか確認してください。",
@@ -152,10 +155,11 @@ export function readSingleImageSize(bytes: Uint8Array): { width: number; height:
 const oversized = ({ width, height }: { width: number; height: number }) =>
   width > maxDimension || height > maxDimension || width * height > maxPixels;
 
-async function decodeImage(file: File) {
+async function decodeImage(file: File, signal?: AbortSignal) {
   // "from-image" applies EXIF orientation once; the detector and the generator then share these pixels.
   const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   try {
+    throwIfAborted(signal);
     const { width, height } = bitmap;
     if (oversized(bitmap)) return "E_ILLUSTRATION_DIMENSIONS" as const;
     const canvas = document.createElement("canvas");
@@ -181,6 +185,19 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promis
   });
 }
 
+async function sourcePreviewFor(canvas: HTMLCanvasElement): Promise<SourcePreview | undefined> {
+  const { width, height } = canvas;
+  const scale = Math.min(1, 1024 / Math.max(width, height));
+  const preview = document.createElement("canvas");
+  preview.width = Math.max(1, Math.round(width * scale));
+  preview.height = Math.max(1, Math.round(height * scale));
+  const context = preview.getContext("2d");
+  if (!context || !preview.toBlob) return;
+  context.drawImage(canvas, 0, 0, preview.width, preview.height);
+  const blob = await new Promise<Blob | null>(resolve => preview.toBlob(resolve));
+  if (blob) return { blob, width, height };
+}
+
 function createWorker(): Worker | null {
   if (typeof Worker !== "function") return null;
   try {
@@ -198,8 +215,8 @@ async function synthesize(
   if (!worker) {
     const { synthesizeSingleImageLayeredRig } = await abortable(import("./webSingleImageLayeredRigWorker"), signal);
     throwIfAborted(signal);
-    const { width, height, data, detectorAnalysis } = request;
-    return abortable(synthesizeSingleImageLayeredRig({ width, height, data, detectorAnalysis }, signal), signal);
+    const { mlForegroundMatting: _ml, ...rules } = request;
+    return abortable(synthesizeSingleImageLayeredRig(rules, signal), signal);
   }
   try {
     return await abortable(new Promise<SingleImageLayeredRigSynthesis>((resolve, reject) => {
@@ -221,18 +238,18 @@ async function synthesize(
  */
 export async function importSingleImageLayeredRigFile(
   file: File,
-  { signal, detectLandmarks, mlForegroundMatting }: SingleImageLayeredRigImportOptions = {}
+  { signal, detectLandmarks, mlForegroundMatting, manualAnchors, includeAnchorEditorData }: SingleImageLayeredRigImportOptions = {}
 ): Promise<SingleImageLayeredRigImportResult> {
   throwIfAborted(signal);
   if (file.size > MAX_SINGLE_IMAGE_BYTES) return rejected("E_IMAGE_TOO_LARGE");
 
   let decoded;
   try {
-    const size = readSingleImageSize(new Uint8Array(await file.arrayBuffer()));
+    const size = readSingleImageSize(new Uint8Array(await abortable(file.arrayBuffer(), signal)));
     throwIfAborted(signal);
     if (!size) return rejected("E_IMAGE_FORMAT");
     if (oversized(size)) return rejected("E_ILLUSTRATION_DIMENSIONS");
-    decoded = await decodeImage(file);
+    decoded = await abortable(decodeImage(file, signal), signal);
   } catch {
     throwIfAborted(signal);
     return rejected("E_IMAGE_DECODE_FAILED");
@@ -241,6 +258,13 @@ export async function importSingleImageLayeredRigFile(
   if (typeof decoded === "string") return rejected(decoded);
 
   const { canvas, width, height, data } = decoded;
+  let sourcePreview: SourcePreview | undefined;
+  if (includeAnchorEditorData) {
+    try { sourcePreview = await abortable(sourcePreviewFor(canvas), signal); }
+    catch { throwIfAborted(signal); }
+    throwIfAborted(signal);
+  }
+  const extra = sourcePreview ? { sourcePreview } : {};
   let detectorAnalysis: AvatarIllustrationLandmarkAnalysis | null = null;
   if (detectLandmarks) {
     try {
@@ -252,7 +276,10 @@ export async function importSingleImageLayeredRigFile(
   }
 
   try {
+    throwIfAborted(signal);
     const request: SingleImageLayeredRigSynthesisRequest = { width, height, data, detectorAnalysis };
+    if (manualAnchors !== undefined) request.manualAnchors = manualAnchors;
+    if (includeAnchorEditorData) request.includeAnchorEditorData = true;
     if (mlForegroundMatting !== undefined) request.mlForegroundMatting = mlForegroundMatting;
     const result = await synthesize(request, signal);
     throwIfAborted(signal);
@@ -261,16 +288,16 @@ export async function importSingleImageLayeredRigFile(
     if (!result.ok) {
       const { grade, reasonCodes } = result;
       const message = getSingleImageLayeredRigErrorMessage(reasonCodes[0]);
-      return { ok: false, grade, message, reasonCodes, previewUri, diagnostics };
+      return { ...extra, ok: false, grade, message, reasonCodes, previewUri, diagnostics };
     }
     const { packageHash, files, preview } = result;
-    const zip = await createLayeredRigPackageZip(files);
+    const zip = await abortable(createLayeredRigPackageZip(files), signal);
     throwIfAborted(signal);
-    return { ...inspectLayeredRigPackage(files), ok: true, packageId: `rig-${packageHash}`, packageHash, files, preview, previewUri, zip, diagnostics };
+    return { ...extra, ...inspectLayeredRigPackage(files), ok: true, packageId: `rig-${packageHash}`, packageHash, files, preview, previewUri, zip, diagnostics };
   } catch (error) {
     throwIfAborted(signal);
-    return rejected(
+    return { ...extra, ...rejected(
       (error as { code?: unknown })?.code === "E_PACKAGE_DIGEST" ? "E_PACKAGE_DIGEST" : "E_IMAGE_SYNTHESIS_FAILED"
-    );
+    ) };
   }
 }

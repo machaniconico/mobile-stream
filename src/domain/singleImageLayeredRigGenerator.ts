@@ -1,3 +1,4 @@
+import { validateManualAnchors, type AnchorOptions } from "./singleImageManualAnchors";
 import { LAYERED_RIG_ERROR_CODES, LAYERED_RIG_LAYER_IDS as ids } from "./layeredRigPackageContract";
 import {
   buildLayeredRigPackage, computeLayeredRigPackageHash, createLayeredRigPackageZip,
@@ -210,7 +211,7 @@ function prepare(masks: Masks, anchors: LayeredRigAnchors, stats: Reconstruction
 
 const abortError = () => Object.assign(new Error("Single image generation cancelled"), { name: "AbortError" });
 
-type GenerationOptions = Pick<SingleImageRigInput, "detectorAnalysis" | "pixelAnalysis"> & {
+type GenerationOptions = AnchorOptions & Pick<SingleImageRigInput, "detectorAnalysis" | "pixelAnalysis"> & {
   sha256?: LayeredRigSha256;
   segmentationBackend?: SingleImageSegmentationBackend;
   signal?: AbortSignal;
@@ -218,21 +219,24 @@ type GenerationOptions = Pick<SingleImageRigInput, "detectorAnalysis" | "pixelAn
 
 export async function generateLayeredRigFromSingleImage(
   input: SingleImageRigInput,
-  { sha256, segmentationBackend, signal, ...options }: GenerationOptions = {}
+  { sha256, segmentationBackend, signal, manualAnchors, onAnchorDiagnostics, ...options }: GenerationOptions = {}
 ): Promise<SingleImageLayeredRigGenerationResult> {
   const source = { ...input, ...options };
-  if (!signal) return generate(source, sha256, segmentationBackend);
+  const checked = !singleImageInputError(source) && validateManualAnchors(manualAnchors);
+  const guidance = { manualAnchors: checked && !checked.issues.length ? checked.anchors : manualAnchors, onAnchorDiagnostics };
+  const backend = checked && !checked.issues.length ? segmentationBackend : undefined;
+  if (!signal) return generate(source, guidance, sha256, backend);
   if (signal.aborted) throw abortError();
   // A backend may ignore cancellation or still be loading when the job expires.
   return new Promise((resolve, reject) => {
     const abort = () => reject(abortError());
     signal.addEventListener("abort", abort, { once: true });
-    void generate(source, sha256, segmentationBackend, signal).then(resolve, reject)
+    void generate(source, guidance, sha256, backend, signal).then(resolve, reject)
       .finally(() => signal.removeEventListener("abort", abort));
   });
 }
 
-async function generate(input: SingleImageRigInput, sha256?: LayeredRigSha256,
+async function generate(input: SingleImageRigInput, guidance: AnchorOptions, sha256?: LayeredRigSha256,
   backend?: SingleImageSegmentationBackend, signal?: AbortSignal) {
   if (backend && !singleImageInputError(input)) {
     try {
@@ -241,7 +245,7 @@ async function generate(input: SingleImageRigInput, sha256?: LayeredRigSha256,
       const prior = await backend.predict({ ...input, data }, { signal });
       if (signal?.aborted) throw abortError();
       if (prior != null) {
-        const candidate = await buildFromSource(input, sha256, prior);
+        const candidate = await buildFromSource(input, guidance, sha256, prior);
         if (candidate.ok) return candidate;
       }
     } catch {
@@ -249,15 +253,15 @@ async function generate(input: SingleImageRigInput, sha256?: LayeredRigSha256,
     }
     if (signal?.aborted) throw abortError();
   }
-  return buildFromSource(input, sha256);
+  return buildFromSource(input, guidance, sha256);
 }
 
-async function buildFromSource(input: SingleImageRigInput, sha256?: LayeredRigSha256,
+async function buildFromSource(input: SingleImageRigInput, guidance: AnchorOptions, sha256?: LayeredRigSha256,
   maskPrior?: SingleImageMaskPrior): Promise<SingleImageLayeredRigGenerationResult> {
   const scales = [1, 0.8, 0.65] as const;
   let lastBudgetCode: WriterCode | undefined;
   for (let attempt = 0; ; attempt++) {
-    const segmentation = segmentSingleImageLayeredRig(input, scales[attempt], { maskPrior });
+    const segmentation = segmentSingleImageLayeredRig(input, scales[attempt], { maskPrior, ...guidance });
     const reconstruction: Reconstruction = {
       reconstructionMeasured: false, downfitAttempts: attempt, exposedHoleCount: 0, maxDonorDistance: 0,
       reconstructedPixels: Object.fromEntries(ids.map(id => [id, 0])) as Record<Part, number>

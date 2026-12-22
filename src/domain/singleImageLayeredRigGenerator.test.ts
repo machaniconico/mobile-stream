@@ -1,3 +1,4 @@
+import type { AnchorEditorDiagnostics, SingleImageManualAnchors } from "./singleImageManualAnchors";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
@@ -338,4 +339,103 @@ describe("default generation bytes", () => {
     expect(hash(serialized)).toBe(resultHash);
     expect(result.ok ? hash(await result.createZip()) : null).toBe(zipHash);
   });
+});
+
+
+const pins = {
+  eyeL: { x: 328 / 512, y: 270 / 768 }, eyeR: { x: 184 / 512, y: 270 / 768 },
+  mouth: { x: 259 / 512, y: 369 / 768 }, neck: { x: 0.5, y: 437 / 768 }
+};
+
+it.each([undefined, null, {}])("A2-01 empty guidance preserves original result and ZIP %j", async manualAnchors => {
+  const result = await generate(portrait().image, { manualAnchors });
+  if (!result.ok) throw new Error(result.reasonCodes.join());
+  const hash = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+  expect(hash(JSON.stringify(result, (_, v) => ArrayBuffer.isView(v)
+    ? hash(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) : v)))
+    .toBe("ac69fb964c084199ac8a0ccbced708aec5c490cddc99d7e46200241b639788e3");
+  expect(hash(await result.createZip())).toBe("1b8d5a391cc29a4ddb0c849bc0941b7b2406b8ce93bbfd7ecfcb5fa14cb06cee");
+});
+
+it.each(["eyes", "mouth", "neck"])("A2-03 rescues observed %s through v1 validation", async feature => {
+  const { image, truth } = portrait({ missingMouth: feature === "mouth" });
+  const manualAnchors: SingleImageManualAnchors = feature === "eyes" ? { eyeL: pins.eyeL, eyeR: pins.eyeR }
+    : feature === "mouth" ? { mouth: { x: 310 / 512, y: 369 / 768 } } : { neck: pins.neck };
+  for (let i = 0; i < image.width * image.height; i++) {
+    const x = i % 512, y = Math.floor(i / 512);
+    const id = ids[truth[y * 768 + 128 + x] - 1];
+    if (feature === "eyes" && id?.startsWith("eyewhite")) image.data.set([200, 202, 205], i * 4);
+    if (feature === "mouth" && ((x - 310) / 32) ** 2 + ((y - 369) / 8) ** 2 < 1)
+      image.data.set([166, 39, 86], i * 4);
+    if (feature === "neck" && y >= 499 && y < 508 && Math.abs(x - 256) < 60)
+      image.data.set([255, 215, 190], i * 4);
+  }
+  expect((await generate(image)).ok).toBe(false);
+  const result = await generate(image, { manualAnchors });
+  if (!result.ok) throw new Error(result.reasonCodes.join());
+  expect(result.grade).toBe("ready");
+  const entries = result.files.map(({ name, bytes }) => ({
+    name, kind: "file" as const, byteLength: bytes.length, head: bytes.subarray(0, 33)
+  }));
+  expect(validateLayeredRigPackage({ entries, rigJson: result.files[0].bytes })).toEqual({ ok: true });
+  const [x, y, part] = feature === "eyes" ? [480, 270, "eyewhite-L"] as const :
+    feature === "mouth" ? [438, 369, "mouth"] as const : [384, 450, "neck"] as const;
+  expect(result.segmentation.ownerMap[y * 768 + x]).toBe(ids.indexOf(part) + 1);
+});
+
+it("A2-03 checks labels without rewriting mismatches and retries independently", async () => {
+  const { image, truth } = portrait();
+  const prior = { coordinateSpace: "canvas" as const, width: 768, height: 768,
+    foregroundProb: Uint8Array.from(truth, v => v ? 255 : 0), partLabels: truth };
+  const snapshots: AnchorEditorDiagnostics[] = [];
+  const options = { manualAnchors: pins, segmentationBackend: { id: "labels", predict: async () => prior },
+    onAnchorDiagnostics: (data: AnchorEditorDiagnostics) => snapshots.push(data) };
+  expect((await generate(image, options)).ok).toBe(true);
+  expect(snapshots).toHaveLength(1);
+  for (let i = 0; i < truth.length; i++) if (truth[i] === ids.indexOf("mouth") + 1) truth[i] = ids.indexOf("face") + 1;
+  expect((await generate(image, options)).ok).toBe(true);
+  expect(snapshots).toHaveLength(3);
+  expect(snapshots[1].issues?.[0].keys).toContain("mouth");
+  expect(snapshots[2].detectedAnchors.mouth?.provenance).toBe("manual");
+});
+
+it("A2-04 reprojects immutable eye pins through both budget retries", async () => {
+  const snapshots: AnchorEditorDiagnostics[] = [];
+  const original = writer.buildLayeredRigPackage;
+  let calls = 0;
+  const spy = vi.spyOn(writer, "buildLayeredRigPackage").mockImplementation(input => {
+    if (++calls <= 6) throw Object.assign(new Error("Size"), { code: "E_RECT_SIZE" });
+    return original(input);
+  });
+  try {
+    const manualAnchors = { eyeL: { ...pins.eyeL } };
+    const result = await generate(portrait().image, { manualAnchors, onAnchorDiagnostics: data => {
+      snapshots.push(data);
+      manualAnchors.eyeL.x = 1;
+    } });
+    expect(snapshots).toHaveLength(3);
+    for (const snapshot of snapshots) expect(snapshot.detectedAnchors.eyeL?.point.x).toBeCloseTo(pins.eyeL.x, 9);
+    if (!result.segmentation.ok) throw new Error(result.segmentation.reasonCodes.join());
+    const { fit, normalizedAnchors } = result.segmentation;
+    expect(fit.scale).toBe(0.65);
+    expect(snapshots[2].detectedAnchors.mouth?.point.x)
+      .toBeCloseTo((normalizedAnchors.mouth.x * 768 - fit.offsetX) / fit.fittedWidth, 9);
+  } finally { spy.mockRestore(); }
+});
+
+it("A2-03 never builds a package from closed eyes, absent parts, background or multiple people", async () => {
+  const { createDefaultSingleImageEvaluationSuite } = await import("./singleImageLayeredRigEvaluation");
+  const two = createDefaultSingleImageEvaluationSuite().find(sample => sample.id === "two-figures")!;
+  const closed = portrait();
+  for (let i = 0; i < closed.image.width * closed.image.height; i++) {
+    const part = ids[closed.truth[Math.floor(i / 512) * 768 + 128 + i % 512] - 1];
+    if (part?.startsWith("eyewhite") || part?.startsWith("irides")) closed.image.data.set([255,215,190], 4 * i);
+  }
+  for (const image of [closed.image, portrait({ missingEye: true }).image, portrait({ missingMouth: true }).image, two.image]) {
+    const result = await generate(image, { manualAnchors: pins });
+    expect(result.ok).toBe(false);
+    expect(result).not.toHaveProperty("files");
+  }
+  for (const eyeL of [{ x: 0.9, y: 0.02 }, { x: 0.62, y: 0.15 }])
+    expect((await generate(portrait().image, { manualAnchors: { ...pins, eyeL } })).ok).toBe(false);
 });

@@ -1,3 +1,4 @@
+import { projectAnchor, sourceAnchor, validateManualAnchors, type SingleImageManualAnchors } from "./singleImageManualAnchors";
 import { portrait } from "./singleImageLayeredRigFixture";
 import { describe, expect, it } from "vitest";
 import { LAYERED_RIG_LAYER_IDS as ids } from "./layeredRigPackageContract";
@@ -257,4 +258,67 @@ describe("part priors", () => {
     for (let y = 0; y < 768; y++) maskPrior.foregroundProb.fill(0, y * 768 + 382, y * 768 + 385);
     expect(segment(input.image, { maskPrior }).reasonCodes).toEqual(["E_FOREGROUND_AMBIGUOUS"]);
   });
+});
+
+
+describe("A2-02 manual anchor contract", () => {
+  const image = portrait().image;
+  const point = { x: 0.5, y: 0.5 };
+  it("rejects malformed points and explicit ordering before segmentation", () => {
+    for (const manualAnchors of [
+      ...[NaN, Infinity, -Infinity, "0", -Number.EPSILON, 1 + Number.EPSILON].map(x => ({ eyeL: { x, y: 0 } })),
+      { neck: null }, { mouth: {} }, { eyeR: { x: 1 } }, { face: point }, [], false,
+      { eyeL: point, eyeR: point }, { eyeL: point, eyeR: { ...point, x: 1 } },
+      { eyeL: point, mouth: point }, { eyeR: point, mouth: { ...point, y: 0 } },
+      { mouth: point, neck: point }, { mouth: point, neck: { ...point, y: 0 } }
+    ]) {
+      expect(segment(image, { manualAnchors: manualAnchors as SingleImageManualAnchors }).reasonCodes)
+        .toEqual(["E_MANUAL_ANCHORS_INVALID"]);
+    }
+    expect(segment({ ...image, width: 0 }, { manualAnchors: { mouth: point, neck: point } }).reasonCodes)
+      .toEqual(["E_ILLUSTRATION_DIMENSIONS"]);
+    expect(validateManualAnchors({ mouth: { x: 0, y: 1 } }).issues).toEqual([]);
+    expect(segment(image, { manualAnchors: { mouth: { x: 0.5, y: 0.1 } } }).reasonCodes)
+      .toEqual(["E_LANDMARKS_UNSUPPORTED"]);
+  });
+
+  it("pairs a pinned left eye with the right eye despite a larger white decoration", () => {
+    const { image } = portrait();
+    for (let y = 175; y < 215; y++) {
+      image.data.fill(255, (y * image.width + 140) * 4, (y * image.width + 200) * 4);
+    }
+    const result = segment(image, { manualAnchors: { eyeL: { x: 328 / 512, y: 270 / 768 } } });
+    expect(result.grade).toBe("ready");
+    if (!result.ok) throw new Error("No eye pair");
+    const { eyeL, eyeR } = result.normalizedAnchors;
+    expect(eyeL).toEqual({ x: (128 + 328) / 768, y: 270 / 768 });
+    expect(eyeR.x * 768).toBeCloseTo(128 + 184, 0);
+    expect(Math.abs(eyeR.y * 768 - 270)).toBeLessThan(5);
+  });
+
+  it("requires real evidence even for well ordered pins", () => {
+    const eyeL = { x: 328 / 512, y: 270 / 768 }, mouth = { x: 259 / 512, y: 369 / 768 };
+    for (const manualAnchors of [{ eyeL }, { mouth }, { neck: { x: 0.5, y: 437 / 768 } }])
+      expect(segment(image, { manualAnchors }).grade).toBe("ready");
+    for (const input of [portrait({ missingEye: true }), portrait({ missingMouth: true })])
+      expect(segment(input.image, { manualAnchors: { eyeL, mouth } }).ok).toBe(false);
+    for (const manualAnchors of [{ eyeL: { x: 1, y: 0 } }, { mouth: { x: 0.1, y: 0.5 } },
+      { neck: { x: 0.5, y: 0.51 } }, { eyeL: { x: 0.65, y: 0.17 } }])
+      expect(segment(image, { manualAnchors }).ok).toBe(false);
+  });
+});
+
+it("A2-04 round trips source points at all fits and omits canvas padding", () => {
+  for (const [sourceWidth, sourceHeight] of [[512,768], [768,512], [768,768]]) {
+    for (const scale of [1, 0.8, 0.65]) {
+      const fittedWidth = sourceWidth * scale, fittedHeight = sourceHeight * scale;
+      const fit = { sourceWidth, sourceHeight, scale, fittedWidth, fittedHeight,
+        offsetX: (768 - fittedWidth) / 2, offsetY: (768 - fittedHeight) / 2 };
+      for (const p of [{ x: 0, y: 1 }, { x: 1, y: 0 }, portrait({ angle: 0.16 }).detectorAnalysis.leftEye]) {
+        const result = sourceAnchor(projectAnchor(p, fit), fit)!;
+        expect(Math.hypot(result.x - p.x, result.y - p.y)).toBeLessThanOrEqual(1e-9);
+      }
+      expect(sourceAnchor({ x: fit.offsetX - 1, y: 384 }, fit)).toBeUndefined();
+    }
+  }
 });

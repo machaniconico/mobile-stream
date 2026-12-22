@@ -1,3 +1,4 @@
+import * as writer from "../domain/layeredRigPackageWriter";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LAYERED_RIG_ERROR_CODES } from "../domain/layeredRigPackageContract";
@@ -75,6 +76,7 @@ beforeEach(() => {
           getImageData: () => ({ data: new Uint8ClampedArray(drawn.data) }),
           putImageData: () => {}
         }),
+        toBlob: (done: BlobCallback) => done(new Blob(["preview"], { type: "image/png" })),
         toDataURL: () => "data:image/png;base64,preview"
       };
     }
@@ -227,6 +229,72 @@ describe("cancellation and the worker boundary", () => {
     void import("./webSingleImageLayeredRigWorker")
       .then(({ synthesizeSingleImageLayeredRig }) => synthesizeSingleImageLayeredRig(request))
       .then((data) => worker.onmessage?.({ data }), () => worker.onmessage?.({ data: null }));
+  });
+
+  it.each([true, false])("A2-05 passes full and partial maps with worker=%s", async worker => {
+    const instances = worker ? stubSynthesizingWorker() : [];
+    const { image, detectorAnalysis: d } = portrait();
+    for (const manualAnchors of [
+      { eyeL: d.rightEye, eyeR: d.leftEye, mouth: d.mouthCenter, neck: { x: 0.5, y: 437 / 768 } },
+      { eyeL: d.rightEye }
+    ]) {
+      const result = await importSingleImageLayeredRigFile(pngFile(image), { manualAnchors, includeAnchorEditorData: true });
+      expect(result.ok).toBe(true);
+      expect(result.sourcePreview).toMatchObject({ width: 512, height: 768, blob: expect.any(Blob) });
+      const detected = result.diagnostics.anchorEditor!.detectedAnchors;
+      expect(detected.eyeL).toMatchObject({ point: d.rightEye, evidence: "observed", provenance: "manual" });
+      expect(detected.neck?.provenance).toBe(manualAnchors.neck ? "manual" : "pixel-features");
+      if (worker) {
+        const instance = instances.at(-1)!;
+        expect(instance.postMessage.mock.calls[0][0]).toMatchObject({ manualAnchors, includeAnchorEditorData: true });
+        expect(instance.terminate).toHaveBeenCalledOnce();
+      }
+    }
+  });
+
+  it("A2-05 keeps proposals and observed points separate on rejection", async () => {
+    for (const missingEye of [true, false]) {
+      const { image, detectorAnalysis } = portrait({ missingEye, missingMouth: !missingEye });
+      const result = await importSingleImageLayeredRigFile(pngFile(image), {
+        includeAnchorEditorData: true, detectLandmarks: async () => detectorAnalysis
+      });
+      expect(result.ok).toBe(false);
+      expect(result.sourcePreview?.blob.type).toBe("image/png");
+      const detected = result.diagnostics.anchorEditor!.detectedAnchors;
+      expect(detected.eyeR?.evidence).toBe(missingEye ? "proposal" : "observed");
+      expect(detected.mouth?.evidence).toBe("proposal");
+      expect(detected.neck?.evidence).toBe(missingEye ? undefined : "observed");
+    }
+  });
+
+  it("A2-05 aborts pending decode and closes the late bitmap", async () => {
+    const controller = new AbortController();
+    const close = vi.fn();
+    let release!: () => void;
+    vi.stubGlobal("createImageBitmap", () => new Promise(resolve => {
+      release = () => resolve({ width: 512, height: 768, close });
+      controller.abort();
+    }));
+    await expect(importSingleImageLayeredRigFile(pngHeaderFile(512, 768), { signal: controller.signal }))
+      .rejects.toMatchObject({ name: "AbortError" });
+    release();
+    await Promise.resolve();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("A2-05 rejects immediately while ZIP creation is pending", async () => {
+    const controller = new AbortController();
+    let release!: () => void;
+    const zip = vi.spyOn(writer, "createLayeredRigPackageZip").mockImplementation(() => new Promise(resolve => {
+      release = () => resolve(new Uint8Array(1));
+      controller.abort();
+    }));
+    try {
+      await expect(importSingleImageLayeredRigFile(pngFile(portrait().image), { signal: controller.signal }))
+        .rejects.toMatchObject({ name: "AbortError" });
+      expect(zip).toHaveBeenCalledOnce();
+      release();
+    } finally { zip.mockRestore(); }
   });
 
   it("leaves matting off without loading the backend or making requests", async () => {
