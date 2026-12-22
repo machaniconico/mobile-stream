@@ -160,6 +160,7 @@ class AndroidLayeredRigGlesRendererTest {
             assertEquals(listOf(384f, 400f), draw.uniforms.getValue("neck"))
             assertEquals(listOf(1f, -1f, pose.rollRadians), draw.uniforms.getValue("pose"))
             assertEquals(listOf(1.5f), draw.uniforms.getValue("breathe"))
+            assertEquals(listOf(0f, 0f, 0f, 0f), draw.uniforms.getValue("sway"))
             assertEquals(listOf(0f), draw.uniforms.getValue("art"))
             assertEquals(listOf(motion.headWeight, motion.depth, motion.followsBreath), draw.uniforms.getValue("layer"))
             val expression = pose.expression(motion, model.anchors)
@@ -179,6 +180,7 @@ class AndroidLayeredRigGlesRendererTest {
             assertEquals(1, gl.uniformWrites.count { it == uniform })
         }
         assertEquals(2, gl.uniformWrites.count { it == "pose" })
+        assertEquals(2, gl.uniformWrites.count { it == "sway" })
         assertEquals(40, gl.uniformWrites.count { it == "expression" })
         renderer.release()
     }

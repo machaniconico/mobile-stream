@@ -2,6 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readLayeredRigPreviewModel, withLayeredRigBitmaps, type Layer, type LayeredRigPreviewModel } from "../app/webLayeredRigPreviewAsset";
 export { readLayeredRigPreviewModel, withLayeredRigBitmaps, type LayeredRigPreviewModel };
 import type { LayeredRigAnchors, LayeredRigPackageFile } from "../domain/layeredRigPackageWriter";
+import {
+  advanceLayeredRigSecondaryMotion,
+  computeLayeredRigLayerSway,
+  createLayeredRigSecondaryMotion,
+  type LayeredRigSecondaryMotion,
+  type LayeredRigSway
+} from "../domain/layeredRigSecondaryMotion";
 import type { LayeredRigSource } from "../domain/scene";
 
 export type LayeredRigPreviewPose = {
@@ -60,6 +67,7 @@ uniform vec3 pose;
 uniform vec3 layer;
 uniform vec4 expression;
 uniform float breathe;
+uniform vec4 sway;
 out vec2 texCoord;
 
 void main() {
@@ -77,6 +85,10 @@ void main() {
     float c = cos(roll), s = sin(roll);
     p = neck + mat2(c, s, -s, c) * (p - neck);
     p.y += breathe * layer.z * (1.0 - smoothstep(neck.y, neck.y + 280.0, position.y));
+    if (any(notEqual(sway.xy, vec2(0.0)))) {
+        float t = clamp((position.y - sway.z) * sway.w, 0.0, 1.0);
+        p.xy += sway.xy * (t * t * (3.0 - 2.0 * t));
+    }
     vec2 normalized = (p - frame.xy) / frame.zw;
     gl_Position = vec4(normalized * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
     texCoord = uv;
@@ -94,7 +106,7 @@ void main() {
 }`;
 
 export interface LayeredRigRenderer {
-  draw(pose: LayeredRigPreviewPose, seconds: number): boolean;
+  draw(pose: LayeredRigPreviewPose, seconds: number, sway?: LayeredRigSway): boolean;
   dispose(releaseContext: boolean): void;
 }
 
@@ -143,6 +155,7 @@ export function createLayeredRigRenderer(
     const uniform = (name: string) => context.getUniformLocation(program, name);
     const poseUniform = uniform("pose"), breatheUniform = uniform("breathe");
     const layerUniform = uniform("layer"), expressionUniform = uniform("expression");
+    const swayUniform = uniform("sway");
     context.uniform1i(uniform("art"), 0);
     context.uniform2f(uniform("face"), ...(model.anchors.face as [number, number]));
     context.uniform2f(uniform("neck"), ...(model.anchors.neck as [number, number]));
@@ -185,7 +198,7 @@ export function createLayeredRigRenderer(
     if (context.getError() !== context.NO_ERROR) throw new Error("WebGL2 setup failed.");
 
     return {
-      draw(pose, seconds) {
+      draw(pose, seconds, sway) {
         if (context.isContextLost()) return false;
         try {
           context.viewport(0, 0, canvas.width, canvas.height);
@@ -199,6 +212,11 @@ export function createLayeredRigRenderer(
           for (const { layer, vao, texture, count, followsBreath } of layers) {
             context.uniform3f(layerUniform, layer.headWeight, layer.depth, followsBreath);
             context.uniform4f(expressionUniform, ...layeredRigExpression(layer, model.anchors, pose));
+            if (sway) {
+              context.uniform4f(swayUniform, ...computeLayeredRigLayerSway(layer, model.anchors, sway));
+            } else {
+              context.uniform4f(swayUniform, 0, 0, 0, 0);
+            }
             context.bindTexture(context.TEXTURE_2D, texture);
             context.bindVertexArray(vao);
             context.drawElements(context.TRIANGLES, count, context.UNSIGNED_SHORT, 0);
@@ -226,6 +244,54 @@ export interface LayeredRigWebGlPreviewProps {
   previewUri: string;
 }
 
+type PreviewMotion = { current: LayeredRigSecondaryMotion | null };
+
+export function startLayeredRigPreviewFrames(
+  renderer: LayeredRigRenderer,
+  pose: LayeredRigPreviewPose,
+  motion: PreviewMotion,
+  onDraw: (drawn: boolean) => void
+) {
+  const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  let frame: number | null = null;
+  const draw = () => {
+    frame = null;
+    const reduced = media?.matches;
+    const hidden = document.hidden;
+    if (reduced || hidden) motion.current = null;
+    if (hidden) return;
+    const milliseconds = performance.now();
+    if (!reduced) {
+      motion.current = advanceLayeredRigSecondaryMotion(
+        motion.current ?? createLayeredRigSecondaryMotion(), pose, Math.trunc(milliseconds * 1000)
+      );
+    }
+    const breathing = !reduced && pose.breathingAmplitude > 0;
+    const drawn = renderer.draw(pose, breathing ? milliseconds / 1000 : 0, motion.current?.sway);
+    if (!drawn) motion.current = null;
+    onDraw(drawn);
+    if (drawn && (breathing || motion.current?.settled === false)) {
+      frame = window.requestAnimationFrame(draw);
+    }
+  };
+  const cancel = () => {
+    if (frame !== null) window.cancelAnimationFrame(frame);
+    frame = null;
+  };
+  const refresh = () => {
+    cancel();
+    draw();
+  };
+  refresh();
+  media?.addEventListener("change", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  return () => {
+    cancel();
+    media?.removeEventListener("change", refresh);
+    document.removeEventListener("visibilitychange", refresh);
+  };
+}
+
 // Keyed by package so a failure or a stale texture never carries over to another rig.
 const LayeredRigWebGlPreview = (props: LayeredRigWebGlPreviewProps) => <PosedRig key={props.source.packageId} {...props} />;
 
@@ -233,6 +299,7 @@ export default LayeredRigWebGlPreview;
 
 const PosedRig = ({ source, files, previewUri, poseOverride, onStatus, model: verified }: LayeredRigWebGlPreviewProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const motion = useRef<LayeredRigSecondaryMotion | null>(null);
   const [renderer, setRenderer] = useState<LayeredRigRenderer | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
   useEffect(() => onStatus?.(status), [status, onStatus]);
@@ -246,7 +313,10 @@ const PosedRig = ({ source, files, previewUri, poseOverride, onStatus, model: ve
     }
     let cancelled = false;
     let created: LayeredRigRenderer | null = null;
-    const onContextLost = () => setStatus("failed");
+    const onContextLost = () => {
+      motion.current = null;
+      setStatus("failed");
+    };
     canvas.addEventListener("webglcontextlost", onContextLost);
 
     const load = async () => {
@@ -265,6 +335,7 @@ const PosedRig = ({ source, files, previewUri, poseOverride, onStatus, model: ve
 
     return () => {
       cancelled = true;
+      motion.current = null;
       canvas.removeEventListener("webglcontextlost", onContextLost);
       // Browsers cap live contexts; release only once the canvas has really left the page.
       created?.dispose(!canvas.isConnected);
@@ -272,35 +343,16 @@ const PosedRig = ({ source, files, previewUri, poseOverride, onStatus, model: ve
     };
   }, [files, verified]);
 
-  // Redraws on every pose change; only breathing needs a frame loop.
   const { headYaw, headPitch, headRoll, blinkL, blinkR, mouthOpen, breathingAmplitude } =
     poseOverride ?? createLayeredRigPreviewPose(source);
   useLayoutEffect(() => {
     if (!renderer || failed) return undefined;
-    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    let animate = false;
-    let frame = 0;
-    const draw = (milliseconds: number) => {
-      const drawn = renderer.draw(
-        { headYaw, headPitch, headRoll, blinkL, blinkR, mouthOpen, breathingAmplitude },
-        animate ? milliseconds / 1000 : 0
-      );
-      setStatus(drawn ? "ready" : "failed");
-      if (drawn && animate) frame = window.requestAnimationFrame(draw);
-    };
-    const refresh = () => {
-      window.cancelAnimationFrame(frame);
-      animate = breathingAmplitude > 0 && !media?.matches;
-      if (!document.hidden) draw(performance.now());
-    };
-    refresh();
-    media?.addEventListener("change", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      media?.removeEventListener("change", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
+    return startLayeredRigPreviewFrames(
+      renderer,
+      { headYaw, headPitch, headRoll, blinkL, blinkR, mouthOpen, breathingAmplitude },
+      motion,
+      (drawn) => setStatus(drawn ? "ready" : "failed")
+    );
   }, [renderer, failed, headYaw, headPitch, headRoll, blinkL, blinkR, mouthOpen, breathingAmplitude]);
 
   const ready = status === "ready" && !!files;

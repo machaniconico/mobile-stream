@@ -222,6 +222,7 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
         gl.useProgram(current.program)
         gl.uniform3f(u.getValue("pose"), pose.headYaw, pose.headPitch, pose.rollRadians)
         gl.uniform1f(u.getValue("breathe"), pose.breathingOffset(seconds))
+        gl.uniform4f(u.getValue("sway"), 0f, 0f, 0f, 0f)
         for (layer in current.layers) {
             val motion = layer.motion
             val expression = pose.expression(motion, anchors)
@@ -267,7 +268,7 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
     }
 
     companion object {
-        private val uniformNames = listOf("frame", "face", "neck", "pose", "layer", "expression", "breathe", "art")
+        private val uniformNames = listOf("frame", "face", "neck", "pose", "layer", "expression", "breathe", "sway", "art")
         private val drawCapabilities = intArrayOf(
             GL.GL_BLEND, GL.GL_SCISSOR_TEST, GL.GL_DEPTH_TEST, GL.GL_STENCIL_TEST,
             GL.GL_CULL_FACE, GL.GL_DITHER, GL.GL_RASTERIZER_DISCARD,
@@ -296,6 +297,7 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
             uniform vec3 layer;
             uniform vec4 expression;
             uniform float breathe;
+            uniform vec4 sway;
             out vec2 texCoord;
 
             void main() {
@@ -313,6 +315,10 @@ internal class AndroidLayeredRigGlesRenderer(private val gl: LayeredRigGl = Andr
                 float c = cos(roll), s = sin(roll);
                 p = neck + mat2(c, s, -s, c) * (p - neck);
                 p.y += breathe * layer.z * (1.0 - smoothstep(neck.y, neck.y + 280.0, position.y));
+                if (any(notEqual(sway.xy, vec2(0.0)))) {
+                    float t = clamp((position.y - sway.z) * sway.w, 0.0, 1.0);
+                    p.xy += sway.xy * (t * t * (3.0 - 2.0 * t));
+                }
                 vec2 normalized = (p - frame.xy) / frame.zw;
                 gl_Position = vec4(normalized * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
                 texCoord = uv;

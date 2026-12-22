@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { LAYERED_RIG_LAYER_IDS, validateLayeredRigPackage } from "../domain/layeredRigPackageContract";
+import type { LayeredRigSecondaryMotion } from "../domain/layeredRigSecondaryMotion";
 import { createDefaultScene, createSource, type SceneDocument, type SceneSource } from "../domain/scene";
 import { portrait } from "../domain/singleImageLayeredRigFixture";
 import { generateLayeredRigFromSingleImage } from "../domain/singleImageLayeredRigGenerator";
@@ -19,8 +20,10 @@ import LayeredRigWebGlPreview, {
   layeredRigExpression,
   layeredRigVertexShader,
   readLayeredRigPreviewModel,
+  startLayeredRigPreviewFrames,
   withLayeredRigBitmaps,
-  type LayeredRigPreviewModel
+  type LayeredRigPreviewModel,
+  type LayeredRigRenderer
 } from "./LayeredRigWebGlPreview";
 
 const oldHash = "a".repeat(64);
@@ -221,6 +224,145 @@ describe("web posed layered-rig preview", () => {
   const smallRig: LayeredRigPreviewModel = {
     width: 768, height: 768, anchors, drawOrder: ["a", "b"], layers: [layer("a"), layer("b")]
   };
+
+  it("uploads sway for the hair and topwear only and clears every uniform in static draws", () => {
+    const layers = [
+      { ...layer("front-hair"), rect: { x: 0, y: 100, width: 2, height: 200 } },
+      { ...layer("back-hair"), depth: 1, rect: { x: 0, y: 120, width: 2, height: 300 } },
+      { ...layer("topwear"), rect: { x: 0, y: 400, width: 2, height: 80 } },
+      layer("face")
+    ];
+    const model = { ...smallRig, drawOrder: layers.map(({ id }) => id), layers };
+    const textures = new Map(layers.map(({ texture }) => [texture, {} as TexImageSource]));
+    const gl = fakeGl({ getUniformLocation: (_program: unknown, name: string) => name });
+    const renderer = createLayeredRigRenderer(canvasWith(gl), model, textures);
+    const uniforms = () => gl.uniform4f.mock.calls.filter(([name]) => name === "sway").map((call) => call.slice(1));
+    const pose = { ...closed, headYaw: 0.5, headRoll: -0.2, breathingAmplitude: 1 };
+
+    expect(renderer?.draw(pose, 1.2, [0.5, -0.5])).toBe(true);
+    expect(uniforms()).toEqual([
+      [4, -2.25, 100, Math.fround(1 / 200)],
+      [-4, 2, 120, Math.fround(1 / 300)],
+      [1.375, -0.9375, 420, Math.fround(1 / 60)],
+      [0, 0, 0, 0]
+    ]);
+    gl.uniform4f.mockClear();
+    expect(renderer?.draw(pose, 1.2)).toBe(true);
+    const omitted = gl.uniform4f.mock.calls.slice();
+    expect(uniforms()).toEqual(layers.map(() => [0, 0, 0, 0]));
+    for (const sway of [[0, 0], [-0, -0], [Number.NaN, 0.5], [0.5, Infinity]] as const) {
+      gl.uniform4f.mockClear();
+      expect(renderer?.draw(pose, 1.2, sway)).toBe(true);
+      expect(gl.uniform4f.mock.calls).toEqual(omitted);
+    }
+  });
+
+  const mockPreviewFrames = () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let now = 0;
+    let nextFrame = 0;
+    const visibility = Object.assign(new EventTarget(), { hidden: false });
+    const media = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal("document", visibility);
+    vi.stubGlobal("performance", { now: () => now });
+    vi.stubGlobal("window", {
+      matchMedia: () => media,
+      requestAnimationFrame: (draw: FrameRequestCallback) => {
+        const id = nextFrame++;
+        frames.set(id, draw);
+        return id;
+      },
+      cancelAnimationFrame: (id: number) => frames.delete(id)
+    });
+    const tick = () => {
+      const [id, callback] = [...frames][0];
+      frames.delete(id);
+      now += 16;
+      callback(now - 20);
+    };
+    return { frames, tick, visibility, media };
+  };
+
+  it("draws the final settled zero once and leaves no RAF queued", () => {
+    const { frames, tick } = mockPreviewFrames();
+    const draw = vi.fn<LayeredRigRenderer["draw"]>(() => true);
+    const renderer = { draw, dispose: vi.fn() };
+    const motion = { current: null as LayeredRigSecondaryMotion | null };
+    const onDraw = vi.fn();
+    let stop = () => {};
+    try {
+      const rest = { ...neutral, breathingAmplitude: 0 };
+      stop = startLayeredRigPreviewFrames(renderer, rest, motion, onDraw);
+      expect(draw).toHaveBeenLastCalledWith(rest, 0, [0, 0]);
+      expect(frames.size).toBe(0);
+      stop();
+
+      const turn = { ...rest, headYaw: 1 };
+      stop = startLayeredRigPreviewFrames(renderer, turn, motion, onDraw);
+      expect(draw).toHaveBeenLastCalledWith(turn, 0, [0, 0]);
+      expect(frames.size).toBe(1);
+      draw.mockClear();
+      for (let i = 0; i < 125 && frames.size > 0; i++) tick();
+      const renderedSway = draw.mock.calls.map(([, , sway]) => sway);
+      expect(renderedSway[0]?.[0]).toBeLessThan(0);
+      expect(renderedSway.filter((sway) => sway?.every((axis) => axis === 0))).toEqual([[0, 0]]);
+      expect(renderedSway.at(-1)).toEqual([0, 0]);
+      expect(frames.size).toBe(0);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears residual sway and RAF on hidden, reduced-motion, and failed frames", () => {
+    const { frames, tick, visibility, media } = mockPreviewFrames();
+    const draw = vi.fn<LayeredRigRenderer["draw"]>(() => true);
+    const renderer = { draw, dispose: vi.fn() };
+    const motion = { current: null as LayeredRigSecondaryMotion | null };
+    const onDraw = vi.fn();
+    const resting = { ...neutral, breathingAmplitude: 1 };
+    const turn = { ...resting, headYaw: 1 };
+    let stop = () => {};
+    try {
+      stop = startLayeredRigPreviewFrames(renderer, resting, motion, onDraw);
+      stop();
+      stop = startLayeredRigPreviewFrames(renderer, turn, motion, onDraw);
+      tick();
+      expect(draw.mock.lastCall?.[2]?.[0]).toBeLessThan(0);
+
+      visibility.hidden = true;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      expect(motion.current).toBeNull();
+      expect(frames.size).toBe(0);
+      visibility.hidden = false;
+      visibility.dispatchEvent(new Event("visibilitychange"));
+      expect(draw.mock.lastCall?.[2]).toEqual([0, 0]);
+      expect(frames.size).toBe(1);
+
+      stop();
+      stop = startLayeredRigPreviewFrames(renderer, resting, motion, onDraw);
+      tick();
+      expect(draw.mock.lastCall?.[2]?.[0]).toBeGreaterThan(0);
+      media.matches = true;
+      media.dispatchEvent(new Event("change"));
+      expect(draw).toHaveBeenLastCalledWith(resting, 0, undefined);
+      expect(motion.current).toBeNull();
+      expect(frames.size).toBe(0);
+      media.matches = false;
+      media.dispatchEvent(new Event("change"));
+      expect(draw.mock.lastCall?.[2]).toEqual([0, 0]);
+
+      draw.mockReturnValueOnce(false);
+      tick();
+      expect(onDraw).toHaveBeenLastCalledWith(false);
+      expect(motion.current).toBeNull();
+      expect(frames.size).toBe(0);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   const rigFiles = (rig: unknown) => ["rig.json", "a.png", "b.png"].map((name) => ({
     name, bytes: new TextEncoder().encode(name === "rig.json" ? JSON.stringify(rig) : name)
   }));
