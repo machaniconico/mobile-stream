@@ -152,6 +152,11 @@ struct LiveCasterLiveQualityUpdatePolicy {
         let height: Int
         let fps: Int
         let audioBitrateKbps: Int
+        var keyframeIntervalSec = 2
+        var videoProfile = "baseline"
+        var bitrateMode = "cbr"
+        var audioSampleRateHz = 44_100
+        var audioChannels = 2
     }
 
     static func requiresRestart(
@@ -599,7 +604,11 @@ struct LiveCasterSceneUpdateTransactionCoordinator<Value> {
     }
 }
 
+extension LiveCasterEncoderSettings: PreflightEncoderSettings {}
+typealias LiveCasterEncoderPreflightConfiguration = EncoderProbeConfiguration<LiveCasterEncoderSettings>
+
 struct LiveCasterPreparedConfiguration {
+    let encoderSettings: LiveCasterEncoderSettings
     let destinationName: String
     let serverURL: String
     let streamKey: String
@@ -648,6 +657,7 @@ struct LiveCasterPreparedConfiguration {
         fps = encoderConfiguration.fps
         videoBitrateKbps = encoderConfiguration.videoBitrateKbps
         audioBitrateKbps = encoderConfiguration.audioBitrateKbps
+        encoderSettings = encoderConfiguration.encoderSettings
         micEffects = LiveCasterMicEffectsConfiguration(payload: root["micEffects"] as? [String: Any])
         broadcastMixer = LiveCasterBroadcastMixerConfiguration(payload: root["broadcastMixer"] as? [String: Any])
     }
@@ -671,6 +681,7 @@ struct LiveCasterPreparedConfiguration {
                 persistedPayload["audioBitrateKbps"],
                 range: 64...320
             ),
+            let persistedEncoderSettings = LiveCasterEncoderSettings.parse(persistedPayload),
             let persistedMicEffects = persistedPayload["micEffects"] as? [String: Any],
             let persistedBroadcastMixer = persistedPayload["broadcastMixer"] as? [String: Any]
         else {
@@ -686,6 +697,7 @@ struct LiveCasterPreparedConfiguration {
         fps = persistedFps
         videoBitrateKbps = persistedVideoBitrateKbps
         audioBitrateKbps = persistedAudioBitrateKbps
+        encoderSettings = persistedEncoderSettings
         micEffects = LiveCasterMicEffectsConfiguration(payload: persistedMicEffects)
         broadcastMixer = LiveCasterBroadcastMixerConfiguration(payload: persistedBroadcastMixer)
     }
@@ -731,7 +743,7 @@ struct LiveCasterPreparedConfiguration {
             "audioBitrateKbps": audioBitrateKbps,
             "micEffects": micEffects.payload,
             "broadcastMixer": broadcastMixer.payload
-        ]
+        ].merging(encoderSettings.payload) { _, setting in setting }
     }
 
     func hasSameDestination(as other: LiveCasterPreparedConfiguration) -> Bool {
@@ -743,7 +755,12 @@ struct LiveCasterPreparedConfiguration {
             width: width,
             height: height,
             fps: fps,
-            audioBitrateKbps: audioBitrateKbps
+            audioBitrateKbps: audioBitrateKbps,
+            keyframeIntervalSec: encoderSettings.keyframeIntervalSec,
+            videoProfile: encoderSettings.videoProfile.rawValue,
+            bitrateMode: encoderSettings.bitrateMode.rawValue,
+            audioSampleRateHz: encoderSettings.audioSampleRateHz,
+            audioChannels: encoderSettings.audioChannels
         )
     }
 
@@ -1801,7 +1818,8 @@ final class LiveCasterNative: RCTEventEmitter {
                     height: configuration.height,
                     fps: configuration.fps,
                     videoBitrateKbps: configuration.videoBitrateKbps,
-                    audioBitrateKbps: configuration.audioBitrateKbps
+                    audioBitrateKbps: configuration.audioBitrateKbps,
+                    encoderSettings: configuration.encoderSettings
                 )
                 let now = Date().timeIntervalSince1970 * 1_000
                 guard

@@ -194,9 +194,9 @@ describe("stream quality advisor encoder settings", () => {
     expect(next.profile).toBe(saved.profile);
   });
 
-  it("EC-01 keeps the encoder check key on the five legacy fields in Phase 1", () => {
+  it("EC-01 extends the encoder check key with non-default encoder settings in Phase 2", () => {
     const advanced = withQuality({ ...P[0], id: "quality-custom", ...allNonDefault });
     expect(createEncoderCompatibilityProfileKey(createDefaultStudioProfile())).toBe("1280:720:30:3500:128");
-    expect(createEncoderCompatibilityProfileKey(advanced)).toBe("1280:720:30:3500:128");
+    expect(createEncoderCompatibilityProfileKey(advanced)).toBe("1280:720:30:3500:128:4:high:vbr:48000:1");
   });
 });

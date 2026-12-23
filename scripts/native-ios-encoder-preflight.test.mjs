@@ -83,7 +83,7 @@ describe("iOS encoder configuration preflight", () => {
     expect(source).toContain('"audioBitrateKbps": configuration.audioBitrateKbps');
     expect(source).toContain('"hardwareVideoEncoderRequired": hardwareVideoEncoderRequired');
     expect(source).toContain('"hardwareVideoEncoderVerified": hardwareVideoEncoderVerified');
-    expect(source).toContain('"videoProfileLevels": ["baseline-auto"]');
+    expect(source).toContain('"videoProfileLevels": [configuration.encoderSettings.profileLevelLabel]');
     expect(source).toContain('"failedStage": failedStage');
     expect(source).toContain("kVTVideoEncoderNotAvailableNowErr");
     expect(source).toContain("kAudioConverterErr_HardwareInUse");
@@ -148,13 +148,13 @@ describe("iOS encoder configuration preflight", () => {
       /kVTCompressionPropertyKey_ExpectedFrameRate,\s+NSNumber\(value: configuration\.fps\)/
     );
     expect(extension).toMatch(
-      /kVTCompressionPropertyKey_MaxKeyFrameInterval,\s+NSNumber\(value: configuration\.fps \* 2\)/
+      /kVTCompressionPropertyKey_MaxKeyFrameInterval,\s+NSNumber\(value: configuration\.encoderSettings\.maxKeyFrameInterval\(fps: configuration\.fps\)\)/
     );
     expect(extension).toMatch(
-      /kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,\s+NSNumber\(value: LiveCasterFrameRatePolicy\.maximumKeyFrameIntervalSeconds\)/
+      /kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,\s+NSNumber\(value: configuration\.encoderSettings\.maxKeyFrameIntervalDuration\)/
     );
     expect(readFileSync("ios/MobileLiveCaster/LiveCasterEncoderPreflight.swift", "utf8")).toMatch(
-      /kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,\s+NSNumber\(value: LiveCasterFrameRatePolicy\.maximumKeyFrameIntervalSeconds\)/
+      /kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,\s+NSNumber\(value: configuration\.encoderSettings\.maxKeyFrameIntervalDuration\)/
     );
     expect(extension).toContain("CMTime(value: 1, timescale: CMTimeScale(max(configuration.fps, 1)))");
     expect(project.match(/LiveCasterFrameRatePolicy\.swift in Sources/g)).toHaveLength(4);

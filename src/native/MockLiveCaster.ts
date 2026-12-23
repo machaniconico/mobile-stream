@@ -1,6 +1,6 @@
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import type { NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
-import type { StudioProfile } from "../domain/profiles";
+import { resolveQualityEncoderSettings, type StudioProfile } from "../domain/profiles";
 import type { LiveCasterNative, NativeEngineSnapshot } from "./LiveCasterNative";
 import {
   normalizeNativeEncoderCompatibilityReport,
@@ -35,7 +35,9 @@ export class MockLiveCaster implements LiveCasterNative {
   }
 
   async inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport> {
+    const appliedEncoderSettings = resolveQualityEncoderSettings(profile.quality);
     return normalizeNativeEncoderCompatibilityReport(profile, {
+      appliedEncoderSettings,
       schemaVersion: 1,
       evidenceKind: "compatibility-preflight",
       status: "pass",
@@ -59,8 +61,8 @@ export class MockLiveCaster implements LiveCasterNative {
       videoFps: profile.quality.fps,
       videoBitrateKbps: profile.quality.videoBitrateKbps,
       audioBitrateKbps: profile.quality.audioBitrateKbps,
-      audioSampleRate: 44_100,
-      audioChannelCount: 2,
+      audioSampleRate: appliedEncoderSettings.audioSampleRateHz,
+      audioChannelCount: appliedEncoderSettings.audioChannels,
       hardwareVideoEncoderRequired: false,
       hardwareVideoEncoderVerified: false,
       videoHardwareAccelerated: null,

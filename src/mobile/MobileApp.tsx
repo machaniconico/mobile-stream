@@ -357,7 +357,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   const readiness = useMemo(() => createReadinessReport(scene, profile), [scene, profile]);
   const encoderCompatibility = useMemo(
     () => selectCurrentEncoderCompatibility(encoderCompatibilityState, profile),
-    [encoderCompatibilityState, profile.quality]
+    [encoderCompatibilityState, profile.quality, profile.androidPublisherMode]
   );
   useEffect(() => {
     if (

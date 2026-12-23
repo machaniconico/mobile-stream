@@ -1,6 +1,8 @@
 package com.mobilelivecaster.streaming
 
 import android.graphics.Color
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -37,7 +39,8 @@ internal data class AndroidEncoderCompatibilityResult(
     val videoOutputObservationVerified: Boolean = false,
     val videoHardwareAccelerated: Boolean? = null,
     val videoSoftwareOnly: Boolean? = null,
-    val videoProfileLevels: List<String> = emptyList()
+    val videoProfileLevels: List<String> = emptyList(),
+    val encoderSettings: AndroidEncoderSettings = AndroidEncoderSettings.DEFAULT
 ) {
     val status: String get() = probe.status
     val videoConfigured: Boolean get() = probe.videoConfigured
@@ -71,6 +74,14 @@ internal object AndroidRootEncoderDefaultCodecPolicy {
 internal object AndroidMediaCodecProbeVideoContract {
     fun requiresCbr(selectionMode: AndroidMediaCodecProbeSelectionMode): Boolean =
         selectionMode == AndroidMediaCodecProbeSelectionMode.PLATFORM_DEFAULT
+
+    fun requiresBitrateModeSupport(
+        selectionMode: AndroidMediaCodecProbeSelectionMode,
+        bitrateMode: AndroidBitrateMode
+    ): Boolean = when (bitrateMode) {
+        AndroidBitrateMode.CBR -> requiresCbr(selectionMode)
+        AndroidBitrateMode.VBR -> selectionMode == AndroidMediaCodecProbeSelectionMode.PLATFORM_DEFAULT
+    }
 
     fun includesCbrBitrateMode(
         selectionMode: AndroidMediaCodecProbeSelectionMode,
@@ -212,8 +223,6 @@ object AndroidMediaCodecProbe {
     private const val AUDIO_MIME = AndroidMediaCodecFormats.AUDIO_MIME
     private const val VIDEO_BACKEND = "mediacodec-h264"
     private const val AUDIO_BACKEND = "mediacodec-aac"
-    private const val AUDIO_SAMPLE_RATE = AndroidMediaCodecFormats.AUDIO_SAMPLE_RATE
-    private const val AUDIO_CHANNEL_COUNT = AndroidMediaCodecFormats.AUDIO_CHANNEL_COUNT
     private const val AUDIO_PCM_BYTES_PER_SAMPLE = 2
     private const val AUDIO_PROBE_FRAME_TARGET = 2_048
     private const val ROOT_ENCODER_AUDIO_INPUT_SIZE_BYTES = 8_192
@@ -253,6 +262,7 @@ object AndroidMediaCodecProbe {
             result.probe.videoFps == profile.fps &&
             result.videoBitrateKbps == profile.videoBitrate / 1_000 &&
             result.audioBitrateKbps == profile.audioBitrate / 1_000 &&
+            result.encoderSettings == profile.encoderSettings &&
             checkedAt > 0L &&
             checkedAt <= nowMillis + PREFLIGHT_FUTURE_SKEW_MILLIS &&
             nowMillis - checkedAt <= PREFLIGHT_EVIDENCE_LIFETIME_MILLIS
@@ -273,6 +283,27 @@ object AndroidMediaCodecProbe {
 
     @Synchronized
     internal fun inspect(profile: LiveCasterProfile): AndroidEncoderCompatibilityResult {
+        val rootEncoder = resolveAndroidMediaCodecProbeSelectionMode(profile.androidPublisherMode) ==
+            AndroidMediaCodecProbeSelectionMode.ROOT_ENCODER_DEFAULT
+        val unsupported = AndroidRootEncoderEncoderSettingsPolicy.unsupportedSettings(profile.encoderSettings)
+        if (rootEncoder && unsupported.isNotEmpty()) {
+            cachedPassingResult = null
+            val rejection = AndroidEncoderCompatibilityResult(
+                probe = NativeRuntimeEncoderProbe(
+                    status = "fail",
+                    checkedAt = System.currentTimeMillis(),
+                    audioSampleRate = profile.encoderSettings.audioSampleRateHz,
+                    audioChannelCount = profile.encoderSettings.audioChannels,
+                    message = AndroidRootEncoderEncoderSettingsPolicy.message(unsupported)
+                ),
+                videoBitrateKbps = profile.videoBitrate / 1_000,
+                audioBitrateKbps = profile.audioBitrate / 1_000,
+                encoderSettings = profile.encoderSettings,
+                failureKind = "unsupported",
+                failureStage = "encoder-settings-unsupported"
+            )
+            return AndroidEncoderFailureEvidence.withCheckedVideoFormat(profile, rejection)
+        }
         val result = runCatching {
             inspectCodecs(profile)
         }.getOrElse { error ->
@@ -287,18 +318,19 @@ object AndroidMediaCodecProbe {
                     videoWidth = 0,
                     videoHeight = 0,
                     videoFps = 0,
-                    audioSampleRate = AUDIO_SAMPLE_RATE,
-                    audioChannelCount = AUDIO_CHANNEL_COUNT,
+                    audioSampleRate = profile.encoderSettings.audioSampleRateHz,
+                    audioChannelCount = profile.encoderSettings.audioChannels,
                     message = "MediaCodec encoder probe failed before configuration: ${safeMessage(error)}"
                 ),
                 videoBitrateKbps = profile.videoBitrate / 1_000,
                 audioBitrateKbps = profile.audioBitrate / 1_000,
+                encoderSettings = profile.encoderSettings,
                 failureKind = classifyFailure(error),
                 failureStage = "encoder-setup"
             )
         }
         cachedPassingResult = result.takeIf(::isPassing)
-        return result
+        return AndroidEncoderFailureEvidence.withCheckedVideoFormat(profile, result)
     }
 
     private fun inspectCodecs(profile: LiveCasterProfile): AndroidEncoderCompatibilityResult {
@@ -338,8 +370,8 @@ object AndroidMediaCodecProbe {
                 videoWidth = video.videoOutputObservation.width,
                 videoHeight = video.videoOutputObservation.height,
                 videoFps = video.videoOutputObservation.nominalFrameRateForProbe(profile.fps),
-                audioSampleRate = AUDIO_SAMPLE_RATE,
-                audioChannelCount = AUDIO_CHANNEL_COUNT,
+                audioSampleRate = profile.encoderSettings.audioSampleRateHz,
+                audioChannelCount = profile.encoderSettings.audioChannels,
                 message = if (passed) {
                     "Encoded H.264 and AAC probe output with publisher codec-selection policy and " +
                         "requested profile compatibility."
@@ -355,7 +387,8 @@ object AndroidMediaCodecProbe {
             videoOutputObservationVerified = video.videoOutputObservationVerified,
             videoHardwareAccelerated = video.hardwareAccelerated,
             videoSoftwareOnly = video.softwareOnly,
-            videoProfileLevels = video.profileLevels
+            videoProfileLevels = video.profileLevels,
+            encoderSettings = profile.encoderSettings
         )
     }
 
@@ -391,9 +424,12 @@ object AndroidMediaCodecProbe {
                 .map { profileLevel -> "profile=${profileLevel.profile},level=${profileLevel.level}" }
                 .distinct()
                 .take(24)
+            val mode = profile.encoderSettings.bitrateMode
             result = result.copy(
                 codecName = codecInfo.name,
-                bitrateMode = if (
+                bitrateMode = if (mode == AndroidBitrateMode.VBR) {
+                    mode.wire
+                } else if (
                     AndroidMediaCodecProbeVideoContract.includesCbrBitrateMode(
                         selectionMode,
                         cbrSupported
@@ -428,10 +464,26 @@ object AndroidMediaCodecProbe {
             requireUnsupported(videoCapabilities.bitrateRange.contains(profile.videoBitrate)) {
                 "MediaCodec H.264 encoder ${codecInfo.name} does not support ${profile.videoBitrate}bps"
             }
-            if (AndroidMediaCodecProbeVideoContract.requiresCbr(selectionMode)) {
+            if (mode == AndroidBitrateMode.CBR && AndroidMediaCodecProbeVideoContract.requiresCbr(selectionMode)) {
                 requireUnsupported(cbrSupported) {
                     "MediaCodec H.264 encoder ${codecInfo.name} does not support CBR"
                 }
+            }
+
+            if (mode == AndroidBitrateMode.VBR &&
+                AndroidMediaCodecProbeVideoContract.requiresBitrateModeSupport(selectionMode, mode)
+            ) {
+                requireUnsupported(capabilities.encoderCapabilities?.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                ) == true) { "MediaCodec H.264 encoder ${codecInfo.name} does not support VBR" }
+            }
+            val plan = AndroidEncoderFormatPlan.video(profile)
+            if (plan.avcProfile != null) {
+                requireUnsupported(AndroidAvcLevelPolicy.supports(
+                    capabilities.profileLevels.map { it.profile to it.level },
+                    plan.avcProfile,
+                    requireNotNull(plan.avcLevel)
+                )) { "Unsupported AVC profile or level" }
             }
 
             val format = createVideoProbeFormat(profile, selectionMode, cbrSupported)
@@ -440,7 +492,16 @@ object AndroidMediaCodecProbe {
             codec.start()
             started = true
             inspectAudioWhileVideoEncoderIsActive()
-            val outputObservation = drainVideoOutput(codec, surface)
+            var observedProfile = "unknown"
+            val outputObservation = drainVideoOutput(codec, surface) { observedProfile = it }
+            result = result.copy(
+                profileLevels = (listOf("sps=$observedProfile") + profileLevels).take(24),
+                videoOutputObservation = outputObservation
+            )
+            if (plan.avcProfile != null && observedProfile != profile.encoderSettings.videoProfile.wire) {
+                result = result.copy(failureStage = "video-profile-mismatch")
+                throw UnsupportedEncoderProfileException("Unexpected AVC SPS profile: $observedProfile")
+            }
             val outputEvaluation = AndroidEncoderVideoOutputEvaluator.evaluate(
                 target = AndroidEncoderVideoOutputTarget(
                     width = profile.width,
@@ -496,6 +557,16 @@ object AndroidMediaCodecProbe {
 
         try {
             val selectionMode = resolveAndroidMediaCodecProbeSelectionMode(profile.androidPublisherMode)
+            val plan = AndroidEncoderFormatPlan.audio(profile)
+            if (selectionMode == AndroidMediaCodecProbeSelectionMode.PLATFORM_DEFAULT &&
+                plan.sampleRate == 48_000
+            ) {
+                result = result.copy(failureStage = "audio-capture-format")
+                requireUnsupported(AudioRecord.getMinBufferSize(
+                    plan.sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                ) > 0) { "48 kHz microphone capture is unavailable" }
+                result = result.copy(failureStage = "")
+            }
             codec = createAudioProbeEncoder(selectionMode)
             val codecInfo = codec.codecInfo
             result = result.copy(codecName = codecInfo.name)
@@ -504,11 +575,11 @@ object AndroidMediaCodecProbe {
                 ?: throw UnsupportedEncoderProfileException(
                     "MediaCodec AAC encoder ${codecInfo.name} does not expose audio capabilities"
                 )
-            requireUnsupported(audioCapabilities.isSampleRateSupported(AUDIO_SAMPLE_RATE)) {
-                "MediaCodec AAC encoder ${codecInfo.name} does not support ${AUDIO_SAMPLE_RATE}Hz"
+            requireUnsupported(audioCapabilities.isSampleRateSupported(plan.sampleRate)) {
+                "MediaCodec AAC encoder ${codecInfo.name} does not support ${plan.sampleRate}Hz"
             }
-            requireUnsupported(audioCapabilities.maxInputChannelCount >= AUDIO_CHANNEL_COUNT) {
-                "MediaCodec AAC encoder ${codecInfo.name} does not support ${AUDIO_CHANNEL_COUNT} channels"
+            requireUnsupported(audioCapabilities.maxInputChannelCount >= plan.channelCount) {
+                "MediaCodec AAC encoder ${codecInfo.name} does not support ${plan.channelCount} channels"
             }
             requireUnsupported(audioCapabilities.bitrateRange.contains(profile.audioBitrate)) {
                 "MediaCodec AAC encoder ${codecInfo.name} does not support ${profile.audioBitrate}bps"
@@ -543,7 +614,9 @@ object AndroidMediaCodecProbe {
                 configured = false,
                 outputCount = 0,
                 failureKind = classifyFailure(error),
-                failureStage = if (error is EncoderOutputUnavailableException) {
+                failureStage = if (result.failureStage.isNotEmpty()) {
+                    result.failureStage
+                } else if (error is EncoderOutputUnavailableException) {
                     "audio-encoded-output"
                 } else {
                     "audio-encoder"
@@ -624,7 +697,11 @@ object AndroidMediaCodecProbe {
         }
     }
 
-    private fun drainVideoOutput(codec: MediaCodec, surface: Surface): AndroidEncoderVideoOutputObservation =
+    private fun drainVideoOutput(
+        codec: MediaCodec,
+        surface: Surface,
+        onProfile: (String) -> Unit
+    ): AndroidEncoderVideoOutputObservation =
         AndroidEncoderVideoProbeDriver.run(object : AndroidEncoderVideoProbePort {
             private val info = MediaCodec.BufferInfo()
 
@@ -649,7 +726,11 @@ object AndroidMediaCodecProbe {
                             presentationTimeUs = info.presentationTimeUs
                         ).also { codec.releaseOutputBuffer(outputIndex, false) }
                     }
-                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> observeVideoOutputFormat(codec)
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> observeVideoOutputFormat(codec).also {
+                        val csd = codec.outputFormat.getByteBuffer("csd-0")?.duplicate()
+                        val bytes = csd?.let { ByteArray(minOf(it.remaining(), 6)).also { data -> it.get(data) } }
+                        onProfile(AndroidAvcSpsInspector.profileName(bytes))
+                    }
                     else -> AndroidEncoderVideoProbeOutput.TryAgainLater
                 }
             }
@@ -704,7 +785,9 @@ object AndroidMediaCodecProbe {
     private fun encodeSilentAudio(codec: MediaCodec): Long {
         val deadline = System.nanoTime() + OUTPUT_DEADLINE_NANOS
         val info = MediaCodec.BufferInfo()
-        val bytesPerFrame = AUDIO_CHANNEL_COUNT * AUDIO_PCM_BYTES_PER_SAMPLE
+        val input = codec.inputFormat
+        val sampleRate = input.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        val bytesPerFrame = input.getInteger(MediaFormat.KEY_CHANNEL_COUNT) * AUDIO_PCM_BYTES_PER_SAMPLE
         var queuedFrames = 0
         var inputEnded = false
         var outputEnded = false
@@ -727,11 +810,11 @@ object AndroidMediaCodecProbe {
                         }
                         val byteCount = frameCount * bytesPerFrame
                         repeat(byteCount) { inputBuffer.put(0.toByte()) }
-                        val presentationTimeUs = queuedFrames * 1_000_000L / AUDIO_SAMPLE_RATE
+                        val presentationTimeUs = queuedFrames * 1_000_000L / sampleRate
                         codec.queueInputBuffer(inputIndex, 0, byteCount, presentationTimeUs, 0)
                         queuedFrames += frameCount
                     } else {
-                        val presentationTimeUs = queuedFrames * 1_000_000L / AUDIO_SAMPLE_RATE
+                        val presentationTimeUs = queuedFrames * 1_000_000L / sampleRate
                         codec.queueInputBuffer(
                             inputIndex,
                             0,

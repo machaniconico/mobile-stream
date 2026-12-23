@@ -810,6 +810,7 @@ enum BroadcastUploadError: LocalizedError, Equatable {
     case missingDestination
     case invalidDestination
     case invalidFrameRate
+    case invalidEncoderSettings
     case invalidQualityUpdateRequestID
 
     var errorDescription: String? {
@@ -818,6 +819,8 @@ enum BroadcastUploadError: LocalizedError, Equatable {
             return "Broadcast destination is missing. Open MobileLiveCaster and configure an RTMP or RTMPS destination."
         case .invalidDestination:
             return "Broadcast destination must be a valid RTMP or RTMPS URL."
+        case .invalidEncoderSettings:
+            return "Broadcast encoder settings are invalid."
         case .invalidFrameRate:
             return "Broadcast frame rate must be 24, 25, 30, 50, or 60 fps."
         case .invalidQualityUpdateRequestID:
@@ -831,6 +834,8 @@ enum BroadcastUploadError: LocalizedError, Equatable {
             return 1001
         case .invalidDestination:
             return 1002
+        case .invalidEncoderSettings:
+            return 1005
         case .invalidFrameRate:
             return 1003
         case .invalidQualityUpdateRequestID:
@@ -906,6 +911,7 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
     case invalidPresentationTime
     case unsupportedInputFormat(AudioFormatID)
     case unsupportedSampleRate(Double)
+    case outputFormatMismatch
     case converterCreateFailed(OSStatus)
     case propertySetFailed(String, OSStatus)
     case encodeFailed(OSStatus)
@@ -920,6 +926,8 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
             return "ReplayKit audio sample did not contain a finite numeric presentation timestamp"
         case .unsupportedInputFormat(let formatID):
             return "ReplayKit audio input format is not supported: \(formatID)"
+        case .outputFormatMismatch:
+            return "AAC output format differs from the configured sample rate or channel count."
         case .unsupportedSampleRate(let sampleRate):
             return "AAC audio sample rate is not supported: \(sampleRate)"
         case .converterCreateFailed(let status):
@@ -934,7 +942,7 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
     var statusCode: OSStatus? {
         switch self {
         case .dataBufferMissing, .formatDescriptionMissing, .invalidPresentationTime,
-             .unsupportedInputFormat, .unsupportedSampleRate:
+             .unsupportedInputFormat, .unsupportedSampleRate, .outputFormatMismatch:
             return nil
         case .converterCreateFailed(let status), .propertySetFailed(_, let status), .encodeFailed(let status):
             return status
@@ -946,7 +954,7 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
         case .converterCreateFailed, .propertySetFailed, .encodeFailed:
             return true
         case .dataBufferMissing, .formatDescriptionMissing, .invalidPresentationTime,
-             .unsupportedInputFormat, .unsupportedSampleRate:
+             .unsupportedInputFormat, .unsupportedSampleRate, .outputFormatMismatch:
             return false
         }
     }
@@ -960,13 +968,14 @@ enum BroadcastAudioEncoderError: LocalizedError, Equatable {
         case .formatDescriptionMissing: return "format-description-missing"
         case .invalidPresentationTime: return "invalid-presentation-time"
         case .unsupportedInputFormat(let formatID): return "unsupported-input-format-\(formatID)"
+        case .outputFormatMismatch: return "output-format-mismatch"
         case .unsupportedSampleRate(let sampleRate): return "unsupported-sample-rate-\(Int(sampleRate.rounded()))"
         }
     }
 
     var requiresImmediateFailClosed: Bool {
         switch self {
-        case .unsupportedInputFormat, .unsupportedSampleRate, .propertySetFailed:
+        case .unsupportedInputFormat, .unsupportedSampleRate, .outputFormatMismatch, .propertySetFailed:
             return true
         case .dataBufferMissing, .formatDescriptionMissing, .invalidPresentationTime,
              .converterCreateFailed, .encodeFailed:
@@ -985,6 +994,7 @@ struct BroadcastUploadConfiguration: Equatable {
     let fps: Int
     let videoBitrateKbps: Int
     let audioBitrateKbps: Int
+    let encoderSettings: LiveCasterEncoderSettings
     let renderGraphJSON: String?
     let renderGraphUpdatedAt: Double
     let transitionJSON: String?
@@ -1005,6 +1015,10 @@ struct BroadcastUploadConfiguration: Equatable {
         guard let resolvedFPS = Self.resolvedFrameRate(in: setupInfo) else {
             throw BroadcastUploadError.invalidFrameRate
         }
+        guard let settings = LiveCasterEncoderSettings.parse(setupInfo) else {
+            throw BroadcastUploadError.invalidEncoderSettings
+        }
+        encoderSettings = settings
         handoffID = Self.stringValue(["handoffId"], in: setupInfo)
         if let rawRequestID = Self.stringValue(["qualityUpdateRequestId"], in: setupInfo) {
             guard let requestUUID = UUID(uuidString: rawRequestID) else {
@@ -5657,11 +5671,7 @@ final class BroadcastRTMPPublisher {
     }
 
     private func aacAudioHeader(channelCount: Int) -> UInt8 {
-        let soundFormatAAC = UInt8(10 << 4)
-        let soundRate44k = UInt8(3 << 2)
-        let soundSize16Bit = UInt8(1 << 1)
-        let soundTypeStereo = UInt8(channelCount > 1 ? 1 : 0)
-        return soundFormatAAC | soundRate44k | soundSize16Bit | soundTypeStereo
+        LiveCasterAACFraming.flvAudioTagHeader(channelCount: channelCount)
     }
 
     private func relativeTimestampMs(_ presentationTimeSeconds: Double) -> Int? {
@@ -5899,7 +5909,11 @@ private struct BroadcastAudioInputSignature: Equatable {
     let bitsPerChannel: UInt32
 }
 
+// A zero-packet success signals EOF. Preserve the resampler between ReplayKit buffers.
+private let awaitingPCMInput: OSStatus = -1_001_001
+
 private struct BroadcastAudioConverterInputContext {
+    var exhaustionStatus: OSStatus = noErr
     let data: UnsafeRawPointer
     let dataSize: UInt32
     let channelCount: UInt32
@@ -5916,7 +5930,7 @@ private let audioConverterInputCallback: AudioConverterComplexInputDataProc = { 
     let context = userData.assumingMemoryBound(to: BroadcastAudioConverterInputContext.self)
     guard !context.pointee.consumed else {
         ioNumberDataPackets.pointee = 0
-        return noErr
+        return context.pointee.exhaustionStatus
     }
 
     ioNumberDataPackets.pointee = context.pointee.packetCount
@@ -6012,6 +6026,9 @@ private final class BroadcastAudioPCMConverter {
                 packetCount: inputPacketCount
             )
 
+            if inputFormat.mSampleRate != outputFormat.mSampleRate {
+                inputContext.exhaustionStatus = awaitingPCMInput
+            }
             return try outputData.withUnsafeMutableBytes { outputBytes -> [Float] in
                 guard let outputBaseAddress = outputBytes.baseAddress else {
                     return []
@@ -6034,11 +6051,14 @@ private final class BroadcastAudioPCMConverter {
                     &outputBufferList,
                     nil
                 )
-                guard convertStatus == noErr else {
+                guard convertStatus == noErr || convertStatus == awaitingPCMInput else {
                     throw BroadcastAudioEncoderError.encodeFailed(convertStatus)
                 }
 
-                let validByteCount = Int(outputBufferList.mBuffers.mDataByteSize)
+                let validByteCount = min(
+                    Int(outputBufferList.mBuffers.mDataByteSize),
+                    Int(outputPacketCount) * Int(outputFormat.mBytesPerFrame)
+                )
                 guard validByteCount > 0 else {
                     return []
                 }
@@ -8440,14 +8460,7 @@ final class BroadcastAudioEncoder {
     }
 
     private func encodeLocked(_ sampleBuffer: CMSampleBuffer, source: BroadcastAudioSource) throws -> Int {
-        guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
-            throw BroadcastAudioEncoderError.formatDescriptionMissing
-        }
-        guard let inputFormatPointer = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription) else {
-            throw BroadcastAudioEncoderError.formatDescriptionMissing
-        }
-        let inputFormat = inputFormatPointer.pointee
-        try configureMixerIfNeeded(sampleRate: inputFormat.mSampleRate)
+        try configureMixerIfNeeded()
         guard let mixerInputFormat else {
             throw BroadcastAudioEncoderError.converterCreateFailed(kAudio_ParamError)
         }
@@ -8479,12 +8492,12 @@ final class BroadcastAudioEncoder {
         return frames.count
     }
 
-    private func configureMixerIfNeeded(sampleRate: Double) throws {
+    private func configureMixerIfNeeded() throws {
         guard mixerInputFormat == nil else {
             return
         }
 
-        let resolvedSampleRate = sampleRate > 0 ? sampleRate : 44100
+        let resolvedSampleRate = Double(configuration.encoderSettings.audioSampleRateHz)
         let bytesPerFrame = UInt32(mixerChannelCount * MemoryLayout<Float>.size)
         mixerInputFormat = AudioStreamBasicDescription(
             mSampleRate: resolvedSampleRate,
@@ -8737,6 +8750,15 @@ final class BroadcastAudioEncoder {
         inputFormat: AudioStreamBasicDescription
     ) throws -> [BroadcastEncodedAudioFrame] {
         var mutableInputFormat = inputFormat
+        let encoderSamples: [Float]
+        if configuration.encoderSettings.audioChannels == 1 {
+            encoderSamples = LiveCasterAACFraming.downmixStereoToMono(samples)
+            mutableInputFormat.mChannelsPerFrame = 1
+            mutableInputFormat.mBytesPerFrame = UInt32(MemoryLayout<Float>.size)
+            mutableInputFormat.mBytesPerPacket = mutableInputFormat.mBytesPerFrame
+        } else {
+            encoderSamples = samples
+        }
         try configureConverterIfNeeded(inputFormat: &mutableInputFormat)
         guard let converter else {
             throw BroadcastAudioEncoderError.converterCreateFailed(kAudio_ParamError)
@@ -8774,11 +8796,11 @@ final class BroadcastAudioEncoder {
         }
         lastAlignedPresentationTimeSeconds = presentationTimeSeconds
 
-        let inputData = samples.withUnsafeBufferPointer { bufferPointer -> Data in
+        let inputData = encoderSamples.withUnsafeBufferPointer { bufferPointer -> Data in
             guard let baseAddress = bufferPointer.baseAddress else {
                 return Data()
             }
-            return Data(bytes: baseAddress, count: samples.count * MemoryLayout<Float>.size)
+            return Data(bytes: baseAddress, count: encoderSamples.count * MemoryLayout<Float>.size)
         }
 
         let encodedFrames = try encodeInputData(
@@ -8786,7 +8808,7 @@ final class BroadcastAudioEncoder {
             source: .mixed,
             converter: converter,
             inputPacketCount: UInt32(mixerFramesPerAACPacket),
-            inputChannelCount: UInt32(mixerChannelCount),
+            inputChannelCount: mutableInputFormat.mChannelsPerFrame,
             presentationTimeSeconds: presentationTimeSeconds,
             durationSeconds: durationSeconds
         )
@@ -8856,6 +8878,17 @@ final class BroadcastAudioEncoder {
         let createStatus = AudioConverterNew(&inputFormat, &nextOutputFormat, &nextConverter)
         guard createStatus == noErr, let nextConverter else {
             throw BroadcastAudioEncoderError.converterCreateFailed(createStatus)
+        }
+
+        let outputStatus = AudioConverterGetProperty(
+            nextConverter, kAudioConverterCurrentOutputStreamDescription, &outputFormatSize, &nextOutputFormat
+        )
+        guard outputStatus == noErr,
+              nextOutputFormat.mSampleRate == Double(configuration.encoderSettings.audioSampleRateHz),
+              nextOutputFormat.mChannelsPerFrame == UInt32(configuration.encoderSettings.audioChannels)
+        else {
+            AudioConverterDispose(nextConverter)
+            throw BroadcastAudioEncoderError.outputFormatMismatch
         }
 
         var bitrate = UInt32(configuration.audioBitrateKbps * 1000)
@@ -9013,30 +9046,7 @@ final class BroadcastAudioEncoder {
     }
 
     private static func makeAudioSpecificConfig(sampleRate: Double, channelCount: Int) -> Data? {
-        let sampleRateIndexes: [Int: UInt8] = [
-            96000: 0,
-            88200: 1,
-            64000: 2,
-            48000: 3,
-            44100: 4,
-            32000: 5,
-            24000: 6,
-            22050: 7,
-            16000: 8,
-            12000: 9,
-            11025: 10,
-            8000: 11,
-            7350: 12
-        ]
-
-        guard let sampleRateIndex = sampleRateIndexes[Int(sampleRate.rounded())] else {
-            return nil
-        }
-
-        let objectTypeAACLC = UInt16(2)
-        let channelConfig = UInt16(max(1, min(channelCount, 7)))
-        let config = (objectTypeAACLC << 11) | (UInt16(sampleRateIndex) << 7) | (channelConfig << 3)
-        return Data([UInt8((config >> 8) & 0xff), UInt8(config & 0xff)])
+        LiveCasterAACFraming.audioSpecificConfig(sampleRate: sampleRate, channelCount: channelCount)
     }
 
     private static func copyBlockBufferData(_ blockBuffer: CMBlockBuffer) -> Data {
@@ -9373,7 +9383,7 @@ final class BroadcastVideoEncoder {
         )
         try setProperty(
             kVTCompressionPropertyKey_ProfileLevel,
-            kVTProfileLevel_H264_Baseline_AutoLevel,
+            configuration.encoderSettings.vtProfileLevel,
             name: "ProfileLevel",
             on: nextSession
         )
@@ -9388,13 +9398,13 @@ final class BroadcastVideoEncoder {
         }
         try setProperty(
             kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            NSNumber(value: configuration.fps * 2),
+            NSNumber(value: configuration.encoderSettings.maxKeyFrameInterval(fps: configuration.fps)),
             name: "MaxKeyFrameInterval",
             on: nextSession
         )
         try setProperty(
             kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-            NSNumber(value: LiveCasterFrameRatePolicy.maximumKeyFrameIntervalSeconds),
+            NSNumber(value: configuration.encoderSettings.maxKeyFrameIntervalDuration),
             name: "MaxKeyFrameIntervalDuration",
             on: nextSession
         )
@@ -13591,7 +13601,8 @@ final class BroadcastUploadPipeline {
             currentConfiguration.width == nextConfiguration.width &&
             currentConfiguration.height == nextConfiguration.height &&
             currentConfiguration.fps == nextConfiguration.fps &&
-            currentConfiguration.audioBitrateKbps == nextConfiguration.audioBitrateKbps
+            currentConfiguration.audioBitrateKbps == nextConfiguration.audioBitrateKbps &&
+            currentConfiguration.encoderSettings == nextConfiguration.encoderSettings
     }
 
     private static func normalizedRenderGraphJSON(_ value: String?) -> String {

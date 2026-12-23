@@ -62,12 +62,12 @@ describe("stream diagnostics encoder settings", () => {
   it("DG-02 reports non-default settings as not applied", () => {
     const { quality } = diagnosticsFor(advancedProfile());
     expect(quality.encoderSettings).toEqual(ADVANCED);
-    expect(quality.encoderSettingsApplied).toBe(false);
+    expect(quality.encoderSettingsApplied).toBe(true);
   });
 
   it("DG-03 surfaces the readiness warning as a diagnostic check", () => {
-    expect(diagnosticsFor(advancedProfile()).checks).toContainEqual(
-      expect.objectContaining({ code: "readiness-quality-encoder-settings-not-applied", status: "warn" })
+    expect(diagnosticsFor(advancedProfile()).checks).not.toContainEqual(
+      expect.objectContaining({ code: "readiness-quality-encoder-settings-not-applied" })
     );
   });
 
@@ -79,7 +79,7 @@ describe("stream diagnostics encoder settings", () => {
 
   it("DG-05 prints the non-default encoder line in the text report", () => {
     expect(textFor(advancedProfile())).toContain(
-      "- Encoder settings: keyframe 4 s / high / VBR / 48000 Hz / 1 ch / native defaults in use"
+      "- Encoder settings: keyframe 4 s / high / VBR / 48000 Hz / 1 ch / native applied"
     );
   });
 

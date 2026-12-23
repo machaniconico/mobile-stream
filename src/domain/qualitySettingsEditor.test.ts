@@ -27,8 +27,6 @@ import {
 const CLAMPED = "映像ビットレートは 900〜12000 kbps の範囲に収めました。";
 const ROUNDED = "小数は整数の kbps に丸めました。";
 const INVALID = "900〜12000 の整数を入力してください。";
-const NOT_APPLIED_JA =
-  "エンコーダーの詳細設定は保存されますが、このビルドの配信には反映されません。配信はキーフレーム間隔 2 秒、Baseline、CBR、44.1 kHz ステレオで行われます。";
 const LIVE_NOTE =
   "配信中は映像ビットレートのみ変更できます。その他の設定は配信を停止してから変更すると、次回の配信から有効になります。";
 
@@ -281,7 +279,7 @@ describe("quality editor advanced section", () => {
     const { advanced } = model(advancedProfile());
     expect(advanced.summary).toBe("キーフレーム 4 秒 / High / VBR / 48 kHz / モノラル");
     expect(advanced.customizedCount).toBe(5);
-    expect(advanced.pendingNativeNotice).toBe(NOT_APPLIED_JA);
+    expect(advanced.pendingNativeNotice).toBeNull();
   });
 
   it("AV-04 marks exactly one selected option per group", () => {

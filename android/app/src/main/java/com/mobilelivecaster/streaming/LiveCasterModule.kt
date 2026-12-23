@@ -502,6 +502,15 @@ internal fun AndroidEncoderCompatibilityResult.asWritableMap(): WritableMap =
     probe.asWritableMap().apply {
         putInt("schemaVersion", 1)
         putString("evidenceKind", "compatibility-preflight")
+        if (AndroidMediaCodecProbe.isPassing(this@asWritableMap)) {
+            putMap("appliedEncoderSettings", Arguments.createMap().apply {
+                putInt("keyframeIntervalSec", encoderSettings.keyframeIntervalSec)
+                putString("videoProfile", encoderSettings.videoProfile.wire)
+                putString("bitrateMode", encoderSettings.bitrateMode.wire)
+                putInt("audioSampleRateHz", encoderSettings.audioSampleRateHz)
+                putInt("audioChannels", encoderSettings.audioChannels)
+            })
+        }
         putString("failureKind", failureKind)
         putInt("videoBitrateKbps", videoBitrateKbps)
         putInt("audioBitrateKbps", audioBitrateKbps)
@@ -897,7 +906,8 @@ data class LiveCasterProfile(
     val videoBitrate: Int,
     val audioBitrate: Int,
     val micEffects: MicEffectsProfile,
-    val broadcastMixer: BroadcastMixerProfile
+    val broadcastMixer: BroadcastMixerProfile,
+    val encoderSettings: AndroidEncoderSettings = AndroidEncoderSettings.DEFAULT
 )
 
 internal data class AndroidQualityUpdateResult(
@@ -920,6 +930,13 @@ internal object AndroidLiveQualityUpdatePolicy {
                 if (nextProfile.height != currentProfile.height) add("height")
                 if (nextProfile.fps != currentProfile.fps) add("FPS")
                 if (nextProfile.audioBitrate != currentProfile.audioBitrate) add("audio bitrate")
+                val current = currentProfile.encoderSettings
+                val next = nextProfile.encoderSettings
+                if (next.keyframeIntervalSec != current.keyframeIntervalSec) add("keyframe interval")
+                if (next.videoProfile != current.videoProfile) add("video profile")
+                if (next.bitrateMode != current.bitrateMode) add("bitrate mode")
+                if (next.audioSampleRateHz != current.audioSampleRateHz) add("audio sample rate")
+                if (next.audioChannels != current.audioChannels) add("audio channels")
             }
             require(restartRequiredFields.isEmpty()) {
                 "Live quality update cannot change ${restartRequiredFields.joinToString()}. " +
@@ -934,7 +951,8 @@ internal object AndroidLiveQualityUpdatePolicy {
             videoBitrate = nextProfile.videoBitrate,
             audioBitrate = nextProfile.audioBitrate,
             micEffects = nextProfile.micEffects,
-            broadcastMixer = nextProfile.broadcastMixer
+            broadcastMixer = nextProfile.broadcastMixer,
+            encoderSettings = nextProfile.encoderSettings
         )
     }
 }
@@ -1614,12 +1632,13 @@ object LiveCasterSession {
             fps = fps,
             videoBitrate = videoBitrateKbps * 1_000,
             audioBitrate = audioBitrateKbps * 1_000,
+            encoderSettings = AndroidEncoderSettings.parse(quality),
             micEffects = parseMicEffects(root.optJSONObject("micEffects")),
             broadcastMixer = parseBroadcastMixer(root.optJSONObject("broadcastMixer"))
         )
     }
 
-    private fun requiredQualityInteger(quality: JSONObject, key: String, range: IntRange): Int {
+    internal fun requiredQualityInteger(quality: JSONObject, key: String, range: IntRange): Int {
         val rawValue = quality.get(key)
         require(rawValue is Number) { "Stream quality field $key must be an integer" }
         val value = rawValue.toDouble()

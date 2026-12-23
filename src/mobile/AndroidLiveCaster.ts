@@ -84,7 +84,7 @@ export class AndroidLiveCaster implements LiveCasterNative {
   }
 
   async inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport> {
-    const payload = await requireNativeModule().inspectEncoder(JSON.stringify({ quality: profile.quality }));
+    const payload = await requireNativeModule().inspectEncoder(JSON.stringify({ quality: profile.quality, androidPublisherMode: profile.androidPublisherMode }));
     return normalizeNativeEncoderCompatibilityReport(profile, payload);
   }
 

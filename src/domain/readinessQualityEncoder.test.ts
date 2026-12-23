@@ -59,12 +59,12 @@ describe("readiness encoder settings", () => {
     }
   });
 
-  it("RD-02 warns that non-default encoder settings are not applied", () => {
-    expect(report(valid("youtube-live", { keyframeIntervalSec: 4 })).issues).toContainEqual(notAppliedIssue);
+  it("RD-02 non-default encoder settings are no longer reported as unapplied", () => {
+    expect(report(valid("youtube-live", { keyframeIntervalSec: 4 })).issues).not.toContainEqual(notAppliedIssue);
   });
 
   it("RD-03 emits a single not-applied warning regardless of the number of settings", () => {
-    expect(codes(valid("youtube-live", allNonDefault)).filter((code) => code === NOT_APPLIED)).toHaveLength(1);
+    expect(codes(valid("youtube-live", allNonDefault)).filter((code) => code === NOT_APPLIED)).toHaveLength(0);
   });
 
   it("RD-04 keeps the stream startable with only encoder warnings", () => {
@@ -76,7 +76,8 @@ describe("readiness encoder settings", () => {
 
   it("RD-05 places the not-applied warning after platform issues", () => {
     const qualityCodes = codes(valid("twitch", { bitrateMode: "vbr" })).filter((code) => code.startsWith("quality-"));
-    expect(qualityCodes.slice(-2)).toEqual(["quality-twitch-bitrate-mode", NOT_APPLIED]);
+    expect(qualityCodes.slice(-1)).toEqual(["quality-twitch-bitrate-mode"]);
+    expect(qualityCodes).not.toContain(NOT_APPLIED);
   });
 
   it("RD-06 ignores corrupted encoder values", () => {

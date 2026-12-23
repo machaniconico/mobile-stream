@@ -93,14 +93,16 @@ describe("quality native payload", () => {
     }
   });
 
-  it("NP-02 sends only the quality object to encoder inspection", async () => {
+  it("NP-02 sends the quality object, plus the publisher mode on Android, to encoder inspection", async () => {
     for (const platform of platforms) {
       const module = installNative(platform);
       const caster = await loadCaster(platform);
       await caster.inspectEncoder(createDefaultStudioProfile());
-      expect(JSON.parse(String(module.inspectEncoder.mock.calls[0]?.[0])), platform).toEqual({
-        quality: qualityProfiles[0]
-      });
+      expect(JSON.parse(String(module.inspectEncoder.mock.calls[0]?.[0])), platform).toEqual(
+        platform === "android"
+          ? { quality: qualityProfiles[0], androidPublisherMode: "rootencoder" }
+          : { quality: qualityProfiles[0] }
+      );
     }
   });
 

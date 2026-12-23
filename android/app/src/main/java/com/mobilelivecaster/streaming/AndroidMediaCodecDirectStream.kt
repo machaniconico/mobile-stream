@@ -29,6 +29,9 @@ import java.util.concurrent.locks.LockSupport
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.roundToInt
 
+// The broadcast mixer and meters stay stereo even for mono AAC output.
+internal const val MIXER_AUDIO_OUTPUT_CHANNEL_COUNT = 2
+
 internal enum class AndroidDirectStreamCleanupDisposition {
     RELEASED,
     EXHAUSTED,
@@ -241,28 +244,22 @@ internal class AndroidMediaCodecDirectStream(
     companion object {
         private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
-        private const val AUDIO_SAMPLE_RATE = 44_100
         private const val AUDIO_MIC_CHANNEL_COUNT = 1
-        private const val AUDIO_OUTPUT_CHANNEL_COUNT = 2
         private const val AUDIO_MIC_CHANNEL_MASK = AudioFormat.CHANNEL_IN_MONO
         private const val AUDIO_PLAYBACK_CHANNEL_MASK = AudioFormat.CHANNEL_IN_STEREO
-        private const val AUDIO_OUTPUT_STEREO = true
         private const val AUDIO_CHUNK_MILLIS = 20
         private const val PCM_BYTES_PER_SAMPLE = 2
-        private const val AAC_SAMPLES_PER_FRAME = 1_024
         private const val AUDIO_READ_TIMEOUT_US = 10_000L
         private const val VIDEO_DRAIN_TIMEOUT_US = 10_000L
-        private const val I_FRAME_INTERVAL_SECONDS = 2
         private const val COMPOSITOR_BACKEND = "android-canvas-mediacodec"
         private const val INITIAL_WORKER_STOP_TIMEOUT_NANOS = 2_000_000_000L
         private const val ESCALATED_WORKER_STOP_TIMEOUT_NANOS = 1_000_000_000L
         private const val NATIVE_OWNER_RELEASE_TIMEOUT_MILLIS = 5_000L
         private const val PLAYBACK_CAPTURE_ADMISSION_TIMEOUT_MILLIS = 10_000L
         private const val PLAYBACK_CAPTURE_ADMISSION_POLL_NANOS = 20_000_000L
-        private val AAC_FRAME_DURATION_US =
-            (AAC_SAMPLES_PER_FRAME * 1_000_000L + AUDIO_SAMPLE_RATE - 1L) / AUDIO_SAMPLE_RATE
     }
 
+    private var audioPipeline = AndroidAudioPipelineFormat.from(AndroidEncoderSettings.DEFAULT)
     private val appContext = context.applicationContext
     private val publisher = AndroidMediaCodecRtmpPublisher(connectChecker)
     private val publisherDisconnectCoordinator = AndroidPublisherDisconnectCoordinator()
@@ -345,6 +342,7 @@ internal class AndroidMediaCodecDirectStream(
         fatalErrorReported.set(false)
         workerFatalError.set(null)
         profile = nextProfile
+        audioPipeline = AndroidAudioPipelineFormat.from(nextProfile.encoderSettings)
         val staleCommand = synchronized(videoEncoderCommandLock) {
             videoEncoderGeneration += 1
             pendingVideoEncoderCommand.also { pendingVideoEncoderCommand = null }
@@ -383,7 +381,7 @@ internal class AndroidMediaCodecDirectStream(
             appContext,
             nextProfile.micEffects,
             nextProfile.broadcastMixer,
-            AUDIO_SAMPLE_RATE,
+            audioPipeline.sampleRate,
             isStereo = true,
             broadcastTimelineAlignmentEnabled = true,
             blockPitchEngineFactory = blockPitchEngineFactory,
@@ -433,7 +431,7 @@ internal class AndroidMediaCodecDirectStream(
             encoderProbeState.recordAudioStarted(activeAudioEncoder)
             val microphoneCapture = AndroidMicrophoneAudioCapture(
                 context = appContext,
-                sampleRate = AUDIO_SAMPLE_RATE,
+                sampleRate = audioPipeline.sampleRate,
                 channelMask = AUDIO_MIC_CHANNEL_MASK,
                 readBufferSizeBytes = micAudioChunkSizeBytes(),
                 onFatalError = ::reportFatalError
@@ -443,10 +441,10 @@ internal class AndroidMediaCodecDirectStream(
             val playbackCapture = AndroidPlaybackAudioCapture.create(
                 context = appContext,
                 mediaProjection = mediaProjection,
-                sampleRate = AUDIO_SAMPLE_RATE,
+                sampleRate = audioPipeline.sampleRate,
                 channelMask = AUDIO_PLAYBACK_CHANNEL_MASK,
-                channelCount = AUDIO_OUTPUT_CHANNEL_COUNT,
-                readBufferSizeBytes = outputAudioChunkSizeBytes(),
+                channelCount = audioPipeline.processingChannelCount,
+                readBufferSizeBytes = audioPipeline.processingChunkBytes,
                 onFatalError = ::reportFatalError,
                 onTerminalFailure = ::handlePlaybackCaptureTerminalFailure
             )
@@ -742,7 +740,8 @@ internal class AndroidMediaCodecDirectStream(
             currentProfile.width == nextProfile.width &&
                 currentProfile.height == nextProfile.height &&
                 currentProfile.fps == nextProfile.fps &&
-                currentProfile.audioBitrate == nextProfile.audioBitrate
+                currentProfile.audioBitrate == nextProfile.audioBitrate &&
+                currentProfile.encoderSettings == nextProfile.encoderSettings
         ) {
             "Direct MediaCodec live quality updates only support video bitrate changes"
         }
@@ -843,8 +842,8 @@ internal class AndroidMediaCodecDirectStream(
             requestedVideoWidth = currentProfile?.width ?: 0,
             requestedVideoHeight = currentProfile?.height ?: 0,
             requestedVideoFps = currentProfile?.fps ?: 0,
-            expectedAudioSampleRate = AUDIO_SAMPLE_RATE,
-            expectedAudioChannelCount = AUDIO_OUTPUT_CHANNEL_COUNT,
+            expectedAudioSampleRate = audioPipeline.sampleRate,
+            expectedAudioChannelCount = audioPipeline.outputChannelCount,
             publisherVideoBackend = publisherSnapshot.videoBackend,
             publisherAudioBackend = publisherSnapshot.audioBackend,
             externalError = effectiveError
@@ -947,16 +946,17 @@ internal class AndroidMediaCodecDirectStream(
         }
     }
 
-    private fun micAudioChunkSizeBytes(): Int =
-        AUDIO_SAMPLE_RATE * AUDIO_CHUNK_MILLIS / 1_000 * AUDIO_MIC_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE
+    private fun micAudioChunkSizeBytes(): Int = audioPipeline.micChunkBytes
 
-    private fun outputAudioChunkSizeBytes(): Int =
-        AUDIO_SAMPLE_RATE * AUDIO_CHUNK_MILLIS / 1_000 * AUDIO_OUTPUT_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE
+    private fun outputAudioChunkSizeBytes(): Int = audioPipeline.outputChunkBytes
+
+    private val AAC_FRAME_DURATION_US: Long
+        get() = audioPipeline.aacFrameDurationUs
 
     private fun pcmDurationUs(bytes: Int): Long {
-        val frameSizeBytes = AUDIO_OUTPUT_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE
+        val frameSizeBytes = audioPipeline.outputFrameSizeBytes
         val frames = bytes.coerceAtLeast(0) / frameSizeBytes
-        return frames.toLong() * 1_000_000L / AUDIO_SAMPLE_RATE
+        return frames.toLong() * 1_000_000L / audioPipeline.sampleRate
     }
 
     private fun runVideoCompositorAndEncoder(publisherGeneration: Long) {
@@ -1285,10 +1285,10 @@ internal class AndroidMediaCodecDirectStream(
     private fun runAudioEncoder(publisherGeneration: Long) {
         val outputInfo = MediaCodec.BufferInfo()
         val micReadBuffer = ByteArray(micAudioChunkSizeBytes())
-        val appAudioBuffer = ByteArray(outputAudioChunkSizeBytes())
+        val appAudioBuffer = ByteArray(audioPipeline.processingChunkBytes)
         val cadence = AndroidAudioCadenceState(
-            sampleRate = AUDIO_SAMPLE_RATE,
-            frameSizeBytes = AUDIO_OUTPUT_CHANNEL_COUNT * PCM_BYTES_PER_SAMPLE,
+            sampleRate = audioPipeline.sampleRate,
+            frameSizeBytes = audioPipeline.outputFrameSizeBytes,
             chunkDurationNanos = AUDIO_CHUNK_MILLIS * 1_000_000L,
             startedAtNanos = System.nanoTime()
         )
@@ -1346,7 +1346,11 @@ internal class AndroidMediaCodecDirectStream(
             ).pcm,
             timelineOffsetUs = 0L
         )
-        val processed = processingResult.pcm
+        val processed = if (audioPipeline.outputChannelCount == 1) {
+            Pcm16AudioMixer.downmixStereoToMono(processingResult.pcm, processingResult.pcm.size)
+        } else {
+            processingResult.pcm
+        }
         broadcastTimelineOffsetUs = processingResult.timelineOffsetUs
         val presentationTimeUs = cadence.nextPresentationTimeUs(processed.size, System.nanoTime())
         val inputIndex = encoder.dequeueInputBuffer(AUDIO_READ_TIMEOUT_US)
@@ -1486,7 +1490,7 @@ internal class AndroidMediaCodecDirectStream(
         val currentProfile = profile ?: return
         if (!publisherLifecycleGenerationGate.tryBeginConfigure(publisherGeneration)) return
         try {
-            publisher.configure(currentProfile, sps, pps, AUDIO_SAMPLE_RATE, AUDIO_OUTPUT_STEREO)
+            publisher.configure(currentProfile, sps, pps, audioPipeline.sampleRate, audioPipeline.publisherStereo)
             if (!publisherLifecycleGenerationGate.isConfigureActive(publisherGeneration)) {
                 disconnectStalePublisherGeneration()
                 return
