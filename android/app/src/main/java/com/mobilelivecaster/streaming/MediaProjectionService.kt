@@ -391,6 +391,7 @@ class MediaProjectionService : Service() {
                 return
             }
 
+            AndroidRootEncoderEncoderSettingsPolicy.requireSupported(streamProfile.encoderSettings)
             val microphoneSource = MicrophoneSource()
             micProcessingEffect?.release()
             micProcessingEffect = MicProcessingEffect(

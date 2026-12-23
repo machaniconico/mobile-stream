@@ -200,22 +200,19 @@ describe("quality encoder settings", () => {
     expect(input).toEqual(copy);
   });
 
-  it("QE-23 reports no native support for advanced settings in Phase 1", () => {
+  it("QE-23 reports native support for every advanced setting in Phase 2", () => {
     expect(qualityEncoderSettingsNativeSupport).toEqual({
-      keyframeIntervalSec: false,
-      videoProfile: false,
-      bitrateMode: false,
-      audioSampleRateHz: false,
-      audioChannels: false
+      keyframeIntervalSec: true,
+      videoProfile: true,
+      bitrateMode: true,
+      audioSampleRateHz: true,
+      audioChannels: true
     });
   });
 
   it("QE-24 lists unapplied settings in a fixed order", () => {
     expect(getUnappliedQualityEncoderSettings(P[0])).toEqual([]);
-    expect(getUnappliedQualityEncoderSettings({ keyframeIntervalSec: 4, audioChannels: 1 })).toEqual([
-      "keyframeIntervalSec",
-      "audioChannels"
-    ]);
+    expect(getUnappliedQualityEncoderSettings({ keyframeIntervalSec: 4, audioChannels: 1 })).toEqual([]);
     expect(
       getUnappliedQualityEncoderSettings({
         audioChannels: 1,
@@ -224,6 +221,6 @@ describe("quality encoder settings", () => {
         videoProfile: "high",
         keyframeIntervalSec: 4
       })
-    ).toEqual(["keyframeIntervalSec", "videoProfile", "bitrateMode", "audioSampleRateHz", "audioChannels"]);
+    ).toEqual([]);
   });
 });

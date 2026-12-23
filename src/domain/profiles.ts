@@ -63,7 +63,7 @@ export const defaultQualityEncoderSettings: Readonly<QualityEncoderSettings> = O
   keyframeIntervalSec: 2, videoProfile: "baseline", bitrateMode: "cbr", audioSampleRateHz: 44100, audioChannels: 2
 });
 export const qualityEncoderSettingsNativeSupport: Readonly<Record<keyof QualityEncoderSettings, boolean>> = Object.freeze({
-  keyframeIntervalSec: false, videoProfile: false, bitrateMode: false, audioSampleRateHz: false, audioChannels: false
+  keyframeIntervalSec: true, videoProfile: true, bitrateMode: true, audioSampleRateHz: true, audioChannels: true
 });
 export const qualityKeyframeIntervalOptions = [1, 2, 3, 4] as const;
 export const qualityVideoProfileOptions = ["baseline", "main", "high"] as const;

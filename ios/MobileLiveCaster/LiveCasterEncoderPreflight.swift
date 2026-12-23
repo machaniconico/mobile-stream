@@ -4,7 +4,22 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
-struct LiveCasterEncoderPreflightConfiguration: Equatable {
+// The probe can be type-checked independently of the host and ReplayKit targets.
+protocol PreflightEncoderSettings: Equatable {
+    static var legacyDefault: Self { get }
+    static func parse(_ dictionary: [String: Any]) -> Self?
+    var payload: [String: Any] { get }
+    var audioSampleRateHz: Int { get }
+    var audioChannels: Int { get }
+    var profileLevelLabel: String { get }
+    var vtProfileLevel: CFString { get }
+    func maxKeyFrameInterval(fps: Int) -> Int
+    var maxKeyFrameIntervalDuration: Double { get }
+    func acceptsProfile(spsProfileIdc: UInt8) -> Bool
+}
+
+struct EncoderProbeConfiguration<Settings: PreflightEncoderSettings>: Equatable {
+    let encoderSettings: Settings
     let width: Int
     let height: Int
     let fps: Int
@@ -16,8 +31,10 @@ struct LiveCasterEncoderPreflightConfiguration: Equatable {
         height: Int,
         fps: Int,
         videoBitrateKbps: Int,
-        audioBitrateKbps: Int
+        audioBitrateKbps: Int,
+        encoderSettings: Settings = .legacyDefault
     ) {
+        self.encoderSettings = encoderSettings
         self.width = width
         self.height = height
         self.fps = fps
@@ -35,6 +52,7 @@ struct LiveCasterEncoderPreflightConfiguration: Equatable {
         }
 
         guard
+            let encoderSettings = Settings.parse(quality),
             let width = Self.requiredInteger(quality["width"], range: 360...3_840),
             let height = Self.requiredInteger(quality["height"], range: 360...2_160),
             let fps = Self.requiredInteger(quality["fps"], range: 15...60),
@@ -50,6 +68,7 @@ struct LiveCasterEncoderPreflightConfiguration: Equatable {
         else {
             throw LiveCasterEncoderPreflightProfileError.invalidProfile
         }
+        self.encoderSettings = encoderSettings
         self.width = width
         self.height = height
         self.fps = fps
@@ -100,8 +119,8 @@ struct LiveCasterEncoderPreflightResult: Equatable {
     let status: Int32
     let message: String
 
-    func asNativeCompatibilityMap(configuration: LiveCasterEncoderPreflightConfiguration) -> [String: Any] {
-        [
+    func asNativeCompatibilityMap(configuration: EncoderProbeConfiguration<some PreflightEncoderSettings>) -> [String: Any] {
+        var payload: [String: Any] = [
             "schemaVersion": 1,
             "evidenceKind": "compatibility-preflight",
             "status": passed ? "pass" : "fail",
@@ -119,7 +138,7 @@ struct LiveCasterEncoderPreflightResult: Equatable {
             "audioConfigured": audioConfigured,
             "videoColorFormat": "CVPixelBuffer",
             "videoBitrateMode": "average",
-            "videoProfileLevels": ["baseline-auto"],
+            "videoProfileLevels": [configuration.encoderSettings.profileLevelLabel],
             "hardwareVideoEncoderRequired": hardwareVideoEncoderRequired,
             "hardwareVideoEncoderVerified": hardwareVideoEncoderVerified,
             "videoHardwareAccelerated": hardwareVideoEncoderVerified ? true : NSNull(),
@@ -132,19 +151,21 @@ struct LiveCasterEncoderPreflightResult: Equatable {
             "videoFps": configuration.fps,
             "videoBitrateKbps": configuration.videoBitrateKbps,
             "audioBitrateKbps": configuration.audioBitrateKbps,
-            "audioSampleRate": 44_100,
-            "audioChannelCount": 2,
+            "audioSampleRate": configuration.encoderSettings.audioSampleRateHz,
+            "audioChannelCount": configuration.encoderSettings.audioChannels,
             "message": message
         ]
+        if passed {
+            payload["appliedEncoderSettings"] = configuration.encoderSettings.payload
+        }
+        return payload
     }
 }
 
 enum LiveCasterEncoderPreflight {
-    private static let audioSampleRate = 44_100.0
-    private static let audioChannelCount: UInt32 = 2
 
     static func inspect(
-        _ configuration: LiveCasterEncoderPreflightConfiguration,
+        _ configuration: EncoderProbeConfiguration<some PreflightEncoderSettings>,
         now: () -> Double = { Date().timeIntervalSince1970 * 1_000 }
     ) -> LiveCasterEncoderPreflightResult {
         let checkedAt = now().rounded()
@@ -198,7 +219,7 @@ enum LiveCasterEncoderPreflight {
     }
 
     private static func inspectVideo(
-        _ configuration: LiveCasterEncoderPreflightConfiguration,
+        _ configuration: EncoderProbeConfiguration<some PreflightEncoderSettings>,
         inspectAudioWhileVideoEncoderIsActive: () -> Void
     ) -> ProbeStepResult {
         var session: VTCompressionSession?
@@ -248,7 +269,7 @@ enum LiveCasterEncoderPreflight {
         let properties: [(CFString, CFTypeRef, String)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, "video-realtime"),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "video-frame-reordering"),
-            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel, "video-profile-level"),
+            (kVTCompressionPropertyKey_ProfileLevel, configuration.encoderSettings.vtProfileLevel, "video-profile-level"),
             (
                 kVTCompressionPropertyKey_AverageBitRate,
                 NSNumber(value: configuration.videoBitrateKbps * 1_000),
@@ -257,12 +278,12 @@ enum LiveCasterEncoderPreflight {
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: configuration.fps), "video-frame-rate"),
             (
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                NSNumber(value: configuration.fps * 2),
+                NSNumber(value: configuration.encoderSettings.maxKeyFrameInterval(fps: configuration.fps)),
                 "video-keyframe-interval"
             ),
             (
                 kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                NSNumber(value: LiveCasterFrameRatePolicy.maximumKeyFrameIntervalSeconds),
+                NSNumber(value: configuration.encoderSettings.maxKeyFrameIntervalDuration),
                 "video-keyframe-interval-duration"
             )
         ]
@@ -383,6 +404,14 @@ enum LiveCasterEncoderPreflight {
                 hardwareAccelerationVerified: hardwareAccelerationVerified
             )
         }
+        guard configuration.encoderSettings.acceptsProfile(spsProfileIdc: output.profileIdc) else {
+            return videoFailure(
+                stage: "video-profile-mismatch",
+                status: kVTPropertyNotSupportedErr,
+                hardwareAccelerationVerified: hardwareAccelerationVerified,
+                encodedOutputCount: output.count
+            )
+        }
         return ProbeStepResult(
             configured: true,
             hardwareAccelerationRequired: hardwareAccelerationRequired,
@@ -392,8 +421,10 @@ enum LiveCasterEncoderPreflight {
     }
 
     private static func inspectAudio(
-        _ configuration: LiveCasterEncoderPreflightConfiguration
+        _ configuration: EncoderProbeConfiguration<some PreflightEncoderSettings>
     ) -> ProbeStepResult {
+        let audioSampleRate = Double(configuration.encoderSettings.audioSampleRateHz)
+        let audioChannelCount = UInt32(configuration.encoderSettings.audioChannels)
         let bytesPerFrame = UInt32(MemoryLayout<Float>.size) * audioChannelCount
         var inputFormat = AudioStreamBasicDescription(
             mSampleRate: audioSampleRate,
@@ -437,6 +468,10 @@ enum LiveCasterEncoderPreflight {
         defer { AudioConverterDispose(converter) }
 
         var bitrate = UInt32(configuration.audioBitrateKbps * 1_000)
+        if let ranges = applicableBitrates(converter),
+           !ranges.contains(where: { $0.mMinimum <= Double(bitrate) && Double(bitrate) <= $0.mMaximum }) {
+            return ProbeStepResult(stage: "audio-bitrate-range", status: kAudio_ParamError, failureKind: "unsupported")
+        }
         let bitrateStatus = AudioConverterSetProperty(
             converter,
             kAudioConverterEncodeBitRate,
@@ -544,8 +579,23 @@ enum LiveCasterEncoderPreflight {
         return ProbeStepResult(configured: true, encodedOutputCount: encodedPacketCount)
     }
 
+    private static func applicableBitrates(_ converter: AudioConverterRef) -> [AudioValueRange]? {
+        let key = kAudioConverterApplicableEncodeBitRates
+        var size: UInt32 = 0
+        let stride = MemoryLayout<AudioValueRange>.stride
+        guard AudioConverterGetPropertyInfo(converter, key, &size, nil) == noErr,
+              Int(size) % stride == 0 else { return nil }
+        guard size > 0 else { return [] }
+        var ranges = Array(repeating: AudioValueRange(), count: Int(size) / stride)
+        let status = ranges.withUnsafeMutableBytes { bytes in
+            AudioConverterGetProperty(converter, key, &size, bytes.baseAddress!)
+        }
+        guard status == noErr else { return nil }
+        return Array(ranges.prefix(Int(size) / stride))
+    }
+
     private static func failureResult(
-        _ configuration: LiveCasterEncoderPreflightConfiguration,
+        _ configuration: EncoderProbeConfiguration<some PreflightEncoderSettings>,
         checkedAt: Double,
         videoConfigured: Bool,
         audioConfigured: Bool,
@@ -565,7 +615,7 @@ enum LiveCasterEncoderPreflight {
             audioEncodedOutputCount: audioEncodedOutputCount,
             hardwareVideoEncoderRequired: hardwareVideoEncoderRequired,
             hardwareVideoEncoderVerified: hardwareVideoEncoderVerified,
-            failureKind: failureKind(for: failure.status),
+            failureKind: failure.failureKind ?? failureKind(for: failure.status),
             failedStage: failure.stage,
             status: failure.status,
             message: "iOS encoder preflight failed at \(failure.stage) with status \(failure.status) for \(configuration.width)x\(configuration.height)@\(configuration.fps)fps."
@@ -619,6 +669,7 @@ enum LiveCasterEncoderPreflight {
 }
 
 private struct ProbeStepResult {
+    let failureKind: String?
     let configured: Bool
     let hardwareAccelerationRequired: Bool
     let hardwareAccelerationVerified: Bool
@@ -632,8 +683,10 @@ private struct ProbeStepResult {
         hardwareAccelerationVerified: Bool = false,
         encodedOutputCount: Int = 0,
         stage: String = "",
-        status: Int32 = noErr
+        status: Int32 = noErr,
+        failureKind: String? = nil
     ) {
+        self.failureKind = failureKind
         self.configured = configured
         self.hardwareAccelerationRequired = hardwareAccelerationRequired
         self.hardwareAccelerationVerified = hardwareAccelerationVerified
@@ -647,6 +700,19 @@ private final class PreflightVideoOutputContext {
     private let lock = NSLock()
     private var outputStatus: OSStatus = noErr
     private var outputCount = 0
+    private var profileIdc: UInt8 = 0
+
+    private func readProfile(_ sample: CMSampleBuffer) -> UInt8 {
+        guard let format = CMSampleBufferGetFormatDescription(sample) else { return 0 }
+        var bytes: UnsafePointer<UInt8>?
+        var size = 0
+        let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format, parameterSetIndex: 0, parameterSetPointerOut: &bytes,
+            parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+        )
+        guard status == noErr, let bytes, size >= 2, bytes[0] & 31 == 7 else { return 0 }
+        return bytes[1]
+    }
 
     func record(status: OSStatus, sampleBuffer: CMSampleBuffer?) {
         lock.lock()
@@ -654,14 +720,15 @@ private final class PreflightVideoOutputContext {
         if status != noErr {
             outputStatus = status
         } else if let sampleBuffer, CMSampleBufferDataIsReady(sampleBuffer) {
+            if outputCount == 0 { profileIdc = readProfile(sampleBuffer) }
             outputCount += 1
         }
     }
 
-    func snapshot() -> (status: OSStatus, count: Int) {
+    func snapshot() -> (status: OSStatus, count: Int, profileIdc: UInt8) {
         lock.lock()
         defer { lock.unlock() }
-        return (outputStatus, outputCount)
+        return (outputStatus, outputCount, profileIdc)
     }
 }
 

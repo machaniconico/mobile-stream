@@ -28,6 +28,8 @@
 		A30000000000000000000001 /* LiveCasterEncoderPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */; };
 		A40000000000000000000001 /* LiveCasterFrameRatePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */; };
 		A40000000000000000000002 /* LiveCasterFrameRatePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */; };
+		A50000000000000000000001 /* LiveCasterEncoderSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000011 /* LiveCasterEncoderSettings.swift */; };
+		A50000000000000000000002 /* LiveCasterEncoderSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000011 /* LiveCasterEncoderSettings.swift */; };
 		A56D3A06F3A11A940E1BAD81 /* libPods-MobileLiveCasterBroadcastUpload.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B57523758063DF9A6D66175E /* libPods-MobileLiveCasterBroadcastUpload.a */; };
 		B10000000000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000003 /* SampleHandler.swift */; };
 		B10000000000000000000002 /* MobileLiveCasterBroadcastUpload.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -152,6 +154,7 @@
 		A20000000000000000000012 /* LiveCasterSpeechRecognitionBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSpeechRecognitionBridge.m; path = MobileLiveCaster/LiveCasterSpeechRecognitionBridge.m; sourceTree = "<group>"; };
 		A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterEncoderPreflight.swift; path = MobileLiveCaster/LiveCasterEncoderPreflight.swift; sourceTree = "<group>"; };
 		A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterFrameRatePolicy.swift; path = MobileLiveCaster/LiveCasterFrameRatePolicy.swift; sourceTree = "<group>"; };
+		A50000000000000000000011 /* LiveCasterEncoderSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterEncoderSettings.swift; path = MobileLiveCaster/LiveCasterEncoderSettings.swift; sourceTree = "<group>"; };
 		B10000000000000000000003 /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
 		B10000000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MobileLiveCasterBroadcastUpload.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -257,6 +260,7 @@
 				A10000000000000000000011 /* LiveCasterBridge.swift */,
 				A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */,
 				A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */,
+				A50000000000000000000011 /* LiveCasterEncoderSettings.swift */,
 				C10000000000000000000011 /* LiveCasterBroadcastCredentialStore.swift */,
 				D10000000000000000000011 /* LiveCasterDiagnosticHistoryStore.swift */,
 				E10000000000000000000011 /* LiveCasterBroadcastControlStore.swift */,
@@ -641,6 +645,7 @@
 				A10000000000000000000001 /* LiveCasterBridge.swift in Sources */,
 				A30000000000000000000001 /* LiveCasterEncoderPreflight.swift in Sources */,
 				A40000000000000000000001 /* LiveCasterFrameRatePolicy.swift in Sources */,
+				A50000000000000000000001 /* LiveCasterEncoderSettings.swift in Sources */,
 				C10000000000000000000001 /* LiveCasterBroadcastCredentialStore.swift in Sources */,
 				D10000000000000000000001 /* LiveCasterDiagnosticHistoryStore.swift in Sources */,
 				E10000000000000000000001 /* LiveCasterBroadcastControlStore.swift in Sources */,
@@ -694,6 +699,7 @@
 				C20100000000000000000022 /* BroadcastLayeredRigFrameCoordinator.swift in Sources */,
 				C20100000000000000000024 /* BroadcastLayeredRigMetalBackend.swift in Sources */,
 				A40000000000000000000002 /* LiveCasterFrameRatePolicy.swift in Sources */,
+				A50000000000000000000002 /* LiveCasterEncoderSettings.swift in Sources */,
 				B20000000000000000000001 /* MediaContinuityTracker.swift in Sources */,
 				B30000000000000000000001 /* MediaTimestampTracker.swift in Sources */,
 				B40000000000000000000001 /* LiveVideoBitrateTracker.swift in Sources */,

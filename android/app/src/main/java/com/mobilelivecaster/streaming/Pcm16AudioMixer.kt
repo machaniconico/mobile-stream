@@ -79,6 +79,16 @@ internal object Pcm16AudioMixer {
         return stereo
     }
 
+    fun downmixStereoToMono(pcm: ByteArray, validByteCount: Int): ByteArray {
+        val frames = validByteCount.coerceIn(0, pcm.size) / 4
+        val mono = ByteArray(frames * 2)
+        repeat(frames) { frame ->
+            val sum = readSample(pcm, frame * 4) + readSample(pcm, frame * 4 + 2)
+            writeSample(mono, frame * 2, (sum / 2).toShort())
+        }
+        return mono
+    }
+
     fun mix(mic: ByteArray, appAudio: ByteArray): Pcm16MixResult {
         var byteCount = minOf(mic.size, appAudio.size)
         byteCount -= byteCount % 2

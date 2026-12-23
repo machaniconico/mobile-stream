@@ -1,4 +1,10 @@
-import type { QualityProfile, StudioProfile } from "./profiles";
+import {
+  defaultQualityEncoderSettings,
+  resolveQualityEncoderSettings,
+  type QualityEncoderSettings,
+  type QualityProfile,
+  type StudioProfile
+} from "./profiles";
 import { isStreamOperationCancelledError } from "./streamOperation";
 import { withStreamStartCancellation } from "./streamStartCancellation";
 
@@ -21,7 +27,11 @@ export interface EncoderCompatibilityState {
 type QualityProfileInput = Pick<
   QualityProfile,
   "width" | "height" | "fps" | "videoBitrateKbps" | "audioBitrateKbps"
->;
+> & Partial<QualityEncoderSettings>;
+
+type EncoderCompatibilityProfileInput =
+  | (Pick<StudioProfile, "quality"> & Partial<Pick<StudioProfile, "androidPublisherMode">>)
+  | QualityProfileInput;
 
 export type NativeEncoderCompatibilityStatus = "supported" | "warning" | "unsupported" | "unknown";
 export type NativeEncoderCompatibilityFailureKind =
@@ -32,6 +42,7 @@ export type NativeEncoderCompatibilityFailureKind =
 
 export interface NativeEncoderCompatibilityPayload {
   schemaVersion: 1;
+  appliedEncoderSettings?: QualityEncoderSettings;
   evidenceKind: "compatibility-preflight";
   status: "pass" | "warn" | "fail";
   failureKind: NativeEncoderCompatibilityFailureKind;
@@ -172,8 +183,17 @@ export const normalizeNativeEncoderCompatibilityReport = (
         ? "unsupported"
         : "unknown";
 
+  const applied = payload.appliedEncoderSettings;
+  const resolved = resolveQualityEncoderSettings(quality);
+  const normalized = resolveQualityEncoderSettings(applied);
+  const valid = isCompatibilityRecord(applied) &&
+    encoderKeys.every(key => Object.prototype.hasOwnProperty.call(applied, key) && applied[key] === normalized[key]);
+  const evidence = valid ? normalized : defaultQualityEncoderSettings;
+  const unconfirmed = (status === "supported" || status === "warning") &&
+    encoderKeys.some(key => evidence[key] !== resolved[key]);
+
   return {
-    status,
+    status: unconfirmed ? "unknown" : status,
     checkedAt: payload.checkedAt,
     requested,
     observed: {
@@ -210,27 +230,37 @@ export const normalizeNativeEncoderCompatibilityReport = (
     activeEncoderInstancesVerified: payload.activeEncoderInstancesVerified,
     videoEncodedOutputCount: payload.videoEncodedOutputCount,
     audioEncodedOutputCount: payload.audioEncodedOutputCount,
-    message:
-      normalizeCompatibilityText(payload.message, 320) ||
+    message: unconfirmed
+      ? "The native encoder check did not confirm the selected advanced encoder settings."
+      : normalizeCompatibilityText(payload.message, 320) ||
       "The native encoder check returned no usable result."
   };
 };
 
+const encoderKeys = Object.keys(defaultQualityEncoderSettings) as (keyof QualityEncoderSettings)[];
+
 export const createEncoderCompatibilityProfileKey = (
-  profile: Pick<StudioProfile, "quality"> | QualityProfileInput
+  profile: EncoderCompatibilityProfileInput
 ): string => {
   const quality = "quality" in profile ? profile.quality : profile;
-  return [
+  const legacy = [
     quality.width,
     quality.height,
     quality.fps,
     quality.videoBitrateKbps,
     quality.audioBitrateKbps
   ].join(":");
+  const settings = resolveQualityEncoderSettings(quality);
+  const base = encoderKeys.every(key => settings[key] === defaultQualityEncoderSettings[key])
+    ? legacy
+    : [legacy, ...encoderKeys.map(key => settings[key])].join(":");
+  return "quality" in profile && profile.androidPublisherMode === "mediacodec"
+    ? `${base}:mediacodec`
+    : base;
 };
 
 export const createUncheckedEncoderCompatibility = (
-  profile?: Pick<StudioProfile, "quality"> | QualityProfileInput,
+  profile?: EncoderCompatibilityProfileInput,
   message = "Run the device encoder check before going live."
 ): EncoderCompatibilityState => ({
   status: "unchecked",
@@ -241,7 +271,7 @@ export const createUncheckedEncoderCompatibility = (
 });
 
 export const createCheckingEncoderCompatibility = (
-  profile: Pick<StudioProfile, "quality"> | QualityProfileInput
+  profile: EncoderCompatibilityProfileInput
 ): EncoderCompatibilityState => ({
   status: "checking",
   profileKey: createEncoderCompatibilityProfileKey(profile),
@@ -251,7 +281,7 @@ export const createCheckingEncoderCompatibility = (
 });
 
 export const createCompletedEncoderCompatibility = (
-  profile: Pick<StudioProfile, "quality"> | QualityProfileInput,
+  profile: EncoderCompatibilityProfileInput,
   report: NativeEncoderCompatibilityReport
 ): EncoderCompatibilityState => {
   const quality = "quality" in profile ? profile.quality : profile;
@@ -280,7 +310,7 @@ export const createCompletedEncoderCompatibility = (
 
   return {
     status,
-    profileKey: createEncoderCompatibilityProfileKey(quality),
+    profileKey: createEncoderCompatibilityProfileKey(profile),
     checkedAt: report.checkedAt > 0 ? Math.round(report.checkedAt) : 0,
     message:
       mismatchMessage ||
@@ -293,7 +323,7 @@ export const createCompletedEncoderCompatibility = (
 };
 
 export const createFailedEncoderCompatibility = (
-  profile: Pick<StudioProfile, "quality"> | QualityProfileInput,
+  profile: EncoderCompatibilityProfileInput,
   message: string
 ): EncoderCompatibilityState => ({
   status: "error",
@@ -305,7 +335,7 @@ export const createFailedEncoderCompatibility = (
 
 export const selectCurrentEncoderCompatibility = (
   state: EncoderCompatibilityState,
-  profile: Pick<StudioProfile, "quality"> | QualityProfileInput,
+  profile: EncoderCompatibilityProfileInput,
   now = Date.now()
 ): EncoderCompatibilityState => {
   const profileKey = createEncoderCompatibilityProfileKey(profile);
@@ -576,12 +606,9 @@ const parseNativeEncoderCompatibilityPayload = (value: unknown): NativeEncoderCo
     payload.checkedAt <= 0 ||
     payload.videoEncodedOutputCount < 0 ||
     payload.audioEncodedOutputCount < 0 ||
-    payload.videoWidth < 360 ||
-    payload.videoWidth > 3_840 ||
-    payload.videoHeight < 360 ||
-    payload.videoHeight > 2_160 ||
-    payload.videoFps < 15 ||
-    payload.videoFps > 60 ||
+    payload.videoWidth < 360 || payload.videoWidth > 3_840 ||
+    payload.videoHeight < 360 || payload.videoHeight > 2_160 ||
+    payload.videoFps < 15 || payload.videoFps > 60 ||
     payload.videoBitrateKbps < 800 ||
     payload.videoBitrateKbps > 20_000 ||
     payload.audioBitrateKbps < 64 ||

@@ -84,7 +84,7 @@ describe("MobileApp OAuth credential state", () => {
     expect(source).toContain("encoderCompatibility={encoderCompatibility}");
     expect(source).toContain("onEncoderCompatibilityCheck={() => checkEncoderCompatibility(profile)");
     expect(ios).toContain('JSON.stringify({ quality: profile.quality })');
-    expect(android).toContain('JSON.stringify({ quality: profile.quality })');
+    expect(android).toContain('JSON.stringify({ quality: profile.quality, androidPublisherMode: profile.androidPublisherMode })');
     expect(ios).toContain("inspectEncoder(profileJson: string): Promise<unknown>");
     expect(android).toContain("inspectEncoder(profileJson: string): Promise<unknown>");
     expect(ios).toContain("cancelPrepare(preparationId: string): Promise<NativeEngineSnapshot>");
