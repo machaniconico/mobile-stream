@@ -289,7 +289,7 @@ class DeviceResourceMonitor(
         val sampledAt = System.currentTimeMillis()
         val network = refreshNetworkTelemetry(sampledAt, notifyListener = false)
         val next = NativeRuntimeDevice(
-            thermalState = normalizeThermalState(thermalStatusCode),
+            thermalState = normalizeAndroidThermalState(thermalStatusCode),
             thermalStatusCode = thermalStatusCode,
             batteryLevelPercent = battery?.levelPercent ?: previous?.batteryLevelPercent ?: -1,
             charging = battery?.charging ?: previous?.charging ?: false,
@@ -393,17 +393,6 @@ class DeviceResourceMonitor(
         return sampleMemoryTelemetry(info)
     }
 
-    private fun normalizeThermalState(statusCode: Int): String = when (statusCode) {
-        PowerManager.THERMAL_STATUS_NONE -> "nominal"
-        PowerManager.THERMAL_STATUS_LIGHT,
-        PowerManager.THERMAL_STATUS_MODERATE -> "fair"
-        PowerManager.THERMAL_STATUS_SEVERE -> "serious"
-        PowerManager.THERMAL_STATUS_CRITICAL,
-        PowerManager.THERMAL_STATUS_EMERGENCY,
-        PowerManager.THERMAL_STATUS_SHUTDOWN -> "critical"
-        else -> "unknown"
-    }
-
     private fun normalizePowerSource(plugged: Int): String = when (plugged) {
         0 -> "battery"
         BatteryManager.BATTERY_PLUGGED_AC,
@@ -415,4 +404,15 @@ class DeviceResourceMonitor(
             "unknown"
         }
     }
+}
+
+internal fun normalizeAndroidThermalState(statusCode: Int): String = when (statusCode) {
+    PowerManager.THERMAL_STATUS_NONE -> "nominal"
+    PowerManager.THERMAL_STATUS_LIGHT,
+    PowerManager.THERMAL_STATUS_MODERATE -> "fair"
+    PowerManager.THERMAL_STATUS_SEVERE -> "serious"
+    PowerManager.THERMAL_STATUS_CRITICAL,
+    PowerManager.THERMAL_STATUS_EMERGENCY,
+    PowerManager.THERMAL_STATUS_SHUTDOWN -> "critical"
+    else -> "unknown"
 }

@@ -1,3 +1,5 @@
+import { collectWebDeviceCapabilities } from "./webDeviceCapabilities";
+import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
 import { canChangeVideoBitrateLive, createLiveVideoBitrateProfile } from "../domain/qualitySettingsEditor";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAvatarRuntimeStateFromScene, setExpression, tickAutoBlink, type AvatarExpression } from "../domain/avatar";
@@ -253,6 +255,13 @@ export const App = () => {
   const [streamAnnouncementPromptNonce, setStreamAnnouncementPromptNonce] = useState(0);
   const [streamAnnouncementAutoPostStatus, setStreamAnnouncementAutoPostStatus] = useState("");
   const operationInFlight = useRef(false);
+  const diagnosis = useDeviceQualityDiagnosis({
+    profile, setProfile,
+    enginePlatform: snapshot.platform,
+    getCapabilities: collectWebDeviceCapabilities,
+    inspect: candidate => engine.inspectEncoder(candidate),
+    canContinue: () => engine.getSnapshot().state.status === "idle" && !operationInFlight.current
+  });
   const qualityWriteInFlight = useRef(false);
   const [qualityWriter, setQualityWriter] = useState<"manual" | "automatic" | null>(null);
   const updatePending = qualityWriter !== null;
@@ -1658,6 +1667,9 @@ export const App = () => {
         liveVideoBitrate={liveVideoBitrate}
         liveBitrateError={liveBitrateError}
         onLiveVideoBitrateApply={onLiveVideoBitrateApply}
+        deviceQualityDiagnosis={diagnosis.state}
+        onDeviceQualityDiagnosisRun={() => void diagnosis.run()}
+        onDeviceQualityDiagnosisUndo={diagnosis.undo}
         onProfileChange={setProfile}
         onSelectSource={setSelectedSourceId}
         onMicLevelChange={updateMicLevel}

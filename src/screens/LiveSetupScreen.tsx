@@ -1,4 +1,6 @@
-import { Fragment, useState, useEffect } from "react";
+import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
+import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
+import { Fragment, useState, useEffect, useRef } from "react";
 import {
   type LiveBitrateProps, createQualityEditorModel, parseVideoBitrateInput, customQualityPresetErrorMessage
 } from "../domain/qualitySettingsEditor";
@@ -68,6 +70,9 @@ interface LiveSetupScreenProps extends LiveBitrateProps {
   platformApiOperationLabel: string | null;
   streamAnnouncementAutoPostStatus: string;
   streamAnnouncementWebhookStorageNotice: string;
+  deviceQualityDiagnosis?: DeviceQualityDiagnosisState;
+  onDeviceQualityDiagnosisRun?(): void;
+  onDeviceQualityDiagnosisUndo?(): void;
   onProfileChange(profile: StudioProfile): void;
   onPlatformPublishingApply(): void | Promise<void>;
   onPlatformPublishingStatusRefresh(): void | Promise<void>;
@@ -89,6 +94,9 @@ export const LiveSetupScreen = ({
   streamAnnouncementAutoPostStatus,
   streamAnnouncementWebhookStorageNotice,
   liveVideoBitrate = { allowed: false, reason: "not-live" }, liveBitrateError, onLiveVideoBitrateApply,
+  deviceQualityDiagnosis,
+  onDeviceQualityDiagnosisRun,
+  onDeviceQualityDiagnosisUndo,
   onProfileChange,
   isLive,
   onPlatformPublishingApply,
@@ -194,6 +202,11 @@ export const LiveSetupScreen = ({
     profile, isLive, liveVideoBitrate, setupLocked: locked
   });
   const { advanced, customPresets, videoBitrate, lockNote } = qualityEditor;
+  const diagnosisView = createDeviceQualityDiagnosisViewModel({
+    state: deviceQualityDiagnosis ?? { phase: "idle" },
+    setupLocked: locked, isLive, canRun: Boolean(onDeviceQualityDiagnosisRun)
+  });
+  const diagnosisRunButtonRef = useRef<HTMLButtonElement>(null);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(advanced.expandedByDefault);
   const [presetName, setPresetName] = useState("");
   const [presetFailure, setPresetFailure] = useState<SaveCustomQualityPresetFailure | null>(null);
@@ -686,6 +699,37 @@ export const LiveSetupScreen = ({
         </select>
       </label>
 
+      <section className="device-quality-diagnosis" aria-busy={diagnosisView.busy}>
+        <h3>{diagnosisView.title}</h3>
+        <p role={diagnosisView.statusTone === "error" ? "alert" : "status"} aria-live="polite"
+          data-tone={diagnosisView.statusTone}>{keepSeparatorsAttached(diagnosisView.statusText)}</p>
+        {diagnosisView.lockNote && <p>{diagnosisView.lockNote}</p>}
+        <button ref={diagnosisRunButtonRef} className="secondary-action device-quality-diagnosis-run" type="button"
+          disabled={diagnosisView.buttonDisabled}
+          onClick={() => onDeviceQualityDiagnosisRun?.()}>{diagnosisView.buttonLabel}</button>
+        {diagnosisView.tierText && (
+          <div className="device-quality-diagnosis-result">
+            <strong>{diagnosisView.tierText}</strong>
+            {diagnosisView.recommendationText &&
+              <strong>{keepSeparatorsAttached(diagnosisView.recommendationText)}</strong>}
+            {[diagnosisView.capabilityText, diagnosisView.encoderText, diagnosisView.policyNote, diagnosisView.hintText]
+              .map(note => note && <p key={note}>{keepSeparatorsAttached(note)}</p>)}
+            {diagnosisView.reasons.length > 0 && (
+              <ul>{diagnosisView.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>
+            )}
+          </div>
+        )}
+        {diagnosisView.canUndo && deviceQualityDiagnosis?.phase === "completed" &&
+          profile.quality === deviceQualityDiagnosis.result.quality && onDeviceQualityDiagnosisUndo && (
+          <button className="secondary-action device-quality-diagnosis-undo" type="button" onClick={() => {
+            onDeviceQualityDiagnosisUndo();
+            diagnosisRunButtonRef.current?.focus();
+          }}>
+            {diagnosisView.undoLabel}
+          </button>
+        )}
+      </section>
+
       {lockNote && <p className="quality-note">{lockNote}</p>}
       <fieldset className="quality-custom-settings quality-custom-presets" disabled={locked}>
         <legend>カスタムプリセット {customPresets.count} / {customPresets.limit}</legend>
@@ -956,6 +1000,10 @@ const YouTubeTransitionPreflightList = ({
     ))}
   </div>
 );
+
+// Non-breaking space keeps "/" from starting a line and numbers from splitting off their units.
+const keepSeparatorsAttached = (text: string): string =>
+  text.replace(/ \/ /g, "\u00a0/ ").replace(/(\d) (kbps|kHz|GB|fps)/g, "$1\u00a0$2");
 
 const formatStatusCheckedAt = (value: string): string => {
   if (!value) {

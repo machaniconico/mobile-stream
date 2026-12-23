@@ -1,3 +1,4 @@
+import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
 import { canChangeVideoBitrateLive, createLiveVideoBitrateProfile } from "../domain/qualitySettingsEditor";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Alert, DeviceEventEmitter, Linking, NativeModules, Platform } from "react-native";
@@ -338,6 +339,14 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   const activeStreamStartAbortController = useRef<AbortController | null>(null);
   const activeReconnectAbortController = useRef<AbortController | null>(null);
   const privacyShieldInFlight = useRef(false);
+  const diagnosis = useDeviceQualityDiagnosis({
+    profile, setProfile,
+    enginePlatform: snapshot.platform,
+    getCapabilities: () => engine.getDeviceCapabilities(),
+    inspect: candidate => engine.inspectEncoder(candidate),
+    canContinue: () => engine.getSnapshot().state.status === "idle" && !operationInFlight.current &&
+      !privacyShieldInFlight.current && !e2eProfileActive.current && pendingE2ePublishProfile.current === null
+  });
   const activeReconnectOperationPromise = useRef<Promise<void> | null>(null);
   const sceneUpdateTimeoutStopRef = useRef<() => void>(() => undefined);
   const pendingSceneTransitionRef = useRef<NativeSceneTransitionRequest | null>(null);
@@ -2611,6 +2620,9 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         liveVideoBitrate={liveVideoBitrate}
         liveBitrateError={liveBitrateError}
         onLiveVideoBitrateApply={onLiveVideoBitrateApply}
+        deviceQualityDiagnosis={diagnosis.state}
+        onDeviceQualityDiagnosisRun={() => void diagnosis.run()}
+        onDeviceQualityDiagnosisUndo={diagnosis.undo}
         onProfileChange={setProfile}
         onSelectSource={setSelectedSourceId}
         onMicLevelChange={updateMicLevel}

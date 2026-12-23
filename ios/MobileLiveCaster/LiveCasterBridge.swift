@@ -1751,6 +1751,19 @@ final class LiveCasterNative: RCTEventEmitter {
         resolve(Self.audioRouteMap())
     }
 
+    @objc(getDeviceCapabilities:rejecter:)
+    func getDeviceCapabilities(
+        _ resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: RCTPromiseRejectBlock
+    ) {
+        let sample = LiveCasterDeviceCapabilities.sample()
+        guard JSONSerialization.isValidJSONObject(sample) else {
+            reject("device_capabilities_failed", "Device capabilities could not be sampled.", nil)
+            return
+        }
+        resolve(sample)
+    }
+
     @objc(inspectEncoder:resolver:rejecter:)
     func inspectEncoder(
         _ profileJSON: String,

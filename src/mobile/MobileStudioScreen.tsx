@@ -1,3 +1,5 @@
+import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
+import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
 import {
   type LiveBitrateProps, createQualityEditorModel, parseVideoBitrateInput, customQualityPresetErrorMessage,
   QUALITY_EDITOR_MIN_TOUCH_SIZE, stepVideoBitrateKbps
@@ -306,6 +308,9 @@ interface MobileStudioScreenProps extends LiveBitrateProps {
   onSceneCreate(templateId: SceneTemplateId): void;
   onSceneDuplicate(): void;
   onSceneTransitionChange(settings: Partial<SceneTransitionSettings>): void;
+  deviceQualityDiagnosis?: DeviceQualityDiagnosisState;
+  onDeviceQualityDiagnosisRun?(): void;
+  onDeviceQualityDiagnosisUndo?(): void;
   onProfileChange(profile: StudioProfile): void;
   onSelectSource(sourceId: string): void;
   onMicLevelChange(level: number): void;
@@ -671,6 +676,9 @@ export const MobileStudioScreen = ({
   onSceneDuplicate,
   onSceneTransitionChange,
   liveVideoBitrate = { allowed: false, reason: "not-live" }, liveBitrateError, onLiveVideoBitrateApply,
+  deviceQualityDiagnosis,
+  onDeviceQualityDiagnosisRun,
+  onDeviceQualityDiagnosisUndo,
   onProfileChange,
   onSelectSource: selectSourceInParent,
   onMicLevelChange,
@@ -1370,6 +1378,10 @@ export const MobileStudioScreen = ({
     profile, isLive, liveVideoBitrate, setupLocked: setupLocked
   });
   const { advanced, customPresets, videoBitrate, lockNote } = qualityEditor;
+  const diagnosisView = createDeviceQualityDiagnosisViewModel({
+    state: deviceQualityDiagnosis ?? { phase: "idle" },
+    setupLocked, isLive, canRun: Boolean(onDeviceQualityDiagnosisRun)
+  });
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(advanced.expandedByDefault);
   const [presetName, setPresetName] = useState("");
   const [presetFailure, setPresetFailure] = useState<SaveCustomQualityPresetFailure | null>(null);
@@ -4066,6 +4078,41 @@ export const MobileStudioScreen = ({
             })}
           </ScrollView>
 
+          <View style={styles.qualityEditor}>
+            <Text style={styles.qualityEditorTitle}>{diagnosisView.title}</Text>
+            <DeviceQualityDiagnosisAnnouncement
+              statusText={deviceQualityDiagnosis?.phase === "completed" || deviceQualityDiagnosis?.phase === "failed"
+                ? diagnosisView.statusText
+                : null}
+            />
+            <Text accessibilityRole="summary" accessibilityLiveRegion="polite"
+              style={[styles.mutedText,
+                diagnosisView.statusTone === "error" && styles.operationBannerErrorText,
+                diagnosisView.statusTone === "pending" && styles.operationBannerPendingText]}>
+              {diagnosisView.statusText}
+            </Text>
+            {diagnosisView.lockNote && <Text style={styles.mutedText}>{diagnosisView.lockNote}</Text>}
+            <View style={styles.qualityOptionRow}>
+              <ActionButton label={diagnosisView.buttonLabel} disabled={diagnosisView.buttonDisabled}
+                onPress={() => {
+                  if (!setupLockedRef.current && !diagnosisView.buttonDisabled) onDeviceQualityDiagnosisRun?.();
+                }} />
+            </View>
+            {diagnosisView.tierText && <Text style={styles.qualityEditorTitle}>{diagnosisView.tierText}</Text>}
+            {diagnosisView.recommendationText && <Text style={styles.qualityText}>{diagnosisView.recommendationText}</Text>}
+            {diagnosisView.canUndo && deviceQualityDiagnosis?.phase === "completed" &&
+              profile.quality === deviceQualityDiagnosis.result.quality && onDeviceQualityDiagnosisUndo && (
+              <View style={styles.qualityOptionRow}>
+                <ActionButton label={diagnosisView.undoLabel} onPress={() => {
+                  if (!setupLockedRef.current) onDeviceQualityDiagnosisUndo?.();
+                }} />
+              </View>
+            )}
+            {[diagnosisView.capabilityText, diagnosisView.encoderText, diagnosisView.policyNote, diagnosisView.hintText]
+              .map(note => note && <Text key={note} style={styles.mutedText}>{note}</Text>)}
+            {diagnosisView.reasons.map(reason => <Text key={reason} style={styles.mutedText}>・{reason}</Text>)}
+          </View>
+
           {lockNote && <Text style={styles.mutedText}>{lockNote}</Text>}
           <View style={styles.qualityEditor}>
             <Text style={styles.qualityEditorTitle}>カスタムプリセット {customPresets.count} / {customPresets.limit}</Text>
@@ -5969,6 +6016,24 @@ const Panel = ({ title, children, onLayout, titleRef }: {
     {children}
   </View>
 );
+
+const DeviceQualityDiagnosisAnnouncement = ({ statusText }: { statusText: string | null }) => {
+  const previousStatusText = useRef(statusText);
+
+  useEffect(() => {
+    if (previousStatusText.current === statusText) return;
+    previousStatusText.current = statusText;
+    if (Platform.OS !== "ios" || statusText === null) return;
+
+    if (typeof AccessibilityInfo.announceForAccessibilityWithOptions === "function") {
+      AccessibilityInfo.announceForAccessibilityWithOptions(statusText, { queue: true });
+    } else {
+      AccessibilityInfo.announceForAccessibility(statusText);
+    }
+  }, [statusText]);
+
+  return null;
+};
 
 const TextOverlayStatusStrip = ({ status }: { status: TextOverlayRuntimeStatus }) => {
   const previewText = formatTextOverlayPreview(status.previewText);

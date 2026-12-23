@@ -199,6 +199,15 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     }
 
     @ReactMethod
+    fun getDeviceCapabilities(promise: Promise) {
+        try {
+            promise.resolve(Arguments.makeNativeMap(AndroidDeviceCapabilities.sample(reactContext)))
+        } catch (_: Exception) {
+            promise.reject("device_capabilities_failed", "Device capabilities could not be sampled.")
+        }
+    }
+
+    @ReactMethod
     fun inspectEncoder(profileJson: String, promise: Promise) {
         try {
             val profile = LiveCasterSession.parseProfileForInspection(profileJson)
