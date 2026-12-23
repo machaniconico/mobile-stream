@@ -208,6 +208,19 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     }
 
     @ReactMethod
+    fun claimInitialQualityDiagnosis(promise: Promise) {
+        val claimed = runCatching {
+            val prefs = reactContext.getSharedPreferences("mobile_live_caster_first_run", Context.MODE_PRIVATE)
+            val key = "initial_quality_diagnosis_claimed"
+            AndroidInitialQualityDiagnosisLatch.claim(
+                isClaimed = { prefs.getBoolean(key, false) },
+                commitClaim = { prefs.edit().putBoolean(key, true).commit() }
+            )
+        }.getOrDefault(false)
+        promise.resolve(claimed)
+    }
+
+    @ReactMethod
     fun inspectEncoder(profileJson: String, promise: Promise) {
         try {
             val profile = LiveCasterSession.parseProfileForInspection(profileJson)

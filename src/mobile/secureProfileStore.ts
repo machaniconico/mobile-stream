@@ -116,3 +116,27 @@ export const clearSecureOAuthCredential = async (): Promise<void> => {
   }
   await nativeStore.clearOAuthCredential();
 };
+
+type SecureProfileState =
+  | { status: "unavailable" | "absent" | "corrupt" }
+  | { status: "loaded"; profile: StudioProfile };
+
+export const loadSecureProfileState = async (): Promise<SecureProfileState> => {
+  if (!nativeStore) return { status: "unavailable" };
+
+  let profileJson: string | null;
+  try {
+    profileJson = await nativeStore.loadProfile();
+  } catch {
+    return { status: "unavailable" };
+  }
+  if (profileJson == null || profileJson === "") return { status: "absent" };
+  if (typeof profileJson !== "string") return { status: "unavailable" };
+
+  try {
+    return { status: "loaded", profile: normalizeStudioProfile(JSON.parse(profileJson)) };
+  } catch {
+    await clearSecureProfile().catch(() => undefined);
+    return { status: "corrupt" };
+  }
+};

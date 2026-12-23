@@ -57,4 +57,25 @@ describe("Android native device capabilities wiring", () => {
     expect(expected.length).toBeGreaterThan(0);
     expect(permissions(readFileSync(MANIFEST_PATH, "utf8"))).toEqual(expected);
   });
+
+  it("AWD-05 writes the initial diagnosis latch durably with commit", () => {
+    const module = source("LiveCasterNativeModule.kt");
+    const signature = module.search(/@ReactMethod\s+fun claimInitialQualityDiagnosis\(promise: Promise\)/);
+    expect(signature).toBeGreaterThanOrEqual(0);
+    const open = module.indexOf("{", signature);
+    expect(open).toBeGreaterThan(signature);
+    let depth = 0;
+    let end = -1;
+    for (let index = open; index < module.length && end < 0; index += 1) {
+      if (module[index] === "{") depth += 1;
+      if (module[index] === "}") {
+        depth -= 1;
+        if (depth === 0) end = index + 1;
+      }
+    }
+    expect(end).toBeGreaterThan(open);
+    const body = module.slice(open, end);
+    expect(body).toContain(".commit()");
+    expect(body).not.toContain(".apply()");
+  });
 });

@@ -132,3 +132,24 @@ export const clearStreamValidationRuns = (): void => {
   }
   localStorage.removeItem(STREAM_VALIDATION_RUNS_KEY);
 };
+
+const INITIAL_QUALITY_DIAGNOSIS_KEY = "mobile-live-caster.initial-quality-diagnosis";
+
+export const readStoredProfileState = (): import("../native/initialDeviceQualityDiagnosis").StoredProfileState => {
+  try {
+    if (!hasLocalStorage()) return "unavailable";
+    return localStorage.getItem(PROFILE_KEY) === null ? "absent" : "present";
+  } catch {
+    return "unavailable";
+  }
+};
+
+export const claimInitialQualityDiagnosis = (): boolean => {
+  try {
+    if (!hasLocalStorage() || localStorage.getItem(INITIAL_QUALITY_DIAGNOSIS_KEY) !== null) return false;
+    localStorage.setItem(INITIAL_QUALITY_DIAGNOSIS_KEY, "1");
+    return localStorage.getItem(INITIAL_QUALITY_DIAGNOSIS_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
