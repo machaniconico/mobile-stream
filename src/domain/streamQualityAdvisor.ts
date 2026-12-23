@@ -1,6 +1,6 @@
 import {
   qualityFrameRateOptions,
-  qualityProfiles,
+  qualityProfiles, sparseEncoderSettings,
   selectQualityPresetPreservingOrientation,
   type QualityProfile,
   type StudioProfile
@@ -45,12 +45,14 @@ const deviceCadencePressureCodes: StreamQualityIncident["code"][] = [
   "battery-low", "battery-critical", "low-power-mode"
 ];
 
+export const streamQualityAdvisorDefaultProfiles: QualityProfile[] = qualityProfiles.slice(0, 3);
+
 export const createStreamQualityAdvisor = ({
   quality,
   incidents,
   history,
   recovery,
-  availableProfiles = qualityProfiles
+  availableProfiles = streamQualityAdvisorDefaultProfiles
 }: {
   quality: QualityProfile;
   incidents: StreamQualityIncident[];
@@ -248,7 +250,11 @@ export const applyStreamQualityAdvisorTarget = (
   }
 
   const preset = target.profileId ? qualityProfiles.find((quality) => quality.id === target.profileId) : null;
-  const quality = preset ?? {
+  const encoder = sparseEncoderSettings(profile.quality);
+  const quality = preset ? (Object.keys(encoder).length
+    ? { ...preset, id: "quality-advisor-custom", ...encoder }
+    : preset) : {
+    ...encoder,
     id: target.profileId ?? "quality-advisor-custom",
     name: target.profileName,
     width: target.width,

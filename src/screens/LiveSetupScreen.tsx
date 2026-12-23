@@ -1,3 +1,11 @@
+import { Fragment, useState, useEffect } from "react";
+import {
+  type LiveBitrateProps, createQualityEditorModel, parseVideoBitrateInput, customQualityPresetErrorMessage
+} from "../domain/qualitySettingsEditor";
+import {
+  type SaveCustomQualityPresetFailure, customQualityPresetNameMaxLength,
+  saveCustomQualityPreset, applyCustomQualityPreset, deleteCustomQualityPreset
+} from "../domain/profiles";
 import { Gauge, Megaphone, RectangleHorizontal, RectangleVertical, Settings, ShieldCheck, Trash2 } from "lucide-react";
 import { createDiagnosticRedactionSecrets } from "../domain/diagnosticSecrets";
 import {
@@ -18,7 +26,7 @@ import {
   serverUrlWithProtocol,
   type AndroidPublisherMode,
   type DestinationPresetId,
-  type QualityOrientation,
+  type QualityOrientation, type QualitySettingsUpdate,
   type StudioProfile,
   type StreamProtocol
 } from "../domain/profiles";
@@ -30,6 +38,7 @@ import {
 import {
   localizeDisplayStatusMessage,
   localizePlatformPublishingPreflight,
+  redactDisplayText,
   localizePlatformQualityRecommendation,
   localizeReadinessIssueMessage
 } from "../domain/japaneseDisplayMessages";
@@ -46,7 +55,8 @@ import type { StreamStatus } from "../domain/streamState";
 import type { StreamValidationChecklist } from "../domain/streamValidationChecklist";
 import { PanelTitle, ProtocolBadge } from "./ui";
 
-interface LiveSetupScreenProps {
+interface LiveSetupScreenProps extends LiveBitrateProps {
+  isLive: boolean;
   profile: StudioProfile;
   readiness: ReadinessReport;
   streamStatus: StreamStatus;
@@ -78,7 +88,9 @@ export const LiveSetupScreen = ({
   platformApiOperationLabel,
   streamAnnouncementAutoPostStatus,
   streamAnnouncementWebhookStorageNotice,
+  liveVideoBitrate = { allowed: false, reason: "not-live" }, liveBitrateError, onLiveVideoBitrateApply,
   onProfileChange,
+  isLive,
   onPlatformPublishingApply,
   onPlatformPublishingStatusRefresh,
   onYouTubeBroadcastTransition,
@@ -172,16 +184,110 @@ export const LiveSetupScreen = ({
       }
     });
   };
-  const updateQuality = (
-    update: Partial<
-      Pick<StudioProfile["quality"], "width" | "height" | "fps" | "videoBitrateKbps" | "audioBitrateKbps">
-    >
-  ) => {
+  const updateQuality = (update: QualitySettingsUpdate) => {
     if (locked) {
       return;
     }
     onProfileChange(applyCustomQualitySettings(profile, update));
   };
+  const qualityEditor = createQualityEditorModel({
+    profile, isLive, liveVideoBitrate, setupLocked: locked
+  });
+  const { advanced, customPresets, videoBitrate, lockNote } = qualityEditor;
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(advanced.expandedByDefault);
+  const [presetName, setPresetName] = useState("");
+  const [presetFailure, setPresetFailure] = useState<SaveCustomQualityPresetFailure | null>(null);
+  const [deletingPreset, setDeletingPreset] = useState<string | null>(null);
+  const [bitrateDraft, setBitrateDraft] = useState<string | null>(null);
+  const [bitrateFeedback, setBitrateFeedback] = useState<ReturnType<typeof parseVideoBitrateInput> | null>(null);
+  const bitrateText = bitrateDraft ?? String(videoBitrate.value);
+  const bitrateLocked = qualityEditor.lock.videoBitrate !== "editable" && qualityEditor.lock.videoBitrate !== "live-adjustable";
+  const bitrateMessage = bitrateFeedback?.status === "invalid" ? bitrateFeedback.message
+    : isLive && liveBitrateError
+    ? `適用に失敗しました。現在の設定を維持します。 ${redactDisplayText(liveBitrateError)}`
+    : bitrateFeedback?.message;
+  useEffect(() => {
+    setBitrateDraft(null);
+    setBitrateFeedback(null);
+    setDeletingPreset(null);
+  }, [isLive]);
+  useEffect(() => {
+    setBitrateDraft(null);
+    setBitrateFeedback(previous => previous?.value === videoBitrate.value ? previous : null);
+  }, [videoBitrate.value]);
+  const acceptBitrate = (value: number) => {
+    if (bitrateLocked) return;
+    if (isLive) setBitrateDraft(String(value));
+    else {
+      setBitrateDraft(null);
+      if (value !== videoBitrate.value) updateQuality({ videoBitrateKbps: value });
+    }
+  };
+  const finishBitrate = () => {
+    if (bitrateLocked || bitrateDraft === null) return;
+    const parsed = parseVideoBitrateInput(bitrateText, videoBitrate.value);
+    setBitrateFeedback(parsed);
+    if (parsed.status === "invalid") return;
+    acceptBitrate(parsed.value);
+  };
+  const applyLiveBitrate = () => {
+    if (qualityEditor.lock.videoBitrate !== "live-adjustable") return;
+    const parsed = parseVideoBitrateInput(bitrateText, videoBitrate.value);
+    if (parsed.status === "invalid" || parsed.status === "empty") {
+      setBitrateFeedback(parsed);
+      return;
+    }
+    onLiveVideoBitrateApply(parsed.value);
+  };
+  const editPresetName = (text: string) => {
+    setPresetName(Array.from(text).slice(0, customQualityPresetNameMaxLength).join(""));
+    setPresetFailure(null);
+  };
+  const savePreset = () => {
+    if (qualityEditor.lock.settings !== "editable") return;
+    const result = saveCustomQualityPreset(profile, { name: presetName, overwrite: presetFailure === "name-duplicate" });
+    if (!result.ok) return setPresetFailure(result.reason);
+    onProfileChange(result.profile);
+    editPresetName("");
+  };
+  const encoderGroups = [
+    ["keyframeIntervalSec", "キーフレーム間隔", advanced.keyframeInterval],
+    ["videoProfile", "映像プロファイル", advanced.videoProfile],
+    ["bitrateMode", "レート制御", advanced.bitrateMode],
+    ["audioSampleRateHz", "音声サンプルレート", advanced.audioSampleRate],
+    ["audioChannels", "音声チャンネル", advanced.audioChannels]
+  ] as const;
+  const bitrateControls = (
+    <div className="quality-bitrate">
+      <label className="field quality-range-field">
+        <span>
+          映像ビットレート
+          <output>{profile.quality.videoBitrateKbps} kbps</output>
+        </span>
+        <input
+          type="range" disabled={bitrateLocked}
+          min={qualitySettingsLimits.videoBitrateKbps.min}
+          max={qualitySettingsLimits.videoBitrateKbps.max}
+          step={qualitySettingsLimits.videoBitrateKbps.step}
+          value={parseVideoBitrateInput(bitrateText, videoBitrate.value).value}
+          onChange={event => { setBitrateFeedback(null); acceptBitrate(Number(event.target.value)); }}
+        />
+      </label>
+
+      <label className="field">映像ビットレート (kbps)
+        <input inputMode="numeric" value={bitrateText} disabled={bitrateLocked}
+          aria-invalid={bitrateFeedback?.status === "invalid" || !!(isLive && liveBitrateError)}
+          aria-describedby="bitrate-message"
+          onChange={event => { setBitrateDraft(event.target.value); setBitrateFeedback(null); }}
+          onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); } }}
+          onBlur={finishBitrate} />
+      </label>
+      <small id="bitrate-message" role="status">{bitrateMessage}</small>
+      {videoBitrate.liveNote && <small>{videoBitrate.liveNote}</small>}
+      {isLive && <button className="secondary-action" type="button" disabled={bitrateLocked}
+        onClick={applyLiveBitrate}>適用</button>}
+    </div>
+  );
   const updateQualityOrientation = (orientation: QualityOrientation) => {
     if (locked) {
       return;
@@ -580,6 +686,39 @@ export const LiveSetupScreen = ({
         </select>
       </label>
 
+      {lockNote && <p className="quality-note">{lockNote}</p>}
+      <fieldset className="quality-custom-settings quality-custom-presets" disabled={locked}>
+        <legend>カスタムプリセット {customPresets.count} / {customPresets.limit}</legend>
+        {customPresets.items.map(item => (
+          <div className="quality-preset-row" key={item.id}>
+            <button type="button" className={`segmented-button ${item.selected ? "active" : ""}`}
+              aria-label={item.accessibilityLabel} aria-pressed={item.selected}
+              onClick={() => onProfileChange(applyCustomQualityPreset(profile, item.id))}>
+              {item.name}<small>{item.summary}</small>
+            </button>
+            {deletingPreset === item.id ? (
+              <div className="quality-preset-actions">
+                <button type="button" className="danger-action" onClick={() => {
+                  onProfileChange(deleteCustomQualityPreset(profile, item.id));
+                  setDeletingPreset(null);
+                  setPresetFailure(null);
+                }}>削除する</button>
+                <button type="button" className="secondary-action" onClick={() => setDeletingPreset(null)}>キャンセル</button>
+              </div>
+            ) : <button type="button" className="secondary-action" aria-label={`${item.name}を削除`}
+              onClick={() => setDeletingPreset(item.id)}>削除</button>}
+          </div>
+        ))}
+        <label className="field">プリセット名
+          <input value={presetName} onChange={e => editPresetName(e.target.value)}
+            aria-invalid={!!presetFailure} aria-describedby="preset-error" autoComplete="off" />
+        </label>
+        <button type="button" className="secondary-action" onClick={savePreset}>
+          {presetFailure === "name-duplicate" ? "上書き保存" : "現在の設定を保存"}
+        </button>
+        <small id="preset-error" role="status">{presetFailure && customQualityPresetErrorMessage(presetFailure)}</small>
+      </fieldset>
+
       <fieldset className="quality-custom-settings" disabled={locked}>
         <legend>カスタム画質</legend>
         <div className="quality-orientation-control">
@@ -648,21 +787,7 @@ export const LiveSetupScreen = ({
             </select>
           </label>
 
-          <label className="field quality-range-field">
-            <span>
-              映像ビットレート
-              <output>{profile.quality.videoBitrateKbps} kbps</output>
-            </span>
-            <input
-              type="range"
-              min={qualitySettingsLimits.videoBitrateKbps.min}
-              max={qualitySettingsLimits.videoBitrateKbps.max}
-              step={qualitySettingsLimits.videoBitrateKbps.step}
-              value={profile.quality.videoBitrateKbps}
-              onChange={(event) => updateQuality({ videoBitrateKbps: Number(event.target.value) })}
-            />
-          </label>
-
+          {!isLive && bitrateControls}
           <label className="field quality-range-field">
             <span>
               音声ビットレート
@@ -680,6 +805,35 @@ export const LiveSetupScreen = ({
         </div>
       </fieldset>
 
+      {isLive && bitrateControls}
+      <div className="quality-advanced-settings">
+        <button type="button" className="secondary-action" aria-expanded={advancedOpen}
+          aria-controls="encoder-options" onClick={() => setAdvancedOpen(!advancedOpen)}>
+          詳細設定 {advancedOpen ? "閉じる" : "開く"}
+          {advanced.customized && <strong>変更 {advanced.customizedCount} 件</strong>}
+          <small>
+            {advanced.summary.split(" / ").map((part, index, parts) => (
+              <Fragment key={index}>
+                {index > 0 && " "}
+                <span>{index < parts.length - 1 ? `${part} /` : part}</span>
+              </Fragment>
+            ))}
+          </small>
+        </button>
+        <div id="encoder-options" hidden={!advancedOpen}>
+          {advanced.pendingNativeNotice && <p className="quality-note">{advanced.pendingNativeNotice}</p>}
+          {encoderGroups.map(([key, label, options]) => (
+            <label className="field" key={key}>{label}
+              <select disabled={locked} value={options.find(option => option.selected)?.value}
+                onChange={event => updateQuality({ [key]: options[event.target.selectedIndex].value })}>
+                {options.map(option => <option key={option.value} value={option.value} disabled={option.disabled}>
+                  {option.label}
+                </option>)}
+              </select>
+            </label>
+          ))}
+        </div>
+      </div>
       <div className="quality-readout" aria-live="polite">
         <span>
           <small>出力</small>

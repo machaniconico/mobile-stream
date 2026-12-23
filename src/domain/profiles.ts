@@ -44,7 +44,70 @@ export interface DestinationProfile {
   streamKey: string;
 }
 
-export interface QualityProfile {
+export type QualityKeyframeIntervalSec = 1 | 2 | 3 | 4;
+export type QualityVideoProfile = "baseline" | "main" | "high";
+export type QualityBitrateMode = "cbr" | "vbr";
+export type QualityAudioSampleRateHz = 44100 | 48000;
+export type QualityAudioChannels = 1 | 2;
+
+export interface QualityEncoderSettings {
+  keyframeIntervalSec: QualityKeyframeIntervalSec;
+  videoProfile: QualityVideoProfile;
+  bitrateMode: QualityBitrateMode;
+  audioSampleRateHz: QualityAudioSampleRateHz;
+  audioChannels: QualityAudioChannels;
+}
+
+
+export const defaultQualityEncoderSettings: Readonly<QualityEncoderSettings> = Object.freeze({
+  keyframeIntervalSec: 2, videoProfile: "baseline", bitrateMode: "cbr", audioSampleRateHz: 44100, audioChannels: 2
+});
+export const qualityEncoderSettingsNativeSupport: Readonly<Record<keyof QualityEncoderSettings, boolean>> = Object.freeze({
+  keyframeIntervalSec: false, videoProfile: false, bitrateMode: false, audioSampleRateHz: false, audioChannels: false
+});
+export const qualityKeyframeIntervalOptions = [1, 2, 3, 4] as const;
+export const qualityVideoProfileOptions = ["baseline", "main", "high"] as const;
+export const qualityBitrateModeOptions = ["cbr", "vbr"] as const;
+export const qualityAudioSampleRateOptions = [44100, 48000] as const;
+export const qualityAudioChannelOptions = [1, 2] as const;
+
+const encoderKeys = Object.keys(defaultQualityEncoderSettings) as (keyof QualityEncoderSettings)[];
+const encoderOptions = {
+  keyframeIntervalSec: qualityKeyframeIntervalOptions,
+  videoProfile: qualityVideoProfileOptions,
+  bitrateMode: qualityBitrateModeOptions,
+  audioSampleRateHz: qualityAudioSampleRateOptions,
+  audioChannels: qualityAudioChannelOptions
+};
+
+export function resolveQualityEncoderSettings(
+  quality: Partial<QualityProfile> | null | undefined,
+  fallback = defaultQualityEncoderSettings
+): QualityEncoderSettings {
+  const resolved = { ...fallback };
+  encoderKeys.forEach(<K extends keyof QualityEncoderSettings>(key: K) => {
+    const value = quality?.[key];
+    const options: readonly unknown[] = encoderOptions[key];
+    if (value !== undefined && options.includes(value)) resolved[key] = value as QualityEncoderSettings[K];
+  });
+  return resolved;
+}
+
+export function sparseEncoderSettings(quality: Partial<QualityProfile>) {
+  const resolved = resolveQualityEncoderSettings(quality);
+  const sparse: Partial<QualityEncoderSettings> = {};
+  encoderKeys.forEach(<K extends keyof QualityEncoderSettings>(key: K) => {
+    if (resolved[key] !== defaultQualityEncoderSettings[key]) sparse[key] = resolved[key];
+  });
+  return sparse;
+}
+
+export function getUnappliedQualityEncoderSettings(quality: Partial<QualityProfile> | null | undefined) {
+  const resolved = resolveQualityEncoderSettings(quality);
+  return encoderKeys.filter(key => !qualityEncoderSettingsNativeSupport[key] && resolved[key] !== defaultQualityEncoderSettings[key]);
+}
+
+export interface QualityProfile extends Partial<QualityEncoderSettings> {
   id: string;
   name: string;
   width: number;
@@ -54,7 +117,7 @@ export interface QualityProfile {
   audioBitrateKbps: number;
 }
 
-export type QualityResolutionId = "540p" | "720p" | "1080p";
+export type QualityResolutionId = "360p" | "480p" | "540p" | "720p" | "900p" | "1080p";
 export type QualityOrientation = "landscape" | "portrait";
 
 export interface QualityResolutionOption {
@@ -71,7 +134,7 @@ export interface QualitySettingRange {
 }
 
 export type QualitySettingsUpdate = Partial<
-  Pick<QualityProfile, "width" | "height" | "fps" | "videoBitrateKbps" | "audioBitrateKbps">
+  Pick<QualityProfile, "width" | "height" | "fps" | "videoBitrateKbps" | "audioBitrateKbps"> & QualityEncoderSettings
 >;
 
 export interface AvatarProfile {
@@ -167,6 +230,7 @@ export interface PlatformPublishingSettings {
 export interface StudioProfile {
   destination: DestinationProfile;
   quality: QualityProfile;
+  customQualityPresets: CustomQualityPreset[];
   androidPublisherMode: AndroidPublisherMode;
   avatar: AvatarProfile;
   micEffects: MicEffectsProfile;
@@ -506,12 +570,23 @@ export const qualityProfiles: QualityProfile[] = [
     fps: 60,
     videoBitrateKbps: 5500,
     audioBitrateKbps: 160
+  },
+  {
+    id: "quality-lightweight", name: "Lightweight 480p", width: 848, height: 480,
+    fps: 30, videoBitrateKbps: 1500, audioBitrateKbps: 96
+  },
+  {
+    id: "quality-ultra", name: "Ultra 1080p60", width: 1920, height: 1080,
+    fps: 60, videoBitrateKbps: 9000, audioBitrateKbps: 160
   }
 ];
 
 export const qualityResolutionOptions: QualityResolutionOption[] = [
+  { id: "360p", label: "360p", width: 640, height: 360 },
+  { id: "480p", label: "480p", width: 848, height: 480 },
   { id: "540p", label: "540p", width: 960, height: 540 },
   { id: "720p", label: "720p", width: 1280, height: 720 },
+  { id: "900p", label: "900p", width: 1600, height: 900 },
   { id: "1080p", label: "1080p", width: 1920, height: 1080 }
 ];
 
@@ -537,7 +612,7 @@ export const qualitySettingsLimits: {
   videoBitrateKbps: QualitySettingRange;
   audioBitrateKbps: QualitySettingRange;
 } = {
-  videoBitrateKbps: { min: 900, max: 12000, step: 100 },
+  videoBitrateKbps: { min: 900, max: 12000, step: 50 },
   audioBitrateKbps: { min: 64, max: 320, step: 32 }
 };
 
@@ -615,7 +690,8 @@ const createCustomQualityProfile = (
     height,
     fps,
     videoBitrateKbps,
-    audioBitrateKbps
+    audioBitrateKbps,
+    ...sparseEncoderSettings(resolveQualityEncoderSettings(update, resolveQualityEncoderSettings(fallback)))
   };
 };
 
@@ -643,14 +719,20 @@ export const matchesQualityPreset = (
   quality: QualityProfile,
   preset: QualityProfile
 ): boolean => {
-  const appliedPreset = selectQualityPresetPreservingOrientation(quality, preset);
+  return matchesCustomQualityPreset(quality, selectQualityPresetPreservingOrientation(quality, preset));
+};
+
+export const matchesCustomQualityPreset = (quality: QualityProfile, appliedPreset: CustomQualityPreset): boolean => {
+  const current = resolveQualityEncoderSettings(quality);
+  const saved = resolveQualityEncoderSettings(appliedPreset);
 
   return (
     quality.width === appliedPreset.width &&
     quality.height === appliedPreset.height &&
     quality.fps === appliedPreset.fps &&
     quality.videoBitrateKbps === appliedPreset.videoBitrateKbps &&
-    quality.audioBitrateKbps === appliedPreset.audioBitrateKbps
+    quality.audioBitrateKbps === appliedPreset.audioBitrateKbps &&
+    encoderKeys.every(key => current[key] === saved[key])
   );
 };
 
@@ -660,7 +742,8 @@ const hasCustomQualitySettings = (quality: Partial<QualityProfile>): boolean =>
   quality.height !== undefined ||
   quality.fps !== undefined ||
   quality.videoBitrateKbps !== undefined ||
-  quality.audioBitrateKbps !== undefined;
+  quality.audioBitrateKbps !== undefined ||
+  Object.keys(sparseEncoderSettings(quality)).length > 0;
 
 const finiteDimensionOrFallback = (value: unknown, fallback: number): number =>
   typeof value === "number" && Number.isFinite(value) ? value : fallback;
@@ -905,6 +988,7 @@ export const applyEmergencyBroadcastMute = (profile: StudioProfile): StudioProfi
 export const createDefaultStudioProfile = (): StudioProfile => ({
   destination: { ...defaultDestinationProfile },
   quality: qualityProfiles[0],
+  customQualityPresets: [],
   androidPublisherMode: "rootencoder",
   avatar: { ...defaultAvatarProfile },
   micEffects: { ...defaultMicEffectsProfile },
@@ -950,6 +1034,7 @@ export const normalizeStudioProfile = (profile: Partial<StudioProfile> | null | 
   return {
     destination,
     quality,
+    customQualityPresets: normalizeCustomQualityPresets(profile?.customQualityPresets),
     androidPublisherMode: normalizeAndroidPublisherMode(profile?.androidPublisherMode),
     avatar: {
       ...fallback.avatar,
@@ -1171,3 +1256,86 @@ export const stripSensitiveProfileData = (profile: StudioProfile): StudioProfile
     discordWebhookUrl: ""
   }
 });
+
+export type CustomQualityPreset = QualityProfile;
+export const customQualityPresetLimit = 8;
+export const customQualityPresetNameMaxLength = 32;
+
+export type SaveCustomQualityPresetFailure =
+  "name-empty" | "name-sensitive" | "name-duplicate" | "limit-reached";
+export type SaveCustomQualityPresetResult =
+  | { ok: true; profile: StudioProfile; preset: CustomQualityPreset }
+  | { ok: false; reason: SaveCustomQualityPresetFailure; profile: StudioProfile }; // profile は入力と同一参照
+
+export function sanitizeCustomQualityPresetName(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const clean = value.normalize("NFC")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\ud800-\udfff<>]/gu, "")
+    .replace(/\s+/gu, " ").trim();
+  return Array.from(clean).slice(0, customQualityPresetNameMaxLength).join("").trimEnd();
+}
+
+export const isCustomQualityPresetId = (value: unknown): value is string =>
+  typeof value === "string" && /^custom-preset-[a-z0-9]{1,16}-[a-z0-9]{1,8}$/.test(value);
+
+const presetNameKey = (name: string) => name.normalize("NFKC").toLowerCase();
+
+function nextPresetId(presets: CustomQualityPreset[], prefix: string) {
+  let n = 1;
+  while (presets.some(item => item.id === prefix + n.toString(36))) n++;
+  return prefix + n.toString(36);
+}
+
+export function normalizeCustomQualityPresets(value: unknown): CustomQualityPreset[] {
+  if (!Array.isArray(value)) return [];
+  const presets: CustomQualityPreset[] = [];
+  const usedIds = new Set<string>();
+  // Reserve persisted IDs before assigning recovery IDs to earlier entries.
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const name = sanitizeCustomQualityPresetName(item.name);
+    if (!name || presets.some(p => presetNameKey(p.name) === presetNameKey(name))) continue;
+    const id = isCustomQualityPresetId(item.id) && !usedIds.has(item.id) ? item.id : "";
+    if (id) usedIds.add(id);
+    presets.push({ ...createCustomQualityProfile(item, qualityProfiles[0]), id, name });
+    if (presets.length === customQualityPresetLimit) break;
+  }
+  let n = 1;
+  for (const preset of presets) {
+    if (preset.id) continue;
+    while (usedIds.has(`custom-preset-recovered-${n}`)) n++;
+    preset.id = `custom-preset-recovered-${n++}`;
+    usedIds.add(preset.id);
+  }
+  return presets;
+}
+
+export function saveCustomQualityPreset(
+  profile: StudioProfile, input: { name: unknown; overwrite?: boolean }, options?: { now?: number }
+): SaveCustomQualityPresetResult {
+  const name = sanitizeCustomQualityPresetName(input.name);
+  const key = profile.destination.streamKey.trim();
+  const presets = profile.customQualityPresets;
+  if (!name) return { ok: false, reason: "name-empty", profile };
+  if (key.length >= 4 && name.includes(key)) return { ok: false, reason: "name-sensitive", profile };
+  const existing = presets.find(p => presetNameKey(p.name) === presetNameKey(name));
+  if (existing && input.overwrite !== true) return { ok: false, reason: "name-duplicate", profile };
+  if (!existing && presets.length >= customQualityPresetLimit) return { ok: false, reason: "limit-reached", profile };
+  const now = Math.max(0, Math.round(options?.now ?? Date.now()) || 0);
+  const stamp = Number.isFinite(now) ? now.toString(36).slice(0, 16) : "0";
+  const id = existing?.id ?? nextPresetId(presets, `custom-preset-${stamp}-`);
+  const preset = { ...normalizeQualityProfile(profile.quality), id, name };
+  const customQualityPresets = existing ? presets.map(p => p === existing ? preset : p) : [...presets, preset];
+  return { ok: true, profile: { ...profile, customQualityPresets }, preset };
+}
+
+export function applyCustomQualityPreset(profile: StudioProfile, presetId: string): StudioProfile {
+  const preset = profile.customQualityPresets.find(p => p.id === presetId);
+  return preset ? { ...profile, quality: normalizeQualityProfile(preset) } : profile;
+}
+
+export function deleteCustomQualityPreset(profile: StudioProfile, presetId: string): StudioProfile {
+  const customQualityPresets = profile.customQualityPresets.filter(p => p.id !== presetId);
+  return customQualityPresets.length === profile.customQualityPresets.length ? profile : { ...profile, customQualityPresets };
+}

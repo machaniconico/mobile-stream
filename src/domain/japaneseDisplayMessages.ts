@@ -201,6 +201,11 @@ const fixedReadinessMessages: Record<string, string> = {
   "quality-twitch-24fps-validation":
     "24 fps はアプリ独自の取り込みモードで、Twitch 標準のプリセットではありません。非公開の取り込みで事前に検証してください。",
   "quality-twitch-video-bitrate": "映像ビットレートが Twitch の標準配信の目安 6000 kbps を超えています。",
+  "quality-encoder-settings-not-applied": "エンコーダーの詳細設定は保存されますが、このビルドの配信には反映されません。配信はキーフレーム間隔 2 秒、Baseline、CBR、44.1 kHz ステレオで行われます。",
+  "quality-twitch-keyframe-interval": "Twitch の目安ではキーフレーム間隔は 2 秒です。",
+  "quality-twitch-bitrate-mode": "Twitch の目安ではレート制御は CBR です。",
+  "quality-youtube-keyframe-interval": "YouTube の目安ではキーフレーム間隔は 2 秒が推奨です。",
+  "quality-youtube-bitrate-mode": "YouTube の目安ではレート制御は CBR が推奨です。",
   "quality-twitch-audio-bitrate": "音声ビットレートが Twitch の標準配信の上限 160 kbps を超えています。",
   "quality-twitch-resolution": "出力解像度が Twitch の標準配信の目安 1920x1080 を超えています。",
   "quality-twitch-portrait-single-track":
@@ -237,6 +242,11 @@ const fixedReadinessEnglish: Record<string, string> = {
   "quality-twitch-24fps-validation":
     "24 fps is an app custom-ingest mode, not a Twitch classic published preset; run a private ingest validation.",
   "quality-twitch-video-bitrate": "Twitch video bitrate exceeds the 6000 kbps classic broadcast guidance.",
+  "quality-encoder-settings-not-applied": "Advanced encoder settings are saved but not applied by this build. The stream uses 2 second keyframes, Baseline profile, CBR, and 44.1 kHz stereo audio.",
+  "quality-twitch-keyframe-interval": "Twitch guidance expects a 2 second keyframe interval.",
+  "quality-twitch-bitrate-mode": "Twitch guidance expects CBR rate control.",
+  "quality-youtube-keyframe-interval": "YouTube guidance recommends a 2 second keyframe interval.",
+  "quality-youtube-bitrate-mode": "YouTube guidance recommends CBR rate control.",
   "quality-twitch-audio-bitrate": "Twitch audio bitrate exceeds the 160 kbps classic broadcast limit.",
   "quality-twitch-resolution": "Twitch output exceeds the 1920x1080 classic broadcast guidance.",
   "quality-twitch-portrait-single-track":
@@ -1929,7 +1939,7 @@ export const localizePlatformQualityRecommendation = (
   recommendation: PlatformQualityRecommendation
 ): PlatformQualityRecommendation => {
   const localizeChange = (change: string): string => {
-    const match = /^(Resolution|Frame rate|Video bitrate|Audio bitrate): (.+) to (.+)$/.exec(change);
+    const match = /^(Resolution|Frame rate|Video bitrate|Audio bitrate|Keyframe interval|Rate control): (.+) to (.+)$/.exec(change);
     if (!match) {
       return change;
     }
@@ -1937,7 +1947,9 @@ export const localizePlatformQualityRecommendation = (
       Resolution: "解像度",
       "Frame rate": "フレームレート",
       "Video bitrate": "映像ビットレート",
-      "Audio bitrate": "音声ビットレート"
+      "Audio bitrate": "音声ビットレート",
+      "Keyframe interval": "キーフレーム間隔",
+      "Rate control": "レート制御"
     };
     return `${lookup(label, match[1] ?? "") ?? match[1]}: ${match[2]} から ${match[3]}`;
   };

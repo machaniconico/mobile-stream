@@ -1,3 +1,4 @@
+import { type QualityEncoderSettings, getUnappliedQualityEncoderSettings, resolveQualityEncoderSettings } from "./profiles";
 import {
   normalizeNativeVoicePitchEngineTelemetry,
   normalizeVoicePitchEngineFailureCount,
@@ -211,6 +212,8 @@ export interface StreamDiagnostics {
     height: number;
     fps: number;
     targetVideoBitrateKbps: number;
+    encoderSettings: QualityEncoderSettings;
+    encoderSettingsApplied: boolean;
     targetAudioBitrateKbps: number;
     estimatedUploadKbps: number;
   };
@@ -595,6 +598,8 @@ export const createStreamDiagnostics = (
       height: quality.height,
       fps: quality.fps,
       targetVideoBitrateKbps,
+      encoderSettings: resolveQualityEncoderSettings(quality),
+      encoderSettingsApplied: !getUnappliedQualityEncoderSettings(quality).length,
       targetAudioBitrateKbps,
       estimatedUploadKbps
     },
@@ -731,6 +736,7 @@ export const formatStreamDiagnosticReport = (
     `- Video bitrate: ${diagnostics.quality.targetVideoBitrateKbps} kbps`,
     `- Audio bitrate: ${diagnostics.quality.targetAudioBitrateKbps} kbps`,
     `- Upload target: ${diagnostics.quality.estimatedUploadKbps} kbps`,
+    formatEncoderSettings(diagnostics.quality),
     "",
     "Telemetry",
     `- Engine platform: ${diagnostics.telemetry.enginePlatform}`,
@@ -2887,3 +2893,7 @@ const summaryText = (status: DiagnosticStatus, checks: DiagnosticCheck[]): strin
   }
   return "Diagnostics are clean for the configured target.";
 };
+
+function formatEncoderSettings({ encoderSettings: e, encoderSettingsApplied }: StreamDiagnostics["quality"]) {
+  return `- Encoder settings: keyframe ${e.keyframeIntervalSec} s / ${e.videoProfile} / ${e.bitrateMode.toUpperCase()} / ${e.audioSampleRateHz} Hz / ${e.audioChannels} ch / native ${encoderSettingsApplied ? "applied" : "defaults in use"}`;
+}

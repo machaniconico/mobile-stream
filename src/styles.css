@@ -2489,6 +2489,141 @@ option {
   font-size: 13px;
 }
 
+.quality-custom-settings,
+.quality-advanced-settings,
+.quality-bitrate,
+.quality-readout {
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+:is(.quality-custom-settings, .quality-advanced-settings, .quality-bitrate) :is(input, button, select) {
+  min-height: 44px;
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quality-advanced-settings,
+.quality-bitrate,
+.quality-custom-presets .quality-preset-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.quality-advanced-settings > button,
+.quality-preset-row > .segmented-button {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 10px;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.quality-preset-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.quality-advanced-settings small,
+.quality-preset-row small {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* 詳細設定トグル: 開閉サインは 1 行目の右端、要約は下段 */
+.quality-advanced-settings > button > small {
+  order: 1;
+}
+
+.quality-advanced-settings > button > small > span {
+  white-space: nowrap;
+}
+
+.quality-advanced-settings > button::after {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 8px;
+  height: 8px;
+  margin: 0 4px 0 auto;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.quality-advanced-settings > button[aria-expanded="true"]::after {
+  transform: rotate(225deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quality-advanced-settings > button::after {
+    transition: none;
+  }
+}
+
+/* カスタムプリセット: 選択中だけを強調し、削除は副操作にする */
+.quality-custom-presets .quality-preset-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.quality-preset-row > .segmented-button:not([aria-pressed="true"]) {
+  border-color: var(--line);
+  background: transparent;
+}
+
+.quality-preset-row > .secondary-action {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.quality-preset-actions {
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+
+/* 空のときもライブリージョンは残し、レイアウトからは外す */
+#preset-error:empty {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+#preset-error:not(:empty) {
+  display: block;
+  border-left: 3px solid var(--bad-ink);
+  border-radius: var(--r-ctl);
+  padding: 8px 10px;
+  color: var(--bad-ink);
+  background: var(--bad-bg);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.quality-note,
+.quality-bitrate small {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .quality-custom-settings {
   display: grid;
   gap: 8px;
@@ -2530,8 +2665,14 @@ option {
   gap: 8px;
 }
 
+.quality-custom-grid > :is(.quality-range-field, .quality-bitrate) {
+  grid-column: 1 / -1;
+}
+
 .quality-range-field span {
   display: flex;
+  flex-wrap: wrap;
+  white-space: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;

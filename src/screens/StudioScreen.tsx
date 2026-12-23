@@ -1,3 +1,4 @@
+import type { LiveBitrateProps } from "../domain/qualitySettingsEditor";
 import {
   ChevronDown,
   Activity,
@@ -189,7 +190,7 @@ import type { LayeredRigPackageFile } from "../domain/layeredRigPackageWriter";
 import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
-interface StudioScreenProps {
+interface StudioScreenProps extends LiveBitrateProps {
   scene: SceneDocument;
   scenes: SceneDocument[];
   activeSceneId: string;
@@ -760,6 +761,7 @@ export const StudioScreen = ({
   onSceneCreate,
   onSceneDuplicate,
   onSceneTransitionChange,
+  liveVideoBitrate, liveBitrateError, onLiveVideoBitrateApply,
   onProfileChange,
   onSelectSource,
   onMicLevelChange,
@@ -3199,6 +3201,10 @@ export const StudioScreen = ({
             publicLaunchChecklist={publicLaunchChecklist}
             platformChatOAuthCredentials={platformChatOAuthCredentials}
             locked={setupLocked}
+            isLive={isLive}
+            liveVideoBitrate={liveVideoBitrate}
+            liveBitrateError={liveBitrateError}
+            onLiveVideoBitrateApply={onLiveVideoBitrateApply}
             platformPublishingStatus={platformPublishingStatus}
             platformApiOperationLabel={platformApiOperationLabel}
             streamAnnouncementAutoPostStatus={streamAnnouncementAutoPostStatus}

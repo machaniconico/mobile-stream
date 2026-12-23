@@ -1,3 +1,4 @@
+import { getUnappliedQualityEncoderSettings } from "./profiles";
 import type { ChatOverlaySource, SceneDocument, TextSource } from "./scene";
 import type { StudioProfile, StreamProtocol } from "./profiles";
 import { normalizeStudioProfile } from "./profiles";
@@ -298,6 +299,12 @@ const validateQuality = (profile: StudioProfile): ReadinessIssue[] => {
     )
   );
 
+  if (getUnappliedQualityEncoderSettings(profile.quality).length) {
+    issues.push({
+      code: "quality-encoder-settings-not-applied", severity: "warning", field: "quality",
+      message: "Advanced encoder settings are saved but not applied by this build. The stream uses 2 second keyframes, Baseline profile, CBR, and 44.1 kHz stereo audio."
+    });
+  }
   return issues;
 };
 

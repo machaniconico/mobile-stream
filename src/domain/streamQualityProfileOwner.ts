@@ -1,4 +1,4 @@
-import type { DestinationProfile, QualityProfile, StudioProfile } from "./profiles";
+import { matchesCustomQualityPreset, type DestinationProfile, type StudioProfile } from "./profiles";
 import { applyStreamQualityAdvisorTarget } from "./streamQualityAdvisor";
 import type { StreamQualityAutomationDecision } from "./streamQualityAutomation";
 
@@ -27,9 +27,7 @@ type QualityProfileOwnerAction =
   | { type: "begin-session"; operatorRevision: number }
   | ({ type: "apply-deferred" } & QualityProfileWriteReceipt);
 
-const sameQuality = (a: QualityProfile, b: QualityProfile): boolean =>
-  a.width === b.width && a.height === b.height && a.fps === b.fps &&
-  a.videoBitrateKbps === b.videoBitrateKbps && a.audioBitrateKbps === b.audioBitrateKbps;
+const sameQuality = matchesCustomQualityPreset;
 
 const sameDestination = (a: DestinationProfile, b: DestinationProfile): boolean =>
   a.platform === b.platform && a.presetId === b.presetId && a.protocol === b.protocol &&
