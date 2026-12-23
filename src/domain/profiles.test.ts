@@ -79,13 +79,16 @@ describe("studio profiles", () => {
 
   it("exposes the supported custom quality resolutions, frame rates, and bitrate limits", () => {
     expect(qualityResolutionOptions).toEqual([
+      { id: "360p", label: "360p", width: 640, height: 360 },
+      { id: "480p", label: "480p", width: 848, height: 480 },
       { id: "540p", label: "540p", width: 960, height: 540 },
       { id: "720p", label: "720p", width: 1280, height: 720 },
+      { id: "900p", label: "900p", width: 1600, height: 900 },
       { id: "1080p", label: "1080p", width: 1920, height: 1080 }
     ]);
     expect(qualityFrameRateOptions).toEqual([24, 25, 30, 50, 60]);
     expect(qualitySettingsLimits).toEqual({
-      videoBitrateKbps: { min: 900, max: 12000, step: 100 },
+      videoBitrateKbps: { min: 900, max: 12000, step: 50 },
       audioBitrateKbps: { min: 64, max: 320, step: 32 }
     });
   });
@@ -102,8 +105,11 @@ describe("studio profiles", () => {
 
     expect(landscapeOptions).toEqual(qualityResolutionOptions);
     expect(portraitOptions).toEqual([
+      { id: "360p", label: "360p", width: 360, height: 640 },
+      { id: "480p", label: "480p", width: 480, height: 848 },
       { id: "540p", label: "540p", width: 540, height: 960 },
       { id: "720p", label: "720p", width: 720, height: 1280 },
+      { id: "900p", label: "900p", width: 900, height: 1600 },
       { id: "1080p", label: "1080p", width: 1080, height: 1920 }
     ]);
     expect(landscapeOptions).not.toBe(qualityResolutionOptions);
@@ -113,16 +119,16 @@ describe("studio profiles", () => {
     portraitOptions[0].height = 1;
 
     expect(qualityResolutionOptions[0]).toEqual({
-      id: "540p",
-      label: "540p",
-      width: 960,
-      height: 540
+      id: "360p",
+      label: "360p",
+      width: 640,
+      height: 360
     });
     expect(getQualityResolutionOptions("portrait")[0]).toEqual({
-      id: "540p",
-      label: "540p",
-      width: 540,
-      height: 960
+      id: "360p",
+      label: "360p",
+      width: 360,
+      height: 640
     });
   });
 

@@ -1,5 +1,5 @@
 import {
-  getQualityOrientation,
+  getQualityOrientation, resolveQualityEncoderSettings, sparseEncoderSettings,
   type QualityFps,
   type QualityOrientation,
   type QualityProfile,
@@ -92,6 +92,7 @@ export const createPlatformQualityRecommendation = (
   const fpsTier = qualityFpsTierFor(profile.quality.fps);
   const requiresTwitch24Validation = platform === "twitch" && profile.quality.fps === 24;
   const target: QualityProfile = {
+    ...sparseEncoderSettings({ ...profile.quality, keyframeIntervalSec: 2, bitrateMode: "cbr" }),
     id: guidance.targetId,
     name: `${guidance.platformLabel} ${resolution.shortEdge}p${profile.quality.fps}${
       resolution.orientation === "portrait" ? " Portrait" : ""
@@ -149,8 +150,9 @@ export const createPlatformQualitySafetyIssues = (profile: StudioProfile): Platf
   const shortEdge = Math.min(quality.width, quality.height);
   const exceeds1080p = longEdge > 1920 || shortEdge > 1080;
 
+  const issues: PlatformQualitySafetyIssue[] = [];
+  const encoder = resolveQualityEncoderSettings(quality);
   if (platform === "twitch") {
-    const issues: PlatformQualitySafetyIssue[] = [];
 
     if (quality.fps === 24) {
       issues.push({
@@ -194,20 +196,30 @@ export const createPlatformQualitySafetyIssues = (profile: StudioProfile): Platf
       });
     }
 
-    return issues;
   }
 
   if (platform === "youtube-live" && exceeds1080p) {
-    return [
+    issues.push(
       {
         code: "quality-youtube-mobile-resolution",
         severity: "warning",
         message: "YouTube output exceeds the app-tested mobile H.264 range of 1920x1080."
       }
-    ];
+    );
   }
-
-  return [];
+  if (platform === "twitch" && encoder.keyframeIntervalSec !== 2) {
+    issues.push({ code: "quality-twitch-keyframe-interval", severity: "warning", message: "Twitch guidance expects a 2 second keyframe interval." });
+  }
+  if (platform === "twitch" && encoder.bitrateMode === "vbr") {
+    issues.push({ code: "quality-twitch-bitrate-mode", severity: "warning", message: "Twitch guidance expects CBR rate control." });
+  }
+  if (platform === "youtube-live" && encoder.keyframeIntervalSec > 2) {
+    issues.push({ code: "quality-youtube-keyframe-interval", severity: "warning", message: "YouTube guidance recommends a 2 second keyframe interval." });
+  }
+  if (platform === "youtube-live" && encoder.bitrateMode === "vbr") {
+    issues.push({ code: "quality-youtube-bitrate-mode", severity: "warning", message: "YouTube guidance recommends CBR rate control." });
+  }
+  return issues;
 };
 
 const resolutionTargetForQuality = (
@@ -256,5 +268,8 @@ const describeQualityChanges = (current: QualityProfile, target: QualityProfile)
     changes.push(`Audio bitrate: ${current.audioBitrateKbps} kbps to ${target.audioBitrateKbps} kbps`);
   }
 
+  const encoder = resolveQualityEncoderSettings(current);
+  if (encoder.keyframeIntervalSec !== 2) changes.push(`Keyframe interval: ${encoder.keyframeIntervalSec} s to 2 s`);
+  if (encoder.bitrateMode === "vbr") changes.push("Rate control: VBR to CBR");
   return changes;
 };

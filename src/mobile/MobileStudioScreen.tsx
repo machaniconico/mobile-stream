@@ -1,3 +1,11 @@
+import {
+  type LiveBitrateProps, createQualityEditorModel, parseVideoBitrateInput, customQualityPresetErrorMessage,
+  QUALITY_EDITOR_MIN_TOUCH_SIZE, stepVideoBitrateKbps
+} from "../domain/qualitySettingsEditor";
+import {
+  type SaveCustomQualityPresetFailure, customQualityPresetNameMaxLength,
+  saveCustomQualityPreset, applyCustomQualityPreset, deleteCustomQualityPreset
+} from "../domain/profiles";
 import { AccessibilityInfo, Alert, BackHandler, Image, Platform, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View, useWindowDimensions, type LayoutChangeEvent } from "react-native";
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentRef, type ReactNode, type Ref } from "react";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -251,7 +259,7 @@ import { isMobileVoicePitchSignalsmithEnabled } from "./voicePitchEngineNative";
 import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
 import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
-interface MobileStudioScreenProps {
+interface MobileStudioScreenProps extends LiveBitrateProps {
   scene: SceneDocument;
   scenes: SceneDocument[];
   activeSceneId: string;
@@ -662,6 +670,7 @@ export const MobileStudioScreen = ({
   onSceneCreate,
   onSceneDuplicate,
   onSceneTransitionChange,
+  liveVideoBitrate = { allowed: false, reason: "not-live" }, liveBitrateError, onLiveVideoBitrateApply,
   onProfileChange,
   onSelectSource: selectSourceInParent,
   onMicLevelChange,
@@ -1357,6 +1366,73 @@ export const MobileStudioScreen = ({
     }
     onProfileChange(applyCustomQualitySettings(profile, update));
   };
+  const qualityEditor = createQualityEditorModel({
+    profile, isLive, liveVideoBitrate, setupLocked: setupLocked
+  });
+  const { advanced, customPresets, videoBitrate, lockNote } = qualityEditor;
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(advanced.expandedByDefault);
+  const [presetName, setPresetName] = useState("");
+  const [presetFailure, setPresetFailure] = useState<SaveCustomQualityPresetFailure | null>(null);
+  const [deletingPreset, setDeletingPreset] = useState<string | null>(null);
+  const [bitrateDraft, setBitrateDraft] = useState<string | null>(null);
+  const [bitrateFeedback, setBitrateFeedback] = useState<ReturnType<typeof parseVideoBitrateInput> | null>(null);
+  const bitrateText = bitrateDraft ?? String(videoBitrate.value);
+  const bitrateLocked = qualityEditor.lock.videoBitrate !== "editable" && qualityEditor.lock.videoBitrate !== "live-adjustable";
+  const bitrateMessage = bitrateFeedback?.status === "invalid" ? bitrateFeedback.message
+    : isLive && liveBitrateError
+    ? `適用に失敗しました。現在の設定を維持します。 ${redactDisplayText(liveBitrateError)}`
+    : bitrateFeedback?.message;
+  useEffect(() => {
+    setBitrateDraft(null);
+    setBitrateFeedback(null);
+    setDeletingPreset(null);
+  }, [isLive]);
+  useEffect(() => {
+    setBitrateDraft(null);
+    setBitrateFeedback(previous => previous?.value === videoBitrate.value ? previous : null);
+  }, [videoBitrate.value]);
+  const acceptBitrate = (value: number) => {
+    if (bitrateLocked) return;
+    if (isLive) setBitrateDraft(String(value));
+    else {
+      setBitrateDraft(null);
+      if (value !== videoBitrate.value) updateQuality({ videoBitrateKbps: value });
+    }
+  };
+  const finishBitrate = () => {
+    if (bitrateLocked || bitrateDraft === null) return;
+    const parsed = parseVideoBitrateInput(bitrateText, videoBitrate.value);
+    setBitrateFeedback(parsed);
+    if (parsed.status === "invalid") return;
+    acceptBitrate(parsed.value);
+  };
+  const applyLiveBitrate = () => {
+    if (qualityEditor.lock.videoBitrate !== "live-adjustable") return;
+    const parsed = parseVideoBitrateInput(bitrateText, videoBitrate.value);
+    if (parsed.status === "invalid" || parsed.status === "empty") {
+      setBitrateFeedback(parsed);
+      return;
+    }
+    onLiveVideoBitrateApply(parsed.value);
+  };
+  const editPresetName = (text: string) => {
+    setPresetName(Array.from(text).slice(0, customQualityPresetNameMaxLength).join(""));
+    setPresetFailure(null);
+  };
+  const savePreset = () => {
+    if (qualityEditor.lock.settings !== "editable") return;
+    const result = saveCustomQualityPreset(profile, { name: presetName, overwrite: presetFailure === "name-duplicate" });
+    if (!result.ok) return setPresetFailure(result.reason);
+    onProfileChange(result.profile);
+    editPresetName("");
+  };
+  const encoderGroups = [
+    ["keyframeIntervalSec", "キーフレーム間隔", advanced.keyframeInterval],
+    ["videoProfile", "映像プロファイル", advanced.videoProfile],
+    ["bitrateMode", "レート制御", advanced.bitrateMode],
+    ["audioSampleRateHz", "音声サンプルレート", advanced.audioSampleRate],
+    ["audioChannels", "音声チャンネル", advanced.audioChannels]
+  ] as const;
   const updateQualityOrientation = (orientation: QualityOrientation) => {
     if (setupLocked) {
       return;
@@ -3990,6 +4066,44 @@ export const MobileStudioScreen = ({
             })}
           </ScrollView>
 
+          {lockNote && <Text style={styles.mutedText}>{lockNote}</Text>}
+          <View style={styles.qualityEditor}>
+            <Text style={styles.qualityEditorTitle}>カスタムプリセット {customPresets.count} / {customPresets.limit}</Text>
+            {customPresets.items.map(item => (
+              <View key={item.id}>
+                <Pressable accessibilityRole="button" accessibilityLabel={item.accessibilityLabel}
+                  accessibilityState={{ selected: item.selected, disabled: setupLocked }} disabled={setupLocked}
+                  style={({ pressed }) => [styles.qualityOption, item.selected && styles.qualityOptionActive,
+                    setupLocked && styles.disabledButton, pressed && styles.pressed]}
+                  onPress={() => onProfileChange(applyCustomQualityPreset(profile, item.id))}>
+                  <Text style={styles.qualityOptionText}>{item.name}</Text>
+                  <Text style={styles.qualityOptionMeta}>{item.summary}</Text>
+                </Pressable>
+                <View style={styles.qualityOptionRow}>
+                  {deletingPreset === item.id ? <>
+                    <ActionButton label="削除する" variant="danger" disabled={setupLocked} onPress={() => {
+                      onProfileChange(deleteCustomQualityPreset(profile, item.id));
+                      setDeletingPreset(null);
+                      setPresetFailure(null);
+                    }} />
+                    <ActionButton label="キャンセル" disabled={setupLocked} onPress={() => setDeletingPreset(null)} />
+                  </> : <ActionButton label="削除" accessibilityHint={item.name} disabled={setupLocked}
+                    onPress={() => setDeletingPreset(item.id)} />}
+                </View>
+              </View>
+            ))}
+            <Label text="プリセット名" />
+            <TextInput style={styles.input} accessibilityLabel="プリセット名" editable={!setupLocked}
+              autoCorrect={false} value={presetName} onChangeText={editPresetName} />
+            <View style={styles.qualityOptionRow}>
+              <ActionButton label={presetFailure === "name-duplicate" ? "上書き保存" : "現在の設定を保存"}
+                disabled={setupLocked} onPress={savePreset} />
+            </View>
+            {presetFailure && <Text accessibilityRole="alert" style={styles.mutedText}>
+              {customQualityPresetErrorMessage(presetFailure)}
+            </Text>}
+          </View>
+
           <View style={styles.qualityEditor} accessibilityLabel="カスタム画質設定">
             <View style={styles.qualityEditorHeader}>
               <Text style={styles.qualityEditorTitle}>カスタム画質</Text>
@@ -4082,13 +4196,25 @@ export const MobileStudioScreen = ({
 
             <NumberStepper
               label="映像ビットレート (kbps)"
-              value={profile.quality.videoBitrateKbps}
-              min={qualitySettingsLimits.videoBitrateKbps.min}
-              max={qualitySettingsLimits.videoBitrateKbps.max}
-              step={qualitySettingsLimits.videoBitrateKbps.step}
-              disabled={setupLocked}
-              onChange={(videoBitrateKbps) => updateQuality({ videoBitrateKbps })}
+              value={parseVideoBitrateInput(bitrateText, videoBitrate.value).value}
+              min={videoBitrate.min}
+              max={videoBitrate.max}
+              step={videoBitrate.step}
+              stepValue={stepVideoBitrateKbps}
+              disabled={bitrateLocked}
+              onChange={value => { setBitrateFeedback(null); acceptBitrate(value); }}
             />
+            <TextInput style={[styles.input, styles.qualityNumericInput, bitrateLocked && styles.disabledButton]}
+              keyboardType="number-pad" accessibilityLabel="映像ビットレート (kbps)"
+              accessibilityHint={bitrateMessage ?? videoBitrate.liveNote ?? undefined}
+              editable={!bitrateLocked} value={bitrateText} returnKeyType="done"
+              onChangeText={text => { setBitrateDraft(text); setBitrateFeedback(null); }}
+              onEndEditing={finishBitrate} />
+            {bitrateMessage && <Text accessibilityRole="alert" style={styles.mutedText}>{bitrateMessage}</Text>}
+            {videoBitrate.liveNote && <Text style={styles.mutedText}>{videoBitrate.liveNote}</Text>}
+            {isLive && <View style={styles.qualityOptionRow}>
+              <ActionButton label="適用" disabled={bitrateLocked} onPress={applyLiveBitrate} />
+            </View>}
             <NumberStepper
               label="音声ビットレート (kbps)"
               value={profile.quality.audioBitrateKbps}
@@ -4099,6 +4225,33 @@ export const MobileStudioScreen = ({
               onChange={(audioBitrateKbps) => updateQuality({ audioBitrateKbps })}
             />
 
+            <Pressable accessibilityRole="button" accessibilityState={{ expanded: advancedOpen }}
+              style={({ pressed }) => [styles.qualityOption, pressed && styles.pressed]}
+              onPress={() => setAdvancedOpen(!advancedOpen)}>
+              <View style={styles.qualityOptionRow}>
+                <Text style={styles.qualityOptionText}>詳細設定 {advancedOpen ? "閉じる" : "開く"}</Text>
+                {advanced.customized && <Text style={styles.qualityModeBadge}>変更 {advanced.customizedCount} 件</Text>}
+              </View>
+              <Text style={styles.qualityOptionMeta}>{advanced.summary}</Text>
+            </Pressable>
+            {advancedOpen && <>
+              {advanced.pendingNativeNotice && <Text style={styles.mutedText}>{advanced.pendingNativeNotice}</Text>}
+              {encoderGroups.map(([key, label, options]) => (
+                <View key={key}>
+                  <Label text={label} />
+                  <View style={styles.qualityOptionRow} accessibilityRole="radiogroup" accessibilityLabel={label}>
+                    {options.map(({ value, selected, disabled, label: optionLabel }) => (
+                      <Pressable key={value} accessibilityRole="radio" accessibilityState={{ selected, disabled }}
+                        disabled={disabled} onPress={() => updateQuality({ [key]: value })}
+                        style={({ pressed }) => [styles.qualityOption, selected && styles.qualityOptionActive,
+                          disabled && styles.disabledButton, pressed && styles.pressed]}>
+                        <Text style={[styles.qualityOptionText, selected && styles.qualityOptionTextActive]}>{optionLabel}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              ))}
+            </>}
             <View style={styles.qualitySummaryRow}>
               <View style={styles.qualitySummaryMetric}>
                 <Text style={styles.qualitySummaryLabel}>目標</Text>
@@ -6042,6 +6195,7 @@ const Stepper = ({
 };
 
 const NumberStepper = ({
+  stepValue,
   label,
   value,
   min,
@@ -6055,6 +6209,7 @@ const NumberStepper = ({
   min: number;
   max: number;
   step: number;
+  stepValue?(value: number, direction: 1 | -1): number;
   disabled?: boolean;
   onChange(value: number): void;
 }) => {
@@ -6062,7 +6217,7 @@ const NumberStepper = ({
     if (disabled) {
       return;
     }
-    const next = Math.max(min, Math.min(max, Number((value + delta).toFixed(2))));
+    const next = stepValue ? stepValue(value, delta > 0 ? 1 : -1) : Math.max(min, Math.min(max, Number((value + delta).toFixed(2))));
     onChange(next);
   };
   return (
@@ -8133,6 +8288,11 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontVariant: ["tabular-nums"]
   },
+  qualityNumericInput: {
+    minHeight: QUALITY_EDITOR_MIN_TOUCH_SIZE,
+    minWidth: QUALITY_EDITOR_MIN_TOUCH_SIZE,
+    fontVariant: ["tabular-nums"]
+  },
   qualityEditor: {
     gap: 8,
     marginTop: 4,
@@ -8148,11 +8308,13 @@ const styles = StyleSheet.create({
     gap: 8
   },
   qualityEditorTitle: {
+    fontVariant: ["tabular-nums"],
     color: "#f8fafc",
     fontSize: 13,
     fontWeight: "900"
   },
   qualityModeBadge: {
+    fontVariant: ["tabular-nums"],
     borderWidth: 1,
     borderColor: "#2b3042",
     borderRadius: 999,

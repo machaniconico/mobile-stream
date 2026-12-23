@@ -1,3 +1,4 @@
+import { canChangeVideoBitrateLive, createLiveVideoBitrateProfile } from "../domain/qualitySettingsEditor";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAvatarRuntimeStateFromScene, setExpression, tickAutoBlink, type AvatarExpression } from "../domain/avatar";
 import {
@@ -252,6 +253,12 @@ export const App = () => {
   const [streamAnnouncementPromptNonce, setStreamAnnouncementPromptNonce] = useState(0);
   const [streamAnnouncementAutoPostStatus, setStreamAnnouncementAutoPostStatus] = useState("");
   const operationInFlight = useRef(false);
+  const qualityWriteInFlight = useRef(false);
+  const [qualityWriter, setQualityWriter] = useState<"manual" | "automatic" | null>(null);
+  const updatePending = qualityWriter !== null;
+  const manualQualityPending = qualityWriter === "manual";
+  const [liveBitrateError, setLiveBitrateError] = useState<string | null>(null);
+  useEffect(() => { setLiveBitrateError(null); }, [snapshot.state.status, profile.quality]);
   const latestAvatarRigTickets = useRef(new Map<string, object>());
   const activeReconnect = useRef<{ controller: AbortController; operation: Promise<void> } | null>(null);
   const pendingSceneTransitionRef = useRef<NativeSceneTransitionRequest | null>(null);
@@ -1112,7 +1119,7 @@ export const App = () => {
         elapsedSeconds: snapshot.health.elapsedSeconds,
         allowDeferredTarget: qualitySessionOwner?.operatorRevision === operatorRevision &&
           (snapshot.state.status === "live" || snapshot.state.status === "reconnecting"),
-        canApplyLiveTarget: canApplyStreamQualityAdvisorTargetLive(
+        canApplyLiveTarget: !manualQualityPending && canApplyStreamQualityAdvisorTargetLive(
           profile,
           qualityAutomationDiagnostics.qualityAdvisor.suggestedTarget,
           { videoBitrate: true, audioBitrate: true, fps: true }
@@ -1130,6 +1137,7 @@ export const App = () => {
       profile,
       operatorRevision,
       qualitySessionOwner,
+      manualQualityPending,
       qualityAutomationDiagnostics.qualityAdvisor,
       snapshot.health.elapsedSeconds,
       snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner,
@@ -1147,6 +1155,49 @@ export const App = () => {
     reconnectStream,
     onRecoveryDecision: recordRecoveryDecision
   });
+  const liveVideoBitrate = canChangeVideoBitrateLive({
+    streamStatus: snapshot.state.status,
+    operationInFlight: operationStatus?.kind === "pending",
+    bitrateControlOwner: snapshot.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner,
+    updatePending
+  });
+  const markQualityWriter = (writer: typeof qualityWriter) => {
+    qualityWriteInFlight.current = writer !== null;
+    setQualityWriter(writer);
+  };
+  const onLiveVideoBitrateApply = async (kbps: number) => {
+    const latest = engine.getSnapshot();
+    if (!liveVideoBitrate.allowed || !canChangeVideoBitrateLive({
+      streamStatus: latest.state.status,
+      operationInFlight: operationInFlight.current,
+      bitrateControlOwner: latest.nativeRuntime?.publisher.bitrateAdaptation?.controlOwner,
+      updatePending: qualityWriteInFlight.current
+    }).allowed) return;
+    const requestedFrom = profile;
+    const next = createLiveVideoBitrateProfile(requestedFrom, kbps);
+    setLiveBitrateError(null);
+    if (next === requestedFrom) return;
+    markQualityWriter("manual");
+    try {
+      await withNativeControlDeadline(() => engine.updateQuality(next), { kind: "quality-update" });
+      setProfile(current => commitAppliedLiveQuality(current, requestedFrom, next.quality));
+    } catch (error) {
+      const reason = errorToSafeMessage(error, "Live video bitrate update failed.");
+      setLiveBitrateError(reason);
+      recordStreamSessionEvent(createStreamQualityAutomationEvent({
+        ...qualityAutomationDecision,
+        command: "alert",
+        key: `live-video-bitrate-failed:${Date.now()}`,
+        severity: "fail",
+        title: "Live video bitrate update failed",
+        summary: "The live video bitrate was not updated.",
+        reason,
+        action: "Check the stream status before retrying."
+      }));
+    } finally {
+      markQualityWriter(null);
+    }
+  };
   const qualityAutomationPresentation = useStreamQualityAutomation({
     decision: qualityAutomationDecision,
     decisionOwner: qualityDecisionOwner,
@@ -1156,8 +1207,10 @@ export const App = () => {
     streamStatus: snapshot.state.status,
     onDecision: (decision) => recordStreamSessionEvent(createStreamQualityAutomationEvent(decision)),
     onApplyLiveTarget: (target) => {
+      if (qualityWriteInFlight.current) return;
+      markQualityWriter("automatic");
       const nextProfile = applyStreamQualityAdvisorTarget(profile, target);
-      void engine.updateQuality(nextProfile)
+      void withNativeControlDeadline(() => engine.updateQuality(nextProfile), { kind: "quality-update" })
         .then(() => commitLiveQuality((current) => commitAppliedLiveQuality(current, profile, nextProfile.quality)))
         .catch((error) => {
           const safeMessage = errorToSafeMessage(error, "Live quality update failed.");
@@ -1173,7 +1226,7 @@ export const App = () => {
               action: "Keep the current stream stable; stop and restart with the safer quality target if instability continues."
             })
           );
-        });
+        }).finally(() => markQualityWriter(null));
     },
     onApplyNextTarget: commitDeferredQuality
   });
@@ -1602,6 +1655,9 @@ export const App = () => {
         onSceneCreate={createScene}
         onSceneDuplicate={duplicateScene}
         onSceneTransitionChange={updateSceneTransitionSettings}
+        liveVideoBitrate={liveVideoBitrate}
+        liveBitrateError={liveBitrateError}
+        onLiveVideoBitrateApply={onLiveVideoBitrateApply}
         onProfileChange={setProfile}
         onSelectSource={setSelectedSourceId}
         onMicLevelChange={updateMicLevel}
