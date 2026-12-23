@@ -196,4 +196,12 @@ describe("iOS native device capabilities wiring", () => {
     ).toHaveLength(1);
     expect(occurrences(project, "LiveCasterDeviceCapabilities.swift in Sources")).toBe(2);
   });
+
+  it("IWD-05 exports the initial diagnosis latch and places it before inspectEncoder", () => {
+    expect(externSource()).toContain("RCT_EXTERN_METHOD(claimInitialQualityDiagnosis:");
+    const bridge = bridgeSource();
+    const claim = bridge.indexOf("func claimInitialQualityDiagnosis(");
+    expect(claim).toBeGreaterThanOrEqual(0);
+    expect(bridge.indexOf("func inspectEncoder(")).toBeGreaterThan(claim);
+  });
 });

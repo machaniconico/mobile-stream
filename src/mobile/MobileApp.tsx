@@ -1,4 +1,6 @@
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
+import { shouldRunInitialDeviceQualityDiagnosis } from "../native/initialDeviceQualityDiagnosis";
+import { claimInitialQualityDiagnosis } from "./initialQualityDiagnosisLatch";
 import { canChangeVideoBitrateLive, createLiveVideoBitrateProfile } from "../domain/qualitySettingsEditor";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Alert, DeviceEventEmitter, Linking, NativeModules, Platform } from "react-native";
@@ -261,7 +263,7 @@ import {
 import {
   clearSecureOAuthCredential,
   loadSecureOAuthCredentials,
-  loadSecureProfile,
+  loadSecureProfileState,
   saveSecureOAuthCredentials,
   saveSecureProfile
 } from "./secureProfileStore";
@@ -1230,20 +1232,38 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     return () => clearTimeout(timeout);
   }, [sceneTransitionPreview]);
 
+  const initialProfileLoad = useRef<ReturnType<typeof loadSecureProfileState> | null>(null);
+  const e2eRequested = useRef(false);
+  useEffect(() => {
+    if (!__DEV__ || Platform.OS !== "android") return;
+    const subscription = DeviceEventEmitter.addListener("LiveCasterE2ePublish", (request: object) => {
+      e2eRequested.current = true;
+      setE2ePublishRequest(request);
+    });
+    NativeModules.LiveCasterNative?.registerE2ePublishListener?.();
+    return () => subscription.remove();
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
-    void loadSecureProfile()
-      .catch(() => null)
-      .then((storedProfile) => {
-        if (!cancelled && storedProfile) {
-          setProfile(storedProfile);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setProfileLoaded(true);
-        }
+    initialProfileLoad.current ??= loadSecureProfileState();
+    void initialProfileLoad.current.then(async (stored) => {
+      if (cancelled) return;
+      initialProfileLoad.current = null;
+      if (stored.status === "loaded") setProfile(stored.profile);
+      setProfileLoaded(true);
+
+      if (__DEV__ && Platform.OS === "android" && stored.status === "absent" && !e2eRequested.current) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        if (cancelled) return;
+      }
+      const allowed = await shouldRunInitialDeviceQualityDiagnosis({
+        storedProfileState: stored.status === "loaded" ? "present" : stored.status,
+        e2eActive: e2eRequested.current || e2eProfileActive.current || pendingE2ePublishProfile.current !== null,
+        claim: claimInitialQualityDiagnosis
       });
+      if (!cancelled && allowed && !e2eRequested.current) void diagnosis.run("initial");
+    });
     return () => {
       cancelled = true;
     };
@@ -1722,15 +1742,6 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       }
     }
   };
-
-  useEffect(() => {
-    if (!__DEV__ || Platform.OS !== "android") return;
-    const subscription = DeviceEventEmitter.addListener("LiveCasterE2ePublish", (request: object) => {
-      setE2ePublishRequest(request);
-    });
-    NativeModules.LiveCasterNative?.registerE2ePublishListener?.();
-    return () => subscription.remove();
-  }, []);
 
   useEffect(() => {
     if (!__DEV__ || !profileLoaded || engine.getSnapshot().platform !== "android") return;

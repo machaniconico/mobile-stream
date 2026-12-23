@@ -1764,6 +1764,21 @@ final class LiveCasterNative: RCTEventEmitter {
         resolve(sample)
     }
 
+    @objc(claimInitialQualityDiagnosis:rejecter:)
+    func claimInitialQualityDiagnosis(
+        _ resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: RCTPromiseRejectBlock
+    ) {
+        let defaults = UserDefaults.standard
+        let key = "mobileLiveCaster.initialQualityDiagnosisClaimed"
+        guard !defaults.bool(forKey: key) else {
+            resolve(false)
+            return
+        }
+        defaults.set(true, forKey: key)
+        resolve(defaults.bool(forKey: key))
+    }
+
     @objc(inspectEncoder:resolver:rejecter:)
     func inspectEncoder(
         _ profileJSON: String,

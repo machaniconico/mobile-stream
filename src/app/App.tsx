@@ -1,5 +1,6 @@
 import { collectWebDeviceCapabilities } from "./webDeviceCapabilities";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
+import { shouldRunInitialDeviceQualityDiagnosis } from "../native/initialDeviceQualityDiagnosis";
 import { canChangeVideoBitrateLive, createLiveVideoBitrateProfile } from "../domain/qualitySettingsEditor";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAvatarRuntimeStateFromScene, setExpression, tickAutoBlink, type AvatarExpression } from "../domain/avatar";
@@ -196,7 +197,9 @@ import { useStreamSessionSummaries } from "../native/useStreamSessionSummaries";
 import {
   clearStreamSessionSummaries,
   clearStreamValidationRuns,
+  claimInitialQualityDiagnosis,
   loadProfile,
+  readStoredProfileState,
   loadSceneCollection,
   loadStreamSessionSummaries,
   loadStreamValidationRuns,
@@ -220,6 +223,7 @@ const isAvatarSource = (source: SceneDocument["sources"][number]): source is PNG
   source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm";
 
 export const App = () => {
+  const [storedProfileState] = useState(() => readStoredProfileState());
   const engine = useMemo(() => new MockLiveCaster(), []);
   const platformApiOperationGate = useMemo(() => createPlatformApiOperationGate(), []);
   const chatSpeechEngine = useMemo(() => new WebChatSpeechEngine(), []);
@@ -262,6 +266,20 @@ export const App = () => {
     inspect: candidate => engine.inspectEncoder(candidate),
     canContinue: () => engine.getSnapshot().state.status === "idle" && !operationInFlight.current
   });
+  const initialGate = useRef<Promise<boolean> | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    // StrictMode replays the effect. Reuse the claim and let only the live effect start the probe.
+    initialGate.current ??= shouldRunInitialDeviceQualityDiagnosis({
+      storedProfileState,
+      e2eActive: false,
+      claim: claimInitialQualityDiagnosis
+    });
+    void initialGate.current.then((allowed) => {
+      if (!cancelled && allowed) void diagnosis.run("initial");
+    });
+    return () => { cancelled = true; };
+  }, [storedProfileState, diagnosis.run]);
   const qualityWriteInFlight = useRef(false);
   const [qualityWriter, setQualityWriter] = useState<"manual" | "automatic" | null>(null);
   const updatePending = qualityWriter !== null;
