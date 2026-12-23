@@ -1,3 +1,4 @@
+import { type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import type { StudioProfile } from "../domain/profiles";
 import type { StreamHealth, StreamState } from "../domain/streamState";
@@ -17,6 +18,7 @@ export interface NativeEngineSnapshot {
 export interface LiveCasterNative {
   getSnapshot(): NativeEngineSnapshot;
   subscribe(listener: (snapshot: NativeEngineSnapshot) => void): () => void;
+  getDeviceCapabilities(): Promise<DeviceCapabilityReport | null>;
   inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport>;
   prepare(
     scene: SceneDocument,

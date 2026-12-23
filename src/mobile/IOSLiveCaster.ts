@@ -1,3 +1,4 @@
+import { normalizeNativeDeviceCapabilities, type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
 import { Live2DRendererEvidenceTracker } from "../domain/live2dRendererEvidence";
@@ -29,6 +30,7 @@ import type { LiveCasterNative, NativeEngineSnapshot, NativeRuntimeTelemetry } f
 
 interface IOSLiveCasterModule {
   getSnapshot(): Promise<NativeEngineSnapshot>;
+  getDeviceCapabilities?(): Promise<unknown>;
   inspectEncoder(profileJson: string): Promise<unknown>;
   prepare(renderGraphJson: string, profileJson: string, preparationId: string): Promise<NativeEngineSnapshot>;
   cancelPrepare(preparationId: string): Promise<NativeEngineSnapshot>;
@@ -75,6 +77,15 @@ export class IOSLiveCaster implements LiveCasterNative {
         this.eventSubscription = undefined;
       }
     };
+  }
+
+  async getDeviceCapabilities(): Promise<DeviceCapabilityReport | null> {
+    try {
+      if (!nativeModule?.getDeviceCapabilities) return null;
+      return normalizeNativeDeviceCapabilities("ios", await nativeModule.getDeviceCapabilities());
+    } catch {
+      return null;
+    }
   }
 
   async inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport> {

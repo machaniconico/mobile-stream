@@ -1,3 +1,4 @@
+import { normalizeNativeDeviceCapabilities, type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
 import { Live2DRendererEvidenceTracker } from "../domain/live2dRendererEvidence";
@@ -28,6 +29,7 @@ import { initialStreamState, type StreamHealth } from "../domain/streamState";
 
 interface AndroidLiveCasterModule {
   getSnapshot(): Promise<NativeEngineSnapshot>;
+  getDeviceCapabilities?(): Promise<unknown>;
   inspectEncoder(profileJson: string): Promise<unknown>;
   ensurePermissions(): Promise<AndroidStartPermissionReport>;
   prepare(renderGraphJson: string, profileJson: string, preparationId: string): Promise<NativeEngineSnapshot>;
@@ -81,6 +83,15 @@ export class AndroidLiveCaster implements LiveCasterNative {
         this.eventSubscription = undefined;
       }
     };
+  }
+
+  async getDeviceCapabilities(): Promise<DeviceCapabilityReport | null> {
+    try {
+      if (!nativeModule?.getDeviceCapabilities) return null;
+      return normalizeNativeDeviceCapabilities("android", await nativeModule.getDeviceCapabilities());
+    } catch {
+      return null;
+    }
   }
 
   async inspectEncoder(profile: StudioProfile): Promise<NativeEncoderCompatibilityReport> {

@@ -1,3 +1,4 @@
+import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
 import type { LiveBitrateProps } from "../domain/qualitySettingsEditor";
 import {
   ChevronDown,
@@ -235,6 +236,9 @@ interface StudioScreenProps extends LiveBitrateProps {
   onSceneCreate(templateId: SceneTemplateId): void;
   onSceneDuplicate(): void;
   onSceneTransitionChange(settings: Partial<SceneTransitionSettings>): void;
+  deviceQualityDiagnosis?: DeviceQualityDiagnosisState;
+  onDeviceQualityDiagnosisRun?(): void;
+  onDeviceQualityDiagnosisUndo?(): void;
   onProfileChange(profile: StudioProfile): void;
   onSelectSource(sourceId: string): void;
   onMicLevelChange(level: number): void;
@@ -762,6 +766,9 @@ export const StudioScreen = ({
   onSceneDuplicate,
   onSceneTransitionChange,
   liveVideoBitrate, liveBitrateError, onLiveVideoBitrateApply,
+  deviceQualityDiagnosis,
+  onDeviceQualityDiagnosisRun,
+  onDeviceQualityDiagnosisUndo,
   onProfileChange,
   onSelectSource,
   onMicLevelChange,
@@ -3209,6 +3216,9 @@ export const StudioScreen = ({
             platformApiOperationLabel={platformApiOperationLabel}
             streamAnnouncementAutoPostStatus={streamAnnouncementAutoPostStatus}
             streamAnnouncementWebhookStorageNotice={streamAnnouncementWebhookStorageNotice}
+            deviceQualityDiagnosis={deviceQualityDiagnosis}
+            onDeviceQualityDiagnosisRun={onDeviceQualityDiagnosisRun}
+            onDeviceQualityDiagnosisUndo={onDeviceQualityDiagnosisUndo}
             onProfileChange={onProfileChange}
             onPlatformPublishingApply={onPlatformPublishingApply}
             onPlatformPublishingStatusRefresh={onPlatformPublishingStatusRefresh}

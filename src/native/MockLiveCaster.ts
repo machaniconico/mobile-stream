@@ -1,3 +1,4 @@
+import { type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import type { NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
 import { resolveQualityEncoderSettings, type StudioProfile } from "../domain/profiles";
@@ -19,6 +20,16 @@ export class MockLiveCaster implements LiveCasterNative {
   private preparedScene: SceneDocument | null = null;
   private preparedProfile: StudioProfile | null = null;
   private preparationId: string | null = null;
+
+  constructor(private readonly options: { deviceCapabilities?: DeviceCapabilityReport | null } = {}) {}
+
+  async getDeviceCapabilities(): Promise<DeviceCapabilityReport | null> {
+    if (this.options.deviceCapabilities !== undefined) return this.options.deviceCapabilities;
+    return {
+      source: "mock", sampledAt: Date.now(), memoryGb: 4, cpuCores: 8, lowRamDevice: false,
+      apiLevel: null, osMajorVersion: null, webgl2: null, lowPowerMode: false, thermalState: "nominal"
+    };
+  }
 
   getSnapshot(): NativeEngineSnapshot {
     return {

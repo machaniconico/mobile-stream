@@ -3590,3 +3590,85 @@ option {
 @media (prefers-reduced-motion: reduce) {
   .rig-editor, .rig-editor *, .rig-anchor-toggle svg { transition: none; animation: none; }
 }
+
+.device-quality-diagnosis {
+  /* Secondary copy: about 11:1 on --panel-2, well above WCAG AA */
+  --diagnosis-ink: #cbd5e1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  margin-block: 4px 14px;
+  padding: 14px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-ctl);
+  color: var(--diagnosis-ink);
+  font-size: 0.875rem;
+  line-height: 1.7;
+  line-break: strict;
+  overflow-wrap: break-word;
+}
+
+.device-quality-diagnosis :is(h3, p, ul) { margin: 0; }
+.device-quality-diagnosis :is(h3, strong) { color: var(--text); font-size: 1em; }
+.device-quality-diagnosis h3 { font-size: 15px; }
+.device-quality-diagnosis [data-tone="success"] { color: var(--ok-ink); }
+.device-quality-diagnosis [data-tone="error"] { color: var(--bad-ink); }
+.device-quality-diagnosis [data-tone="pending"] { color: var(--info-ink); }
+
+.device-quality-diagnosis-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--r-ctl);
+  background: var(--panel-2);
+}
+
+.device-quality-diagnosis ul {
+  display: grid;
+  gap: 4px;
+  padding: 8px 0 0 1.4em;
+  border-top: 1px solid var(--line-strong);
+}
+
+.device-quality-diagnosis button {
+  min-height: 44px;
+  height: auto;
+  padding: 10px 14px;
+  white-space: normal;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+
+/* Primary: solid teal. Kept apart from the green go-live action. */
+.device-quality-diagnosis .device-quality-diagnosis-run:not(:disabled) {
+  border-color: var(--teal);
+  background: var(--teal);
+  color: #042f2e;
+  font-weight: 800;
+}
+
+.device-quality-diagnosis .device-quality-diagnosis-run:hover:not(:disabled) {
+  border-color: #99f6e4;
+  background: #5eead4;
+}
+
+.device-quality-diagnosis .device-quality-diagnosis-run:active:not(:disabled) {
+  box-shadow: var(--press);
+}
+
+/* Secondary: ghost, content width, below the whole result */
+.device-quality-diagnosis .device-quality-diagnosis-undo {
+  justify-self: start;
+  border-color: var(--edge);
+  background: transparent;
+  color: var(--diagnosis-ink);
+  font-weight: 600;
+}
+
+.device-quality-diagnosis .device-quality-diagnosis-undo:hover {
+  border-color: var(--edge-hover);
+  background: var(--panel-3);
+  color: var(--text);
+}
