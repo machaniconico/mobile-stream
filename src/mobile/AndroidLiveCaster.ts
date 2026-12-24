@@ -1,3 +1,5 @@
+import { NativeLocalTestRecordingEngine, type NativeTestRecordingContext } from "./NativeLocalTestRecordingEngine";
+import type { NativeLocalTestRecordingModule } from "../native/LocalTestRecordingEngine";
 import { NativeSoundboardEngine, type NativeSoundboardModule } from "./NativeSoundboardEngine";
 import { normalizeNativeDeviceCapabilities, type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
@@ -28,7 +30,7 @@ import {
 import type { LiveCasterNative, NativeEngineSnapshot, NativeRuntimeTelemetry } from "../native/LiveCasterNative";
 import { initialStreamState, type StreamHealth } from "../domain/streamState";
 
-interface AndroidLiveCasterModule extends NativeSoundboardModule {
+interface AndroidLiveCasterModule extends NativeSoundboardModule, NativeLocalTestRecordingModule {
   getSnapshot(): Promise<NativeEngineSnapshot>;
   getDeviceCapabilities?(): Promise<unknown>;
   inspectEncoder(profileJson: string): Promise<unknown>;
@@ -57,6 +59,19 @@ const nativeModule = NativeModules.LiveCasterNative as AndroidLiveCasterModule |
 export const canUseAndroidLiveCaster = (): boolean => Platform.OS === "android" && Boolean(nativeModule);
 
 export class AndroidLiveCaster implements LiveCasterNative {
+  private recordingContext: NativeTestRecordingContext | null = null;
+  readonly localTestRecorder = new NativeLocalTestRecordingEngine({
+    module: nativeModule, platform: "android", getContext: () => this.recordingContext
+  });
+
+  setRecordingContext(context: NativeTestRecordingContext) {
+    this.recordingContext = {
+      ...context,
+      sceneRuntime: withLayeredRigRuntime(context.sceneRuntime, nativeModule)
+    };
+    this.localTestRecorder.setPublisherMode(context.profile.androidPublisherMode);
+  }
+
   readonly soundboard = new NativeSoundboardEngine({ module: nativeModule, platform: "android" });
   private readonly live2dEvidence = new Live2DRendererEvidenceTracker();
   private listeners = new Set<Listener>();
@@ -109,6 +124,9 @@ export class AndroidLiveCaster implements LiveCasterNative {
   ): Promise<void> {
     const module = requireNativeModule();
     const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
+    const aborted = await this.localTestRecorder.abort("stream-start");
+    if (!aborted.ok && aborted.code !== "not-supported") throw new Error("Recording cleanup failed");
+    this.setRecordingContext({ scene, profile, sceneRuntime: runtime });
     const prepared = await module.prepare(JSON.stringify(toAndroidRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, resolveVoicePitchSignalsmithEnabled(nativeModule))), preparationId);
     this.soundboard.prepared(profile.androidPublisherMode === "rootencoder");
     this.acceptSnapshot(prepared);

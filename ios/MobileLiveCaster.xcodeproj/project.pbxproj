@@ -15,6 +15,12 @@
 		A10000000000000000000001 /* LiveCasterBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* LiveCasterBridge.swift */; };
 		C81000000000000000000003 /* LiveCasterSoundboardWavImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000003 /* LiveCasterSoundboardWavImporter.swift */; };
 		C81000000000000000000002 /* LiveCasterSoundboardClipStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000002 /* LiveCasterSoundboardClipStore.swift */; };
+		DA1000000000000000000001 /* LiveCasterTestRecordingClipStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */; };
+		DA1000000000000000000002 /* LiveCasterTestRecordingChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */; };
+		DA1000000000000000000003 /* BroadcastTestRecordingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */; };
+		DA1000000000000000000005 /* LiveCasterTestRecordingHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000005 /* LiveCasterTestRecordingHost.swift */; };
+		DA1000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift */; };
+		DA1000000000000000000007 /* LiveCasterTestRecordingPlayerViewManager.m in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000007 /* LiveCasterTestRecordingPlayerViewManager.m */; };
 		C81000000000000000000001 /* BroadcastSoundboardCommandChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000001 /* BroadcastSoundboardCommandChannel.swift */; };
 		A10000000000000000000002 /* LiveCasterSecureStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* LiveCasterSecureStore.swift */; };
 		A10000000000000000000003 /* LiveCasterSecureStoreBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* LiveCasterSecureStoreBridge.m */; };
@@ -37,6 +43,10 @@
 		A56D3A06F3A11A940E1BAD81 /* libPods-MobileLiveCasterBroadcastUpload.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B57523758063DF9A6D66175E /* libPods-MobileLiveCasterBroadcastUpload.a */; };
 		B10000000000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000003 /* SampleHandler.swift */; };
 		C83000000000000000000002 /* LiveCasterSoundboardClipStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000002 /* LiveCasterSoundboardClipStore.swift */; };
+		DA3000000000000000000001 /* LiveCasterTestRecordingClipStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */; };
+		DA3000000000000000000002 /* LiveCasterTestRecordingChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */; };
+		DA3000000000000000000003 /* BroadcastTestRecordingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */; };
+		DA3000000000000000000004 /* BroadcastTestRecordingWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000004 /* BroadcastTestRecordingWriter.swift */; };
 		C83000000000000000000001 /* BroadcastSoundboardCommandChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000001 /* BroadcastSoundboardCommandChannel.swift */; };
 		C83000000000000000000000 /* BroadcastSoundboardMixer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000000 /* BroadcastSoundboardMixer.swift */; };
 		B10000000000000000000002 /* MobileLiveCasterBroadcastUpload.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005 /* MobileLiveCasterBroadcastUpload.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -148,6 +158,13 @@
 		A10000000000000000000011 /* LiveCasterBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterBridge.swift; path = MobileLiveCaster/LiveCasterBridge.swift; sourceTree = "<group>"; };
 		C82000000000000000000003 /* LiveCasterSoundboardWavImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSoundboardWavImporter.swift; path = MobileLiveCaster/LiveCasterSoundboardWavImporter.swift; sourceTree = "<group>"; };
 		C82000000000000000000002 /* LiveCasterSoundboardClipStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSoundboardClipStore.swift; path = MobileLiveCaster/LiveCasterSoundboardClipStore.swift; sourceTree = "<group>"; };
+		DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingClipStore.swift; path = MobileLiveCaster/LiveCasterTestRecordingClipStore.swift; sourceTree = "<group>"; };
+		DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingChannel.swift; path = MobileLiveCaster/LiveCasterTestRecordingChannel.swift; sourceTree = "<group>"; };
+		DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BroadcastTestRecordingSession.swift; path = MobileLiveCasterBroadcastUpload/BroadcastTestRecordingSession.swift; sourceTree = "<group>"; };
+		DA2000000000000000000004 /* BroadcastTestRecordingWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BroadcastTestRecordingWriter.swift; path = MobileLiveCasterBroadcastUpload/BroadcastTestRecordingWriter.swift; sourceTree = "<group>"; };
+		DA2000000000000000000005 /* LiveCasterTestRecordingHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingHost.swift; path = MobileLiveCaster/LiveCasterTestRecordingHost.swift; sourceTree = "<group>"; };
+		DA2000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingPlayerView.swift; path = MobileLiveCaster/LiveCasterTestRecordingPlayerView.swift; sourceTree = "<group>"; };
+		DA2000000000000000000007 /* LiveCasterTestRecordingPlayerViewManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterTestRecordingPlayerViewManager.m; path = MobileLiveCaster/LiveCasterTestRecordingPlayerViewManager.m; sourceTree = "<group>"; };
 		A10000000000000000000012 /* LiveCasterSecureStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSecureStore.swift; path = MobileLiveCaster/LiveCasterSecureStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000013 /* LiveCasterSecureStoreBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = LiveCasterSecureStoreBridge.m; path = MobileLiveCaster/LiveCasterSecureStoreBridge.m; sourceTree = "<group>"; };
 		A10000000000000000000014 /* LiveCasterSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterSpeech.swift; path = MobileLiveCaster/LiveCasterSpeech.swift; sourceTree = "<group>"; };
@@ -272,6 +289,13 @@
 				A10000000000000000000011 /* LiveCasterBridge.swift */,
 				C82000000000000000000003 /* LiveCasterSoundboardWavImporter.swift */,
 				C82000000000000000000002 /* LiveCasterSoundboardClipStore.swift */,
+				DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */,
+				DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */,
+				DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */,
+				DA2000000000000000000004 /* BroadcastTestRecordingWriter.swift */,
+				DA2000000000000000000005 /* LiveCasterTestRecordingHost.swift */,
+				DA2000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift */,
+				DA2000000000000000000007 /* LiveCasterTestRecordingPlayerViewManager.m */,
 				A30000000000000000000011 /* LiveCasterEncoderPreflight.swift */,
 				A40000000000000000000011 /* LiveCasterFrameRatePolicy.swift */,
 				A50000000000000000000011 /* LiveCasterEncoderSettings.swift */,
@@ -662,6 +686,12 @@
 				A10000000000000000000001 /* LiveCasterBridge.swift in Sources */,
 				C81000000000000000000003 /* LiveCasterSoundboardWavImporter.swift in Sources */,
 				C81000000000000000000002 /* LiveCasterSoundboardClipStore.swift in Sources */,
+				DA1000000000000000000001 /* LiveCasterTestRecordingClipStore.swift in Sources */,
+				DA1000000000000000000002 /* LiveCasterTestRecordingChannel.swift in Sources */,
+				DA1000000000000000000003 /* BroadcastTestRecordingSession.swift in Sources */,
+				DA1000000000000000000005 /* LiveCasterTestRecordingHost.swift in Sources */,
+				DA1000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift in Sources */,
+				DA1000000000000000000007 /* LiveCasterTestRecordingPlayerViewManager.m in Sources */,
 				C81000000000000000000001 /* BroadcastSoundboardCommandChannel.swift in Sources */,
 				A30000000000000000000001 /* LiveCasterEncoderPreflight.swift in Sources */,
 				A40000000000000000000001 /* LiveCasterFrameRatePolicy.swift in Sources */,
@@ -704,6 +734,10 @@
 			files = (
 				B10000000000000000000001 /* SampleHandler.swift in Sources */,
 				C83000000000000000000002 /* LiveCasterSoundboardClipStore.swift in Sources */,
+				DA3000000000000000000001 /* LiveCasterTestRecordingClipStore.swift in Sources */,
+				DA3000000000000000000002 /* LiveCasterTestRecordingChannel.swift in Sources */,
+				DA3000000000000000000003 /* BroadcastTestRecordingSession.swift in Sources */,
+				DA3000000000000000000004 /* BroadcastTestRecordingWriter.swift in Sources */,
 				C83000000000000000000001 /* BroadcastSoundboardCommandChannel.swift in Sources */,
 				C83000000000000000000000 /* BroadcastSoundboardMixer.swift in Sources */,
 				E20000000000000000000001 /* BroadcastEncoderFailurePolicy.swift in Sources */,

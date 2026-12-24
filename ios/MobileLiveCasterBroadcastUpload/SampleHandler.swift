@@ -475,10 +475,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return copiedSampleBuffer
         },
         telemetryHandler: { [weak self] snapshot in
-            self?.pipeline.recordSampleIngress(snapshot)
+            guard let self, !self.localRoute else { return }
+            self.pipeline.recordSampleIngress(snapshot)
         },
         sampleHandler: { [weak self] delivery in
             guard let self else {
+                return
+            }
+            if self.localRoute {
+                let type: RPSampleBufferType
+                switch delivery.kind {
+                case .video: type = .video
+                case .appAudio: type = .audioApp
+                case .microphoneAudio: type = .audioMic
+                }
+                self.localCapture?.consume(delivery.payload, type: type)
                 return
             }
             switch delivery.kind {
@@ -498,12 +509,53 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var terminatingStopRequestID: String?
     private var fatalBroadcastErrorReported = false
 
+    private var localCapture: BroadcastTestRecordingSessionDriver?
+    private var localRoute = false
+
+    private func startLocalCapture(_ handoff: [String: Any]) {
+        pipelineQueue.sync {
+            localCapture = BroadcastTestRecordingSessionDriver(handoff: handoff, queue: pipelineQueue) { [weak self] in
+                self?.finishLocalCapture()
+            }
+            if localCapture != nil { _ = sampleIngress.start() }
+        }
+    }
+
+    private func releaseLocalLease() {
+        extensionLease?.release()
+        extensionLease = nil
+    }
+
+    private func finishLocalCapture() {
+        releaseLocalLease()
+        finishBroadcastWithError(NSError(domain: "LocalPreview", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "テスト録画を終了しました。"]))
+    }
+
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         fatalBroadcastErrorReported = false
         do {
             extensionLease = try LiveCasterBroadcastControlStore.acquireExtensionLease()
         } catch {
             finishBroadcastWithError(BroadcastUploadError.asNSError(error))
+            return
+        }
+        let handoff: [String: Any]
+        if LiveCasterTestRecordingChannel.hasRequest {
+            handoff = LiveCasterTestRecordingChannel.read(.request) ?? ["mode": "invalid"]
+        } else {
+            handoff = UserDefaults(suiteName: broadcastAppGroup)?.dictionary(forKey: broadcastConfigurationKey)
+                ?? setupInfo ?? [:]
+        }
+        let route = BroadcastHandoffDispatcher.dispatch(handoff, live: {
+            self.localRoute = false
+        }, testRecording: {
+            self.localRoute = true
+            self.startLocalCapture(handoff)
+        })
+        guard route == .live else {
+            localRoute = true
+            if localCapture == nil { finishLocalCapture() }
             return
         }
         BroadcastDeviceResourceMonitor.shared.start { [weak self] snapshot in
@@ -572,6 +624,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastPaused() {
+        if localRoute { return }
         let ingressSnapshot = sampleIngress.pauseAndDiscard()
         pipelineQueue.sync {
             pipeline.recordSampleIngress(ingressSnapshot, resetAudioOnDrop: false)
@@ -580,6 +633,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastResumed() {
+        if localRoute { return }
         pipelineQueue.sync {
             pipeline.recordSampleIngress(sampleIngress.resume())
             pipeline.resume()
@@ -588,6 +642,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         let ingressSnapshot = sampleIngress.stopAndDiscard()
+        if localRoute {
+            pipelineQueue.sync {
+                localCapture?.broadcastFinished()
+                localCapture = nil
+                releaseLocalLease()
+            }
+            return
+        }
         pipelineQueue.sync {
             pipeline.recordSampleIngress(ingressSnapshot, resetAudioOnDrop: false)
             let handoffID = activeHandoffID
@@ -613,6 +675,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case .audioMic:
             sampleIngress.enqueue(sampleBuffer, kind: .microphoneAudio)
         @unknown default:
+            if localRoute { return }
             pipelineQueue.async { [weak self] in
                 self?.pipeline.dropUnknownSample()
             }
@@ -14061,5 +14124,62 @@ private extension Data {
             | (UInt32(self[offset + 1]) << 8)
             | (UInt32(self[offset + 2]) << 16)
             | (UInt32(self[offset + 3]) << 24)
+    }
+}
+
+// Keep the converter and microphone DSP private to this file. Local capture
+// consumes the same interleaved float format as the broadcast mix.
+final class LocalCaptureAudioMix {
+    private let channels: BroadcastMixerConfiguration
+    private let processor: BroadcastMicrophoneProcessor
+    private var ducker: BroadcastAudioDucker
+    private let board: BroadcastSoundboardMixer
+    private let app, mic: BroadcastAudioPCMConverter
+    private var appQueue = BroadcastPCMQueue()
+    private var micQueue = BroadcastPCMQueue()
+    private let includeMic: Bool
+
+    init(profile: [String: Any], includeMic: Bool, format: AudioStreamBasicDescription, board: BroadcastSoundboardMixer) {
+        channels = BroadcastMixerConfiguration(payload: profile["broadcastMixer"] as? [String: Any])
+        let settings = BroadcastMicEffectsConfiguration(payload: profile["micEffects"] as? [String: Any])
+        processor = BroadcastMicrophoneProcessor(configuration: settings)
+        ducker = BroadcastAudioDucker(configuration: settings)
+        self.includeMic = includeMic && channels.mic.effectiveVolume > 0
+        app = BroadcastAudioPCMConverter(outputFormat: format)
+        mic = BroadcastAudioPCMConverter(outputFormat: format)
+        self.board = board
+    }
+
+    func push(_ sample: CMSampleBuffer, microphone: Bool) throws {
+        if microphone && !includeMic { return }
+        let frame = try (microphone ? mic : app).convert(sampleBuffer: sample)
+        if microphone {
+            if micQueue.count < 16384 {
+                micQueue.append(contentsOf: processor.process(frame.samples, channelCount: 2, sampleRate: 48000).samples)
+            }
+        } else if appQueue.count < 16384 { appQueue.append(contentsOf: frame.samples) }
+    }
+
+    func next() -> [Float]? {
+        let count = 2048
+        guard (appQueue.count >= count && (!includeMic || micQueue.count >= count)) ||
+              max(appQueue.count, micQueue.count) >= count * 2 else { return nil }
+        var output = appQueue.dequeue(sampleCount: count)
+        let voice = micQueue.dequeue(sampleCount: count)
+        let micGain = channels.mic.effectiveVolume
+        var gains = [Float]()
+        for offset in stride(from: 0, to: count, by: 2) {
+            let gain = ducker.processFrame(microphoneSamples: voice, frameOffset: offset, channelCount: 2,
+                                          microphoneGain: micGain, sampleRate: 48000)
+            gains.append(gain)
+            for index in offset...(offset + 1) {
+                output[index] = output[index] * channels.appAudio.effectiveVolume * gain + voice[index] * micGain
+            }
+        }
+        if board.hasAudio {
+            let buses = board.render(frames: count / 2, duckGains: gains)
+            BroadcastSoundboardMixer.addBuses(to: &output, bgm: buses.bgm, se: buses.se)
+        }
+        return output.map(BroadcastAudioSoftLimiter.limit)
     }
 }
