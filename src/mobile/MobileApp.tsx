@@ -1,3 +1,4 @@
+import { useLocalTestRecordingController } from "../native/useLocalTestRecordingController";
 import { useSoundboardController } from "../native/useSoundboardController";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
 import { shouldRunInitialDeviceQualityDiagnosis } from "../native/initialDeviceQualityDiagnosis";
@@ -329,6 +330,10 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     createUncheckedEncoderCompatibility()
   );
   const [platformApiOperationLabel, setPlatformApiOperationLabel] = useState<string | null>(null);
+  const localTestRecording = useLocalTestRecordingController(
+    engine.localTestRecorder, profile, snapshot.state.status,
+    operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel)
+  );
   const soundboard = useSoundboardController(
     engine.soundboard, profile, setProfile, snapshot.state.status,
     operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel)
@@ -1678,6 +1683,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
           confirmation: publicLaunchConfirmation,
           prepare: () => {
             throwIfStreamStartCancelled(streamStartSignal);
+            void localTestRecording.abort("stream-start");
             beginQualitySession(finalAssessment.context.operatorRevision);
             return withEncoderPreparationCancellation(
               engine.prepare(
@@ -2155,6 +2161,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       return;
     }
     const soundboardStop = soundboard.panicStop("privacy-shield");
+    void localTestRecording.abort("privacy-shield");
     const pendingStart = activeStreamStartAbortController.current;
     pendingStart?.abort();
     const pendingReconnect = activeReconnectAbortController.current;
@@ -2244,6 +2251,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       privacyShieldInFlight.current = false;
     }
   }, [
+    localTestRecording.abort,
     soundboard.panicStop,
     soundboard.runtime.capability.supported,
     clearChatReadout,
@@ -2603,6 +2611,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   return (
     <SafeAreaProvider>
       <MobileStudioScreen
+        localTestRecording={localTestRecording}
         soundboard={soundboard}
         scene={scene}
         scenes={sceneCollection.scenes}

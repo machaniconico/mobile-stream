@@ -1,3 +1,5 @@
+import { MobileLocalTestRecordingPanel } from "./MobileLocalTestRecordingPanel";
+import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { MobileSoundboardPanel } from "./MobileSoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
@@ -264,6 +266,7 @@ import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
 import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
 interface MobileStudioScreenProps extends LiveBitrateProps {
+  localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
   scenes: SceneDocument[];
@@ -632,6 +635,7 @@ const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
     : "現在の目標";
 
 export const MobileStudioScreen = ({
+  localTestRecording,
   soundboard,
   scene,
   scenes,
@@ -3448,6 +3452,9 @@ export const MobileStudioScreen = ({
               {monitorReadout.label}{"\n"}{monitorReadout.detail}
             </Text>
           </View>
+          {localTestRecording?.runtime.capability.supported && (
+            <MobileLocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+          )}
           {soundboard?.runtime.capability.supported && (
             <MobileSoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
           )}

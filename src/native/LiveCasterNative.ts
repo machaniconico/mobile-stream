@@ -1,3 +1,4 @@
+import type { LocalTestRecordingEngine } from "./LocalTestRecordingEngine";
 import type { SoundboardEngine } from "./SoundboardEngine";
 import { type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
@@ -17,6 +18,7 @@ export interface NativeEngineSnapshot {
 }
 
 export interface LiveCasterNative {
+  readonly localTestRecorder?: LocalTestRecordingEngine;
   readonly soundboard?: SoundboardEngine;
   getSnapshot(): NativeEngineSnapshot;
   subscribe(listener: (snapshot: NativeEngineSnapshot) => void): () => void;

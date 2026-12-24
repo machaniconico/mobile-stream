@@ -1,3 +1,5 @@
+import { LocalTestRecordingPanel } from "./LocalTestRecordingPanel";
+import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { SoundboardPanel } from "./SoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
@@ -194,6 +196,7 @@ import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
 interface StudioScreenProps extends LiveBitrateProps {
+  localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
   scenes: SceneDocument[];
@@ -724,6 +727,7 @@ const validationItemTone = (
   status === "fail" ? "fail" : status === "pass" ? "pass" : "warn";
 
 export const StudioScreen = ({
+  localTestRecording,
   soundboard,
   scene,
   scenes,
@@ -2950,6 +2954,9 @@ export const StudioScreen = ({
                 onChange={(monitorVolume) => updateMicEffects({ monitorVolume })}
               />
             </div>
+            {localTestRecording && (
+              <LocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+            )}
             {soundboard && (
               <SoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
             )}
