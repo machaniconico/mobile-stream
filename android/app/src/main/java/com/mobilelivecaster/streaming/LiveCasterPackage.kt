@@ -8,6 +8,9 @@ import com.facebook.react.module.model.ReactModuleInfo
 import com.facebook.react.module.model.ReactModuleInfoProvider
 
 class LiveCasterPackage : BaseReactPackage() {
+    override fun createViewManagers(reactContext: ReactApplicationContext): List<com.facebook.react.uimanager.ViewManager<*, *>> =
+        listOf(TestRecordingPlayerManager())
+
     override fun getModule(name: String, reactContext: ReactApplicationContext): NativeModule? =
         when (name) {
             LiveCasterNativeModule.NAME -> LiveCasterNativeModule(reactContext)

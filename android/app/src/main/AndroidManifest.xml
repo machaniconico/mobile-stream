@@ -48,5 +48,9 @@
         android:name=".streaming.MediaProjectionService"
         android:exported="false"
         android:foregroundServiceType="mediaProjection|microphone" />
+      <service
+        android:name=".streaming.TestRecordingService"
+        android:exported="false"
+        android:foregroundServiceType="mediaProjection|microphone" />
     </application>
 </manifest>

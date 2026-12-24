@@ -1662,7 +1662,7 @@ object LiveCasterSession {
     private fun normalizeAndroidPublisherMode(mode: String): String =
         if (mode.trim().equals("mediacodec", ignoreCase = true)) "mediacodec" else "rootencoder"
 
-    private fun parseMicEffects(micEffects: JSONObject?): MicEffectsProfile {
+    internal fun parseMicEffects(micEffects: JSONObject?): MicEffectsProfile {
         if (micEffects == null) {
             return MicEffectsProfile()
         }
@@ -1708,7 +1708,7 @@ object LiveCasterSession {
         )
     }
 
-    private fun parseBroadcastMixer(mixer: JSONObject?): BroadcastMixerProfile {
+    internal fun parseBroadcastMixer(mixer: JSONObject?): BroadcastMixerProfile {
         if (mixer == null) {
             return BroadcastMixerProfile()
         }

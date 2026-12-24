@@ -1606,6 +1606,47 @@ final class LiveCasterSharedStore {
 
 @objc(LiveCasterNative)
 final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
+    private let testHost = LiveCasterTestRecordingHost()
+
+    @objc(testRecordingStart:graph:profile:resolver:rejecter:)
+    func testRecordingStart(_ json: String, graph: String, profile: String,
+                            resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        stateQueue.async {
+            guard self.status == .idle || self.status == .failed else { reject("stream-active", "stream-active", nil); return }
+            guard !self.testHost.busy else { reject("recording-busy", "recording-busy", nil); return }
+            guard !self.hasActiveBroadcastHandoffLocked() else { reject("stream-active", "stream-active", nil); return }
+            self.testHost.emit = { [weak self] text in
+                if self?.hasListeners == true { self?.sendEvent(withName: "liveCasterTestRecordingState", body: text) }
+            }
+            self.testHost.start(json, graph: graph, profile: profile, queue: self.stateQueue, resolve: resolve, reject: reject) {
+                try self.openBroadcastPicker(microphone: $0)
+            }
+        }
+    }
+
+    @objc(testRecordingGetState:rejecter:)
+    func testRecordingGetState(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        stateQueue.async { resolve(self.testHost.current) }
+    }
+
+    @objc(testRecordingAbort:resolver:rejecter:)
+    func testRecordingAbort(_ json: String, resolver resolve: @escaping RCTPromiseResolveBlock,
+                             rejecter reject: @escaping RCTPromiseRejectBlock) {
+        stateQueue.async { self.testHost.command(json, kind: "abort", resolve: resolve, reject: reject) }
+    }
+
+    @objc(testRecordingStop:resolver:rejecter:)
+    func testRecordingStop(_ json: String, resolver resolve: @escaping RCTPromiseResolveBlock,
+                             rejecter reject: @escaping RCTPromiseRejectBlock) {
+        stateQueue.async { self.testHost.command(json, kind: "stop", resolve: resolve, reject: reject) }
+    }
+
+    @objc(testRecordingDiscard:resolver:rejecter:)
+    func testRecordingDiscard(_ json: String, resolver resolve: @escaping RCTPromiseResolveBlock,
+                             rejecter reject: @escaping RCTPromiseRejectBlock) {
+        stateQueue.async { self.testHost.command(json, kind: "discard", resolve: resolve, reject: reject) }
+    }
+
     private var preparedSoundboard = BroadcastSoundboardConfiguration()
     private var preparedSoundboardLastStopReason: String?
     private let clipQueue = DispatchQueue(label: "MobileLiveCaster.soundboard.storage")
@@ -1874,13 +1915,14 @@ final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
     }
 
     override func supportedEvents() -> [String]! {
-        ["LiveCasterSnapshot"]
+        ["LiveCasterSnapshot", "liveCasterTestRecordingState"]
     }
 
     override func constantsToExport() -> [AnyHashable: Any]! {
         var constants: [AnyHashable: Any] = ["layeredRigEnabled": LiveCasterLayeredRigFeature.isEnabled]
         LiveCasterVoicePitchFeature.constants().forEach { constants[$0.key] = $0.value }
         constants["soundboardEnabled"] = true
+        constants["testRecordingEnabled"] = true
         return constants
     }
 
@@ -1893,6 +1935,7 @@ final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
     }
 
     override func invalidate() {
+        stateQueue.async { [testHost] in testHost.invalidate() }
         stateQueue.async { [weak self] in
             guard let self else {
                 return
@@ -2009,6 +2052,7 @@ final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
                 resolve(nil)
                 return
             }
+            guard !self.testHost.busy else { reject("recording-busy", "recording-busy", nil); return }
             defer { self.clearPreparationCancellation(normalizedPreparationID) }
             _ = self.restorePersistedBroadcastStateLocked()
             guard self.pendingStopHandoffID == nil else {
@@ -3195,13 +3239,17 @@ final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
     }
 
     private func openBroadcastPicker() throws {
+        try openBroadcastPicker(microphone: true)
+    }
+
+    private func openBroadcastPicker(microphone: Bool) throws {
         guard let rootView = Self.rootView() else {
             throw LiveCasterNativeError.presentationUnavailable
         }
 
         let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
         picker.preferredExtension = liveCasterBroadcastExtensionId
-        picker.showsMicrophoneButton = true
+        picker.showsMicrophoneButton = microphone
         picker.alpha = 0.01
         rootView.addSubview(picker)
 

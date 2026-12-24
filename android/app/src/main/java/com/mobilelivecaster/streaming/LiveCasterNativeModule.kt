@@ -119,6 +119,9 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     private val activityEventListener: ActivityEventListener = object : BaseActivityEventListener() {
         override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+            if (recordingConsent.complete(requestCode) { _, id ->
+                recordingHandler.post { handleConsent(id, resultCode, data) }
+            }) return
             if (requestCode == PICK_SOUND) {
                 finishImport(if (resultCode == Activity.RESULT_OK) data?.data else null)
                 return
@@ -160,14 +163,156 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
         }
     }
 
+    private val recordingStore = TestRecordingClipStore(reactContext.cacheDir)
+    private val recordingThread = android.os.HandlerThread("local-recording").apply { start() }
+    private val recordingHandler = android.os.Handler(recordingThread.looper)
+    private val recordingConsent = CaptureConsentRequestGuard<String>(32761, 65534)
+    private val capture = TestRecordingCapture(reactContext, recordingHandler)
+    private val recording = TestRecordingSession(recordingStore, capture,
+        { if (preparationWorks.isNotEmpty()) "preparing" else LiveCasterSession.status.jsValue },
+        { reactContext.cacheDir.usableSpace }, System::currentTimeMillis, TestRecordingSinkFactory { error("Local only") })
+    @Volatile private var recordingId: String? = null
+    private var pendingRecording: Promise? = null
+
+    private fun emitRecording() {
+        if (reactContext.hasActiveReactInstance()) {
+            reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("liveCasterTestRecordingState", recording.stateJson())
+        }
+    }
+
+    private fun cancelConsent() {
+        recordingConsent.cancel()
+        recordingId?.let { TestRecordingService.pending.remove(it) }
+        recordingId = null
+        pendingRecording?.reject("cancelled", "cancelled")
+        pendingRecording = null
+    }
+
+    private fun handleConsent(id: String, result: Int, data: Intent?) {
+        if (recordingId != id) return
+        if (result != Activity.RESULT_OK || data == null) {
+            completeConsent(id, null)
+            return
+        }
+        capture.consent = data
+        TestRecordingService.pending[id] = { end ->
+            if (!recordingHandler.post { completeConsent(id, end) }) end?.invoke()
+        }
+        try {
+            TestRecordingService.start(reactContext, id, recordingMic)
+        } catch (_: Exception) {
+            TestRecordingService.pending.remove(id)
+            completeConsent(id, null)
+        }
+    }
+
+    private fun completeConsent(id: String, end: (() -> Unit)?) {
+        if (id != recordingId) { end?.invoke(); return }
+        capture.endService = end
+        if (end == null) recording.onProjectionDenied() else recording.onProjectionGranted()
+        pendingRecording?.resolve(recording.stateJson())
+        pendingRecording = null
+        emitRecording()
+        if (recording.status == "recording") pump(id, 0)
+    }
+
+    private fun pump(id: String, previous: Long) {
+        if (recordingId != id || recording.status != "recording") return
+        try { capture.tick(recording) }
+        catch (_: TestRecordingMuxerError) { recording.onMuxerFailure() }
+        catch (_: Exception) { recording.onEncoderFailure() }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val notify = now - previous >= 200 || recording.status != "recording"
+        if (notify) emitRecording()
+        if (recording.status == "recording") recordingHandler.postDelayed({ pump(id, if (notify) now else previous) }, 5)
+    }
+
+    @Volatile private var recordingMic = false
+
+    private fun requestRecordingConsent(id: String, token: CaptureConsentRequestToken) {
+        if (recordingId != id) return
+        try {
+            val activity = checkNotNull(reactContext.currentActivity)
+            if (recordingMic && reactContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                val requester = activity as? PermissionAwareActivity ?: error("permission-denied")
+                requester.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 7304,
+                    PermissionListener { code, _, results ->
+                        if (code != 7304) return@PermissionListener false
+                        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) requestRecordingConsent(id, token)
+                        else recordingHandler.post { completeConsent(id, null) }
+                        true
+                    })
+                return
+            }
+            val manager = reactContext.getSystemService(MediaProjectionManager::class.java)
+            activity.startActivityForResult(manager.createScreenCaptureIntent(), token.requestCode)
+        } catch (_: Exception) {
+            recordingHandler.post { completeConsent(id, null) }
+        }
+    }
+
+    @ReactMethod
+    fun testRecordingStart(request: String, graph: String, profile: String, promise: Promise) {
+        recordingHandler.post {
+            val settings = runCatching { JSONObject(profile) }.getOrNull()
+            if (settings == null || settings.optString("androidPublisherMode") != "mediacodec") {
+                promise.reject("not-supported", "not-supported")
+                return@post
+            }
+            val code = recording.start(request)
+            if (code != null) { promise.reject(code, code); return@post }
+            if (!recordingStore.purgeAll()) {
+                recording.onMuxerFailure()
+                promise.resolve(recording.stateJson())
+                return@post
+            }
+            capture.graph = graph
+            capture.profile = settings
+            recordingMic = JSONObject(request).getBoolean("includeMic") &&
+                LiveCasterSession.parseBroadcastMixer(settings.optJSONObject("broadcastMixer")).mic.effectiveVolume() > 0
+            val id = java.util.UUID.randomUUID().toString()
+            recordingId = id
+            pendingRecording = promise
+            val token = recordingConsent.begin(id)
+            reactContext.runOnUiQueueThread { requestRecordingConsent(id, token) }
+        }
+    }
+
+    private fun recordingCommand(promise: Promise, action: () -> String?) {
+        recordingHandler.post {
+            val code = action()
+            if (code != null) promise.reject(code, code) else {
+                if (recording.status == "idle") cancelConsent()
+                promise.resolve(recording.stateJson())
+            }
+            emitRecording()
+        }
+    }
+
+    @ReactMethod
+    fun testRecordingStop(command: String, promise: Promise) = recordingCommand(promise) { recording.stop(command) }
+
+    @ReactMethod
+    fun testRecordingAbort(command: String, promise: Promise) = recordingCommand(promise) { recording.abort(command) }
+
+    @ReactMethod
+    fun testRecordingDiscard(command: String, promise: Promise) = recordingCommand(promise) { recording.discard(command) }
+
+    @ReactMethod
+    fun testRecordingGetState(promise: Promise) {
+        recordingHandler.post { promise.resolve(recording.stateJson()) }
+    }
+
     init {
+        recordingStore.purgeAll()
         reactContext.addActivityEventListener(activityEventListener)
         LiveCasterSession.addListener(sessionListener)
     }
 
     override fun getName(): String = NAME
 
-    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values() + mapOf("soundboardEnabled" to true)
+    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values() + mapOf("soundboardEnabled" to true, "testRecordingEnabled" to true)
 
     private val clipExecutor = Executors.newSingleThreadExecutor()
     private val clips by lazy { SoundboardPcmClipStore(File(reactContext.filesDir, "soundboard")) }
@@ -341,6 +486,11 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     }
 
     override fun invalidate() {
+        recordingHandler.post {
+            cancelConsent()
+            recording.onLivePrepare()
+            recordingThread.quitSafely()
+        }
         pendingImport.getAndSet(null)?.promise?.failSoundboard("cancelled")
         clipExecutor.shutdownNow()
         preparationWorks.values.forEach { work ->
@@ -420,6 +570,15 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     @ReactMethod
     fun prepare(renderGraphJson: String, profileJson: String, preparationId: String, promise: Promise) {
+        val cleanup = java.util.concurrent.FutureTask<String?> {
+            cancelConsent()
+            recording.onLivePrepare()
+        }
+        recordingHandler.post(cleanup)
+        if (runCatching { cleanup.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault("engine-failed") != null) {
+            promise.reject("engine-failed", "engine-failed")
+            return
+        }
         val normalizedPreparationId = preparationId.trim()
         if (!normalizedPreparationId.matches(Regex("[A-Za-z0-9_-]{8,128}"))) {
             promise.reject("invalid_preparation_id", "Native preparation ID is invalid")

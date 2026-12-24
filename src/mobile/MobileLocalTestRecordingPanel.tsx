@@ -1,10 +1,12 @@
+import { NativeLocalTestRecordingPlayerView } from "./NativeLocalTestRecordingPlayerView";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { createLocalTestRecordingViewModel } from "../domain/localTestRecordingView";
 import type { LocalTestRecordingPanelProps } from "../native/useLocalTestRecordingController";
 
 export function MobileLocalTestRecordingPanel({ localTestRecording: r, ...options }: LocalTestRecordingPanelProps) {
-  const vm = createLocalTestRecordingViewModel(r.runtime, { ...r, ...options, hasPlaybackSource: false });
+  const vm = createLocalTestRecordingViewModel(r.runtime, { ...r, ...options, hasPlaybackSource: r.playback?.kind === "native-player" });
   const { clip, mic } = vm;
+  const showMic = mic.visible || r.runtime.capability.playback === "native-player";
   function action(label: string, run: () => unknown, primary = false, disabled = false) {
     return (
       <Pressable
@@ -61,6 +63,9 @@ export function MobileLocalTestRecordingPanel({ localTestRecording: r, ...option
           <Text style={styles.text}>
             {[clip.resolutionLabel, clip.fpsLabel, clip.bitrateLabel, clip.sizeLabel].join(" · ")}
           </Text>
+          {r.playback?.kind === "native-player" && (
+            <NativeLocalTestRecordingPlayerView clipId={r.playback.clipId} style={styles.player} />
+          )}
           {vm.playbackUnavailableText && <Text style={styles.text}>{vm.playbackUnavailableText}</Text>}
           {vm.audioNoticeText && <Text style={styles.text}>{vm.audioNoticeText}</Text>}
           {vm.exportVisible && action("ダウンロード（任意・ローカルのみ）", r.exportClip)}
@@ -92,7 +97,7 @@ export function MobileLocalTestRecordingPanel({ localTestRecording: r, ...option
           </Pressable>
         ))}
       </View>
-      {mic.visible && (
+      {showMic && (
         <Pressable
           accessibilityRole="checkbox"
           accessibilityLabel="マイク音声を含める"
@@ -104,7 +109,7 @@ export function MobileLocalTestRecordingPanel({ localTestRecording: r, ...option
           <Text style={styles.text}>マイク音声を含める　{mic.checked ? "オン" : "オフ"}</Text>
         </Pressable>
       )}
-      {mic.visible && mic.reason && <Text style={styles.text}>{mic.reason}</Text>}
+      {showMic && mic.reason && <Text style={styles.text}>{mic.reason}</Text>}
       {vm.stopVisible && action("録画を停止", r.stop, true)}
       {vm.cancelVisible && action("中止して破棄", () => r.abort("user"))}
       {clip && <Text style={styles.text}>次の録画を開始すると、現在の録画は削除されます。</Text>}
@@ -116,6 +121,7 @@ export function MobileLocalTestRecordingPanel({ localTestRecording: r, ...option
   );
 }
 const styles = StyleSheet.create({
+  player: { width: "100%", aspectRatio: 16 / 9, backgroundColor: "#000" },
   stack: { gap: 10, paddingVertical: 12 },
   title: { fontSize: 18, fontWeight: "700", color: "#f8fafc" },
   text: { fontSize: 15, color: "#f8fafc", flexShrink: 1 },

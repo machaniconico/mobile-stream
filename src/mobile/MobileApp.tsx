@@ -1047,6 +1047,11 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     };
   }, [syncStoredPlatformChatOAuthCredential]);
 
+  useLayoutEffect(() => {
+    if (engine instanceof AndroidLiveCaster || engine instanceof IOSLiveCaster) {
+      engine.setRecordingContext({ scene, profile, sceneRuntime: renderGraphRuntime });
+    }
+  }, [engine, scene, profile, renderGraphRuntime]);
   useEffect(() => engine.subscribe(setSnapshot), [engine]);
   useEffect(() => () => activeStreamStartAbortController.current?.abort(), [engine]);
   useEffect(() => () => activeReconnectAbortController.current?.abort(), [engine]);
