@@ -1923,6 +1923,7 @@ final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
         LiveCasterVoicePitchFeature.constants().forEach { constants[$0.key] = $0.value }
         constants["soundboardEnabled"] = true
         constants["testRecordingEnabled"] = true
+        constants["chatOverlayRichEnabled"] = true
         return constants
     }
 
