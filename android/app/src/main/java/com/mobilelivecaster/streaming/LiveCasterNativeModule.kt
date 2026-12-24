@@ -312,7 +312,7 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     override fun getName(): String = NAME
 
-    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values() + mapOf("soundboardEnabled" to true, "testRecordingEnabled" to true)
+    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values() + mapOf("soundboardEnabled" to true, "testRecordingEnabled" to true, "chatOverlayRichEnabled" to true)
 
     private val clipExecutor = Executors.newSingleThreadExecutor()
     private val clips by lazy { SoundboardPcmClipStore(File(reactContext.filesDir, "soundboard")) }

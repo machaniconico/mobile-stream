@@ -17,6 +17,21 @@ private let broadcastAppGroup = "group.com.mobilelivecaster.app"
 private let broadcastConfigurationKey = "MobileLiveCaster.broadcastConfiguration.v1"
 private let broadcastRuntimeStateKey = "MobileLiveCaster.broadcastRuntimeState.v1"
 
+private enum SafeRoundedRect {
+    static func clampedRadius(_ radius: CGFloat, in rect: CGRect) -> CGFloat {
+        max(0, min(rect.width / 2, rect.height / 2, radius))
+    }
+
+    static func path(_ rect: CGRect, radius: CGFloat, verticalRadius: CGFloat? = nil) -> CGPath? {
+        // CGRect.width and height standardize negative sizes, so check the original size.
+        guard rect.size.width > 0, rect.size.height > 0,
+              rect.width.isFinite, rect.height.isFinite else { return nil }
+        let width = clampedRadius(radius, in: rect)
+        let height = verticalRadius.map { clampedRadius($0, in: rect) } ?? width
+        return CGPath(roundedRect: rect, cornerWidth: width, cornerHeight: height, transform: nil)
+    }
+}
+
 struct BroadcastDeviceResourceSnapshot {
     let thermalState: String
     let thermalStatusCode: Int
@@ -10555,6 +10570,8 @@ final class BroadcastSceneCompositor {
     private let targetWidth: Int
     private let targetHeight: Int
     private let overlayNodes: [BroadcastRenderNode]
+    private var chatModels: [String: BroadcastChatOverlayModel] = [:]
+    private(set) var chatArrivals: [String: [String: Double]] = [:]
     private let vrmSources: [BroadcastVrmSourceReference]
     private var pinnedOutgoingVrm: BroadcastVrmFrame?
     private var gpuCompositor: BroadcastVrmGpuCompositor?
@@ -10692,7 +10709,8 @@ final class BroadcastSceneCompositor {
         pixelBufferPool: BroadcastPixelBufferPool? = nil,
         vrmRenderer: BroadcastVrmRenderer? = nil,
         live2dRenderer: BroadcastLive2DRenderer? = nil,
-        layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator? = nil
+        layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator? = nil,
+        previousChatArrivals: [String: [String: Double]] = [:]
     ) {
         self.init(
             width: configuration.width,
@@ -10701,7 +10719,8 @@ final class BroadcastSceneCompositor {
             pixelBufferPool: pixelBufferPool,
             vrmRenderer: vrmRenderer,
             live2dRenderer: live2dRenderer,
-            layeredRigCoordinator: layeredRigCoordinator
+            layeredRigCoordinator: layeredRigCoordinator,
+            previousChatArrivals: previousChatArrivals
         )
     }
 
@@ -10712,7 +10731,8 @@ final class BroadcastSceneCompositor {
         pixelBufferPool: BroadcastPixelBufferPool? = nil,
         vrmRenderer: BroadcastVrmRenderer? = nil,
         live2dRenderer: BroadcastLive2DRenderer? = nil,
-        layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator? = nil
+        layeredRigCoordinator: BroadcastLayeredRigFrameCoordinator? = nil,
+        previousChatArrivals: [String: [String: Double]] = [:]
     ) {
         self.live2dRenderer = live2dRenderer
         self.layeredRigCoordinator = layeredRigCoordinator
@@ -10749,6 +10769,14 @@ final class BroadcastSceneCompositor {
             live2dPoseSummary = .empty
             vrmPoseSummary = .empty
             return
+        }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        for node in renderNodes where node.kind == "chat" {
+            guard let model = BroadcastChatOverlayParser.parse(payload: node.payload) else { continue }
+            chatModels[node.id] = model
+            chatArrivals[node.id] = BroadcastChatOverlayArrivalTracker.observe(
+                previous: previousChatArrivals[node.id] ?? [:], messages: model.messages, nowMs: nowMs
+            )
         }
         live2dPoseSummary = Self.summarizeLive2DPosePayloads(renderNodes)
         vrmPoseSummary = Self.summarizeVrmPosePayloads(renderNodes)
@@ -11229,8 +11257,10 @@ final class BroadcastSceneCompositor {
 
         let bodyRect = mapBlueprintRect(CGRect(x: 190, y: 540, width: 340, height: 360), into: fallbackRect)
         context.setFillColor(UIColor(red: 45 / 255, green: 212 / 255, blue: 191 / 255, alpha: 0.92).cgColor)
-        context.addPath(CGPath(roundedRect: bodyRect, cornerWidth: bodyRect.width * 0.4, cornerHeight: bodyRect.height * 0.32, transform: nil))
-        context.fillPath()
+        if let path = SafeRoundedRect.path(bodyRect, radius: bodyRect.width * 0.4, verticalRadius: bodyRect.height * 0.32) {
+            context.addPath(path)
+            context.fillPath()
+        }
 
         let headRect = mapBlueprintRect(CGRect(x: 135, y: 135, width: 450, height: 475), into: fallbackRect)
         context.setFillColor(bodyColor.cgColor)
@@ -11549,9 +11579,10 @@ final class BroadcastSceneCompositor {
         }
 
         let backgroundOpacity = min(max(node.payload.cgFloatValue("backgroundOpacity"), 0), 1)
-        if backgroundOpacity > 0 {
+        if backgroundOpacity > 0,
+           let path = SafeRoundedRect.path(rect, radius: min(rect.width, rect.height) * 0.08) {
             context.setFillColor(Self.color(node.payload.stringValue("backgroundColor"), fallback: .black).withAlphaComponent(backgroundOpacity).cgColor)
-            context.addPath(CGPath(roundedRect: rect, cornerWidth: min(rect.width, rect.height) * 0.08, cornerHeight: min(rect.width, rect.height) * 0.08, transform: nil))
+            context.addPath(path)
             context.fillPath()
         }
 
@@ -11599,20 +11630,28 @@ final class BroadcastSceneCompositor {
     }
 
     private func drawChat(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
-        let text = node.payload.stringValue("text").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+        let rich = chatModels[node.id].flatMap { $0.isLegacyEquivalent ? nil : $0 }
+        let text = rich == nil ? node.payload.stringValue("text").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        guard rich != nil || !text.isEmpty else {
             return
         }
 
         let backgroundOpacity = min(max(node.payload.cgFloatValue("backgroundOpacity"), 0), 1)
-        if backgroundOpacity > 0 {
+        if backgroundOpacity > 0,
+           let path = SafeRoundedRect.path(rect, radius: min(rect.width, rect.height) * 0.08) {
             context.setFillColor(Self.color(node.payload.stringValue("backgroundColor"), fallback: .black).withAlphaComponent(backgroundOpacity).cgColor)
-            context.addPath(CGPath(roundedRect: rect, cornerWidth: min(rect.width, rect.height) * 0.08, cornerHeight: min(rect.width, rect.height) * 0.08, transform: nil))
+            context.addPath(path)
             context.fillPath()
         }
 
         UIGraphicsPushContext(context)
-        let maxMessages = max(1, min(Int(node.payload.cgFloatValue("maxMessages", fallback: 4)), 8))
+        defer { UIGraphicsPopContext() }
+        if let rich {
+            drawRichChat(rich, node: node, in: context, rect: rect)
+            return
+        }
+        let requested = node.payload.cgFloatValue("maxMessages", fallback: 4)
+        let maxMessages = requested.isFinite ? Int(max(1, min(requested, 8))) : 4
         let lines = text
             .components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -11641,7 +11680,93 @@ final class BroadcastSceneCompositor {
                 withAttributes: attributes
             )
         }
-        UIGraphicsPopContext()
+    }
+
+    private func drawRichChat(_ model: BroadcastChatOverlayModel, node: BroadcastRenderNode,
+                              in context: CGContext, rect: CGRect) {
+        let font = model.fontSize
+        let rows = BroadcastChatOverlayLayout.rows(
+            boxWidth: rect.width, boxHeight: rect.height, padding: max(8, font * 0.25),
+            fontSize: font, stylePreset: model.stylePreset, requestedRows: model.messages.count
+        )
+        let preset = BroadcastChatPreset.presets[model.stylePreset] ?? .classic
+        let now = Date().timeIntervalSince1970 * 1000
+        let starts = chatArrivals[node.id] ?? [:]
+        let textColor = Self.color(node.payload.stringValue("color"), fallback: .white)
+        context.clip(to: rect)
+        for (index, row) in rows.enumerated() where row.width > 0 {
+            let message = model.messages[index]
+            let key = BroadcastChatOverlayArrivalTracker.trackingKey(message)
+            let start = starts[key] ?? message.arrivedAtMs
+            let entry = BroadcastChatOverlayEntryAnimation.evaluate(
+                animation: model.entryAnimation, elapsedMs: start > 0 ? now - start : -1,
+                durationMs: model.entryDurationMs
+            )
+            guard entry.opacity > 0 else { continue }
+            context.saveGState()
+            defer { context.restoreGState() }
+            context.setAlpha(node.transform.opacity * entry.opacity)
+            context.translateBy(x: rect.minX + row.left + row.width / 2,
+                                y: rect.minY + row.top + row.height * (0.5 + entry.translateY))
+            context.scaleBy(x: entry.scale, y: entry.scale)
+            context.translateBy(x: -row.width / 2, y: -row.height / 2)
+            let bounds = CGRect(x: 0, y: 0, width: row.width, height: row.height)
+            guard let path = SafeRoundedRect.path(bounds, radius: (font * preset.radius).rounded()) else { continue }
+            if preset.opacity > 0 {
+                context.setFillColor(Self.color(preset.background, fallback: .black).withAlphaComponent(preset.opacity).cgColor)
+                context.addPath(path)
+                context.fillPath()
+            }
+            let kindColor = BroadcastChatPreset.roles[message.kind]
+            let role = kindColor ?? (message.pinned && model.highlightPinned ? "#2dd4bf" : nil)
+            let accent = Self.color(role ?? model.accentColorHex, fallback: .white)
+            if role != nil {
+                context.setFillColor(accent.withAlphaComponent(0.22).cgColor)
+                context.addPath(path)
+                context.fillPath()
+            }
+            var x: CGFloat = 10
+            if preset.bar || kindColor != nil {
+                let width = max(4, (font * 0.14).rounded())
+                context.setFillColor(accent.cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: width, height: row.height))
+                x = width + (font * 0.3).rounded()
+            }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            let chipFont = UIFont.boldSystemFont(ofSize: font * 0.62)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: chipFont, .foregroundColor: UIColor.black, .paragraphStyle: paragraph
+            ]
+            let pad = CGFloat(font * 0.16)
+            var end = bounds.maxX - 10
+            func chip(_ label: String, trailing: Bool = false) {
+                guard !label.isEmpty, end - x > 2 * pad else { return }
+                let value = label as NSString
+                let size = min(end - x, ceil(value.size(withAttributes: attributes).width) + 2 * pad)
+                let left = trailing ? end - size : x
+                let box = CGRect(x: left, y: bounds.midY - font / 2, width: size, height: font)
+                guard let chipPath = SafeRoundedRect.path(box, radius: pad) else { return }
+                context.setFillColor(accent.cgColor)
+                context.addPath(chipPath)
+                context.fillPath()
+                value.draw(in: box.insetBy(dx: pad, dy: (box.height - chipFont.lineHeight) / 2),
+                           withAttributes: attributes)
+                if trailing { end = left - pad } else { x += size + pad }
+            }
+            chip(message.amountLabel, trailing: true)
+            chip(message.platformLabel)
+            chip(message.pinnedLabel)
+            chip(message.badgeLabel)
+            guard end > x else { continue }
+            let body = model.showAuthor ? "\(message.author): \(message.body)" : message.body
+            let bodyFont = UIFont.boldSystemFont(ofSize: font)
+            (body as NSString).draw(
+                in: CGRect(x: x, y: bounds.midY - bodyFont.lineHeight / 2, width: end - x, height: bodyFont.lineHeight),
+                withAttributes: [.font: bodyFont, .foregroundColor: textColor,
+                                 .paragraphStyle: paragraph, .shadow: Self.chatTextShadow()]
+            )
+        }
     }
 
     private func drawSolid(_ node: BroadcastRenderNode, in context: CGContext, rect: CGRect) {
@@ -13559,6 +13684,7 @@ final class BroadcastUploadPipeline {
             return
         }
 
+        let previousChatArrivals = sceneCompositor?.chatArrivals ?? [:]
         let preparedSceneCompositor: BroadcastSceneCompositor?
         if renderGraphChanged {
             let candidate = BroadcastSceneCompositor(
@@ -13566,7 +13692,8 @@ final class BroadcastUploadPipeline {
                 pixelBufferPool: scenePixelBufferPool,
                 vrmRenderer: vrmRenderer,
                 live2dRenderer: live2dRenderer,
-                layeredRigCoordinator: layeredRigCoordinator
+                layeredRigCoordinator: layeredRigCoordinator,
+                previousChatArrivals: previousChatArrivals
             )
             guard !candidate.summary.parseFailed else {
                 recordRejectedLiveConfigurationUpdate(
@@ -13655,7 +13782,7 @@ final class BroadcastUploadPipeline {
         }
         activeTransitionJSON = nextTransitionJSON
         if transitionChanged, let sceneTransition = nextConfiguration.sceneTransition {
-            applySceneTransition(sceneTransition, configuration: nextConfiguration)
+            applySceneTransition(sceneTransition, configuration: nextConfiguration, previousChatArrivals: previousChatArrivals)
         }
         preparedSceneCompositor?.activateVrm()
         lastRejectedRenderGraphUpdateKey = nil
@@ -13734,7 +13861,8 @@ final class BroadcastUploadPipeline {
 
     private func applySceneTransition(
         _ transition: BroadcastSceneTransition,
-        configuration: BroadcastUploadConfiguration
+        configuration: BroadcastUploadConfiguration,
+        previousChatArrivals: [String: [String: Double]]
     ) {
         let acceptance = sceneTransitionLock.performLocked {
             sceneTransitionState.accept(
@@ -13759,7 +13887,8 @@ final class BroadcastUploadPipeline {
                 pixelBufferPool: scenePixelBufferPool,
                 vrmRenderer: vrmRenderer,
                 live2dRenderer: live2dRenderer,
-                layeredRigCoordinator: layeredRigCoordinator
+                layeredRigCoordinator: layeredRigCoordinator,
+                previousChatArrivals: previousChatArrivals
             )
             guard outgoing.pinOutgoingVrm() else {
                 outgoingSceneCompositor = nil

@@ -46,6 +46,7 @@
 		DA3000000000000000000001 /* LiveCasterTestRecordingClipStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */; };
 		DA3000000000000000000002 /* LiveCasterTestRecordingChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */; };
 		DA3000000000000000000003 /* BroadcastTestRecordingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */; };
+		DB30000000000000000000F3 /* BroadcastChatOverlayModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB20000000000000000000F3 /* BroadcastChatOverlayModel.swift */; };
 		DA3000000000000000000004 /* BroadcastTestRecordingWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000004 /* BroadcastTestRecordingWriter.swift */; };
 		C83000000000000000000001 /* BroadcastSoundboardCommandChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000001 /* BroadcastSoundboardCommandChannel.swift */; };
 		C83000000000000000000000 /* BroadcastSoundboardMixer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C82000000000000000000000 /* BroadcastSoundboardMixer.swift */; };
@@ -161,6 +162,7 @@
 		DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingClipStore.swift; path = MobileLiveCaster/LiveCasterTestRecordingClipStore.swift; sourceTree = "<group>"; };
 		DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingChannel.swift; path = MobileLiveCaster/LiveCasterTestRecordingChannel.swift; sourceTree = "<group>"; };
 		DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BroadcastTestRecordingSession.swift; path = MobileLiveCasterBroadcastUpload/BroadcastTestRecordingSession.swift; sourceTree = "<group>"; };
+		DB20000000000000000000F3 /* BroadcastChatOverlayModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BroadcastChatOverlayModel.swift; path = MobileLiveCasterBroadcastUpload/BroadcastChatOverlayModel.swift; sourceTree = "<group>"; };
 		DA2000000000000000000004 /* BroadcastTestRecordingWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BroadcastTestRecordingWriter.swift; path = MobileLiveCasterBroadcastUpload/BroadcastTestRecordingWriter.swift; sourceTree = "<group>"; };
 		DA2000000000000000000005 /* LiveCasterTestRecordingHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingHost.swift; path = MobileLiveCaster/LiveCasterTestRecordingHost.swift; sourceTree = "<group>"; };
 		DA2000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LiveCasterTestRecordingPlayerView.swift; path = MobileLiveCaster/LiveCasterTestRecordingPlayerView.swift; sourceTree = "<group>"; };
@@ -292,6 +294,7 @@
 				DA2000000000000000000001 /* LiveCasterTestRecordingClipStore.swift */,
 				DA2000000000000000000002 /* LiveCasterTestRecordingChannel.swift */,
 				DA2000000000000000000003 /* BroadcastTestRecordingSession.swift */,
+				DB20000000000000000000F3 /* BroadcastChatOverlayModel.swift */,
 				DA2000000000000000000004 /* BroadcastTestRecordingWriter.swift */,
 				DA2000000000000000000005 /* LiveCasterTestRecordingHost.swift */,
 				DA2000000000000000000006 /* LiveCasterTestRecordingPlayerView.swift */,
@@ -737,6 +740,7 @@
 				DA3000000000000000000001 /* LiveCasterTestRecordingClipStore.swift in Sources */,
 				DA3000000000000000000002 /* LiveCasterTestRecordingChannel.swift in Sources */,
 				DA3000000000000000000003 /* BroadcastTestRecordingSession.swift in Sources */,
+				DB30000000000000000000F3 /* BroadcastChatOverlayModel.swift in Sources */,
 				DA3000000000000000000004 /* BroadcastTestRecordingWriter.swift in Sources */,
 				C83000000000000000000001 /* BroadcastSoundboardCommandChannel.swift in Sources */,
 				C83000000000000000000000 /* BroadcastSoundboardMixer.swift in Sources */,

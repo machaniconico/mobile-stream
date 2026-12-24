@@ -219,6 +219,9 @@ object AndroidSceneCompositor {
 
     fun release() {
         if (BuildConfig.DEBUG) live2DEvidenceLogger?.flush()
+        chatArrivals = emptyMap()
+        canvasChatFrames.keys.toList().forEach { it.recycle() }
+        canvasChatFrames.clear()
         stillImageBitmapCache.clear()
         vrmMetadataCache.clear()
         AndroidVrmRenderer.release()
@@ -241,6 +244,7 @@ object AndroidSceneCompositor {
                 result = AndroidCompositionResult(appliedCount = 0, skippedCount = 0, skippedKinds = emptySet(), parseFailed = true),
                 overlays = emptyList()
             )
+        prepareChat(renderNodes, outgoing)
         val primaryScreenOrder = renderNodes
             .filter { node -> node.kind == "screen" }
             .minOfOrNull { node -> node.order }
@@ -338,6 +342,7 @@ object AndroidSceneCompositor {
         val renderNodes = parseRenderGraph(renderGraphJson)
             ?: return AndroidCompositionResult(appliedCount = 0, skippedCount = 0, skippedKinds = emptySet(), parseFailed = true)
 
+        prepareChat(renderNodes, outgoing = false)
         val primaryScreenOrder = renderNodes
             .filter { node -> node.kind == "screen" }
             .minOfOrNull { node -> node.order }
@@ -753,49 +758,63 @@ object AndroidSceneCompositor {
         }
     }
 
-    private fun createChatFilter(node: RenderGraphNode): ImageObjectFilterRender? {
-        val bitmap = createChatBitmap(node) ?: return null
-        return ImageObjectFilterRender().apply {
-            setImage(bitmap)
+    private var chatArrivals = emptyMap<String, Map<String, Long>>()
+    // Retired canvas compositions can be collected immediately, including pinned fades.
+    private val canvasChatFrames = java.util.WeakHashMap<Bitmap, Unit>()
+
+    private fun prepareChat(nodes: List<RenderGraphNode>, outgoing: Boolean) {
+        val now = System.currentTimeMillis()
+        val next = mutableMapOf<String, Map<String, Long>>()
+        for (node in nodes) {
+            if (node.kind != "chat") continue
+            val model = ChatOverlayPayloadParser.parse(node.payload) ?: continue
+            node.chatModel = model
+            node.chatStarts = ChatOverlayArrivalTracker.observe(chatArrivals[node.id].orEmpty(), model.messages, now)
+            next[node.id] = node.chatStarts
         }
+        if (!outgoing) chatArrivals = next
     }
 
-    private fun createChatBitmap(node: RenderGraphNode): Bitmap? {
-        val text = node.payload.optString("text").trim()
-        if (text.isEmpty()) {
-            return null
+    private fun createChatFilter(node: RenderGraphNode): ImageObjectFilterRender? {
+        val frames = createChatPlayback(node) ?: run {
+            val bitmap = createChatBitmap(node) ?: return null
+            return ImageObjectFilterRender().apply { setImage(bitmap) }
         }
+        if (frames.playback.firstAvailableFrame == null) return null
+        return AndroidCaptionImageFilter(frames.playback, frames.owned)
+    }
 
-        val bitmap = Bitmap.createBitmap(960, 360, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val backgroundOpacity = node.payload.optDouble("backgroundOpacity", 0.0).toFloat().coerceIn(0f, 1f)
-        if (backgroundOpacity > 0f) {
-            val backgroundColor = parseColor(node.payload.optString("backgroundColor"), Color.BLACK)
-            paint.color = Color.argb(
-                (backgroundOpacity * 255f).roundToInt(),
-                Color.red(backgroundColor),
-                Color.green(backgroundColor),
-                Color.blue(backgroundColor)
-            )
-            canvas.drawRoundRect(RectF(0f, 0f, 960f, 360f), 28f, 28f, paint)
+    private fun createChatBitmap(node: RenderGraphNode, now: Long = System.currentTimeMillis()): Bitmap? =
+        ChatOverlayBitmapRenderer.render(node.payload, node.chatModel, now, node.chatStarts)
+
+    private class ChatFrames(val playback: AndroidCaptionPlayback<Bitmap>, val owned: MutableList<Bitmap>)
+
+    private fun createChatPlayback(node: RenderGraphNode): ChatFrames? {
+        val model = node.chatModel ?: return null
+        val now = System.currentTimeMillis()
+        val clock = SystemClock.elapsedRealtime()
+        val boundaries = ChatOverlayAnimationPlan.stageBoundaries(model, node.chatStarts, now)
+        if (boundaries.isEmpty()) return null
+        // Reserve the settled image first. No sixth allocation is needed on failure.
+        val final = createChatBitmap(node, boundaries.last()) ?: run {
+            // A transient allocation failure may still allow one static retry.
+            val retry = createChatBitmap(node, boundaries.last())
+            return ChatFrames(AndroidCaptionPlayback(emptyList(), retry), listOfNotNull(retry).toMutableList())
         }
-
-        paint.color = parseColor(node.payload.optString("color"), Color.WHITE)
-        paint.textSize = node.payload.optDouble("fontSize", 34.0).toFloat().coerceIn(10f, 120f)
-        paint.isFakeBoldText = true
-        paint.setShadowLayer(8f, 0f, 4f, Color.argb(220, 0, 0, 0))
-
-        val maxMessages = node.payload.optInt("maxMessages", 4).coerceIn(1, 8)
-        val lines = text.split("\n").map { line -> line.trim() }.filter { line -> line.isNotEmpty() }.take(maxMessages)
-        val lineHeight = paint.textSize * 1.22f
-        var baseline = 360f - 22f - lineHeight * (lines.size - 1)
-        lines.forEach { line ->
-            canvas.drawText(ellipsize(line, paint, 908f), 26f, baseline, paint)
-            baseline += lineHeight
+        val stages = mutableListOf<AndroidCaptionPlayback.Stage<Bitmap>>()
+        val owned = mutableListOf(final)
+        var time = now
+        for (boundary in boundaries) {
+            val bitmap = createChatBitmap(node, time)
+            if (bitmap == null) {
+                stages.forEach { it.frame?.recycle() }
+                return ChatFrames(AndroidCaptionPlayback(emptyList(), final), mutableListOf(final))
+            }
+            owned.add(bitmap)
+            stages.add(AndroidCaptionPlayback.Stage(clock + (boundary - now), bitmap))
+            time = boundary
         }
-
-        return bitmap
+        return ChatFrames(AndroidCaptionPlayback(stages, final), owned)
     }
 
     private fun createSolidFilter(node: RenderGraphNode): ImageObjectFilterRender {
@@ -903,7 +922,15 @@ object AndroidSceneCompositor {
                 return CanvasOverlayItem(bitmap, transform, captionPlayback = playback)
             }
         }
+        if (node.kind == "chat") {
+            createChatPlayback(node)?.let { frames ->
+                frames.owned.forEach { canvasChatFrames[it] = Unit }
+                return CanvasOverlayItem(frames.playback.firstAvailableFrame ?: return null, transform,
+                    captionPlayback = frames.playback)
+            }
+        }
         val bitmap = createCanvasBitmap(context, node, stillImageEvidence) ?: return null
+        if (node.kind == "chat") canvasChatFrames[bitmap] = Unit
         return CanvasOverlayItem(bitmap, transform)
     }
 
@@ -2547,7 +2574,7 @@ object AndroidSceneCompositor {
         stillImageEvidence[key] = current.copy(compositedPixelCount = current.decodedPixelCount)
     }
 
-    private fun parseColor(value: String, fallback: Int): Int {
+    internal fun parseColor(value: String, fallback: Int): Int {
         return try {
             if (value.isBlank()) fallback else Color.parseColor(value)
         } catch (_: Throwable) {
@@ -2555,7 +2582,7 @@ object AndroidSceneCompositor {
         }
     }
 
-    private fun ellipsize(value: String, paint: Paint, maxWidth: Float): String {
+    internal fun ellipsize(value: String, paint: Paint, maxWidth: Float): String {
         if (paint.measureText(value) <= maxWidth) {
             return value
         }
@@ -2670,7 +2697,9 @@ private data class RenderGraphNode(
     val kind: String,
     val order: Int,
     val transform: RenderTransform,
-    val payload: JSONObject
+    val payload: JSONObject,
+    var chatModel: ChatOverlayModel? = null,
+    var chatStarts: Map<String, Long> = emptyMap()
 )
 
 private data class RenderTransform(
@@ -2738,7 +2767,8 @@ internal class CanvasOverlayItem(
 }
 
 private class AndroidCaptionImageFilter(
-    private val playback: AndroidCaptionPlayback<Bitmap>
+    private val playback: AndroidCaptionPlayback<Bitmap>,
+    private val pendingChatFrames: MutableList<Bitmap>? = null
 ) : ImageObjectFilterRender() {
     private var imageSet = false
     private var currentFrame: Bitmap? = null
@@ -2750,8 +2780,16 @@ private class AndroidCaptionImageFilter(
             imageSet = true
             // RootEncoder owns and recycles each bitmap on its first texture upload.
             setImage(frame ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+            if (frame != null) pendingChatFrames?.remove(frame)
         }
         super.drawFilter()
+    }
+
+    override fun release() {
+        // Frames skipped by the GL clock have never been handed to RootEncoder.
+        pendingChatFrames?.forEach { it.recycle() }
+        pendingChatFrames?.clear()
+        super.release()
     }
 }
 
