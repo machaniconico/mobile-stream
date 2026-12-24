@@ -1,3 +1,4 @@
+import { chatOverlayPresetTokens, resolveChatOverlayStyle } from "./chatOverlay";
 import { getUnappliedQualityEncoderSettings } from "./profiles";
 import type { ChatOverlaySource, SceneDocument, TextSource } from "./scene";
 import type { StudioProfile, StreamProtocol } from "./profiles";
@@ -610,7 +611,12 @@ const isChatOverlayLayoutRisk = (source: ChatOverlaySource, scene: SceneDocument
   const boxWidth = Math.max(1, source.transform.width * scene.canvas.width);
   const lineHeight = source.fontSize * chatOverlayLineHeightRatio;
   const verticalSafetyPadding = Math.max(source.fontSize * 0.3, 8);
-  const requiredHeight = source.maxMessages * lineHeight + verticalSafetyPadding;
+  const { stylePreset } = resolveChatOverlayStyle(source);
+  const { rowHeightRatio, rowGapRatio } = chatOverlayPresetTokens[stylePreset];
+  const requiredHeight = stylePreset === "classic"
+    ? source.maxMessages * lineHeight + verticalSafetyPadding
+    : source.maxMessages * source.fontSize * rowHeightRatio +
+      (source.maxMessages - 1) * source.fontSize * rowGapRatio + verticalSafetyPadding;
 
   return requiredHeight > boxHeight || boxWidth < source.fontSize * 8;
 };

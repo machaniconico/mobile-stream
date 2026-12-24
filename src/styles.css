@@ -989,16 +989,15 @@ option {
 .chat-overlay-visual {
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  gap: 4px;
+  container-type: size;
   width: 100%;
   height: 100%;
-  padding: 8px 10px;
+  padding: 1.5% 2%;
   overflow: hidden;
   font-weight: 900;
   line-height: 1.15;
   text-align: left;
-  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.82);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.82);
 }
 
 .chat-overlay-visual span {
@@ -1008,10 +1007,110 @@ option {
   white-space: nowrap;
 }
 
+.chat-overlay-visual[data-style-preset="classic"] {
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 8px 10px;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.82);
+}
+
+.chat-overlay-visual[data-style-preset="classic"] > span {
+  font-size: inherit;
+}
+
 .chat-overlay-visual span.pinned {
   border-radius: 6px;
   padding: 2px 6px;
-  background: rgba(45, 212, 191, 0.22);
+}
+
+/* 文字は枠の幅と「高さ÷行数」に合わせて縮小し、全行が枠内に収まるようにする */
+.chat-overlay-visual:not([data-style-preset="classic"]) > span {
+  flex: none;
+  font-size: min(1em, 5cqw, calc(100cqh / (var(--chat-rows) * 1.5)));
+  line-height: 1.3;
+}
+
+/* 少ない行は下寄せ。溢れた場合も先頭（固定行）は上に切れない */
+.chat-overlay-visual:not([data-style-preset="classic"]) > span:first-child {
+  margin-top: auto;
+}
+
+.chat-overlay-visual:not([data-style-preset="classic"]) > span + span {
+  margin-top: calc(var(--chat-row-gap) * 0.6em);
+}
+
+.chat-overlay-visual > span[data-chips] {
+  display: flex;
+  align-items: center;
+  gap: 0.25em;
+}
+
+.chat-overlay-visual:not([data-style-preset="classic"]) > span[data-emphasis="pinned"] {
+  box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.7);
+}
+
+.chat-overlay-visual .chat-overlay-body {
+  flex: 1 0 35%;
+  min-width: 35%;
+}
+
+.chat-overlay-visual .chat-overlay-chip {
+  min-width: 0;
+  max-width: 32%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.62em;
+  line-height: 1.25;
+  padding: 0 0.25em;
+  border: 1px solid;
+  border-radius: 0.32em;
+  background: var(--screen);
+  color: var(--text);
+}
+
+.chat-overlay-visual .chat-overlay-chip[data-chip="platform"] {
+  border-color: #64748b;
+  color: #a5f3fc;
+}
+
+/* 3行以下で高さがあれば、チップ段と本文段の2段にして本文の幅を確保する */
+@container (min-height: 48px) {
+  .chat-overlay-visual:not([data-style-preset="classic"]):not([data-dense]) > span {
+    font-size: min(1em, 4.6cqw, calc(100cqh / (var(--chat-rows) * 2.35)));
+    line-height: 1.1;
+  }
+
+  .chat-overlay-visual:not([data-style-preset="classic"]):not([data-dense]) > span[data-chips] {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .chat-overlay-visual:not([data-style-preset="classic"]):not([data-dense]) > span[data-chips] .chat-overlay-body {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+
+/* 狭い枠はチップを詰めて本文の幅を残す */
+@container (max-width: 360px) {
+  .chat-overlay-visual[data-style-preset="classic"] > span[data-chips] {
+    column-gap: 2px;
+  }
+
+  .chat-overlay-visual[data-style-preset="classic"] .chat-overlay-chip {
+    padding: 0;
+  }
+}
+
+@container (max-width: 240px) {
+  .chat-overlay-visual > span[data-chips] {
+    column-gap: 0.15em;
+  }
+
+  .chat-overlay-visual .chat-overlay-chip {
+    padding: 0 0.1em;
+  }
 }
 
 .chat-overlay-visual.empty {
@@ -3900,3 +3999,59 @@ option {
 @media (prefers-reduced-motion: reduce) {
   .local-test-recording, .local-test-recording * { animation: none !important; transition: none !important; }
 }
+
+.chat-effects {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.chat-effects h3 { margin: 0; font-size: 16px; }
+.chat-effects strong, .chat-effects small { color: var(--muted); line-height: 1.5; font-size: 13px; }
+.chat-effects strong { margin-top: 4px; }
+.chat-effects-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.chat-effects button { min-height: 44px; white-space: normal; padding: 6px; }
+.chat-effects button[aria-checked="true"], .chat-effects button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--teal);
+  border-color: var(--teal);
+  background: var(--panel-3);
+  color: var(--text);
+}
+.chat-effects button[aria-pressed] { display: flex; align-items: center; justify-content: space-between; }
+/* スイッチピル: ノブの位置と「オン／オフ」の両方で状態を示し、ラジオ群と区別する */
+.chat-effects button[aria-pressed]::after {
+  content: "オフ";
+  flex: none;
+  box-sizing: border-box;
+  width: 58px;
+  height: 24px;
+  margin-left: 8px;
+  padding: 0 8px 0 22px;
+  border-radius: 999px;
+  background: radial-gradient(circle at 12px 50%, #e2e8f0 0 8px, transparent 8.5px) #475569;
+  color: #f8fafc;
+  font-size: 11px;
+  line-height: 24px;
+  text-align: center;
+}
+.chat-effects button[aria-pressed="true"]::after {
+  content: "オン";
+  padding: 0 22px 0 8px;
+  background: radial-gradient(circle at calc(100% - 12px) 50%, #042f2e 0 8px, transparent 8.5px) var(--teal);
+  color: #042f2e;
+}
+.chat-effects button[aria-pressed] { padding-inline: 12px; }
+.chat-effects-group {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-strong);
+}
+.chat-effects [role="status"] { color: var(--teal); font-size: 13px; }

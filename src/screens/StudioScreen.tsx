@@ -1,3 +1,6 @@
+import { ChatOverlayVisual } from "./ChatOverlayVisual";
+import { ChatOverlayEffectsPanel } from "./ChatOverlayEffectsPanel";
+import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBinding } from "../domain/chatOverlay";
 import { LocalTestRecordingPanel } from "./LocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { SoundboardPanel } from "./SoundboardPanel";
@@ -48,7 +51,8 @@ import type { AvatarExpression, AvatarRuntimeState } from "../domain/avatar";
 import { createAvatarIllustrationRigTuningSummary } from "../domain/avatarIllustrationRigQuality";
 import {
   normalizeMutedWordsInput,
-  selectChatOverlayMessages,
+  pinLatestChatMessage,
+  selectRichChatOverlayMessages,
   type ChatReaderSettings,
   type ChatReaderState
 } from "../domain/chatReader";
@@ -221,6 +225,7 @@ interface StudioScreenProps extends LiveBitrateProps {
   readiness: ReadinessReport;
   liveCaption: LiveCaptionState;
   liveCaptionCues: CaptionOverlayCue[];
+  chatOverlayEffects?: ChatOverlayEffectsBinding;
   chatReader: ChatReaderState;
   chatReadoutStopStatus: ChatSpeechStopStatus;
   platformChat: PlatformChatSettings;
@@ -752,6 +757,7 @@ export const StudioScreen = ({
   readiness,
   liveCaption,
   liveCaptionCues,
+  chatOverlayEffects,
   chatReader,
   chatReadoutStopStatus,
   platformChat,
@@ -905,7 +911,8 @@ export const StudioScreen = ({
   const rigPendingKind = layeredRigImport && "pending" in layeredRigImport ? layeredRigImport.kind : undefined;
   const rigImportPending = rigPendingKind !== undefined;
   const selectedRigPending = rigImportPending && layeredRigImport?.sourceKey === selectedRigKey;
-  const chatOverlayMessages = selectChatOverlayMessages(chatReader);
+  const chatTarget = selectChatOverlayTargetSource(scene, selectedSourceId);
+  const chatOverlayMessages = selectRichChatOverlayMessages(chatReader);
   const [textOverlayClock, setTextOverlayClock] = useState(() => Date.now());
   const [quickSubtitleText, setQuickSubtitleText] = useState("");
   const [quickTextPresetId, setQuickTextPresetId] = useState<ManualTextOverlayPresetId>("subtitle");
@@ -3183,6 +3190,21 @@ export const StudioScreen = ({
             onTestCue={onLiveCaptionTestCue}
           />
 
+          {chatOverlayEffects && (
+            <ChatOverlayEffectsPanel
+              source={chatTarget}
+              pinned={chatReader.pinnedMessage !== null}
+              canPinLatest={pinLatestChatMessage(chatReader) !== chatReader}
+              setupLocked={setupLocked}
+              effects={chatOverlayEffects}
+              onStyleChange={(fields) => {
+                if (!chatTarget || setupLocked) return;
+                onSceneChange(updateSource(scene, chatTarget.id, (s) =>
+                  s.kind === "chat" ? { ...s, ...fields } : s
+                ));
+              }}
+            />
+          )}
           <ChatReaderPanel
             chatReader={chatReader}
             chatReadoutStopStatus={chatReadoutStopStatus}
@@ -4609,7 +4631,7 @@ interface ProgramPreviewProps {
   layeredRigAssets: ReadonlyMap<string, LayeredRigSessionAsset>;
   quality: StudioProfile["quality"];
   selectedSourceId: string;
-  chatMessages: ReturnType<typeof selectChatOverlayMessages>;
+  chatMessages: ReturnType<typeof selectRichChatOverlayMessages>;
   captions: CaptionOverlayCue[];
   captionsEnabled: boolean;
   nowMs: number;
@@ -4690,7 +4712,7 @@ const ScenePreviewLayer = ({
   rigControl?: RigControl;
   layeredRigAssets: ReadonlyMap<string, LayeredRigSessionAsset>;
   selectedSourceId?: string;
-  chatMessages: ReturnType<typeof selectChatOverlayMessages>;
+  chatMessages: ReturnType<typeof selectRichChatOverlayMessages>;
   captions: CaptionOverlayCue[];
   captionsEnabled: boolean;
   nowMs: number;
@@ -4856,27 +4878,7 @@ const SourceVisual = ({
   }
 
   if (source.kind === "chat") {
-    const text = typeof node?.payload.text === "string" ? node.payload.text : "";
-    const messages = parseChatOverlayPayloadMessages(node);
-    const lines = text ? text.split("\n") : ["コメントオーバーレイ"];
-    return (
-      <div
-        className={`chat-overlay-visual ${text ? "" : "empty"}`}
-        style={{
-          color: source.color,
-          fontSize: `${fontSizeForChatSource(source)}px`,
-          backgroundColor: rgbaFromHex(source.backgroundColor, source.backgroundOpacity)
-        }}
-      >
-        {messages.length > 0
-          ? messages.slice(0, source.maxMessages).map((message, index) => (
-              <span key={`${message.author}-${message.body}-${index}`} className={message.pinned ? "pinned" : undefined}>
-                {source.showAuthor ? `${message.author}: ${message.body}` : message.body}
-              </span>
-            ))
-          : lines.slice(0, source.maxMessages).map((line, index) => <span key={`${line}-${index}`}>{line}</span>)}
-      </div>
-    );
+    return <ChatOverlayVisual source={source} node={node} />;
   }
 
   if (source.kind === "solid") {
@@ -5107,33 +5109,6 @@ const formatTextOverlayPreview = (value: string): string => {
   return normalized.length > 48 ? `${normalized.slice(0, 47)}...` : normalized;
 };
 
-const parseChatOverlayPayloadMessages = (
-  node?: RenderNode
-): Array<{ author: string; body: string; source?: string; pinned?: boolean }> => {
-  if (typeof node?.payload.messagesJson !== "string") {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(node.payload.messagesJson);
-    return Array.isArray(parsed)
-      ? parsed.flatMap((message) =>
-          typeof message?.author === "string" && typeof message?.body === "string"
-            ? [
-                {
-                  author: message.author,
-                  body: message.body,
-                  source: typeof message.source === "string" ? message.source : undefined,
-                  pinned: message.pinned === true
-                }
-              ]
-            : []
-        )
-      : [];
-  } catch {
-    return [];
-  }
-};
-
 const formatDateTimeLocalInputValue = (valueMs: number | undefined): string => {
   if (!valueMs || !Number.isFinite(valueMs) || valueMs <= 0) {
     return "";
@@ -5157,18 +5132,3 @@ const fontSizeForTextSource = (source: Extract<SceneSource, { kind: "text" }>): 
 
 const textSourceJustifyContent = (align: TextSourceAlign): CSSProperties["justifyContent"] =>
   align === "left" ? "flex-start" : align === "right" ? "flex-end" : "center";
-
-const fontSizeForChatSource = (source: Extract<SceneSource, { kind: "chat" }>): number => {
-  const lineBudget = source.transform.height * 132;
-  const widthBudget = source.transform.width * 52;
-  return Math.max(10, Math.min(source.fontSize / 2, lineBudget, widthBudget));
-};
-
-const rgbaFromHex = (hex: string, alpha: number): string => {
-  const normalized = hex.trim().replace(/^#/, "");
-  const color = /^[0-9a-fA-F]{6}$/.test(normalized) ? normalized : "000000";
-  const red = Number.parseInt(color.slice(0, 2), 16);
-  const green = Number.parseInt(color.slice(2, 4), 16);
-  const blue = Number.parseInt(color.slice(4, 6), 16);
-  return `rgba(${red}, ${green}, ${blue}, ${Math.max(0, Math.min(1, alpha))})`;
-};
