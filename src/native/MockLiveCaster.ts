@@ -1,3 +1,5 @@
+import { MockLocalTestRecordingEngine } from "./MockLocalTestRecordingEngine";
+import type { LocalTestRecordingEngine } from "./LocalTestRecordingEngine";
 import type { SoundboardEngine } from "./SoundboardEngine";
 import { MockSoundboardEngine } from "./MockSoundboardEngine";
 import { type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
@@ -23,9 +25,15 @@ export class MockLiveCaster implements LiveCasterNative {
   private preparedProfile: StudioProfile | null = null;
   private preparationId: string | null = null;
 
+  readonly localTestRecorder: LocalTestRecordingEngine;
   readonly soundboard: SoundboardEngine;
 
-  constructor(private readonly options: { deviceCapabilities?: DeviceCapabilityReport | null; soundboard?: SoundboardEngine } = {}) {
+  constructor(private readonly options: {
+    deviceCapabilities?: DeviceCapabilityReport | null;
+    soundboard?: SoundboardEngine;
+    localTestRecorder?: LocalTestRecordingEngine;
+  } = {}) {
+    this.localTestRecorder = options.localTestRecorder ?? new MockLocalTestRecordingEngine();
     this.soundboard = options.soundboard ?? new MockSoundboardEngine();
   }
 
@@ -97,6 +105,7 @@ export class MockLiveCaster implements LiveCasterNative {
     preparationId: string,
     _runtime: RenderGraphRuntime = {}
   ): Promise<void> {
+    void this.localTestRecorder.abort("stream-start");
     const readiness = createReadinessReport(scene, profile);
     if (!readiness.canStart) {
       this.preparedScene = null;

@@ -1,10 +1,12 @@
+import type { ProgramCaptureFrame } from "../domain/programCaptureDrawList";
+import { useLocalTestRecordingController } from "../native/useLocalTestRecordingController";
 import { WebSoundboardEngine } from "./WebSoundboardEngine";
 import { useSoundboardController } from "../native/useSoundboardController";
 import { collectWebDeviceCapabilities } from "./webDeviceCapabilities";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
 import { shouldRunInitialDeviceQualityDiagnosis } from "../native/initialDeviceQualityDiagnosis";
 import { canChangeVideoBitrateLive, createLiveVideoBitrateProfile } from "../domain/qualitySettingsEditor";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createAvatarRuntimeStateFromScene, setExpression, tickAutoBlink, type AvatarExpression } from "../domain/avatar";
 import {
   clearChatReaderSession,
@@ -219,19 +221,41 @@ import {
   type WebAvatarAutoRigRequest
 } from "../screens/webAvatarAutoRig";
 
-const StudioScreen = lazy(() => import("../screens/StudioScreen").then((module) => ({ default: module.StudioScreen })));
+const Studio = lazy(async () => {
+  const [{ StudioScreen }, { WebLocalTestRecordingEngine }, { createProgramCaptureSurface }] = await Promise.all([
+    import("../screens/StudioScreen"),
+    import("./WebLocalTestRecordingEngine"),
+    import("./programCaptureSurface")
+  ]);
+  const createRecorder = (getFrame: () => ProgramCaptureFrame) =>
+    new WebLocalTestRecordingEngine({ captureSource: createProgramCaptureSurface({ getFrame }) });
+  return { default: () => <StudioApp StudioScreen={StudioScreen} createRecorder={createRecorder} /> };
+});
+
+export const App = () => (
+  <Suspense fallback={<div className="studio-loading" role="status">Loading studio...</div>}>
+    <Studio />
+  </Suspense>
+);
 
 const isAvatarSource = (source: SceneDocument["sources"][number]): source is PNGTuberSource | Live2DSource | VRMSource =>
   source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm";
 
-export const App = () => {
+const StudioApp = ({ StudioScreen, createRecorder }: {
+  StudioScreen: typeof import("../screens/StudioScreen").StudioScreen;
+  createRecorder: (getFrame: () => ProgramCaptureFrame) => import("../native/LocalTestRecordingEngine").LocalTestRecordingEngine;
+}) => {
   const [storedProfileState] = useState(() => readStoredProfileState());
-  const engine = useMemo(() => new MockLiveCaster({ soundboard: new WebSoundboardEngine() }), []);
   const platformApiOperationGate = useMemo(() => createPlatformApiOperationGate(), []);
   const chatSpeechEngine = useMemo(() => new WebChatSpeechEngine(), []);
   const liveCaptionEngine = useMemo(() => new WebLiveCaptionEngine(), []);
   const [sceneCollection, setSceneCollection] = useState<SceneCollection>(() => loadSceneCollection() ?? createDefaultSceneCollection());
   const scene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
+  const captureFrame = useRef<ProgramCaptureFrame>({ scene, runtime: {} });
+  const engine = useMemo(() => new MockLiveCaster({
+    soundboard: new WebSoundboardEngine(),
+    localTestRecorder: createRecorder(() => captureFrame.current)
+  }), [createRecorder]);
   const {
     profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
     beginQualitySession, commitLiveQuality, commitDeferredQuality
@@ -258,6 +282,10 @@ export const App = () => {
   const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
   const [platformApiOperationLabel, setPlatformApiOperationLabel] = useState<string | null>(null);
+  const localTestRecording = useLocalTestRecordingController(
+    engine.localTestRecorder, profile, snapshot.state.status,
+    operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel)
+  );
   const soundboard = useSoundboardController(
     engine.soundboard, profile, setProfile, snapshot.state.status,
     operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel)
@@ -349,6 +377,9 @@ export const App = () => {
       textOverlayClock
     ]
   );
+  useLayoutEffect(() => {
+    captureFrame.current = { scene, runtime: renderGraphRuntime };
+  }, [scene, renderGraphRuntime]);
   const platformStreamKeyStatusMessage = useMemo(
     () => resolvePlatformStreamKeyStatusMessage(platformStreamKeyStatus, profile),
     [platformStreamKeyStatus, profile]
@@ -881,6 +912,7 @@ export const App = () => {
       await completePublicLaunchStart({
         confirmation: publicLaunchConfirmation,
         prepare: () => {
+          void localTestRecording.abort("stream-start");
           beginQualitySession(operatorRevision);
           return engine.prepare(scene, readiness.sanitizedProfile, createNativePreparationId(), renderGraphRuntime);
         },
@@ -1298,6 +1330,7 @@ export const App = () => {
 
   const activatePrivacyShield = useCallback(async () => {
     const soundboardStop = soundboard.panicStop("privacy-shield");
+    void localTestRecording.abort("privacy-shield");
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = activatePrivacyShieldScene(sceneCollection);
     const nextScene = selectActiveScene(nextCollection);
@@ -1361,6 +1394,7 @@ export const App = () => {
       recordStreamSessionEvent(createStreamSafetyEvent("privacy-shield-failed", failClosedMessage));
     }
   }, [
+    localTestRecording.abort,
     soundboard.panicStop,
     soundboard.runtime.capability.supported,
     clearChatReadout,
@@ -1654,8 +1688,8 @@ export const App = () => {
   };
 
   return (
-    <Suspense fallback={<div className="studio-loading" role="status">Loading studio...</div>}>
       <StudioScreen
+        localTestRecording={localTestRecording}
         soundboard={soundboard}
         scene={scene}
         scenes={sceneCollection.scenes}
@@ -1744,7 +1778,6 @@ export const App = () => {
         onRecordStreamValidationRun={recordStreamValidationRun}
         onClearStreamValidationRuns={clearRecordedStreamValidationRuns}
       />
-    </Suspense>
   );
 };
 
