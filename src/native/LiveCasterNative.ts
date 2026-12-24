@@ -13,7 +13,7 @@ export interface NativeEngineSnapshot {
   state: StreamState;
   platform: "mock" | "ios" | "android";
   health: StreamHealth;
-  nativeRuntime?: NativeRuntimeTelemetry | null;
+  nativeRuntime?: (NativeRuntimeTelemetry & { soundboard?: unknown }) | null;
 }
 
 export interface LiveCasterNative {

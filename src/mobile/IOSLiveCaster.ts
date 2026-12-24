@@ -1,3 +1,4 @@
+import { NativeSoundboardEngine, type NativeSoundboardModule } from "./NativeSoundboardEngine";
 import { normalizeNativeDeviceCapabilities, type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
@@ -28,7 +29,7 @@ import {
 } from "../domain/encoderCompatibility";
 import type { LiveCasterNative, NativeEngineSnapshot, NativeRuntimeTelemetry } from "../native/LiveCasterNative";
 
-interface IOSLiveCasterModule {
+interface IOSLiveCasterModule extends NativeSoundboardModule {
   getSnapshot(): Promise<NativeEngineSnapshot>;
   getDeviceCapabilities?(): Promise<unknown>;
   inspectEncoder(profileJson: string): Promise<unknown>;
@@ -50,6 +51,7 @@ const nativeModule = NativeModules.LiveCasterNative as IOSLiveCasterModule | und
 export const canUseIOSLiveCaster = (): boolean => Platform.OS === "ios" && Boolean(nativeModule);
 
 export class IOSLiveCaster implements LiveCasterNative {
+  readonly soundboard = new NativeSoundboardEngine({ module: nativeModule, platform: "ios" });
   private readonly live2dEvidence = new Live2DRendererEvidenceTracker();
   private listeners = new Set<Listener>();
   private eventEmitter = nativeModule ? new NativeEventEmitter(nativeModule as never) : null;
@@ -101,9 +103,9 @@ export class IOSLiveCaster implements LiveCasterNative {
   ): Promise<void> {
     const module = requireNativeModule();
     const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
-    this.acceptSnapshot(
-      await module.prepare(JSON.stringify(toRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, isMobileVoicePitchSignalsmithEnabled())), preparationId)
-    );
+    const prepared = await module.prepare(JSON.stringify(toRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, isMobileVoicePitchSignalsmithEnabled())), preparationId);
+    this.soundboard.prepared(false);
+    this.acceptSnapshot(prepared);
   }
 
   async cancelPrepare(preparationId: string): Promise<void> {
@@ -177,6 +179,7 @@ export class IOSLiveCaster implements LiveCasterNative {
     if (!isNewNativeSnapshot(this.snapshot, snapshot)) {
       return;
     }
+    this.soundboard.acceptSnapshot(snapshot.nativeRuntime?.soundboard);
     const { nativeRuntime: runtime = null, ...normalized } = normalizeSnapshot(snapshot);
     this.snapshot = { ...normalized, nativeRuntime: this.live2dEvidence.accept(runtime, Date.now()) };
     this.emit();

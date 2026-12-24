@@ -1,3 +1,4 @@
+import { NativeSoundboardEngine, type NativeSoundboardModule } from "./NativeSoundboardEngine";
 import { normalizeNativeDeviceCapabilities, type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import { isNewNativeSnapshot, snapshotSequence } from "./nativeSnapshotSequence";
@@ -27,7 +28,7 @@ import {
 import type { LiveCasterNative, NativeEngineSnapshot, NativeRuntimeTelemetry } from "../native/LiveCasterNative";
 import { initialStreamState, type StreamHealth } from "../domain/streamState";
 
-interface AndroidLiveCasterModule {
+interface AndroidLiveCasterModule extends NativeSoundboardModule {
   getSnapshot(): Promise<NativeEngineSnapshot>;
   getDeviceCapabilities?(): Promise<unknown>;
   inspectEncoder(profileJson: string): Promise<unknown>;
@@ -56,6 +57,7 @@ const nativeModule = NativeModules.LiveCasterNative as AndroidLiveCasterModule |
 export const canUseAndroidLiveCaster = (): boolean => Platform.OS === "android" && Boolean(nativeModule);
 
 export class AndroidLiveCaster implements LiveCasterNative {
+  readonly soundboard = new NativeSoundboardEngine({ module: nativeModule, platform: "android" });
   private readonly live2dEvidence = new Live2DRendererEvidenceTracker();
   private listeners = new Set<Listener>();
   private eventEmitter = nativeModule ? new NativeEventEmitter(nativeModule as never) : null;
@@ -107,9 +109,9 @@ export class AndroidLiveCaster implements LiveCasterNative {
   ): Promise<void> {
     const module = requireNativeModule();
     const runtime = withLayeredRigRuntime(sceneRuntime, nativeModule);
-    this.acceptSnapshot(
-      await module.prepare(JSON.stringify(toAndroidRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, resolveVoicePitchSignalsmithEnabled(nativeModule))), preparationId)
-    );
+    const prepared = await module.prepare(JSON.stringify(toAndroidRenderGraph(scene, runtime)), JSON.stringify(withNativeVoicePitchEngineGate(profile, resolveVoicePitchSignalsmithEnabled(nativeModule))), preparationId);
+    this.soundboard.prepared(profile.androidPublisherMode === "rootencoder");
+    this.acceptSnapshot(prepared);
   }
 
   async cancelPrepare(preparationId: string): Promise<void> {
@@ -187,6 +189,7 @@ export class AndroidLiveCaster implements LiveCasterNative {
     if (!isNewNativeSnapshot(this.snapshot, snapshot)) {
       return;
     }
+    this.soundboard.acceptSnapshot(snapshot.nativeRuntime?.soundboard);
     const { nativeRuntime: runtime = null, ...normalized } = normalizeSnapshot(snapshot);
     this.snapshot = { ...normalized, nativeRuntime: this.live2dEvidence.accept(runtime, Date.now()) };
     this.emit();

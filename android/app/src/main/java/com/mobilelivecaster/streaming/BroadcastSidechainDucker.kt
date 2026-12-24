@@ -46,8 +46,12 @@ internal class BroadcastSidechainDucker(
         postFaderMicPcm: ByteArray,
         appAudioPcm: ByteArray,
         micSilent: Boolean,
-        micFrameValidity: BooleanArray? = null
+        micFrameValidity: BooleanArray? = null,
+        bgmPcm: ByteArray? = null,
+        duckBgm: Boolean = true,
+        frameGains: FloatArray? = null
     ) {
+        frameGains?.fill(1f)
         directBackendObserved = true
         val currentConfiguration = configuration
         if (!currentConfiguration.enabled || micSilent) {
@@ -91,6 +95,10 @@ internal class BroadcastSidechainDucker(
 
             if (currentGain < 1.0) {
                 applyFrameGain(appAudioPcm, frame, currentGain)
+                if (frameGains != null && frame < frameGains.size) frameGains[frame] = currentGain.toFloat()
+                if (duckBgm && bgmPcm != null && bgmPcm !== appAudioPcm && frame < bgmPcm.size / bytesPerFrame) {
+                    applyFrameGain(bgmPcm, frame, currentGain)
+                }
                 duckedFrames = saturatingIncrement(duckedFrames)
                 maximumReductionDb = max(
                     maximumReductionDb,

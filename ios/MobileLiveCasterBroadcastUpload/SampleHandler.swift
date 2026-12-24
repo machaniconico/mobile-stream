@@ -8186,6 +8186,9 @@ final class BroadcastAudioEncoder {
     private var recoveryTracker = BroadcastAudioEncoderRecoveryTracker()
     private var microphoneProcessor: BroadcastMicrophoneProcessor
     private var microphoneMonitor: BroadcastMicrophoneMonitor
+    private let soundboard: BroadcastSoundboardMixer
+    private var soundboardTimer: DispatchSourceTimer?
+    private let soundboardStore: LiveCasterSoundboardClipStore?
     private var microphoneDucker: BroadcastAudioDucker
     private let mixerChannelCount = 2
     private let mixerFramesPerAACPacket = 1024
@@ -8213,6 +8216,15 @@ final class BroadcastAudioEncoder {
         microphoneProcessor = BroadcastMicrophoneProcessor(configuration: configuration.micEffects)
         microphoneMonitor = BroadcastMicrophoneMonitor(configuration: configuration.micEffects)
         microphoneDucker = BroadcastAudioDucker(configuration: configuration.micEffects)
+        let channel = BroadcastSoundboardCommandChannel(group: broadcastAppGroup, handoff: configuration.handoffID)
+        soundboardStore = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: broadcastAppGroup)
+            .map { LiveCasterSoundboardClipStore(rootDirectory: $0.appendingPathComponent("soundboard")) }
+        let mixer = BroadcastSoundboardMixer(sampleRate: Double(configuration.encoderSettings.audioSampleRateHz))
+        let seed = channel?.initialProfile() ?? [:]
+        mixer.applyPreparedProfile(["soundboard": seed, "micEffects": configuration.micEffects.asDictionary()],
+                                   restoringSeed: true)
+        if let previous = channel?.resume() { mixer.restore(previous) }
+        soundboard = mixer
 #if LIVECASTER_VOICE_PITCH_SIGNALSMITH_ENABLED
         let voicePitchEngineResolution = BroadcastMicEffectsConfiguration.initialVoicePitchEngineResolution(
             requested: configuration.micEffects.voicePitchEngine,
@@ -8230,6 +8242,21 @@ final class BroadcastAudioEncoder {
         )
 #endif
         currentStats.configureMicEffects(configuration.micEffects)
+        // Journal reads and atomic acknowledgement writes stay off the AAC path.
+        if let channel {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "MobileLiveCaster.soundboard.control"))
+            timer.schedule(deadline: .now(), repeating: .milliseconds(15))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                channel.poll(apply: { command in
+                    self.encoderLock.performLocked { self.soundboard.apply(command, store: self.soundboardStore) }
+                }, snapshot: {
+                    self.encoderLock.performLocked { (self.soundboard.diagnosticsSnapshot(), self.soundboard.checkpoint) }
+                })
+            }
+            soundboardTimer = timer
+            timer.resume()
+        }
     }
 
     func updateLiveProcessing(
@@ -8241,6 +8268,7 @@ final class BroadcastAudioEncoder {
         defer { encoderLock.unlock() }
         if micEffectsChanged {
             microphoneDucker.updateConfiguration(micEffects)
+            soundboard.applyQualityUpdate(["micEffects": micEffects.asDictionary()])
             microphoneProcessor = BroadcastMicrophoneProcessor(configuration: micEffects)
             resetPitchAlignmentForLiveConfigurationChange()
             let monitorSnapshot = microphoneMonitor.updateConfiguration(micEffects)
@@ -8349,6 +8377,9 @@ final class BroadcastAudioEncoder {
     func finish() {
         encoderLock.lock()
         defer { encoderLock.unlock() }
+        soundboardTimer?.cancel()
+        soundboardTimer = nil
+        soundboard.pipelineRestarted()
 
         if let converter {
             AudioConverterDispose(converter)
@@ -8410,6 +8441,7 @@ final class BroadcastAudioEncoder {
     }
 
     private func resetConvertersForDiscontinuityLocked() -> Int {
+        soundboard.pipelineRestarted()
         let discardedQueuedFrames = clearMixerQueuesLocked()
         var resetFailed = false
         if let converter, AudioConverterReset(converter) != noErr {
@@ -8710,6 +8742,7 @@ final class BroadcastAudioEncoder {
             let microphoneSamples = microphonePCMQueue.dequeue(sampleCount: chunkSamples)
 
             var mixedSamples = [Float](repeating: 0, count: chunkSamples)
+            var gains = soundboard.hasAudio ? [Float](repeating: 1, count: mixerFramesPerAACPacket) : []
             var mixedClippedSampleCount = 0
             for frameIndex in 0..<mixerFramesPerAACPacket {
                 let frameOffset = frameIndex * mixerChannelCount
@@ -8720,15 +8753,22 @@ final class BroadcastAudioEncoder {
                     microphoneGain: microphoneGain,
                     sampleRate: mixerInputFormat.mSampleRate
                 )
+                if !gains.isEmpty { gains[frameIndex] = duckingGain }
                 for channel in 0..<mixerChannelCount {
                     let index = frameOffset + channel
-                    let mixed = appSamples[index] * appGain * duckingGain +
+                    mixedSamples[index] = appSamples[index] * appGain * duckingGain +
                         microphoneSamples[index] * microphoneGain
-                    if !mixed.isFinite || abs(mixed) >= 1 {
-                        mixedClippedSampleCount += 1
-                    }
-                    mixedSamples[index] = BroadcastAudioSoftLimiter.limit(mixed)
                 }
+            }
+            soundboard.currentGain = microphoneDucker.snapshot.currentGain
+            if !gains.isEmpty {
+                let buses = soundboard.render(frames: mixerFramesPerAACPacket, duckGains: gains)
+                BroadcastSoundboardMixer.addBuses(to: &mixedSamples, bgm: buses.bgm, se: buses.se)
+            }
+            for index in mixedSamples.indices {
+                let mixed = mixedSamples[index]
+                if !mixed.isFinite || abs(mixed) >= 1 { mixedClippedSampleCount += 1 }
+                mixedSamples[index] = BroadcastAudioSoftLimiter.limit(mixed)
             }
             recordDuckingSnapshotLocked()
             let levelMeasurement = BroadcastAudioLevelMeasurement(

@@ -1,5 +1,11 @@
 package com.mobilelivecaster.streaming
 
+import android.util.Base64
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.json.JSONArray
+import org.json.JSONObject
 import android.app.Activity
 import android.Manifest
 import android.content.Context
@@ -80,6 +86,7 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     companion object {
         const val NAME = "LiveCasterNative"
+        private const val PICK_SOUND = 7303
         private const val START_PERMISSIONS_REQUEST = 7302
     }
 
@@ -112,6 +119,10 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     private val activityEventListener: ActivityEventListener = object : BaseActivityEventListener() {
         override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+            if (requestCode == PICK_SOUND) {
+                finishImport(if (resultCode == Activity.RESULT_OK) data?.data else null)
+                return
+            }
             captureConsentRequestGuard.complete(requestCode) { _, pendingStart ->
                 val promise = pendingStart.promise
                 val restartReason = AndroidNativeOwnerRestartGuard.reason()
@@ -156,9 +167,182 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
 
     override fun getName(): String = NAME
 
-    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values()
+    override fun getConstants(): Map<String, Any> = LayeredRigNativeConstants.values(reactContext.filesDir) + VoicePitchNativeConstants.values() + mapOf("soundboardEnabled" to true)
+
+    private val clipExecutor = Executors.newSingleThreadExecutor()
+    private val clips by lazy { SoundboardPcmClipStore(File(reactContext.filesDir, "soundboard")) }
+    private data class Import(val kind: String, val id: String, val promise: Promise)
+    private val pendingImport = AtomicReference<Import?>(null)
+
+    private fun Promise.failSoundboard(code: String) = reject(code, code)
+
+    private fun clipOperation(promise: Promise, action: () -> Boolean) {
+        clipExecutor.execute {
+            if (runCatching(action).getOrDefault(false)) promise.resolve(null)
+            else promise.failSoundboard("storage-failed")
+        }
+    }
+
+    @ReactMethod
+    fun soundboardStageClipBegin(clipId: String, metaJson: String, promise: Promise) = clipOperation(promise) {
+        val meta = JSONObject(metaJson)
+        clipId.startsWith("sb-builtin-") && clips.begin(clipId, meta.getInt("sampleRate"), meta.getInt("channels"))
+    }
+
+    @ReactMethod
+    fun soundboardStageClipAppend(clipId: String, base64: String, promise: Promise) = clipOperation(promise) {
+        val bytes = if (base64.length <= 349528) runCatching { Base64.decode(base64, Base64.NO_WRAP) }.getOrNull() else null
+        if (bytes == null || bytes.size > 262144) {
+            clips.abort(clipId)
+            false
+        } else clips.append(clipId, bytes)
+    }
+
+    @ReactMethod
+    fun soundboardStageClipCommit(clipId: String, byteLength: Int, checksum: String, promise: Promise) =
+        clipOperation(promise) { clips.commit(clipId, byteLength, checksum) }
+
+    @ReactMethod
+    fun soundboardDeleteClip(clipId: String, promise: Promise) = clipOperation(promise) {
+        SoundboardPcmClipStore.validId.matches(clipId) &&
+            (clipId.startsWith("sb-bgm-") || clipId.startsWith("sb-se-")) &&
+            (!clips.contains(clipId) || clips.delete(clipId))
+    }
+
+    @ReactMethod
+    fun soundboardListClips(promise: Promise) {
+        clipExecutor.execute {
+            runCatching { JSONArray(clips.list()).toString() }
+                .onSuccess { promise.resolve(it) }.onFailure { promise.failSoundboard("storage-failed") }
+        }
+    }
+
+    @ReactMethod
+    fun soundboardImportClip(kind: String, clipId: String, promise: Promise) {
+        if (kind !in listOf("se", "bgm") || !clipId.startsWith("sb-$kind-") || !SoundboardPcmClipStore.validId.matches(clipId))
+            return promise.failSoundboard("invalid-clip")
+        val request = Import(kind, clipId, promise)
+        if (!pendingImport.compareAndSet(null, request)) return promise.failSoundboard("import-busy")
+        reactContext.runOnUiQueueThread {
+            runCatching {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("audio/*").putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                checkNotNull(reactContext.currentActivity).startActivityForResult(intent, PICK_SOUND)
+            }.onFailure {
+                if (pendingImport.compareAndSet(request, null)) promise.failSoundboard("read-failed")
+            }
+        }
+    }
+
+    private fun finishImport(uri: android.net.Uri?) {
+        val request = pendingImport.get() ?: return
+        val (kind, id, promise) = request
+        clipExecutor.execute {
+            try {
+                if (uri == null) return@execute promise.failSoundboard("cancelled")
+                if (uri.scheme != "content") return@execute promise.failSoundboard("read-failed")
+                val input = reactContext.contentResolver.openInputStream(uri) ?: return@execute promise.failSoundboard("read-failed")
+                val bytes = input.use {
+                    val sink = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(65536)
+                    while (true) {
+                        val count = it.read(buffer)
+                        if (count < 0) break
+                        if (count == 0) return@execute promise.failSoundboard("read-failed")
+                        if (sink.size() + count > SoundboardWavImporter.limit(kind)) return@execute promise.failSoundboard("file-too-large")
+                        sink.write(buffer, 0, count)
+                    }
+                    sink.toByteArray()
+                }
+                when (val clip = SoundboardWavImporter.parse(bytes, kind)) {
+                    is SoundboardWavResult.Error -> promise.failSoundboard(clip.code)
+                    is SoundboardWavResult.Ok -> {
+                        if (clips.contains(id) || !clips.begin(id, clip.sampleRate, clip.channels))
+                            return@execute promise.failSoundboard("storage-failed")
+                        val block = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
+                        var offset = 0
+                        while (offset < clip.pcm.size) {
+                            val count = minOf(clip.pcm.size - offset, block.capacity() / 2)
+                            block.asShortBuffer().put(clip.pcm, offset, count)
+                            if (!clips.append(id, block.array().copyOf(count * 2))) return@execute promise.failSoundboard("storage-failed")
+                            offset += count
+                        }
+                        if (!clips.commit(id, clip.byteLength, clip.checksum)) return@execute promise.failSoundboard("storage-failed")
+                        promise.resolve(JSONObject().put("id", id).put("sampleRate", clip.sampleRate).put("channels", clip.channels)
+                            .put("durationMs", clip.durationMs).put("byteLength", clip.byteLength).put("checksum", clip.checksum).toString())
+                    }
+                }
+            } catch (_: OutOfMemoryError) {
+                clips.abort(id)
+                promise.failSoundboard("file-too-large")
+            } catch (_: Exception) {
+                clips.abort(id)
+                promise.failSoundboard("read-failed")
+            } finally {
+                pendingImport.compareAndSet(request, null)
+            }
+        }
+    }
+
+    @ReactMethod
+    fun soundboardConfigure(configJson: String, promise: Promise) {
+        if (LiveCasterSession.profile?.androidPublisherMode == "rootencoder") return promise.failSoundboard("not-supported")
+        val mixer = LiveCasterSession.soundboard.mixer
+        val next = runCatching { SoundboardNativeConfig.parse(JSONObject(configJson), mixer.config.duckingEnabled) }
+            .getOrNull() ?: return promise.failSoundboard("engine-failed")
+        if (!mixer.configure(next)) return promise.failSoundboard("stale-config")
+        promise.resolve(JSONObject(mixer.state()).toString())
+    }
+
+    @ReactMethod
+    fun soundboardCommand(commandJson: String, promise: Promise) {
+        if (LiveCasterSession.profile?.androidPublisherMode == "rootencoder") return promise.failSoundboard("not-supported")
+        val cmd = runCatching { JSONObject(commandJson) }.getOrNull() ?: return promise.failSoundboard("engine-failed")
+        val mixer = LiveCasterSession.soundboard.mixer
+        val type = cmd.optString("type")
+        if (type in listOf("play-bgm", "resume-bgm", "trigger-pad") && LiveCasterSession.status != LiveCasterStatus.Live)
+            return promise.failSoundboard("not-live")
+        val generation = mixer.generation
+        if (type == "panic-stop") {
+            val reason = cmd.optString("reason")
+            if (reason !in listOf("user", "stream-stop", "privacy-shield")) return promise.failSoundboard("engine-failed")
+            mixer.panicStop(reason)
+            promise.resolve(JSONObject(mixer.state()).toString())
+            return
+        }
+        clipExecutor.execute {
+            val bgm = type == "play-bgm"
+            val id = cmd.optString(if (bgm) "trackId" else "padId")
+            val clip = if (bgm || type == "trigger-pad") {
+                val key = when {
+                    bgm && id.startsWith("sb-bgm-") -> id
+                    bgm && id.startsWith("bgm-") -> "sb-builtin-$id"
+                    !bgm && id.startsWith("pad-user-") -> "sb-se-" + id.removePrefix("pad-user-")
+                    !bgm && id.startsWith("pad-se-") -> "sb-builtin-" + id.removePrefix("pad-")
+                    else -> return@execute promise.failSoundboard("invalid-clip")
+                }
+                clips.open(key) ?: return@execute promise.failSoundboard("clip-missing")
+            } else null
+            synchronized(mixer) {
+                if (mixer !== LiveCasterSession.soundboard.mixer || generation != mixer.generation)
+                    return@execute promise.failSoundboard("cancelled")
+                val error = when (type) {
+                    "play-bgm" -> mixer.playBgm(id, checkNotNull(clip))
+                    "trigger-pad" -> mixer.triggerPad(id, checkNotNull(clip))
+                    "pause-bgm" -> { mixer.pauseBgm(); null }
+                    "resume-bgm" -> { mixer.resumeBgm(); null }
+                    "stop-bgm" -> { mixer.stopBgm(); null }
+                    "stop-all-se" -> { mixer.stopAllSe(); null }
+                    else -> "engine-failed"
+                }
+                if (error != null) promise.failSoundboard(error) else promise.resolve(JSONObject(mixer.state()).toString())
+            }
+        }
+    }
 
     override fun invalidate() {
+        pendingImport.getAndSet(null)?.promise?.failSoundboard("cancelled")
+        clipExecutor.shutdownNow()
         preparationWorks.values.forEach { work ->
             work.cancel(
                 "module_invalidated",

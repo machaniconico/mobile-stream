@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import Foundation
 import AVFoundation
 import React
@@ -1604,7 +1605,190 @@ final class LiveCasterSharedStore {
 }
 
 @objc(LiveCasterNative)
-final class LiveCasterNative: RCTEventEmitter {
+final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
+    private var preparedSoundboard = BroadcastSoundboardConfiguration()
+    private var preparedSoundboardLastStopReason: String?
+    private let clipQueue = DispatchQueue(label: "MobileLiveCaster.soundboard.storage")
+    private lazy var clipStore = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: liveCasterAppGroup)
+        .map { LiveCasterSoundboardClipStore(rootDirectory: $0.appendingPathComponent("soundboard")) }
+    private var pendingClip: (String, String, RCTPromiseResolveBlock, RCTPromiseRejectBlock)?
+
+    private static func soundboardJSON(_ object: Any) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func sendSoundboard(_ json: String, configure: Bool, _ resolve: @escaping RCTPromiseResolveBlock,
+                                _ reject: @escaping RCTPromiseRejectBlock) {
+        stateQueue.async {
+            guard var command = BroadcastSoundboardCommandChannel.object(Data(json.utf8)) else {
+                reject("engine-failed", "engine-failed", nil); return
+            }
+            if configure {
+                command = BroadcastSoundboardConfiguration(command, enabled: false).payload
+                command["type"] = "configure"
+            }
+            let type = command["type"] as? String ?? ""
+            guard configure || ["play-bgm", "pause-bgm", "resume-bgm", "stop-bgm",
+                                "trigger-pad", "stop-all-se", "panic-stop"].contains(type) else {
+                reject("engine-failed", "engine-failed", nil); return
+            }
+            let panicReason = command["reason"] as? String
+            if type == "panic-stop" {
+                guard let panicReason, ["privacy-shield", "stream-stop", "user"].contains(panicReason) else {
+                    reject("engine-failed", "engine-failed", nil); return
+                }
+            }
+            if ["play-bgm", "trigger-pad", "resume-bgm"].contains(type), self.status != .live {
+                reject("not-live", "not-live", nil); return
+            }
+            guard let channel = BroadcastSoundboardCommandChannel(group: liveCasterAppGroup, handoff: self.broadcastHandoffID) else {
+                if self.status == .live || self.status == .reconnecting {
+                    reject("engine-failed", "engine-failed", nil); return
+                }
+                if configure {
+                    let next = BroadcastSoundboardConfiguration(command, enabled: false)
+                    let current = self.preparedSoundboard
+                    if next.panicEpoch < current.panicEpoch ||
+                        (next.panicEpoch == current.panicEpoch && next.revision <= current.revision) {
+                        reject("stale-config", "stale-config", nil); return
+                    }
+                    self.preparedSoundboard = next
+                } else if type == "panic-stop", let panicReason {
+                    self.preparedSoundboard.panicEpoch += 1
+                    self.preparedSoundboard.revision = 0
+                    self.preparedSoundboardLastStopReason = panicReason
+                    if panicReason == "privacy-shield" {
+                        self.preparedSoundboard.bgmMuted = true
+                        self.preparedSoundboard.seMuted = true
+                    }
+                }
+                resolve(Self.soundboardJSON(["backend": "ios-replaykit-mixer", "panicEpoch": self.preparedSoundboard.panicEpoch,
+                    "configRevision": self.preparedSoundboard.revision,
+                    "bgm": ["lastStopReason": self.preparedSoundboardLastStopReason as Any],
+                    "capability": ["supported": true, "userImport": true, "sidechain": "native-sidechain"]]))
+                return
+            }
+            guard let payload = Self.soundboardJSON(command), let sequence = try? channel.enqueue(payload) else {
+                reject("engine-failed", "engine-failed", nil); return
+            }
+            if configure {
+                do {
+                    try channel.updateSeed(.init(command, enabled: false), sequence: sequence)
+                } catch {
+                    reject("storage-failed", "storage-failed", nil); return
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (state, error) = channel.awaitResult(sequence)
+                if let error { reject(error, error, nil) } else { resolve(state) }
+            }
+        }
+    }
+
+    @objc(soundboardConfigure:resolver:rejecter:)
+    func soundboardConfigure(_ json: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        sendSoundboard(json, configure: true, resolve, reject)
+    }
+
+    @objc(soundboardCommand:resolver:rejecter:)
+    func soundboardCommand(_ json: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        sendSoundboard(json, configure: false, resolve, reject)
+    }
+
+    private func clipOperation(_ resolve: @escaping RCTPromiseResolveBlock, _ reject: @escaping RCTPromiseRejectBlock,
+                               _ operation: @escaping (LiveCasterSoundboardClipStore) -> Bool) {
+        clipQueue.async {
+            guard let store = self.clipStore, operation(store) else { reject("storage-failed", "storage-failed", nil); return }
+            resolve(nil)
+        }
+    }
+
+    @objc(soundboardStageClipBegin:meta:resolver:rejecter:)
+    func soundboardStageClipBegin(_ id: String, meta: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        clipOperation(resolve, reject) { store in
+            guard id.hasPrefix("sb-builtin-"), let info = BroadcastSoundboardCommandChannel.object(Data(meta.utf8)),
+                  let rate = info["sampleRate"] as? Int, let channels = info["channels"] as? Int else { return false }
+            return store.begin(clipId: id, sampleRate: rate, channels: channels)
+        }
+    }
+
+    @objc(soundboardStageClipAppend:base64:resolver:rejecter:)
+    func soundboardStageClipAppend(_ id: String, base64: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        clipOperation(resolve, reject) { store in
+            guard base64.utf8.count <= 349528, let bytes = Data(base64Encoded: base64), bytes.count <= 262144 else {
+                store.abort(id); return false
+            }
+            return store.append(clipId: id, data: bytes)
+        }
+    }
+
+    @objc(soundboardStageClipCommit:byteLength:checksum:resolver:rejecter:)
+    func soundboardStageClipCommit(_ id: String, byteLength: NSNumber, checksum: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        clipOperation(resolve, reject) { $0.commit(clipId: id, byteLength: byteLength.intValue, checksum: checksum) }
+    }
+
+    @objc(soundboardDeleteClip:resolver:rejecter:)
+    func soundboardDeleteClip(_ id: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        clipOperation(resolve, reject) { store in
+            guard id.hasPrefix("sb-bgm-") || id.hasPrefix("sb-se-"),
+                  let url = store.fileURL(clipId: id) else { return false }
+            if !FileManager.default.fileExists(atPath: url.path) { return true }
+            return store.delete(clipId: id)
+        }
+    }
+
+    @objc(soundboardListClips:rejecter:)
+    func soundboardListClips(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        clipQueue.async { resolve(Self.soundboardJSON(self.clipStore?.list() ?? [])) }
+    }
+
+    @objc(soundboardImportClip:clipId:resolver:rejecter:)
+    func soundboardImportClip(_ kind: String, clipId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        DispatchQueue.main.async {
+            guard self.pendingClip == nil else { reject("import-busy", "import-busy", nil); return }
+            guard ["bgm","se"].contains(kind), LiveCasterSoundboardClipStore.valid(clipId), clipId.hasPrefix("sb-" + kind + "-"),
+                  let presenter = RCTPresentedViewController() else { reject("invalid-clip", "invalid-clip", nil); return }
+            self.pendingClip = (kind, clipId, resolve, reject)
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.wav], asCopy: false)
+            picker.delegate = self
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        pendingClip?.3("cancelled", "cancelled", nil)
+        pendingClip = nil
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let (kind, id, resolve, reject) = pendingClip, let url = urls.first else {
+            documentPickerWasCancelled(controller); return
+        }
+        clipQueue.async {
+            defer { DispatchQueue.main.async { self.pendingClip = nil } }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let limit = (kind == "bgm" ? 64 : 8) * 1024 * 1024
+            guard url.isFileURL, let file = try? FileHandle(forReadingFrom: url) else { reject("read-failed", "read-failed", nil); return }
+            defer { try? file.close() }
+            guard let bytes = try? file.read(upToCount: limit + 1) else { reject("read-failed", "read-failed", nil); return }
+            switch LiveCasterSoundboardWavImporter.parse(bytes, kind: kind) {
+            case .failure(let code): reject(code, code, nil)
+            case .success(let clip):
+                guard let store = self.clipStore, !store.contains(clipId: id),
+                      store.begin(clipId: id, sampleRate: clip.sampleRate, channels: clip.channels),
+                      store.append(clipId: id, data: clip.pcm.withUnsafeBytes { Data($0) }),
+                      store.commit(clipId: id, byteLength: clip.byteLength, checksum: clip.checksum) else {
+                    reject("storage-failed", "storage-failed", nil); return
+                }
+                resolve(Self.soundboardJSON(["id": id, "sampleRate": clip.sampleRate, "channels": clip.channels,
+                    "durationMs": clip.durationMs, "byteLength": clip.byteLength, "checksum": clip.checksum]))
+            }
+        }
+    }
+
+
     private let stateQueue = DispatchQueue(label: "MobileLiveCaster.iosLiveCaster.state")
     private let preparationCancellationLock = NSLock()
     private let sharedStore = LiveCasterSharedStore()
@@ -1696,6 +1880,7 @@ final class LiveCasterNative: RCTEventEmitter {
     override func constantsToExport() -> [AnyHashable: Any]! {
         var constants: [AnyHashable: Any] = ["layeredRigEnabled": LiveCasterLayeredRigFeature.isEnabled]
         LiveCasterVoicePitchFeature.constants().forEach { constants[$0.key] = $0.value }
+        constants["soundboardEnabled"] = true
         return constants
     }
 
@@ -1870,6 +2055,9 @@ final class LiveCasterNative: RCTEventEmitter {
                 guard self.beginPreparationCommit(normalizedPreparationID) else {
                     throw LiveCasterNativeError.preparationCancelled
                 }
+                let profile = BroadcastSoundboardCommandChannel.object(Data(profileJson.utf8))
+                self.preparedSoundboard = BroadcastSoundboardConfiguration(profile?["soundboard"] as? [String: Any] ?? [:], enabled: false)
+                self.preparedSoundboardLastStopReason = nil
                 self.preparedConfiguration = configuration
                 let layeredRigSplit = LiveCasterLayeredRigSceneHandoff.split(
                     renderGraphJSON: nextRenderGraphJSON,
@@ -2791,6 +2979,7 @@ final class LiveCasterNative: RCTEventEmitter {
         let handoffID = UUID().uuidString.lowercased()
         let expiresAt = Date().timeIntervalSince1970 * 1000 + broadcastCredentialLifetimeMillis
         do {
+            try BroadcastSoundboardCommandChannel(group: liveCasterAppGroup, handoff: handoffID)?.prepare(preparedSoundboard.payload)
             try sharedStore.saveConfiguration(
                 configuration,
                 renderGraphJSON: renderGraphJSON,
@@ -4248,7 +4437,8 @@ final class LiveCasterNative: RCTEventEmitter {
             "state": stateMap,
             "health": healthMap
         ]
-        if let nativeRuntime {
+        if var nativeRuntime {
+            nativeRuntime["soundboard"] = BroadcastSoundboardCommandChannel(group: liveCasterAppGroup, handoff: broadcastHandoffID)?.snapshot
             snapshot["nativeRuntime"] = nativeRuntime
         }
         return snapshot
