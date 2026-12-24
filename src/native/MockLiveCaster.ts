@@ -1,3 +1,5 @@
+import type { SoundboardEngine } from "./SoundboardEngine";
+import { MockSoundboardEngine } from "./MockSoundboardEngine";
 import { type DeviceCapabilityReport } from "../domain/deviceQualityDiagnosis";
 import type { RenderGraphRuntime, SceneDocument } from "../domain/scene";
 import type { NativeSceneTransitionRequest } from "../domain/nativeSceneTransition";
@@ -21,7 +23,11 @@ export class MockLiveCaster implements LiveCasterNative {
   private preparedProfile: StudioProfile | null = null;
   private preparationId: string | null = null;
 
-  constructor(private readonly options: { deviceCapabilities?: DeviceCapabilityReport | null } = {}) {}
+  readonly soundboard: SoundboardEngine;
+
+  constructor(private readonly options: { deviceCapabilities?: DeviceCapabilityReport | null; soundboard?: SoundboardEngine } = {}) {
+    this.soundboard = options.soundboard ?? new MockSoundboardEngine();
+  }
 
   async getDeviceCapabilities(): Promise<DeviceCapabilityReport | null> {
     if (this.options.deviceCapabilities !== undefined) return this.options.deviceCapabilities;
@@ -132,6 +138,7 @@ export class MockLiveCaster implements LiveCasterNative {
   }
 
   async stop(): Promise<void> {
+    void this.soundboard.panicStop("stream-stop");
     if (this.state.status === "idle" || this.state.status === "stopping") return;
     clearTimeout(this.transitionTimer);
     clearInterval(this.timer);

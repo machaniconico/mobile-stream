@@ -1,3 +1,5 @@
+import { MobileSoundboardPanel } from "./MobileSoundboardPanel";
+import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
 import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
 import {
@@ -262,6 +264,7 @@ import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
 import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
 interface MobileStudioScreenProps extends LiveBitrateProps {
+  soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
   scenes: SceneDocument[];
   activeSceneId: string;
@@ -629,6 +632,7 @@ const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
     : "現在の目標";
 
 export const MobileStudioScreen = ({
+  soundboard,
   scene,
   scenes,
   activeSceneId,
@@ -3444,6 +3448,9 @@ export const MobileStudioScreen = ({
               {monitorReadout.label}{"\n"}{monitorReadout.detail}
             </Text>
           </View>
+          {soundboard?.runtime.capability.supported && (
+            <MobileSoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+          )}
           <Label text="配信音声ミックス" />
           {broadcastMixerChannels.map((channel) => {
             const settings = profile.broadcastMixer[channel.id];

@@ -2,7 +2,8 @@ export type NativeControlOperationKind =
   | "scene-update"
   | "quality-update"
   | "privacy-shield-scene"
-  | "privacy-shield-quality";
+  | "privacy-shield-quality"
+  | "privacy-shield-soundboard";
 
 const maxNativeControlOperationTimeoutMs = 60_000;
 
@@ -10,6 +11,7 @@ const nativeControlOperationDefaults: Record<NativeControlOperationKind, number>
   "scene-update": 10_000,
   "quality-update": 12_000,
   "privacy-shield-scene": 10_000,
+  "privacy-shield-soundboard": 1_000,
   "privacy-shield-quality": 12_000
 };
 
@@ -17,6 +19,7 @@ const nativeControlOperationLabels: Record<NativeControlOperationKind, string> =
   "scene-update": "Native scene update",
   "quality-update": "Native quality update",
   "privacy-shield-scene": "Privacy Shield scene update",
+  "privacy-shield-soundboard": "Privacy Shield soundboard stop",
   "privacy-shield-quality": "Privacy Shield audio mute update"
 };
 
