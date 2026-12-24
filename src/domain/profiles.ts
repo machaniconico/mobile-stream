@@ -1,3 +1,4 @@
+import { normalizeSoundboardProfile, type SoundboardProfile } from "./soundboard";
 import { normalizeVoicePitchEngine, type VoicePitchEngine } from "./voicePitchEngine";
 import { defaultFaceTrackingProfile, normalizeFaceTrackingProfile, type FaceTrackingProfile } from "./faceTracking";
 import {
@@ -234,6 +235,7 @@ export interface StudioProfile {
   androidPublisherMode: AndroidPublisherMode;
   avatar: AvatarProfile;
   micEffects: MicEffectsProfile;
+  soundboard: SoundboardProfile;
   broadcastMixer: BroadcastMixerProfile;
   faceTracking: FaceTrackingProfile;
   platformChat: PlatformChatSettings;
@@ -978,6 +980,11 @@ export const applyEmergencyBroadcastMute = (profile: StudioProfile): StudioProfi
     monitorEnabled: false,
     monitorVolume: 0
   },
+  soundboard: {
+    ...profile.soundboard,
+    bgm: { ...profile.soundboard.bgm, muted: true, volume: 0 },
+    se: { ...profile.soundboard.se, muted: true, volume: 0 }
+  },
   broadcastMixer: {
     mic: { ...profile.broadcastMixer.mic, muted: true, volume: 0 },
     appAudio: { ...profile.broadcastMixer.appAudio, muted: true, volume: 0 },
@@ -992,6 +999,7 @@ export const createDefaultStudioProfile = (): StudioProfile => ({
   androidPublisherMode: "rootencoder",
   avatar: { ...defaultAvatarProfile },
   micEffects: { ...defaultMicEffectsProfile },
+  soundboard: normalizeSoundboardProfile(null),
   broadcastMixer: cloneBroadcastMixerProfile(defaultBroadcastMixerProfile),
   faceTracking: { ...defaultFaceTrackingProfile },
   platformChat: createDefaultPlatformChatSettings(),
@@ -1041,6 +1049,7 @@ export const normalizeStudioProfile = (profile: Partial<StudioProfile> | null | 
       ...profile?.avatar
     },
     micEffects: normalizeMicEffectsProfile(profile?.micEffects),
+    soundboard: normalizeSoundboardProfile(profile?.soundboard),
     broadcastMixer: normalizeBroadcastMixerProfile(profile?.broadcastMixer),
     faceTracking: normalizeFaceTrackingProfile(profile?.faceTracking),
     platformChat: normalizePlatformChatSettings(profile?.platformChat ?? fallback.platformChat),

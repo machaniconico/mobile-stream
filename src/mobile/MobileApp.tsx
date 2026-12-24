@@ -1,3 +1,4 @@
+import { useSoundboardController } from "../native/useSoundboardController";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
 import { shouldRunInitialDeviceQualityDiagnosis } from "../native/initialDeviceQualityDiagnosis";
 import { claimInitialQualityDiagnosis } from "./initialQualityDiagnosisLatch";
@@ -328,6 +329,10 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     createUncheckedEncoderCompatibility()
   );
   const [platformApiOperationLabel, setPlatformApiOperationLabel] = useState<string | null>(null);
+  const soundboard = useSoundboardController(
+    engine.soundboard, profile, setProfile, snapshot.state.status,
+    operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel)
+  );
   const [streamAnnouncementPromptNonce, setStreamAnnouncementPromptNonce] = useState(0);
   const [streamAnnouncementAutoPostStatus, setStreamAnnouncementAutoPostStatus] = useState("");
   const audioRoute = useAudioRouteMonitor();
@@ -2149,6 +2154,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     if (privacyShieldInFlight.current) {
       return;
     }
+    const soundboardStop = soundboard.panicStop("privacy-shield");
     const pendingStart = activeStreamStartAbortController.current;
     pendingStart?.abort();
     const pendingReconnect = activeReconnectAbortController.current;
@@ -2206,6 +2212,15 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         withNativeControlDeadline(
           () => engine.updateQuality(nextProfile),
           { kind: "privacy-shield-quality" }
+        ),
+        withNativeControlDeadline(
+          async () => {
+            const result = await soundboardStop;
+            if (!result.ok && soundboard.runtime.capability.supported) {
+              throw new Error("Privacy Shield soundboard stop failed.");
+            }
+          },
+          { kind: "privacy-shield-soundboard" }
         )
       ]);
     } catch (error) {
@@ -2229,6 +2244,8 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       privacyShieldInFlight.current = false;
     }
   }, [
+    soundboard.panicStop,
+    soundboard.runtime.capability.supported,
     clearChatReadout,
     clearLiveCaptions,
     engine,
@@ -2354,8 +2371,9 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
           platform === "youtube"
             ? await rotateYouTubeStreamKey(profile, credential, fetch)
             : await syncTwitchStreamKey(profile, credential, fetch);
-        setProfile(result.profile);
-        await persistProfile(result.profile).catch(() => undefined);
+        const updatedProfile = soundboard.preserveSoundboard(result.profile);
+        setProfile(updatedProfile);
+        await persistProfile(updatedProfile).catch(() => undefined);
         setPlatformStreamKeyStatus({ platform, message: result.message });
       });
     } catch (error) {
@@ -2374,8 +2392,9 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
           profile.destination.platform === "youtube-live"
             ? await createYouTubeBroadcastAndBindStream(profile, credential, fetch)
             : await applyTwitchChannelMetadata(profile, credential, fetch);
-        setProfile(result.profile);
-        await persistProfile(result.profile).catch(() => undefined);
+        const updatedProfile = soundboard.preserveSoundboard(result.profile);
+        setProfile(updatedProfile);
+        await persistProfile(updatedProfile).catch(() => undefined);
         setPlatformPublishingStatus(result.message);
       });
     } catch (error) {
@@ -2442,8 +2461,9 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         }
         const credential = await preparePlatformApiCredential("youtube");
         const result = await transitionYouTubeBroadcast(profile, credential, broadcastStatus, fetch);
-        setProfile(result.profile);
-        await persistProfile(result.profile).catch(() => undefined);
+        const updatedProfile = soundboard.preserveSoundboard(result.profile);
+        setProfile(updatedProfile);
+        await persistProfile(updatedProfile).catch(() => undefined);
         setPlatformPublishingStatus(result.message);
         if (broadcastStatus === "live") {
           void runStreamAnnouncementAutoPost(result.profile, "youtube-live-transition");
@@ -2469,8 +2489,9 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
           throw new Error("Platform publishing status refresh requires a YouTube Live or Twitch destination.");
         }
 
-        setProfile(result.profile);
-        await persistProfile(result.profile).catch(() => undefined);
+        const updatedProfile = soundboard.preserveSoundboard(result.profile);
+        setProfile(updatedProfile);
+        await persistProfile(updatedProfile).catch(() => undefined);
         setPlatformPublishingStatus(result.message);
         if (result.profile.destination.platform === "youtube-live") {
           void runStreamAnnouncementAutoPost(result.profile, "youtube-status-refresh");
@@ -2582,6 +2603,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   return (
     <SafeAreaProvider>
       <MobileStudioScreen
+        soundboard={soundboard}
         scene={scene}
         scenes={sceneCollection.scenes}
         activeSceneId={sceneCollection.activeSceneId}

@@ -3672,3 +3672,107 @@ option {
   background: var(--panel-3);
   color: var(--text);
 }
+
+/* Soundboard */
+.soundboard, .soundboard .sb-edit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.soundboard {
+  container-type: inline-size;
+  padding: 14px;
+  margin-block: 16px;
+  scroll-margin-top: 84px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.soundboard :is(small, .slider-field span, [role="status"], .sb-clock, .sb-pads span) {
+  color: #e2e8f0;
+  font-size: 13px;
+}
+.soundboard .sb-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.soundboard .slider-field { flex: 1 1 124px; min-width: 0; }
+.soundboard :is(select, input, label) { max-width: 100%; accent-color: var(--teal); }
+.soundboard .sb-clock { font-family: var(--font-num); }
+.soundboard :is(.sb-bgm, .sb-duck) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-ctl);
+}
+.soundboard .sb-status {
+  padding: 8px 10px;
+  border-radius: var(--r-ctl);
+  background: var(--screen);
+  font-weight: 600;
+}
+.soundboard .sb-badge {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.soundboard .sb-badge[data-state="on"] { border-color: var(--info-line); background: var(--info-bg); color: var(--info-ink); }
+.soundboard .sb-badge[data-state="active"] { border-color: var(--teal-line); background: var(--teal-bg); color: #99f6e4; }
+.soundboard .sb-badge[data-state="warn"] { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); }
+.soundboard .sb-check { display: inline-flex; gap: 8px; align-items: center; min-height: 44px; cursor: pointer; }
+.soundboard .sb-check input { width: 20px; height: 20px; margin: 0; }
+.soundboard button {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: var(--panel-3);
+  color: var(--text);
+  font-weight: 600;
+}
+.soundboard button:is(:disabled, [aria-disabled="true"]) {
+  opacity: 1;
+  background: var(--panel);
+  border-style: dashed;
+  color: #cbd5e1;
+}
+.soundboard .sb-transport > button { flex: 1 1 96px; }
+.soundboard .sb-transport .sb-play { flex-basis: 100%; }
+.soundboard .sb-play:enabled { background: var(--teal); color: var(--screen); }
+.soundboard .sb-loop { display: inline-flex; gap: 8px; align-items: center; justify-content: center; }
+.soundboard .sb-loop span { width: 10px; height: 10px; border: 2px solid currentColor; border-radius: 50%; }
+.soundboard .sb-loop[aria-pressed="true"] span { border-color: var(--teal); background: var(--teal); }
+.soundboard button[aria-pressed="true"], .soundboard button[data-active="true"] {
+  border-color: var(--teal);
+  box-shadow: inset 0 -3px var(--teal);
+  background: #103b3d;
+}
+.soundboard .sb-pads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@container (min-width: 420px) {
+  .soundboard .sb-pads { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+.soundboard .sb-pads button { min-height: 68px; padding: 8px; transition: border-color 100ms; }
+.soundboard .sb-pads span { display: block; font-family: var(--font-num); }
+.soundboard .sb-stop, .soundboard [role="alert"] { color: var(--bad-ink); }
+.soundboard .sb-stop { margin-top: 6px; min-height: 48px; border-color: var(--rose); background: #431d29; }
+.soundboard button:hover:not(:disabled, [aria-disabled="true"]) { border-color: var(--text); }
+.soundboard :focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
+.soundboard summary { cursor: pointer; min-height: 44px; padding-block: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .soundboard .sb-pads button { transition: none; animation: none; transform: none; }
+}

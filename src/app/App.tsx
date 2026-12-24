@@ -1,3 +1,5 @@
+import { WebSoundboardEngine } from "./WebSoundboardEngine";
+import { useSoundboardController } from "../native/useSoundboardController";
 import { collectWebDeviceCapabilities } from "./webDeviceCapabilities";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
 import { shouldRunInitialDeviceQualityDiagnosis } from "../native/initialDeviceQualityDiagnosis";
@@ -224,7 +226,7 @@ const isAvatarSource = (source: SceneDocument["sources"][number]): source is PNG
 
 export const App = () => {
   const [storedProfileState] = useState(() => readStoredProfileState());
-  const engine = useMemo(() => new MockLiveCaster(), []);
+  const engine = useMemo(() => new MockLiveCaster({ soundboard: new WebSoundboardEngine() }), []);
   const platformApiOperationGate = useMemo(() => createPlatformApiOperationGate(), []);
   const chatSpeechEngine = useMemo(() => new WebChatSpeechEngine(), []);
   const liveCaptionEngine = useMemo(() => new WebLiveCaptionEngine(), []);
@@ -256,6 +258,10 @@ export const App = () => {
   const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
   const [platformApiOperationLabel, setPlatformApiOperationLabel] = useState<string | null>(null);
+  const soundboard = useSoundboardController(
+    engine.soundboard, profile, setProfile, snapshot.state.status,
+    operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel)
+  );
   const [streamAnnouncementPromptNonce, setStreamAnnouncementPromptNonce] = useState(0);
   const [streamAnnouncementAutoPostStatus, setStreamAnnouncementAutoPostStatus] = useState("");
   const operationInFlight = useRef(false);
@@ -1291,6 +1297,7 @@ export const App = () => {
   };
 
   const activatePrivacyShield = useCallback(async () => {
+    const soundboardStop = soundboard.panicStop("privacy-shield");
     const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = activatePrivacyShieldScene(sceneCollection);
     const nextScene = selectActiveScene(nextCollection);
@@ -1331,6 +1338,15 @@ export const App = () => {
         withNativeControlDeadline(
           () => engine.updateQuality(nextProfile),
           { kind: "privacy-shield-quality" }
+        ),
+        withNativeControlDeadline(
+          async () => {
+            const result = await soundboardStop;
+            if (!result.ok && soundboard.runtime.capability.supported) {
+              throw new Error("Privacy Shield soundboard stop failed.");
+            }
+          },
+          { kind: "privacy-shield-soundboard" }
         )
       ]);
     } catch (error) {
@@ -1345,6 +1361,8 @@ export const App = () => {
       recordStreamSessionEvent(createStreamSafetyEvent("privacy-shield-failed", failClosedMessage));
     }
   }, [
+    soundboard.panicStop,
+    soundboard.runtime.capability.supported,
     clearChatReadout,
     clearLiveCaptions,
     engine,
@@ -1483,7 +1501,7 @@ export const App = () => {
           platform === "youtube"
             ? await rotateYouTubeStreamKey(profile, credential, fetch)
             : await syncTwitchStreamKey(profile, credential, fetch);
-        setProfile(result.profile);
+        setProfile(soundboard.preserveSoundboard(result.profile));
         setPlatformStreamKeyStatus({ platform, message: result.message });
       });
     } catch (error) {
@@ -1502,7 +1520,7 @@ export const App = () => {
           profile.destination.platform === "youtube-live"
             ? await createYouTubeBroadcastAndBindStream(profile, credential, fetch)
             : await applyTwitchChannelMetadata(profile, credential, fetch);
-        setProfile(result.profile);
+        setProfile(soundboard.preserveSoundboard(result.profile));
         setPlatformPublishingStatus(result.message);
       });
     } catch (error) {
@@ -1566,7 +1584,7 @@ export const App = () => {
         }
         const credential = await preparePlatformApiCredential("youtube");
         const result = await transitionYouTubeBroadcast(profile, credential, broadcastStatus, fetch);
-        setProfile(result.profile);
+        setProfile(soundboard.preserveSoundboard(result.profile));
         setPlatformPublishingStatus(result.message);
         if (broadcastStatus === "live") {
           void runStreamAnnouncementAutoPost(result.profile, "youtube-live-transition");
@@ -1592,7 +1610,7 @@ export const App = () => {
           throw new Error("Platform publishing status refresh requires a YouTube Live or Twitch destination.");
         }
 
-        setProfile(result.profile);
+        setProfile(soundboard.preserveSoundboard(result.profile));
         setPlatformPublishingStatus(result.message);
         if (result.profile.destination.platform === "youtube-live") {
           void runStreamAnnouncementAutoPost(result.profile, "youtube-status-refresh");
@@ -1638,6 +1656,7 @@ export const App = () => {
   return (
     <Suspense fallback={<div className="studio-loading" role="status">Loading studio...</div>}>
       <StudioScreen
+        soundboard={soundboard}
         scene={scene}
         scenes={sceneCollection.scenes}
         activeSceneId={sceneCollection.activeSceneId}

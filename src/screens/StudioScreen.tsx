@@ -1,3 +1,5 @@
+import { SoundboardPanel } from "./SoundboardPanel";
+import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
 import type { LiveBitrateProps } from "../domain/qualitySettingsEditor";
 import {
@@ -192,6 +194,7 @@ import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
 interface StudioScreenProps extends LiveBitrateProps {
+  soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
   scenes: SceneDocument[];
   activeSceneId: string;
@@ -721,6 +724,7 @@ const validationItemTone = (
   status === "fail" ? "fail" : status === "pass" ? "pass" : "warn";
 
 export const StudioScreen = ({
+  soundboard,
   scene,
   scenes,
   activeSceneId,
@@ -2946,6 +2950,9 @@ export const StudioScreen = ({
                 onChange={(monitorVolume) => updateMicEffects({ monitorVolume })}
               />
             </div>
+            {soundboard && (
+              <SoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+            )}
             <div className="broadcast-mixer" aria-label="配信音声ミキサー">
               <div className="section-kicker">配信ミックス</div>
               {broadcastMixerChannels.map((channel) => {
