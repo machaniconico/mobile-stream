@@ -1,6 +1,5 @@
 import type { ProgramCaptureFrame } from "../domain/programCaptureDrawList";
 import { useLocalTestRecordingController } from "../native/useLocalTestRecordingController";
-import { WebSoundboardEngine } from "./WebSoundboardEngine";
 import { useSoundboardController } from "../native/useSoundboardController";
 import { collectWebDeviceCapabilities } from "./webDeviceCapabilities";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
@@ -14,7 +13,10 @@ import {
   createDefaultChatReaderState,
   enqueueChatMessage,
   pinChatMessage,
-  selectChatOverlayMessages,
+  pinLatestChatMessage,
+  stampChatMessageArrival,
+  triggerChatTestEffect,
+  selectRichChatOverlayMessages,
   unpinChatMessage,
   updateChatReaderSettings,
   type ChatReaderSettings
@@ -222,14 +224,17 @@ import {
 } from "../screens/webAvatarAutoRig";
 
 const Studio = lazy(async () => {
-  const [{ StudioScreen }, { WebLocalTestRecordingEngine }, { createProgramCaptureSurface }] = await Promise.all([
+  const [
+    { StudioScreen }, { WebSoundboardEngine }, { WebLocalTestRecordingEngine }, { createProgramCaptureSurface }
+  ] = await Promise.all([
     import("../screens/StudioScreen"),
+    import("./WebSoundboardEngine"),
     import("./WebLocalTestRecordingEngine"),
     import("./programCaptureSurface")
   ]);
   const createRecorder = (getFrame: () => ProgramCaptureFrame) =>
     new WebLocalTestRecordingEngine({ captureSource: createProgramCaptureSurface({ getFrame }) });
-  return { default: () => <StudioApp StudioScreen={StudioScreen} createRecorder={createRecorder} /> };
+  return { default: () => <StudioApp StudioScreen={StudioScreen} WebSoundboardEngine={WebSoundboardEngine} createRecorder={createRecorder} /> };
 });
 
 export const App = () => (
@@ -241,7 +246,8 @@ export const App = () => (
 const isAvatarSource = (source: SceneDocument["sources"][number]): source is PNGTuberSource | Live2DSource | VRMSource =>
   source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm";
 
-const StudioApp = ({ StudioScreen, createRecorder }: {
+const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
+  WebSoundboardEngine: typeof import("./WebSoundboardEngine").WebSoundboardEngine;
   StudioScreen: typeof import("../screens/StudioScreen").StudioScreen;
   createRecorder: (getFrame: () => ProgramCaptureFrame) => import("../native/LocalTestRecordingEngine").LocalTestRecordingEngine;
 }) => {
@@ -260,6 +266,7 @@ const StudioApp = ({ StudioScreen, createRecorder }: {
     profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
     beginQualitySession, commitLiveQuality, commitDeferredQuality
   } = useQualityProfileOwner(() => loadProfile() ?? createDefaultStudioProfile());
+  const chatTestSequence = useRef(0);
   const [chatReader, setChatReader] = useState(() => createDefaultChatReaderState());
   const [liveCaption, setLiveCaption] = useState(() => createDefaultLiveCaptionState());
   const [liveCaptionClock, setLiveCaptionClock] = useState(() => Date.now());
@@ -333,7 +340,7 @@ const StudioApp = ({ StudioScreen, createRecorder }: {
     [sceneCollection]
   );
   const chatOverlayMessages = useMemo(
-    () => selectChatOverlayMessages(chatReader),
+    () => selectRichChatOverlayMessages(chatReader),
     [chatReader.history, chatReader.pinnedMessage, chatReader.settings]
   );
   const liveCaptionCues = useMemo(
@@ -529,7 +536,8 @@ const StudioApp = ({ StudioScreen, createRecorder }: {
     settings: profile.platformChat,
     auth: platformChatAuth,
     onMessages: (messages) => {
-      setChatReader((current) => messages.reduce(enqueueChatMessage, current));
+      const arrivals = messages.map(message => stampChatMessageArrival(message, Date.now()));
+      setChatReader((current) => arrivals.reduce(enqueueChatMessage, current));
     },
     autoReconnect: {
       enabled: true,
@@ -1301,7 +1309,7 @@ const StudioApp = ({ StudioScreen, createRecorder }: {
   };
 
   const pinChatComment = (messageId: string) => {
-    setChatReader((current) => pinChatMessage(current, messageId));
+    setChatReader((current) => pinChatMessage(current, messageId, Date.now()));
   };
 
   const unpinChatComment = () => {
@@ -1663,7 +1671,8 @@ const StudioApp = ({ StudioScreen, createRecorder }: {
       return;
     }
     const result = createPlatformChatSample(profile.platformChat);
-    setChatReader((current) => result.messages.reduce(enqueueChatMessage, current));
+    const arrivals = result.messages.map(message => stampChatMessageArrival(message, Date.now()));
+    setChatReader((current) => arrivals.reduce(enqueueChatMessage, current));
   };
 
   const clearSavedStreamKey = () => {
@@ -1750,6 +1759,16 @@ const StudioApp = ({ StudioScreen, createRecorder }: {
         onStop={stopStream}
         onReconnect={reconnectStream}
         onChatCommentSubmit={submitChatComment}
+        chatOverlayEffects={{
+          programOutputSupported: true,
+          onTestEffect: (id) => {
+            const sequence = chatTestSequence.current++;
+            const now = Date.now();
+            setChatReader(current => triggerChatTestEffect(current, id, now, sequence));
+          },
+          onPinLatest: () => setChatReader(current => pinLatestChatMessage(current, Date.now())),
+          onUnpin: unpinChatComment
+        }}
         onChatCommentPin={pinChatComment}
         onChatCommentUnpin={unpinChatComment}
         onChatReaderSettingsChange={updateChatSettings}

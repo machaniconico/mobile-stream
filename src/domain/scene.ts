@@ -1,3 +1,8 @@
+import {
+  chatMessageKinds, chatOverlayLabelMaxLength, chatOverlayPinnedLabel, chatOverlaySchemaVersion,
+  normalizeChatOverlayStyleFields, resolveChatKindLabel, resolveChatOverlayStyle, resolveChatPlatformLabel,
+  type ChatMessageKind, type ChatOverlayStyleFields, type ResolvedChatOverlayStyle
+} from "./chatOverlay";
 import { breakDisplayToken, normalizeCaptionDisplayWhitespace, truncateDisplayText } from "./captionDisplayText";
 import { normalizeLive2DModelJsonUri } from "./live2dModel";
 import { parseLiveCaptionLanguage } from "./liveCaption";
@@ -240,7 +245,7 @@ export interface TextSource extends BaseSource {
   maxLines: number;
 }
 
-export interface ChatOverlaySource extends BaseSource {
+export interface ChatOverlaySource extends BaseSource, ChatOverlayStyleFields {
   kind: "chat";
   maxMessages: number;
   maxMessageLength: number;
@@ -276,6 +281,11 @@ export type SceneSource =
   | LayeredRigSource;
 
 export interface ChatOverlayMessage {
+  id?: string;
+  kind?: ChatMessageKind;
+  arrivedAtMs?: number;
+  amountLabel?: string;
+  badgeLabel?: string;
   author: string;
   body: string;
   source?: string;
@@ -3063,8 +3073,11 @@ const sourcePayload = (
       };
     }
     case "chat": {
-      const messages = serializeChatOverlayMessages(runtime.chatMessages ?? [], source);
+      const style = resolveChatOverlayStyle(source);
+      const messages = serializeChatOverlayMessages(runtime.chatMessages ?? [], source, style);
       return {
+        chatSchemaVersion: chatOverlaySchemaVersion,
+        ...style,
         text: messages.map((message) => formatChatOverlayLine(message, source.showAuthor)).join("\n"),
         messagesJson: JSON.stringify(messages),
         maxMessages: source.maxMessages,
@@ -3348,7 +3361,8 @@ const normalizeSceneSource = (value: unknown, canvas: SceneDocument["canvas"] = 
         color: stringValue(value.color, sourceFallback.color),
         fontSize: clampedNumber(value.fontSize, sourceFallback.fontSize, 10, 120),
         backgroundColor: typeof value.backgroundColor === "string" ? value.backgroundColor : sourceFallback.backgroundColor,
-        backgroundOpacity: clampedNumber(value.backgroundOpacity, sourceFallback.backgroundOpacity, 0, 1)
+        backgroundOpacity: clampedNumber(value.backgroundOpacity, sourceFallback.backgroundOpacity, 0, 1),
+        ...normalizeChatOverlayStyleFields(value)
       };
     }
     case "layered-rig": {
@@ -3386,19 +3400,36 @@ const isSceneTransitionKind = (value: unknown): value is SceneTransitionKind =>
 const isAvatarSource = (source: SceneSource): source is PNGTuberSource | Live2DSource | VRMSource =>
   source.kind === "pngtuber" || source.kind === "live2d" || source.kind === "vrm";
 
-const serializeChatOverlayMessages = (messages: ChatOverlayMessage[], source: ChatOverlaySource): ChatOverlayMessage[] =>
-  messages
+const serializeChatOverlayMessages = (messages: ChatOverlayMessage[], source: ChatOverlaySource, style: ResolvedChatOverlayStyle) => {
+  const label = (value: unknown) => {
+    if (typeof value !== "string") return "";
+    const clean = normalizeOverlayText(value);
+    return truncateDisplayText(source.redactUrls ? redactOverlayUrls(clean) : clean, chatOverlayLabelMaxLength);
+  };
+  return messages
     .map((message) => {
       const author = normalizeOverlayText(message.author);
+      const platform = normalizeOverlayText(message.source ?? "").slice(0, 24);
+      const kind = style.showBadges && message.kind && chatMessageKinds.includes(message.kind) ? message.kind : "normal";
+      const pinned = message.pinned === true;
       return {
         author: (source.redactUrls ? redactOverlayUrls(author) : author).slice(0, 48) || "viewer",
         body: truncateOverlayText(source.redactUrls ? redactOverlayUrls(message.body) : message.body, source.maxMessageLength),
-        source: normalizeOverlayText(message.source ?? "").slice(0, 24),
-        pinned: message.pinned === true
+        source: platform,
+        pinned,
+        kind,
+        id: typeof message.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(message.id) ? message.id : "",
+        arrivedAtMs: typeof message.arrivedAtMs === "number" && Number.isFinite(message.arrivedAtMs)
+          ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(message.arrivedAtMs))) : 0,
+        platformLabel: style.showPlatformBadge ? resolveChatPlatformLabel(platform) : "",
+        pinnedLabel: pinned && style.highlightPinned && style.showBadges ? chatOverlayPinnedLabel : "",
+        badgeLabel: style.showBadges ? label(message.badgeLabel) || resolveChatKindLabel(kind) : "",
+        amountLabel: kind === "highlight" ? label(message.amountLabel) : ""
       };
     })
     .filter((message) => message.body.length > 0)
     .slice(0, source.maxMessages);
+};
 
 const formatChatOverlayLine = (message: ChatOverlayMessage, showAuthor: boolean): string =>
   showAuthor ? `${message.author}: ${message.body}` : message.body;

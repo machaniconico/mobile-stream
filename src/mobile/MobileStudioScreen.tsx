@@ -1,3 +1,6 @@
+import { MobileChatOverlayVisual } from "./MobileChatOverlayVisual";
+import { MobileChatOverlayEffectsPanel } from "./MobileChatOverlayEffectsPanel";
+import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBinding } from "../domain/chatOverlay";
 import { MobileLocalTestRecordingPanel } from "./MobileLocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { MobileSoundboardPanel } from "./MobileSoundboardPanel";
@@ -26,7 +29,8 @@ import { describeAudioMonitorRoute, type AudioMonitorRouteReadout, type AudioRou
 import { createDiagnosticRedactionSecrets } from "../domain/diagnosticSecrets";
 import {
   normalizeMutedWordsInput,
-  selectChatOverlayMessages,
+  pinLatestChatMessage,
+  selectRichChatOverlayMessages,
   type ChatReaderSettings,
   type ChatReaderState
 } from "../domain/chatReader";
@@ -293,6 +297,7 @@ interface MobileStudioScreenProps extends LiveBitrateProps {
   readiness: ReadinessReport;
   liveCaption: LiveCaptionState;
   liveCaptionCues: CaptionOverlayCue[];
+  chatOverlayEffects?: ChatOverlayEffectsBinding;
   chatReader: ChatReaderState;
   chatReadoutStopStatus: ChatSpeechStopStatus;
   platformChat: PlatformChatSettings;
@@ -662,6 +667,7 @@ export const MobileStudioScreen = ({
   readiness,
   liveCaption,
   liveCaptionCues,
+  chatOverlayEffects,
   chatReader,
   chatReadoutStopStatus,
   platformChat,
@@ -1095,7 +1101,8 @@ export const MobileStudioScreen = ({
       }
     }
   };
-  const chatOverlayMessages = selectChatOverlayMessages(chatReader);
+  const chatTarget = selectChatOverlayTargetSource(scene, selectedSourceId);
+  const chatOverlayMessages = selectRichChatOverlayMessages(chatReader);
   const [textOverlayClock, setTextOverlayClock] = useState(() => Date.now());
   const [quickSubtitleText, setQuickSubtitleText] = useState("");
   const [quickTextPresetId, setQuickTextPresetId] = useState<ManualTextOverlayPresetId>("subtitle");
@@ -2008,37 +2015,54 @@ export const MobileStudioScreen = ({
     : null;
 
   const chatReaderPanel = (
-    <ChatReaderPanel
-      chatReader={chatReader}
-      chatReadoutStopStatus={chatReadoutStopStatus}
-      platformChat={platformChat}
-      view={isAndroidStudio ? (showAndroidSetup ? "setup" : "reader") : "combined"}
-      streamKeyOperationPlatform={resolvePlatformStreamKeyOperationPlatform(profile)}
-      platformChatAuth={platformChatAuth}
-      platformChatOAuth={platformChatOAuth}
-      platformChatOAuthFlow={platformChatOAuthFlow}
-      twitchDeviceOAuthFlow={twitchDeviceOAuthFlow}
-      platformChatOAuthStatus={platformChatOAuthStatus}
-      platformStreamKeyStatus={platformStreamKeyStatus}
-      platformApiOperationLabel={platformApiOperationLabel}
-      platformChatConnection={platformChatConnection}
-      onSubmit={onChatCommentSubmit}
-      onPin={onChatCommentPin}
-      onUnpin={onChatCommentUnpin}
-      onSettingsChange={onChatReaderSettingsChange}
-      onClearComments={onChatCommentsClear}
-      onPlatformChatSettingsChange={onPlatformChatSettingsChange}
-      onPlatformChatAuthChange={onPlatformChatAuthChange}
-      onPlatformChatOAuthChange={onPlatformChatOAuthChange}
-      onPlatformChatOAuthStart={onPlatformChatOAuthStart}
-      onTwitchDeviceOAuthStart={onTwitchDeviceOAuthStart}
-      onTwitchDeviceOAuthPoll={onTwitchDeviceOAuthPoll}
-      onPlatformChatOAuthCallbackApply={onPlatformChatOAuthCallbackApply}
-      onPlatformStreamKeyApply={onPlatformStreamKeyApply}
-      onPlatformChatConnect={onPlatformChatConnect}
-      onPlatformChatDisconnect={onPlatformChatDisconnect}
-      onPlatformChatSampleIngest={onPlatformChatSampleIngest}
-    />
+    <>
+      {chatOverlayEffects && (
+        <MobileChatOverlayEffectsPanel
+          source={chatTarget}
+          pinned={chatReader.pinnedMessage !== null}
+          canPinLatest={pinLatestChatMessage(chatReader) !== chatReader}
+          setupLocked={setupLocked}
+          effects={chatOverlayEffects}
+          onStyleChange={(fields) => {
+            if (!chatTarget || setupLocked) return;
+            onSceneChange(updateSource(latestSceneCoordinator.current(), chatTarget.id, (s) =>
+              s.kind === "chat" ? { ...s, ...fields } : s
+            ));
+          }}
+        />
+      )}
+      <ChatReaderPanel
+        chatReader={chatReader}
+        chatReadoutStopStatus={chatReadoutStopStatus}
+        platformChat={platformChat}
+        view={isAndroidStudio ? (showAndroidSetup ? "setup" : "reader") : "combined"}
+        streamKeyOperationPlatform={resolvePlatformStreamKeyOperationPlatform(profile)}
+        platformChatAuth={platformChatAuth}
+        platformChatOAuth={platformChatOAuth}
+        platformChatOAuthFlow={platformChatOAuthFlow}
+        twitchDeviceOAuthFlow={twitchDeviceOAuthFlow}
+        platformChatOAuthStatus={platformChatOAuthStatus}
+        platformStreamKeyStatus={platformStreamKeyStatus}
+        platformApiOperationLabel={platformApiOperationLabel}
+        platformChatConnection={platformChatConnection}
+        onSubmit={onChatCommentSubmit}
+        onPin={onChatCommentPin}
+        onUnpin={onChatCommentUnpin}
+        onSettingsChange={onChatReaderSettingsChange}
+        onClearComments={onChatCommentsClear}
+        onPlatformChatSettingsChange={onPlatformChatSettingsChange}
+        onPlatformChatAuthChange={onPlatformChatAuthChange}
+        onPlatformChatOAuthChange={onPlatformChatOAuthChange}
+        onPlatformChatOAuthStart={onPlatformChatOAuthStart}
+        onTwitchDeviceOAuthStart={onTwitchDeviceOAuthStart}
+        onTwitchDeviceOAuthPoll={onTwitchDeviceOAuthPoll}
+        onPlatformChatOAuthCallbackApply={onPlatformChatOAuthCallbackApply}
+        onPlatformStreamKeyApply={onPlatformStreamKeyApply}
+        onPlatformChatConnect={onPlatformChatConnect}
+        onPlatformChatDisconnect={onPlatformChatDisconnect}
+        onPlatformChatSampleIngest={onPlatformChatSampleIngest}
+      />
+    </>
   );
 
   return (
@@ -5709,7 +5733,7 @@ const ProgramPreview = ({
   scene: SceneDocument;
   quality: StudioProfile["quality"];
   selectedSourceId: string;
-  chatMessages: ReturnType<typeof selectChatOverlayMessages>;
+  chatMessages: ReturnType<typeof selectRichChatOverlayMessages>;
   captions: CaptionOverlayCue[];
   captionsEnabled: boolean;
   nowMs: number;
@@ -5779,7 +5803,7 @@ const ScenePreviewLayer = ({
 }: {
   scene: SceneDocument;
   selectedSourceId?: string;
-  chatMessages: ReturnType<typeof selectChatOverlayMessages>;
+  chatMessages: ReturnType<typeof selectRichChatOverlayMessages>;
   captions: CaptionOverlayCue[];
   captionsEnabled: boolean;
   nowMs: number;
@@ -5972,40 +5996,7 @@ const SourceVisual = ({
   }
 
   if (source.kind === "chat") {
-    const text = typeof node?.payload.text === "string" ? node.payload.text : "";
-    const messages = parseChatOverlayPayloadMessages(node);
-    const lines = text ? text.split("\n") : ["コメントオーバーレイ"];
-    return (
-      <View style={[styles.chatOverlaySource, { backgroundColor: rgbaFromHex(source.backgroundColor, source.backgroundOpacity) }]}>
-        {messages.length > 0
-          ? messages.slice(0, source.maxMessages).map((message, index) => (
-              <Text
-                key={`${message.author}-${message.body}-${index}`}
-                style={[
-                  styles.chatOverlayLine,
-                  message.pinned && styles.chatOverlayLinePinned,
-                  { color: source.color, fontSize: fontSizeForChatSource(source) }
-                ]}
-                numberOfLines={1}
-              >
-                {source.showAuthor ? `${message.author}: ${message.body}` : message.body}
-              </Text>
-            ))
-          : lines.slice(0, source.maxMessages).map((line, index) => (
-              <Text
-                key={`${line}-${index}`}
-                style={[
-                  styles.chatOverlayLine,
-                  !text && styles.chatOverlayEmpty,
-                  { color: source.color, fontSize: fontSizeForChatSource(source) }
-                ]}
-                numberOfLines={1}
-              >
-                {line}
-              </Text>
-            ))}
-      </View>
-    );
+    return <MobileChatOverlayVisual source={source} node={node} />;
   }
 
   if (source.kind === "solid") {
@@ -6758,45 +6749,6 @@ const fontSizeForTextSource = (source: Extract<SceneSource, { kind: "text" }>) =
   return Math.max(9, Math.min(source.fontSize / 2, widthBudget, heightBudget));
 };
 
-const fontSizeForChatSource = (source: Extract<SceneSource, { kind: "chat" }>) =>
-  Math.max(9, Math.min(source.fontSize / 2, source.transform.width * 52, source.transform.height * 132));
-
-const parseChatOverlayPayloadMessages = (
-  node?: RenderNode
-): Array<{ author: string; body: string; source?: string; pinned?: boolean }> => {
-  if (typeof node?.payload.messagesJson !== "string") {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(node.payload.messagesJson);
-    return Array.isArray(parsed)
-      ? parsed.flatMap((message) =>
-          typeof message?.author === "string" && typeof message?.body === "string"
-            ? [
-                {
-                  author: message.author,
-                  body: message.body,
-                  source: typeof message.source === "string" ? message.source : undefined,
-                  pinned: message.pinned === true
-                }
-              ]
-            : []
-        )
-      : [];
-  } catch {
-    return [];
-  }
-};
-
-const rgbaFromHex = (hex: string, alpha: number): string => {
-  const normalized = hex.trim().replace(/^#/, "");
-  const color = /^[0-9a-fA-F]{6}$/.test(normalized) ? normalized : "000000";
-  const red = Number.parseInt(color.slice(0, 2), 16);
-  const green = Number.parseInt(color.slice(2, 4), 16);
-  const blue = Number.parseInt(color.slice(4, 6), 16);
-  return `rgba(${red}, ${green}, ${blue}, ${Math.max(0, Math.min(1, alpha))})`;
-};
-
 const formatElapsed = (seconds: number): string => {
   const minutes = Math.floor(seconds / 60);
   const rest = seconds % 60;
@@ -7329,31 +7281,6 @@ const styles = StyleSheet.create({
     width: "100%",
     color: "#f8fafc",
     fontWeight: "900"
-  },
-  chatOverlaySource: {
-    width: "100%",
-    height: "100%",
-    justifyContent: "flex-end",
-    gap: 3,
-    paddingHorizontal: 8,
-    paddingVertical: 6
-  },
-  chatOverlayLine: {
-    width: "100%",
-    color: "#f8fafc",
-    fontWeight: "900",
-    textShadowColor: "rgba(0, 0, 0, 0.82)",
-    textShadowOffset: { width: 0, height: 2 },
-    textShadowRadius: 4
-  },
-  chatOverlayLinePinned: {
-    borderRadius: 6,
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    backgroundColor: "rgba(45, 212, 191, 0.22)"
-  },
-  chatOverlayEmpty: {
-    color: "#9aa4b8"
   },
   solidSource: {
     width: "100%",

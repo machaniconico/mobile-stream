@@ -15,7 +15,10 @@ import {
   createDefaultChatReaderState,
   enqueueChatMessage,
   pinChatMessage,
-  selectChatOverlayMessages,
+  pinLatestChatMessage,
+  stampChatMessageArrival,
+  triggerChatTestEffect,
+  selectRichChatOverlayMessages,
   unpinChatMessage,
   updateChatReaderSettings,
   type ChatReaderSettings
@@ -306,6 +309,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   const [streamValidationRunsLoaded, setStreamValidationRunsLoaded] = useState(false);
   const [streamValidationRunPersistenceStatus, setStreamValidationRunPersistenceStatus] =
     useState<EvidencePersistenceStatus>("loading");
+  const chatTestSequence = useRef(0);
   const [chatReader, setChatReader] = useState(() => createDefaultChatReaderState());
   const [liveCaption, setLiveCaption] = useState(() => createDefaultLiveCaptionState());
   const [liveCaptionClock, setLiveCaptionClock] = useState(() => Date.now());
@@ -439,7 +443,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     [sceneCollection]
   );
   const chatOverlayMessages = useMemo(
-    () => selectChatOverlayMessages(chatReader),
+    () => selectRichChatOverlayMessages(chatReader),
     [chatReader.history, chatReader.pinnedMessage, chatReader.settings]
   );
   const liveCaptionCues = useMemo(
@@ -586,7 +590,8 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     settings: profile.platformChat,
     auth: platformChatAuth,
     onMessages: (messages) => {
-      setChatReader((current) => messages.reduce(enqueueChatMessage, current));
+      const arrivals = messages.map(message => stampChatMessageArrival(message, Date.now()));
+      setChatReader((current) => arrivals.reduce(enqueueChatMessage, current));
     },
     autoReconnect: {
       enabled: true,
@@ -2133,7 +2138,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   };
 
   const pinChatComment = (messageId: string) => {
-    setChatReader((current) => pinChatMessage(current, messageId));
+    setChatReader((current) => pinChatMessage(current, messageId, Date.now()));
   };
 
   const unpinChatComment = () => {
@@ -2523,7 +2528,8 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       return;
     }
     const result = createPlatformChatSample(profile.platformChat);
-    setChatReader((current) => result.messages.reduce(enqueueChatMessage, current));
+    const arrivals = result.messages.map(message => stampChatMessageArrival(message, Date.now()));
+    setChatReader((current) => arrivals.reduce(enqueueChatMessage, current));
   };
 
   const clearSavedStreamKey = async () => {
@@ -2680,6 +2686,16 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         onStop={stopStream}
         onReconnect={reconnectStream}
         onChatCommentSubmit={submitChatComment}
+        chatOverlayEffects={{
+          programOutputSupported: NativeModules.LiveCasterNative?.chatOverlayRichEnabled === true,
+          onTestEffect: (id) => {
+            const sequence = chatTestSequence.current++;
+            const now = Date.now();
+            setChatReader(current => triggerChatTestEffect(current, id, now, sequence));
+          },
+          onPinLatest: () => setChatReader(current => pinLatestChatMessage(current, Date.now())),
+          onUnpin: unpinChatComment
+        }}
         onChatCommentPin={pinChatComment}
         onChatCommentUnpin={unpinChatComment}
         onChatReaderSettingsChange={updateChatSettings}

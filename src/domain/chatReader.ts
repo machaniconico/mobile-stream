@@ -1,7 +1,17 @@
+import { truncateDisplayText } from "./captionDisplayText";
+import { chatMessageKinds, chatOverlayLabelMaxLength, type ChatMessageKind, type ChatTestEffectId } from "./chatOverlay";
+export { chatMessageKinds, type ChatMessageKind, type ChatTestEffectId } from "./chatOverlay";
 import { graphemeSegments } from "unicode-segmenter/grapheme";
 import { redactSensitiveText } from "./sensitiveText";
 
-export interface ChatMessage {
+interface ChatMetadata {
+  kind?: ChatMessageKind;
+  amountLabel?: string;
+  badgeLabel?: string;
+  arrivedAt?: number;
+}
+
+export interface ChatMessage extends ChatMetadata {
   id: string;
   source: "manual" | "youtube" | "twitch" | "mock";
   author: string;
@@ -42,15 +52,11 @@ export interface ChatAuthorActivity {
   receivedAt: number;
 }
 
-export interface PinnedChatMessage {
-  id: string;
-  source: ChatMessage["source"];
-  author: string;
-  body: string;
-  receivedAt: number;
+export interface PinnedChatMessage extends ChatMessage {
+  pinnedAt?: number;
 }
 
-export interface ChatMessageInput {
+export interface ChatMessageInput extends ChatMetadata {
   id?: string;
   source?: ChatMessage["source"];
   author: string;
@@ -100,7 +106,7 @@ export const createDefaultChatReaderState = (): ChatReaderState => ({
   pinnedMessage: null
 });
 
-export const createChatMessage = ({ id, source = "manual", author, body, receivedAt = Date.now() }: ChatMessageInput): ChatMessage => {
+export const createChatMessage = ({ id, source = "manual", author, body, receivedAt = Date.now(), kind, amountLabel, badgeLabel, arrivedAt }: ChatMessageInput): ChatMessage => {
   const cleanAuthor = sanitizeChatText(author) || "viewer";
   const cleanBody = sanitizeChatText(body);
   const stableId = normalizeWhitespace(id ?? "");
@@ -109,7 +115,10 @@ export const createChatMessage = ({ id, source = "manual", author, body, receive
     source,
     author: cleanAuthor.slice(0, MAX_AUTHOR_LENGTH),
     body: cleanBody,
-    receivedAt
+    receivedAt,
+    ...(kind && kind !== "normal" && chatMessageKinds.includes(kind) ? { kind } : {}),
+    ...chatLabels({ amountLabel, badgeLabel }, sanitizeChatText),
+    ...(validTime(arrivedAt) ? { arrivedAt: Math.round(arrivedAt) } : {})
   };
 };
 
@@ -221,7 +230,7 @@ export const clearChatReaderSession = (state: ChatReaderState): ChatReaderState 
   pinnedMessage: null
 });
 
-export const pinChatMessage = (state: ChatReaderState, messageId: string): ChatReaderState => {
+export const pinChatMessage = (state: ChatReaderState, messageId: string, pinnedAtMs?: number): ChatReaderState => {
   const message = state.history.find((item) => item.id === messageId);
   if (!message) {
     return state;
@@ -229,11 +238,8 @@ export const pinChatMessage = (state: ChatReaderState, messageId: string): ChatR
   return {
     ...state,
     pinnedMessage: {
-      id: message.id,
-      source: message.source,
-      author: message.author,
-      body: message.body,
-      receivedAt: message.receivedAt
+      ...message,
+      ...(validTime(pinnedAtMs) ? { pinnedAt: Math.round(pinnedAtMs) } : {})
     }
   };
 };
@@ -241,30 +247,92 @@ export const pinChatMessage = (state: ChatReaderState, messageId: string): ChatR
 export const unpinChatMessage = (state: ChatReaderState): ChatReaderState =>
   state.pinnedMessage ? { ...state, pinnedMessage: null } : state;
 
-type ChatOverlaySelectableMessage = ChatMessage & { pinned?: boolean };
+const validTime = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-const selectPinnedOverlayMessage = (state: ChatReaderState): ChatOverlaySelectableMessage[] =>
-  state.pinnedMessage ? [{ ...state.pinnedMessage, pinned: true }] : [];
+function chatLabels(message: ChatMetadata, clean: (text: string) => string) {
+  const labels: Pick<ChatMetadata, "amountLabel" | "badgeLabel"> = {};
+  for (const key of ["amountLabel", "badgeLabel"] as const) {
+    const value = message[key];
+    if (typeof value !== "string") continue;
+    const label = truncateDisplayText(clean(value), chatOverlayLabelMaxLength);
+    if (label) labels[key] = label;
+  }
+  return labels;
+}
 
-export const selectChatOverlayMessages = (state: ChatReaderState, limit = 4): ChatOverlayDisplayMessage[] => {
-  const messages: ChatOverlaySelectableMessage[] = [
-    ...selectPinnedOverlayMessage(state),
-    ...state.history.filter((message) => message.id !== state.pinnedMessage?.id)
-  ];
-  return messages
-    .filter((message) => !isMutedMessage(message, state.settings))
-    .filter((message) => !shouldSkipCommandMessage(message, state.settings))
-    .filter((message) => !isMessageContentBlockedByModeration(message, state.settings))
-    .slice(0, Math.round(clamp(limit, 1, 8)))
-    .map((message) => {
-      const displayMessage = {
-        author: state.settings.redactUrls ? redactAuthorUrls(message.author) : message.author,
-        body: state.settings.redactUrls ? stripUrls(message.body) : message.body,
+export const stampChatMessageArrival = (message: ChatMessage, nowMs: number): ChatMessage =>
+  validTime(nowMs) ? { ...message, arrivedAt: Math.round(nowMs) } : message;
+
+const eligible = (message: ChatMessage, settings: ChatReaderSettings) =>
+  !isMutedMessage(message, settings) && !shouldSkipCommandMessage(message, settings) &&
+  !isMessageContentBlockedByModeration(message, settings);
+
+export function pinLatestChatMessage(state: ChatReaderState, pinnedAtMs?: number) {
+  const latest = state.history.find(message => eligible(message, state.settings));
+  return latest ? pinChatMessage(state, latest.id, pinnedAtMs) : state;
+}
+
+function overlayRows({ history, pinnedMessage, settings }: ChatReaderState, limit: number) {
+  const messages = pinnedMessage ? [pinnedMessage, ...history.filter(m => m.id !== pinnedMessage.id)] : history;
+  return messages.filter(m => eligible(m, settings)).slice(0, Math.round(clamp(limit, 1, 8)))
+    .map(message => ({
+      message,
+      pinned: message === pinnedMessage,
+      display: {
+        author: settings.redactUrls ? redactAuthorUrls(message.author) : message.author,
+        body: settings.redactUrls ? stripUrls(message.body) : message.body,
         source: message.source
-      };
-      return message.pinned ? { ...displayMessage, pinned: true, receivedAt: message.receivedAt } : displayMessage;
-    });
+      }
+    }));
+}
+
+export const selectChatOverlayMessages = (state: ChatReaderState, limit = 4): ChatOverlayDisplayMessage[] =>
+  overlayRows(state, limit).map(({ message, pinned, display }) =>
+    pinned ? { ...display, pinned: true, receivedAt: message.receivedAt } : display);
+
+export interface RichChatOverlayDisplayMessage extends ChatOverlayDisplayMessage {
+  id: string;
+  kind: ChatMessageKind;
+  pinned: boolean;
+  arrivedAtMs: number;
+  amountLabel?: string;
+  badgeLabel?: string;
+}
+
+export const selectRichChatOverlayMessages = (state: ChatReaderState, limit = 4): RichChatOverlayDisplayMessage[] =>
+  overlayRows(state, limit).map(({ message, pinned, display }) => ({
+    ...display,
+    id: message.id,
+    kind: message.kind ?? "normal",
+    pinned,
+    arrivedAtMs: (pinned ? state.pinnedMessage?.pinnedAt : undefined) ?? message.arrivedAt ?? message.receivedAt,
+    ...chatLabels(message, state.settings.redactUrls ? stripUrls : text => text)
+  }));
+
+const testBodies = {
+  normal: "テストコメントです", highlight: "応援しています！",
+  membership: "メンバーになりました！", moderator: "配信ルールの確認をお願いします"
 };
+
+export function createTestChatMessage(effectId: ChatTestEffectId, nowMs: number, sequence: number) {
+  const n = Number.isFinite(sequence) ? Math.max(0, Math.floor(sequence)) : 0;
+  const kind = chatMessageKinds.includes(effectId) ? effectId : "normal";
+  return createChatMessage({
+    source: "mock", author: "テスト視聴者" + (n % 20 + 1), kind,
+    body: testBodies[kind] + " #" + (n + 1),
+    receivedAt: Math.round(nowMs), arrivedAt: nowMs,
+    amountLabel: kind === "highlight" ? "¥1,000" : undefined,
+    badgeLabel: kind === "membership" ? "新規メンバー" : undefined
+  });
+}
+
+export function triggerChatTestEffect(state: ChatReaderState, effectId: ChatTestEffectId, nowMs: number, sequence: number) {
+  const message = createTestChatMessage(effectId, nowMs, sequence);
+  const next = enqueueChatMessage(state, message);
+  // Preserve even a full speech queue when the test message is accepted.
+  return next.skippedCount !== state.skippedCount ? next : { ...next, queue: state.queue.filter(m => m.id !== message.id) };
+}
 
 export const createSpeechText = (message: ChatMessage, settings: ChatReaderSettings): string | null => {
   if (isMutedMessage(message, settings) || shouldSkipCommandMessage(message, settings) || isMessageContentBlockedByModeration(message, settings)) {
