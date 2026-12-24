@@ -1993,6 +1993,25 @@ final class LiveCasterNative: RCTEventEmitter, UIDocumentPickerDelegate {
         resolve(sample)
     }
 
+    @objc(loadOnboardingState:rejecter:)
+    func loadOnboardingState(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        guard let stored = UserDefaults.standard.object(forKey: LiveCasterOnboardingStateStore.key) else {
+            resolve(nil)
+            return
+        }
+        guard let json = stored as? String, json.utf16.count <= LiveCasterOnboardingStateStore.maxLength else {
+            reject("onboarding_state_unavailable", "Onboarding state could not be read.", nil)
+            return
+        }
+        resolve(json.isEmpty ? nil : json)
+    }
+
+    @objc(saveOnboardingState:resolver:rejecter:)
+    func saveOnboardingState(_ stateJson: String, resolver resolve: @escaping RCTPromiseResolveBlock,
+                             rejecter reject: @escaping RCTPromiseRejectBlock) {
+        resolve(LiveCasterOnboardingStateStore.save(stateJson, defaults: .standard))
+    }
+
     @objc(claimInitialQualityDiagnosis:rejecter:)
     func claimInitialQualityDiagnosis(
         _ resolve: @escaping RCTPromiseResolveBlock,
@@ -4686,5 +4705,26 @@ private extension String {
             output.removeLast()
         }
         return output
+    }
+}
+
+enum LiveCasterOnboardingStateStore {
+    static let key = "mobileLiveCaster.onboardingStateV1"
+    static let maxLength = 256
+    private static let pattern = #"^\{"version":1,"status":"(?:pending|skipped)","lastStepIndex":[0-3]\}$|^\{"version":1,"status":"completed","lastStepIndex":[0-3](?:,"completedAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")?\}$"#
+
+    static func isCanonical(_ json: String) -> Bool {
+        guard !json.isEmpty, json.utf16.count <= maxLength else { return false }
+        return json.range(of: pattern, options: .regularExpression) == json.startIndex..<json.endIndex
+    }
+
+    static func save(_ json: String, defaults: UserDefaults) -> Bool {
+        if json.isEmpty {
+            defaults.removeObject(forKey: key)
+            return defaults.object(forKey: key) == nil
+        }
+        guard isCanonical(json) else { return false }
+        defaults.set(json, forKey: key)
+        return defaults.string(forKey: key) == json
     }
 }

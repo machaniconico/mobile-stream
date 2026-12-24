@@ -1,3 +1,7 @@
+import { privacyShieldSceneId } from "../domain/scene";
+import { resolveInitialOnboardingVisibility } from "../domain/onboarding";
+import { useOnboardingController } from "../native/useOnboardingController";
+import { loadOnboardingState, saveOnboardingState } from "./onboardingStore";
 import { useLocalTestRecordingController } from "../native/useLocalTestRecordingController";
 import { useSoundboardController } from "../native/useSoundboardController";
 import { useDeviceQualityDiagnosis } from "../native/useDeviceQualityDiagnosis";
@@ -327,6 +331,14 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   const [selectedSourceId, setSelectedSourceId] = useState("source-avatar");
   const [sceneTransitionPreview, setSceneTransitionPreview] = useState<SceneTransitionPreview | null>(null);
   const [snapshot, setSnapshot] = useState<NativeEngineSnapshot>(() => engine.getSnapshot());
+  const onboarding = useOnboardingController({
+    save: saveOnboardingState,
+    environment: {
+      streamStatus: snapshot.state.status,
+      privacyShieldSceneActive: sceneCollection.activeSceneId === privacyShieldSceneId,
+      e2eActive: e2ePublishRequest !== null
+    }
+  });
   const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(scene, Date.now()));
   const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
@@ -1283,6 +1295,15 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         claim: claimInitialQualityDiagnosis
       });
       if (!cancelled && allowed && !e2eRequested.current) void diagnosis.run("initial");
+      const persisted = await loadOnboardingState();
+      if (cancelled) return;
+      const visibility = resolveInitialOnboardingVisibility({
+        persisted, storedProfileState: stored.status === "loaded" ? "present" : stored.status,
+        e2eActive: e2eRequested.current || e2eProfileActive.current || pendingE2ePublishProfile.current !== null,
+        storageAvailable: persisted.status !== "unavailable",
+        streamStatus: engine.getSnapshot().state.status
+      });
+      onboarding.dispatch({ type: "startup-resolved", visibility, persisted });
     });
     return () => {
       cancelled = true;
@@ -2622,6 +2643,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   return (
     <SafeAreaProvider>
       <MobileStudioScreen
+        onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}
         scene={scene}

@@ -1,3 +1,5 @@
+import { onboardingStorageKey, parseOnboardingState, serializeOnboardingState,
+  type OnboardingLoadResult, type OnboardingState } from "../domain/onboarding";
 import {
   normalizeSceneCollection,
   normalizeSceneDocument,
@@ -34,7 +36,14 @@ const safeParse = <T>(value: string | null): T | null => {
   }
 };
 
-const hasLocalStorage = () => typeof localStorage !== "undefined";
+const hasLocalStorage = () => {
+  try {
+    // Browsers can deny access to the storage object itself before the startup gate runs.
+    return typeof localStorage !== "undefined";
+  } catch {
+    return false;
+  }
+};
 
 export const loadScene = (): SceneDocument | null => {
   if (!hasLocalStorage()) {
@@ -153,3 +162,43 @@ export const claimInitialQualityDiagnosis = (): boolean => {
     return false;
   }
 };
+
+export function isOnboardingStorageAvailable() {
+  const key = onboardingStorageKey + ".probe";
+  try {
+    localStorage.setItem(key, "1");
+    const readable = localStorage.getItem(key) === "1";
+    localStorage.removeItem(key);
+    return readable && localStorage.getItem(key) === null;
+  } catch {
+    return false;
+  }
+}
+
+export function loadOnboardingState(): OnboardingLoadResult {
+  try {
+    return parseOnboardingState(localStorage.getItem(onboardingStorageKey));
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
+export function saveOnboardingState(state: OnboardingState) {
+  try {
+    const json = serializeOnboardingState(state);
+    if (!json) return false;
+    localStorage.setItem(onboardingStorageKey, json);
+    return localStorage.getItem(onboardingStorageKey) === json;
+  } catch {
+    return false;
+  }
+}
+
+export function clearOnboardingState() {
+  try {
+    localStorage.removeItem(onboardingStorageKey);
+    return localStorage.getItem(onboardingStorageKey) === null;
+  } catch {
+    return false;
+  }
+}

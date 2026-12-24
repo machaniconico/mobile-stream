@@ -1,3 +1,7 @@
+import { privacyShieldSceneId } from "../domain/scene";
+import { resolveInitialOnboardingVisibility } from "../domain/onboarding";
+import { useOnboardingController } from "../native/useOnboardingController";
+import { loadOnboardingState, saveOnboardingState, isOnboardingStorageAvailable } from "../storage/localStore";
 import type { ProgramCaptureFrame } from "../domain/programCaptureDrawList";
 import { useLocalTestRecordingController } from "../native/useLocalTestRecordingController";
 import { useSoundboardController } from "../native/useSoundboardController";
@@ -285,6 +289,23 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
   const [selectedSourceId, setSelectedSourceId] = useState("source-avatar");
   const [sceneTransitionPreview, setSceneTransitionPreview] = useState<SceneTransitionPreview | null>(null);
   const [snapshot, setSnapshot] = useState<NativeEngineSnapshot>(() => engine.getSnapshot());
+  const [onboardingStartup] = useState(() => {
+    const persisted = loadOnboardingState();
+    const visibility = resolveInitialOnboardingVisibility({
+      persisted, storedProfileState, storageAvailable: isOnboardingStorageAvailable(),
+      streamStatus: snapshot.state.status, e2eActive: false
+    });
+    return { persisted, visibility };
+  });
+  const onboarding = useOnboardingController({
+    save: saveOnboardingState,
+    startup: onboardingStartup,
+    environment: {
+      streamStatus: snapshot.state.status,
+      privacyShieldSceneActive: sceneCollection.activeSceneId === privacyShieldSceneId,
+      e2eActive: false
+    }
+  });
   const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(scene, Date.now()));
   const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
@@ -1698,6 +1719,7 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
 
   return (
       <StudioScreen
+        onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}
         scene={scene}
