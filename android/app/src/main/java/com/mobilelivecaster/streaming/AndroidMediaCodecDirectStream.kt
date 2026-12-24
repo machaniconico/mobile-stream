@@ -391,6 +391,9 @@ internal class AndroidMediaCodecDirectStream(
                 "build-flag-disabled"
             }
         ).also { effect ->
+            effect.soundboard = LiveCasterSession.soundboard.mixer.also {
+                it.onPipelineRestart(audioPipeline.sampleRate)
+            }
             broadcastTimelineOffsetUs = effect.broadcastTimelineOffsetUs()
         }
 
@@ -625,6 +628,7 @@ internal class AndroidMediaCodecDirectStream(
                 audioEncoder = null
             }
             try {
+                micProcessingEffect?.soundboard?.onPipelineRestart()
                 micProcessingEffect?.release()
             } catch (error: Throwable) {
                 retainCleanupFailure("Microphone processing", error)

@@ -49,6 +49,8 @@ class MicProcessingEffect internal constructor(
         blockPitchEngineFactory = null
     )
 
+    internal var soundboard: SoundboardVoiceMixer? = null
+    private var soundboardGains = FloatArray(0)
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val channelMask = if (isStereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
@@ -375,11 +377,15 @@ class MicProcessingEffect internal constructor(
             currentMixer.appAudio.effectiveVolume(),
             measureLevel = false
         )
+        if (soundboard != null && soundboardGains.size != appAudioFrameCount) {
+            soundboardGains = FloatArray(appAudioFrameCount)
+        }
         broadcastSidechainDucker.processInPlace(
             postFaderMicPcm = processedMic,
             appAudioPcm = processedAppAudio,
             micSilent = !micEffectiveVolume.isFinite() || micEffectiveVolume <= 0f,
-            micFrameValidity = validMicFrames
+            micFrameValidity = validMicFrames,
+            frameGains = soundboardGains
         )
         val appAudioLevelStats = applyVolume(
             processedAppAudio,
@@ -397,7 +403,16 @@ class MicProcessingEffect internal constructor(
     }
 
     private fun mixForBroadcast(micBuffer: ByteArray, appAudioBuffer: ByteArray): ByteArray {
-        val result = Pcm16AudioMixer.mix(micBuffer, appAudioBuffer)
+        val mixer = soundboard
+        mixer?.setDucking(settings.duckingEnabled)
+        mixer?.duckGain = soundboardGains.lastOrNull() ?: 1f
+        val result = if (mixer != null && mixer.hasAudio()) {
+            val frameCount = minOf(micBuffer.size, appAudioBuffer.size) / bytesPerFrame()
+            val buses = mixer.render(frameCount, soundboardGains)
+            Pcm16AudioMixer.mix(micBuffer, appAudioBuffer, buses, isStereo)
+        } else {
+            Pcm16AudioMixer.mix(micBuffer, appAudioBuffer)
+        }
         accumulateMixedAudioLevelWindow(result.levels)
         return result.pcm
     }

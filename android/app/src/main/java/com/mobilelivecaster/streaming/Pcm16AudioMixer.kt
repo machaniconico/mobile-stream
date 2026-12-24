@@ -89,7 +89,30 @@ internal object Pcm16AudioMixer {
         return mono
     }
 
-    fun mix(mic: ByteArray, appAudio: ByteArray): Pcm16MixResult {
+    fun mix(mic: ByteArray, appAudio: ByteArray): Pcm16MixResult = mix(mic, appAudio, null, null)
+
+    fun mix(mic: ByteArray, appAudio: ByteArray, soundboardBgm: ByteArray?, soundboardSe: ByteArray?) =
+        mixBuses(mic, appAudio) { index ->
+            val bgm = if (soundboardBgm != null && index + 1 < soundboardBgm.size) readSample(soundboardBgm, index) else 0
+            val se = if (soundboardSe != null && index + 1 < soundboardSe.size) readSample(soundboardSe, index) else 0
+            (bgm + se) / PCM_SCALE
+        }
+
+    // Preserve headroom when several pads overlap until the final limiter.
+    fun mix(mic: ByteArray, appAudio: ByteArray, buses: SoundboardRenderResult, isStereo: Boolean = true) =
+        mixBuses(mic, appAudio) { index ->
+            if (isStereo) {
+                val sample = index / 2
+                buses.bgm.getOrElse(sample) { 0f } + buses.se.getOrElse(sample) { 0f }
+            } else {
+                stereoFrameToMono(buses.bgm, index) + stereoFrameToMono(buses.se, index)
+            }
+        }
+
+    private fun stereoFrameToMono(bus: FloatArray, left: Int): Float =
+        (bus.getOrElse(left) { 0f } + bus.getOrElse(left + 1) { 0f }) * 0.5f
+
+    private inline fun mixBuses(mic: ByteArray, appAudio: ByteArray, extra: (Int) -> Float): Pcm16MixResult {
         var byteCount = minOf(mic.size, appAudio.size)
         byteCount -= byteCount % 2
         val output = ByteArray(byteCount)
@@ -101,7 +124,7 @@ internal object Pcm16AudioMixer {
         while (index + 1 < byteCount) {
             val micSample = readSample(mic, index)
             val appSample = readSample(appAudio, index)
-            val rawMix = (micSample + appSample) / PCM_SCALE
+            val rawMix = (micSample + appSample) / PCM_SCALE + extra(index)
             if (abs(rawMix) >= 1f) {
                 clippedSampleCount += 1
             }

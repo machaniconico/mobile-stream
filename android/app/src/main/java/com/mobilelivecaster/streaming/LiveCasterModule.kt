@@ -1006,6 +1006,7 @@ data class BroadcastMixerProfile(
 )
 
 object LiveCasterSession {
+    internal val soundboard = SoundboardSession(48000)
     private data class EndpointParts(val endpoint: String, val streamKey: String)
 
     private val streamKeyPlaceholder = Regex("\\{stream_key\\}", RegexOption.IGNORE_CASE)
@@ -1081,6 +1082,7 @@ object LiveCasterSession {
             LayeredRigBroadcastRetention.resetTo(renderGraphJson)
             pendingTransitionJson = ""
             profile = parsedProfile
+            soundboard.onPrepare(profileJson)
             captureResultCode = null
             captureData = null
             startedAtMillis = null
@@ -1568,7 +1570,13 @@ object LiveCasterSession {
             putDouble("snapshotSequence", (++snapshotSequence).toDouble())
             putMap("state", stateMap)
             putMap("health", healthMap)
-            nativeRuntime?.let { putMap("nativeRuntime", it.asWritableMap()) }
+            nativeRuntime?.let { runtime ->
+                val map = runtime.asWritableMap()
+                if (profile?.androidPublisherMode == "mediacodec") {
+                    map.putMap("soundboard", Arguments.makeNativeMap(soundboard.mixer.state()))
+                }
+                putMap("nativeRuntime", map)
+            }
         }
     }
 
