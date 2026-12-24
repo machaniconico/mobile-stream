@@ -1,3 +1,6 @@
+/// <reference types="vite/client" />
+import type { OnboardingScreenBinding, OnboardingWizardModalProps } from "../domain/onboarding";
+import { OnboardingBanner, OnboardingSetupPanel } from "./OnboardingBanner";
 import { ChatOverlayVisual } from "./ChatOverlayVisual";
 import { ChatOverlayEffectsPanel } from "./ChatOverlayEffectsPanel";
 import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBinding } from "../domain/chatOverlay";
@@ -200,6 +203,7 @@ import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
 interface StudioScreenProps extends LiveBitrateProps {
+  onboarding?: OnboardingScreenBinding;
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
@@ -387,6 +391,49 @@ const FailedRig = ({ previewUri, onStatus }: LayeredRigWebGlPreviewProps) => {
   useEffect(() => onStatus?.("failed"), [onStatus]);
   return <LayeredRigStill previewUri={previewUri} />;
 };
+// Static rendering needs the dialog synchronously. Clients fetch it on first use.
+function WizardLoadFailure({ onClose, retry }: { onClose: () => void; retry: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return (
+    <div className="onboarding-wizard-backdrop">
+      <dialog ref={dialog} className="onboarding-wizard" role="dialog" aria-modal="true"
+        aria-labelledby="wizard-load-error" onCancel={event => { event.preventDefault(); onClose(); }}>
+        <h2 id="wizard-load-error">セットアップを読み込めませんでした</h2>
+        <p>接続を確認して、もう一度お試しください。</p>
+        <footer className="onboarding-footer">
+          <button type="button" onClick={onClose}>閉じる</button>
+          <button type="button" className="onboarding-primary" onClick={retry}>再試行</button>
+        </footer>
+      </dialog>
+    </div>
+  );
+}
+
+// Each opening and retry needs its own lazy cache, outside the suspending subtree.
+function createWizard() {
+  return lazy<React.ComponentType<OnboardingWizardModalProps & { retry: () => void }>>(() => import("./OnboardingWizardModal")
+    .then(module => ({ default: module.OnboardingWizardModal }))
+    .catch(() => ({ default: WizardLoadFailure })));
+}
+
+function BrowserWizard(props: OnboardingWizardModalProps) {
+  const [Wizard, setWizard] = useState(createWizard);
+  return (
+    <Suspense fallback={<div className="onboarding-wizard-backdrop" role="status">読み込み中…</div>}>
+      <Wizard {...props} retry={() => setWizard(createWizard)} />
+    </Suspense>
+  );
+}
+
+const OnboardingWizardModal = import.meta.env.SSR
+  ? (await import("./OnboardingWizardModal")).OnboardingWizardModal
+  : BrowserWizard;
+
 const LayeredRigWebGlPreview = lazy(() =>
   import("./LayeredRigWebGlPreview").catch(() => ({ default: FailedRig })));
 
@@ -732,6 +779,7 @@ const validationItemTone = (
   status === "fail" ? "fail" : status === "pass" ? "pass" : "warn";
 
 export const StudioScreen = ({
+  onboarding,
   localTestRecording,
   soundboard,
   scene,
@@ -1427,6 +1475,10 @@ export const StudioScreen = ({
         </div>
       </header>
 
+      {onboarding?.presentation.bannerVisible && (
+        <OnboardingBanner mode={onboarding.presentation.bannerMode}
+          onStart={onboarding.onOpen} onDismiss={onboarding.onDismissBanner} />
+      )}
       <section className="studio-grid">
         <aside className="left-rail" aria-label="シーンとソース">
           <PanelTitle icon={<Clapperboard size={18} />} title="シーン" />
@@ -2962,7 +3014,9 @@ export const StudioScreen = ({
               />
             </div>
             {localTestRecording && (
-              <LocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+              <div id="local-test-recording-panel">
+                <LocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+              </div>
             )}
             {soundboard && (
               <SoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
@@ -3236,32 +3290,34 @@ export const StudioScreen = ({
             onPlatformChatSampleIngest={onPlatformChatSampleIngest}
           />
 
-          <LiveSetupScreen
-            profile={profile}
-            readiness={readiness}
-            streamStatus={snapshot.state.status}
-            validation={diagnostics.validation}
-            publicLaunchChecklist={publicLaunchChecklist}
-            platformChatOAuthCredentials={platformChatOAuthCredentials}
-            locked={setupLocked}
-            isLive={isLive}
-            liveVideoBitrate={liveVideoBitrate}
-            liveBitrateError={liveBitrateError}
-            onLiveVideoBitrateApply={onLiveVideoBitrateApply}
-            platformPublishingStatus={platformPublishingStatus}
-            platformApiOperationLabel={platformApiOperationLabel}
-            streamAnnouncementAutoPostStatus={streamAnnouncementAutoPostStatus}
-            streamAnnouncementWebhookStorageNotice={streamAnnouncementWebhookStorageNotice}
-            deviceQualityDiagnosis={deviceQualityDiagnosis}
-            onDeviceQualityDiagnosisRun={onDeviceQualityDiagnosisRun}
-            onDeviceQualityDiagnosisUndo={onDeviceQualityDiagnosisUndo}
-            onProfileChange={onProfileChange}
-            onPlatformPublishingApply={onPlatformPublishingApply}
-            onPlatformPublishingStatusRefresh={onPlatformPublishingStatusRefresh}
-            onYouTubeBroadcastTransition={onYouTubeBroadcastTransition}
-            onStreamAnnouncementWebhookTest={onStreamAnnouncementWebhookTest}
-            onClearStreamKey={onClearStreamKey}
-          />
+          <OnboardingSetupPanel binding={onboarding}>
+            <LiveSetupScreen
+              profile={profile}
+              readiness={readiness}
+              streamStatus={snapshot.state.status}
+              validation={diagnostics.validation}
+              publicLaunchChecklist={publicLaunchChecklist}
+              platformChatOAuthCredentials={platformChatOAuthCredentials}
+              locked={setupLocked}
+              isLive={isLive}
+              liveVideoBitrate={liveVideoBitrate}
+              liveBitrateError={liveBitrateError}
+              onLiveVideoBitrateApply={onLiveVideoBitrateApply}
+              platformPublishingStatus={platformPublishingStatus}
+              platformApiOperationLabel={platformApiOperationLabel}
+              streamAnnouncementAutoPostStatus={streamAnnouncementAutoPostStatus}
+              streamAnnouncementWebhookStorageNotice={streamAnnouncementWebhookStorageNotice}
+              deviceQualityDiagnosis={deviceQualityDiagnosis}
+              onDeviceQualityDiagnosisRun={onDeviceQualityDiagnosisRun}
+              onDeviceQualityDiagnosisUndo={onDeviceQualityDiagnosisUndo}
+              onProfileChange={onProfileChange}
+              onPlatformPublishingApply={onPlatformPublishingApply}
+              onPlatformPublishingStatusRefresh={onPlatformPublishingStatusRefresh}
+              onYouTubeBroadcastTransition={onYouTubeBroadcastTransition}
+              onStreamAnnouncementWebhookTest={onStreamAnnouncementWebhookTest}
+              onClearStreamKey={onClearStreamKey}
+            />
+          </OnboardingSetupPanel>
 
           <StreamDiagnosticsPanel
             scene={scene}
@@ -3279,6 +3335,24 @@ export const StudioScreen = ({
           />
         </aside>
       </section>
+      {onboarding?.presentation.wizardOpen && (
+        <OnboardingWizardModal
+          {...onboarding}
+          open={onboarding.presentation.wizardOpen}
+          stepIndex={onboarding.presentation.stepIndex}
+          profile={profile} scene={scene} selectedSourceId={selectedSourceId}
+          readiness={readiness} setupLocked={setupLocked}
+          deviceQualityDiagnosis={deviceQualityDiagnosis ?? { phase: "idle" }}
+          onDeviceQualityDiagnosisRun={() => onDeviceQualityDiagnosisRun?.()}
+          onProfileChange={onProfileChange} onSceneChange={onSceneChange}
+          chatProgramOutputSupported={chatOverlayEffects?.programOutputSupported !== false}
+          canOpenLocalTestRecording={Boolean(localTestRecording)}
+          onCompleteToLocalTestRecording={() => {
+            onboarding.onComplete();
+            document.getElementById("local-test-recording-panel")?.scrollIntoView({ block: "start" });
+          }}
+        />
+      )}
     </main>
   );
 };

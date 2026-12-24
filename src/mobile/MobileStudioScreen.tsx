@@ -1,3 +1,6 @@
+import { onboardingCopy, type OnboardingScreenBinding } from "../domain/onboarding";
+import { MobileOnboardingBanner } from "./MobileOnboardingBanner";
+import { MobileOnboardingWizardModal } from "./MobileOnboardingWizardModal";
 import { MobileChatOverlayVisual } from "./MobileChatOverlayVisual";
 import { MobileChatOverlayEffectsPanel } from "./MobileChatOverlayEffectsPanel";
 import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBinding } from "../domain/chatOverlay";
@@ -270,6 +273,7 @@ import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
 import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
 interface MobileStudioScreenProps extends LiveBitrateProps {
+  onboarding?: OnboardingScreenBinding;
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
@@ -640,6 +644,7 @@ const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
     : "現在の目標";
 
 export const MobileStudioScreen = ({
+  onboarding,
   localTestRecording,
   soundboard,
   scene,
@@ -810,11 +815,13 @@ export const MobileStudioScreen = ({
   const mixerTitleRef = useRef<ComponentRef<typeof Text>>(null);
   const studioLayout = useRef<{
     liveSetupY: number | null;
+    recordingY: number | null;
     mixerY: number | null;
     contentHeight: number;
     viewportHeight: number;
   }>({
     liveSetupY: null,
+    recordingY: null,
     mixerY: null,
     contentHeight: 0,
     viewportHeight: 0
@@ -2065,9 +2072,19 @@ export const MobileStudioScreen = ({
     </>
   );
 
+  const onboardingReentry = onboarding && (
+    <Pressable testID="onboarding-reentry-open" accessibilityRole="button"
+      accessibilityState={{ disabled: !onboarding.presentation.canOpen }}
+      disabled={!onboarding.presentation.canOpen} onPress={onboarding.onOpen}
+      style={[styles.onboardingReentry, !onboarding.presentation.canOpen && { opacity: 0.5 }]}>
+      <Text style={{ color: "#5eead4", fontWeight: "700" }}>{onboardingCopy.reentry}</Text>
+    </Pressable>
+  );
+
   return (
     <SafeAreaView style={styles.safeArea}>
-      <View style={styles.studioTopControls}>
+      <View style={styles.studioTopControls} importantForAccessibility={onboarding?.presentation.wizardOpen ? "no-hide-descendants" : undefined}
+        accessibilityElementsHidden={onboarding?.presentation.wizardOpen}>
         {showAndroidSetup ? (
           <View style={styles.grid2}>
             <ActionButton label="スタジオに戻る" onPress={() => setAndroidSetupRequested(false)} />
@@ -2091,13 +2108,20 @@ export const MobileStudioScreen = ({
         )}
       </View>
       <ScrollView
-        ref={isIosStudio ? studioScrollRef : undefined}
+        ref={isIosStudio || onboarding ? studioScrollRef : undefined}
+        importantForAccessibility={onboarding?.presentation.wizardOpen ? "no-hide-descendants" : undefined}
+        accessibilityElementsHidden={onboarding?.presentation.wizardOpen}
         key={showAndroidSetup ? "setup" : "studio"}
         contentContainerStyle={styles.shell}
         keyboardShouldPersistTaps="handled"
         onLayout={isIosStudio ? ({ nativeEvent }) => { studioLayout.current.viewportHeight = nativeEvent.layout.height; } : undefined}
         onContentSizeChange={isIosStudio ? (_width, height) => { studioLayout.current.contentHeight = height; } : undefined}
       >
+        {onboarding?.presentation.bannerVisible && (
+          <MobileOnboardingBanner mode={onboarding.presentation.bannerMode}
+            onStart={onboarding.onOpen} onDismiss={onboarding.onDismissBanner} />
+        )}
+        {isAndroidStudio && !showAndroidSetup && onboardingReentry}
         <View style={styles.header}>
           <View style={styles.brandMark}>
             <Text style={styles.brandMarkText}>ML</Text>
@@ -3173,7 +3197,7 @@ export const MobileStudioScreen = ({
 
         <Panel
           title="音声ミキサー"
-          onLayout={isIosStudio ? ({ nativeEvent }) => { studioLayout.current.mixerY = nativeEvent.layout.y; } : undefined}
+          onLayout={isIosStudio || onboarding ? ({ nativeEvent }) => { studioLayout.current.mixerY = nativeEvent.layout.y; } : undefined}
           titleRef={isIosStudio ? mixerTitleRef : undefined}
         >
           <Stepper label="リップシンク" value={avatarRuntime.mouthOpen} onChange={onMicLevelChange} />
@@ -3477,7 +3501,9 @@ export const MobileStudioScreen = ({
             </Text>
           </View>
           {localTestRecording?.runtime.capability.supported && (
-            <MobileLocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+            <View onLayout={({ nativeEvent }) => { studioLayout.current.recordingY = nativeEvent.layout.y; }}>
+              <MobileLocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+            </View>
           )}
           {soundboard?.runtime.capability.supported && (
             <MobileSoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
@@ -3717,6 +3743,7 @@ export const MobileStudioScreen = ({
           onLayout={isIosStudio ? ({ nativeEvent }) => { studioLayout.current.liveSetupY = nativeEvent.layout.y; } : undefined}
           titleRef={isIosStudio ? liveSetupTitleRef : undefined}
         >
+          {onboardingReentry}
           <Label text="配信先" />
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.destinationRow}>
             {destinationPresets.map((preset) => (
@@ -4503,6 +4530,27 @@ export const MobileStudioScreen = ({
           onClearStreamValidationRuns={onClearStreamValidationRuns}
         /> : null}
       </ScrollView>
+      {onboarding && (
+        <MobileOnboardingWizardModal
+          {...onboarding}
+          open={onboarding.presentation.wizardOpen}
+          stepIndex={onboarding.presentation.stepIndex}
+          profile={profile} scene={scene} selectedSourceId={selectedSourceId}
+          readiness={readiness} setupLocked={setupLocked}
+          deviceQualityDiagnosis={deviceQualityDiagnosis ?? { phase: "idle" }}
+          onDeviceQualityDiagnosisRun={() => onDeviceQualityDiagnosisRun?.()}
+          onProfileChange={onProfileChange} onSceneChange={onSceneChange}
+          chatProgramOutputSupported={chatOverlayEffects?.programOutputSupported !== false}
+          canOpenLocalTestRecording={Boolean(localTestRecording?.runtime.capability.supported)}
+          onCompleteToLocalTestRecording={() => {
+            onboarding.onComplete();
+            const { mixerY, recordingY } = studioLayout.current;
+            if (mixerY === null || recordingY === null) return;
+            if (showAndroidSetup) setAndroidSetupRequested(false);
+            requestAnimationFrame(() => studioScrollRef.current?.scrollTo({ y: mixerY + recordingY, animated: false }));
+          }}
+        />
+      )}
     </SafeAreaView>
   );
 };
@@ -4729,7 +4777,7 @@ const StreamDiagnosticsPanel = ({
           />
         ) : null}
       </View>
-      {qualityAutomationDecision.command !== "none" ? (
+      {qualityAutomationDecision && qualityAutomationDecision.command !== "none" ? (
         <View style={[styles.diagnosticIncident, diagnosticQualityAutomationStyle(qualityAutomationDecision)]}>
           <Text style={styles.diagnosticIncidentTitle}>{qualityAutomationDecision.title}</Text>
           <Text style={styles.diagnosticIncidentText}>{qualityAutomationDecision.summary}</Text>
@@ -6775,6 +6823,8 @@ const formatCountdownTargetMinutes = (valueMs: number | undefined): number => {
 };
 
 const styles = StyleSheet.create({
+  onboardingReentry: { minHeight: 46, alignItems: "center", justifyContent: "center", backgroundColor: "#103a39",
+    borderColor: "#317f79", borderWidth: 1, borderRadius: 8 },
   safeArea: {
     flex: 1,
     backgroundColor: "#0c0d12"

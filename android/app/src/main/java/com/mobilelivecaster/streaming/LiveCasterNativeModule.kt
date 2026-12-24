@@ -542,6 +542,33 @@ class LiveCasterNativeModule(private val reactContext: ReactApplicationContext) 
     }
 
     @ReactMethod
+    fun loadOnboardingState(promise: Promise) {
+        try {
+            val store = AndroidOnboardingStateStore
+            val prefs = reactContext.getSharedPreferences(store.PREFS_NAME, Context.MODE_PRIVATE)
+            promise.resolve(store.load { prefs.getString(store.KEY, null) })
+        } catch (_: Exception) {
+            promise.reject("onboarding_state_unavailable", "Onboarding state could not be read.")
+        }
+    }
+
+    @ReactMethod
+    fun saveOnboardingState(stateJson: String?, promise: Promise) {
+        val saved = try {
+            val store = AndroidOnboardingStateStore
+            val prefs = reactContext.getSharedPreferences(store.PREFS_NAME, Context.MODE_PRIVATE)
+            stateJson != null && store.save(stateJson,
+                write = { json -> prefs.edit().putString(store.KEY, json).commit() },
+                remove = { prefs.edit().remove(store.KEY).commit() },
+                read = { prefs.getString(store.KEY, null) }
+            )
+        } catch (_: Exception) {
+            false
+        }
+        promise.resolve(saved)
+    }
+
+    @ReactMethod
     fun claimInitialQualityDiagnosis(promise: Promise) {
         val claimed = runCatching {
             val prefs = reactContext.getSharedPreferences("mobile_live_caster_first_run", Context.MODE_PRIVATE)
