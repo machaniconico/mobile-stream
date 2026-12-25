@@ -4621,3 +4621,71 @@ body:has(.onboarding-wizard-backdrop) {
 @media (prefers-reduced-motion: reduce) {
   .studio-backup-panel * { transition: none; animation: none; }
 }
+
+.live-quick-control {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  padding: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.live-quick-control button,
+.quick-shortcut-help summary {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-ctl);
+  background: var(--panel-3);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.live-quick-control button[aria-pressed="true"] {
+  border-color: var(--teal);
+  background: var(--teal-bg);
+  color: var(--teal);
+}
+
+.live-quick-control :is([data-action="toggle-control-lock"], [data-action="toggle-mic-mute"])[aria-pressed="true"] {
+  border-color: var(--amber);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+}
+
+.live-quick-control button:disabled { opacity: 0.65; cursor: default; }
+.live-quick-control :is(button:enabled, summary):hover { border-color: var(--teal); }
+.live-quick-control :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.live-quick-control kbd { font: 11px var(--font-num); color: var(--muted); }
+.live-quick-control button kbd { margin-left: 6px; }
+.quick-shortcut-help summary { background: transparent; }
+.quick-shortcut-help[open], .live-quick-control [role="status"]:not(.quick-control-status-sr-only) { flex-basis: 100%; }
+.quick-shortcut-help div { margin-top: 6px; }
+.quick-control-status-sr-only {
+  position: absolute;
+  top: 1px;
+  inset-inline-start: 1px;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+@media (max-width: 600px) {
+  .live-quick-control { padding: 0; border: 0; background: transparent; row-gap: 2px; }
+  .live-quick-control button, .quick-shortcut-help summary { min-width: 44px; min-height: 44px; }
+}

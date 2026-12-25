@@ -8,6 +8,7 @@ import { MobileChatOverlayEffectsPanel } from "./MobileChatOverlayEffectsPanel";
 import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBinding } from "../domain/chatOverlay";
 import { MobileLocalTestRecordingPanel } from "./MobileLocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
+import { MobileLiveQuickControlBar } from "./MobileLiveQuickControlBar";
 import { MobileSoundboardPanel } from "./MobileSoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
@@ -2431,6 +2432,13 @@ export const MobileStudioScreen = ({
           <PublicLaunchChecklistPanel checklist={publicLaunchChecklist} />
         </View>
 
+        <MobileLiveQuickControlBar
+          scenes={scenes} activeSceneId={activeSceneId} sceneSwitchLocked={sceneSwitchLocked}
+          profile={profile} onProfileChange={onProfileChange} setupLocked={setupLocked}
+          soundboard={soundboard} streamStatus={snapshot.state.status}
+          onPrivacyShieldActivate={onPrivacyShieldActivate}
+          onSceneSwitch={(id) => { if (id !== scene.id) invalidateRig(); onSceneSwitch(id); }}
+        />
         <Panel title="配置・調整">
           <Label text="名前" />
           <TextInput
