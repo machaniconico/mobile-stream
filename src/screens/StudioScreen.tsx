@@ -1,4 +1,6 @@
 /// <reference types="vite/client" />
+import { StudioBackupPanel } from "./StudioBackupPanel";
+import type { StudioBackupPanelBinding } from "../native/useStudioBackupController";
 import type { OnboardingScreenBinding, OnboardingWizardModalProps } from "../domain/onboarding";
 import { OnboardingBanner, OnboardingSetupPanel } from "./OnboardingBanner";
 import { ChatOverlayVisual } from "./ChatOverlayVisual";
@@ -203,6 +205,7 @@ import { PanelTitle } from "./ui";
 import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatarAutoRig";
 
 interface StudioScreenProps extends LiveBitrateProps {
+  studioBackup?: StudioBackupPanelBinding;
   onboarding?: OnboardingScreenBinding;
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
@@ -779,6 +782,7 @@ const validationItemTone = (
   status === "fail" ? "fail" : status === "pass" ? "pass" : "warn";
 
 export const StudioScreen = ({
+  studioBackup,
   onboarding,
   localTestRecording,
   soundboard,
@@ -3319,6 +3323,7 @@ export const StudioScreen = ({
             />
           </OnboardingSetupPanel>
 
+          {studioBackup && <StudioBackupPanel studioBackup={studioBackup} />}
           <StreamDiagnosticsPanel
             scene={scene}
             profile={profile}

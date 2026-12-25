@@ -1,3 +1,5 @@
+import { useStudioBackupController } from "../native/useStudioBackupController";
+import { isRecordingBusy } from "../domain/localTestRecording";
 import { privacyShieldSceneId } from "../domain/scene";
 import { resolveInitialOnboardingVisibility } from "../domain/onboarding";
 import { useOnboardingController } from "../native/useOnboardingController";
@@ -1717,8 +1719,36 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
     setStreamValidationRuns([]);
   };
 
+  const studioBackup = useStudioBackupController({
+    sceneCollection, profile,
+    environment: {
+      streamStatus: snapshot.state.status,
+      privacyShieldSceneActive: sceneCollection.activeSceneId === privacyShieldSceneId,
+      ready: true,
+      operationPending: operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel) ||
+        updatePending || diagnosis.state.phase === "running" || onboarding.presentation.wizardOpen ||
+        isRecordingBusy(localTestRecording.runtime.status)
+    },
+    isMutationAllowed: () => engine.getSnapshot().state.status === "idle" && !operationInFlight.current &&
+      !platformApiOperationGate.getCurrentLabel(),
+    commit(next) {
+      setSceneTransitionPreview(null);
+      pendingSceneTransitionRef.current = null;
+      sceneUpdateQueue.clear();
+      latestAvatarRigTickets.current.clear();
+      setSceneCollection(next.sceneCollection);
+      setProfile(next.profile);
+      const active = selectActiveScene(next.sceneCollection);
+      if (!active.sources.some(source => source.id === selectedSourceId)) {
+        setSelectedSourceId(active.sources[0]?.id ?? "");
+      }
+      setAvatarRuntime(createAvatarRuntimeStateFromScene(active, Date.now()));
+    }
+  });
+
   return (
       <StudioScreen
+        studioBackup={studioBackup}
         onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}

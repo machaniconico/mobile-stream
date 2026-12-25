@@ -1,3 +1,5 @@
+import { useStudioBackupController } from "../native/useStudioBackupController";
+import { isRecordingBusy } from "../domain/localTestRecording";
 import { privacyShieldSceneId } from "../domain/scene";
 import { resolveInitialOnboardingVisibility } from "../domain/onboarding";
 import { useOnboardingController } from "../native/useOnboardingController";
@@ -2640,9 +2642,37 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       });
   };
 
+  const studioBackup = useStudioBackupController({
+    sceneCollection, profile,
+    environment: {
+      streamStatus: snapshot.state.status,
+      privacyShieldSceneActive: sceneCollection.activeSceneId === privacyShieldSceneId,
+      ready: sceneLoaded && profileLoaded,
+      operationPending: operationStatus?.kind === "pending" || Boolean(platformApiOperationLabel) ||
+        updatePending || diagnosis.state.phase === "running" || onboarding.presentation.wizardOpen ||
+        isRecordingBusy(localTestRecording.runtime.status) || e2ePublishRequest !== null
+    },
+    isMutationAllowed: () => engine.getSnapshot().state.status === "idle" && !operationInFlight.current &&
+      !privacyShieldInFlight.current && !e2eProfileActive.current && pendingE2ePublishProfile.current === null &&
+      !platformApiOperationGate.getCurrentLabel(),
+    commit(next) {
+      setSceneTransitionPreview(null);
+      pendingSceneTransitionRef.current = null;
+      sceneUpdateQueue.clear();
+      setSceneCollection(next.sceneCollection);
+      setProfile(next.profile);
+      const active = selectActiveScene(next.sceneCollection);
+      if (!active.sources.some(source => source.id === selectedSourceId)) {
+        setSelectedSourceId(active.sources[0]?.id ?? "");
+      }
+      setAvatarRuntime(createAvatarRuntimeStateFromScene(active, Date.now()));
+    }
+  });
+
   return (
     <SafeAreaProvider>
       <MobileStudioScreen
+        studioBackup={studioBackup}
         onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}
