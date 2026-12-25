@@ -1,3 +1,5 @@
+import { MobileChatPronunciationControls, MobileChatAuthorMuteButton } from "./MobileChatPronunciationControls";
+import { isAuthorMuted } from "../domain/chatPronunciation";
 import { MobileStudioBackupPanel } from "./MobileStudioBackupPanel";
 import type { StudioBackupPanelBinding } from "../native/useStudioBackupController";
 import { onboardingCopy, type OnboardingScreenBinding } from "../domain/onboarding";
@@ -5721,23 +5723,28 @@ const ChatReaderPanel = ({
         placeholderTextColor="#9aa4b8"
       />
 
+      <MobileChatPronunciationControls settings={chatReader.settings} onSettingsChange={onSettingsChange} />
+
       <View style={styles.chatHistory}>
         {chatReader.history.length === 0 ? (
           <Text style={styles.chatEmpty}>コメントはまだありません</Text>
         ) : (
           chatReader.history.slice(0, 4).map((message) => {
             const isPinned = chatReader.pinnedMessage?.id === message.id;
+            const muted = isAuthorMuted(message.author, chatReader.settings.mutedAuthors);
             return (
               <View key={message.id} style={[styles.chatHistoryRow, isPinned && styles.chatHistoryRowPinned]}>
                 <View style={styles.chatHistoryHeader}>
                   <Text style={styles.chatAuthor}>{message.author}</Text>
+                  <MobileChatAuthorMuteButton author={message.author} settings={chatReader.settings} onSettingsChange={onSettingsChange} />
                   <ActionButton
+                    disabled={muted}
                     label={isPinned ? "解除" : "📌 ピン留め"}
                     variant={isPinned ? "active" : "default"}
                     onPress={() => (isPinned ? onUnpin() : onPin(message.id))}
                   />
                 </View>
-                <Text style={styles.chatBody} numberOfLines={1}>
+                <Text style={styles.chatBody}>
                   {message.body}
                 </Text>
               </View>

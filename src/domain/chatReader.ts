@@ -1,3 +1,7 @@
+import {
+  applyPronunciationDictionary, isAuthorMuted, normalizeMutedAuthors,
+  normalizePronunciationEntries, type ChatPronunciationEntry
+} from "./chatPronunciation";
 import { truncateDisplayText } from "./captionDisplayText";
 import { chatMessageKinds, chatOverlayLabelMaxLength, type ChatMessageKind, type ChatTestEffectId } from "./chatOverlay";
 export { chatMessageKinds, type ChatMessageKind, type ChatTestEffectId } from "./chatOverlay";
@@ -35,6 +39,8 @@ export interface ChatReaderSettings {
   duplicateWindowSeconds: number;
   maxMessagesPerAuthorPerMinute: number;
   mutedWords: string[];
+  mutedAuthors?: string[];
+  pronunciationDictionary?: ChatPronunciationEntry[];
 }
 
 export interface ChatReaderState {
@@ -192,7 +198,11 @@ export const updateChatReaderSettings = (
   return {
     ...state,
     settings,
-    queue: settings.enabled ? state.queue.slice(-settings.maxQueueLength) : []
+    queue: settings.enabled
+      ? state.queue.filter(item => !isAuthorMuted(item.author, settings.mutedAuthors)).slice(-settings.maxQueueLength)
+      : [],
+    pinnedMessage: state.pinnedMessage && isAuthorMuted(state.pinnedMessage.author, settings.mutedAuthors)
+      ? null : state.pinnedMessage
   };
 };
 
@@ -232,7 +242,7 @@ export const clearChatReaderSession = (state: ChatReaderState): ChatReaderState 
 
 export const pinChatMessage = (state: ChatReaderState, messageId: string, pinnedAtMs?: number): ChatReaderState => {
   const message = state.history.find((item) => item.id === messageId);
-  if (!message) {
+  if (!message || isAuthorMuted(message.author, state.settings.mutedAuthors)) {
     return state;
   }
   return {
@@ -339,7 +349,9 @@ export const createSpeechText = (message: ChatMessage, settings: ChatReaderSetti
     return null;
   }
 
-  const body = truncateForSpeech(settings.redactUrls ? stripUrls(message.body) : message.body, settings.maxMessageLength);
+  const pronounce = (value: string) =>
+    redactSensitiveText(applyPronunciationDictionary(redactSensitiveText(value), settings.pronunciationDictionary));
+  const body = truncateForSpeech(pronounce(settings.redactUrls ? stripUrls(message.body) : message.body), settings.maxMessageLength);
   if (!body) {
     return null;
   }
@@ -348,7 +360,8 @@ export const createSpeechText = (message: ChatMessage, settings: ChatReaderSetti
     return body;
   }
   const author = settings.redactUrls ? redactAuthorUrls(message.author) : message.author;
-  return `${author} says ${body}`;
+  const name = pronounce(author);
+  return name ? redactSensitiveText(`${name} says ${body}`) : body;
 };
 
 export const normalizeMutedWordsInput = (value: string): string[] =>
@@ -358,24 +371,31 @@ export const normalizeMutedWordsInput = (value: string): string[] =>
     .filter(Boolean)
     .slice(0, 24);
 
-const normalizeChatReaderSettings = (settings: ChatReaderSettings): ChatReaderSettings => ({
-  ...settings,
-  rate: clamp(settings.rate, 0.5, 1.5),
-  pitch: clamp(settings.pitch, 0.5, 1.5),
-  volume: clamp(settings.volume, 0, 1),
-  redactUrls: settings.redactUrls !== false,
-  skipCommandMessages: settings.skipCommandMessages !== false,
-  moderationEnabled: settings.moderationEnabled !== false,
-  blockLinkMessages: settings.blockLinkMessages === true,
-  blockExcessiveCaps: settings.blockExcessiveCaps !== false,
-  maxMessageLength: Math.round(clamp(settings.maxMessageLength, 40, 240)),
-  maxQueueLength: Math.round(clamp(settings.maxQueueLength, 4, MAX_QUEUE_LENGTH)),
-  duplicateWindowSeconds: Math.round(clamp(settings.duplicateWindowSeconds, 0, 120)),
-  maxMessagesPerAuthorPerMinute: Math.round(clamp(settings.maxMessagesPerAuthorPerMinute, 1, 30)),
-  mutedWords: settings.mutedWords.map((word) => normalizeWhitespace(word).toLowerCase()).filter(Boolean).slice(0, 24)
-});
+const normalizeChatReaderSettings = ({ mutedAuthors, pronunciationDictionary, ...settings }: ChatReaderSettings): ChatReaderSettings => {
+  const authors = normalizeMutedAuthors(mutedAuthors);
+  const dictionary = normalizePronunciationEntries(pronunciationDictionary);
+  return {
+    ...settings,
+    ...(authors.length && { mutedAuthors: authors }),
+    ...(dictionary.length && { pronunciationDictionary: dictionary }),
+    rate: clamp(settings.rate, 0.5, 1.5),
+    pitch: clamp(settings.pitch, 0.5, 1.5),
+    volume: clamp(settings.volume, 0, 1),
+    redactUrls: settings.redactUrls !== false,
+    skipCommandMessages: settings.skipCommandMessages !== false,
+    moderationEnabled: settings.moderationEnabled !== false,
+    blockLinkMessages: settings.blockLinkMessages === true,
+    blockExcessiveCaps: settings.blockExcessiveCaps !== false,
+    maxMessageLength: Math.round(clamp(settings.maxMessageLength, 40, 240)),
+    maxQueueLength: Math.round(clamp(settings.maxQueueLength, 4, MAX_QUEUE_LENGTH)),
+    duplicateWindowSeconds: Math.round(clamp(settings.duplicateWindowSeconds, 0, 120)),
+    maxMessagesPerAuthorPerMinute: Math.round(clamp(settings.maxMessagesPerAuthorPerMinute, 1, 30)),
+    mutedWords: settings.mutedWords.map((word) => normalizeWhitespace(word).toLowerCase()).filter(Boolean).slice(0, 24)
+  };
+};
 
 const isMutedMessage = (message: ChatMessage, settings: ChatReaderSettings): boolean => {
+  if (isAuthorMuted(message.author, settings.mutedAuthors)) return true;
   if (settings.mutedWords.length === 0) {
     return false;
   }
