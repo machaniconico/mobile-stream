@@ -1,3 +1,5 @@
+import { MobileStudioBackupPanel } from "./MobileStudioBackupPanel";
+import type { StudioBackupPanelBinding } from "../native/useStudioBackupController";
 import { onboardingCopy, type OnboardingScreenBinding } from "../domain/onboarding";
 import { MobileOnboardingBanner } from "./MobileOnboardingBanner";
 import { MobileOnboardingWizardModal } from "./MobileOnboardingWizardModal";
@@ -273,6 +275,7 @@ import { createVoicePitchEnginePanelModel } from "./voicePitchEngineUi";
 import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
 interface MobileStudioScreenProps extends LiveBitrateProps {
+  studioBackup?: StudioBackupPanelBinding;
   onboarding?: OnboardingScreenBinding;
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
@@ -644,6 +647,7 @@ const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
     : "現在の目標";
 
 export const MobileStudioScreen = ({
+  studioBackup,
   onboarding,
   localTestRecording,
   soundboard,
@@ -4529,6 +4533,7 @@ export const MobileStudioScreen = ({
           onRecordStreamValidationRun={onRecordStreamValidationRun}
           onClearStreamValidationRuns={onClearStreamValidationRuns}
         /> : null}
+        {studioBackup && <MobileStudioBackupPanel studioBackup={studioBackup} />}
       </ScrollView>
       {onboarding && (
         <MobileOnboardingWizardModal
