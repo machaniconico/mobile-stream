@@ -4689,3 +4689,64 @@ body:has(.onboarding-wizard-backdrop) {
   .live-quick-control { padding: 0; border: 0; background: transparent; row-gap: 2px; }
   .live-quick-control button, .quick-shortcut-help summary { min-width: 44px; min-height: 44px; }
 }
+
+.chat-muted-users,
+.chat-pronunciation-details,
+.chat-pronunciation-details .field,
+.chat-history {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.chat-muted-users b {
+  display: inline-block;
+  border-radius: var(--r-pill);
+  padding: 1px 7px;
+  background: #153435;
+  color: #99f6e4;
+  font-size: 11.5px;
+}
+
+.chat-pronunciation-details summary {
+  padding: 9px 0;
+  color: var(--teal);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.chat-muted-users span,
+.chat-pronunciation-details .field span {
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.chat-muted-users textarea,
+.chat-pronunciation-details textarea {
+  min-width: 0;
+  font-size: 14px;
+}
+
+.chat-muted-users textarea {
+  min-height: 0;
+  line-height: 1.4;
+}
+
+.chat-history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-history-actions button:disabled {
+  color: var(--muted);
+  background: transparent;
+  cursor: default;
+}
+
+.chat-history-actions button[aria-pressed="true"] {
+  background: #115e59;
+  color: white;
+}

@@ -1,4 +1,6 @@
 /// <reference types="vite/client" />
+import { ChatPronunciationControls, ChatAuthorMuteButton } from "./ChatPronunciationControls";
+import { isAuthorMuted } from "../domain/chatPronunciation";
 import { StudioBackupPanel } from "./StudioBackupPanel";
 import type { StudioBackupPanelBinding } from "../native/useStudioBackupController";
 import type { OnboardingScreenBinding, OnboardingWizardModalProps } from "../domain/onboarding";
@@ -4499,24 +4501,31 @@ const ChatReaderPanel = ({
         <input value={mutedWords} onChange={(event) => updateMutedWords(event.target.value)} />
       </label>
 
+      <ChatPronunciationControls settings={chatReader.settings} onSettingsChange={onSettingsChange} />
+
       <div className="chat-history" aria-label="直近のコメント">
         {chatReader.history.length === 0 ? (
           <span className="chat-empty">コメントはまだありません</span>
         ) : (
           chatReader.history.slice(0, 4).map((message) => {
             const isPinned = chatReader.pinnedMessage?.id === message.id;
+            const muted = isAuthorMuted(message.author, chatReader.settings.mutedAuthors);
             return (
               <span key={message.id} className={`chat-history-row${isPinned ? " pinned" : ""}`}>
                 <strong>{message.author}</strong>
                 <span>{message.body}</span>
-                <button
-                  className="chat-pin-button"
-                  type="button"
-                  aria-pressed={isPinned}
-                  onClick={() => (isPinned ? onUnpin() : onPin(message.id))}
-                >
-                  {isPinned ? "固定を解除" : "固定"}
-                </button>
+                <span className="chat-history-actions">
+                  <ChatAuthorMuteButton author={message.author} settings={chatReader.settings} onSettingsChange={onSettingsChange} />
+                  <button
+                    className="chat-pin-button"
+                    type="button"
+                    disabled={muted}
+                    aria-pressed={isPinned}
+                    onClick={() => (isPinned ? onUnpin() : onPin(message.id))}
+                  >
+                    {isPinned ? "固定を解除" : "固定"}
+                  </button>
+                </span>
               </span>
             );
           })
