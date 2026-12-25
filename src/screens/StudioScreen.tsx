@@ -115,6 +115,7 @@ import {
   quickTextOverlayPresetGroups,
   manualTextOverlayPresets,
   queueTimedTextOverlay,
+  privacyShieldSceneId,
   reorderSource,
   setLocked,
   setVisibility,
@@ -874,6 +875,12 @@ export const StudioScreen = ({
 }: StudioScreenProps) => {
   const selectedSource = scene.sources.find((source) => source.id === selectedSourceId) ?? scene.sources[0];
   const isLive = snapshot.state.status === "live" || snapshot.state.status === "reconnecting";
+  const privacyShieldActive =
+    (scene.id === privacyShieldSceneId || scene.name.trim().toLowerCase() === "privacy shield") &&
+    scene.sources.every((source) => !source.visible || source.kind === "solid" || source.kind === "text") &&
+    broadcastMixerChannels.every(({ id }) => profile.broadcastMixer[id].muted) &&
+    profile.soundboard.bgm.muted && profile.soundboard.se.muted &&
+    !profile.micEffects.monitorEnabled;
   const isBusy = snapshot.state.status === "preparing" || snapshot.state.status === "stopping";
   const canStop = isLive || snapshot.state.status === "failed";
   const operationBusy = operationStatus?.kind === "pending";
@@ -1549,19 +1556,36 @@ export const StudioScreen = ({
           <PanelTitle icon={<Layers size={18} />} title="ソース" />
           <div className="source-list">
             {[...scene.sources].reverse().map((source) => (
-              <button
-                key={source.id}
-                className={`source-row ${source.id === selectedSource.id ? "selected" : ""}`}
-                type="button"
-                onClick={() => onSelectSource(source.id)}
-              >
-                <span className="source-kind">{sourceLabels[source.kind]}</span>
-                <span className="source-name">{source.name}</span>
-                <span className="source-actions">
-                  {source.visible ? <Eye size={16} /> : <EyeOff size={16} />}
-                  {source.locked ? <Lock size={16} /> : <Unlock size={16} />}
-                </span>
-              </button>
+              <div key={source.id} className="source-list-item">
+                <button
+                  className={`source-row ${source.id === selectedSource.id ? "selected" : ""}`}
+                  type="button"
+                  onClick={() => onSelectSource(source.id)}
+                >
+                  <span className="source-kind">{sourceLabels[source.kind]}</span>
+                  <span className="source-name">{source.name}</span>
+                </button>
+                <div className="source-actions">
+                  <button
+                    className="icon-button"
+                    type="button"
+                    aria-label={`${source.name}を${source.visible ? "非表示" : "表示"}`}
+                    disabled={setupLocked}
+                    onClick={() => onSceneChange(setVisibility(scene, source.id, !source.visible))}
+                  >
+                    {source.visible ? <Eye size={16} /> : <EyeOff size={16} />}
+                  </button>
+                  <button
+                    className="icon-button"
+                    type="button"
+                    aria-label={`${source.name}のロックを${source.locked ? "解除" : "有効化"}`}
+                    disabled={setupLocked}
+                    onClick={() => onSceneChange(setLocked(scene, source.id, !source.locked))}
+                  >
+                    {source.locked ? <Lock size={16} /> : <Unlock size={16} />}
+                  </button>
+                </div>
+              </div>
             ))}
           </div>
 
@@ -1655,7 +1679,12 @@ export const StudioScreen = ({
               <Square size={18} />
               <span>配信停止</span>
             </button>
-            <button className="danger-action emergency-action" type="button" onClick={onPrivacyShieldActivate}>
+            <button
+              className={`danger-action emergency-action${privacyShieldActive ? " active" : ""}`}
+              type="button"
+              aria-pressed={privacyShieldActive}
+              onClick={onPrivacyShieldActivate}
+            >
               <ShieldCheck size={18} />
               <span>プライバシー保護</span>
             </button>
@@ -2723,6 +2752,7 @@ export const StudioScreen = ({
               <span>無音検知</span>
               <strong>{diagnostics.audio.audioSilenceGuard.summary}</strong>
             </div>
+            <h3 className="mixer-sublabel">アバター表情</h3>
             <div className="expression-grid">
               {expressions.map((expression) => (
                 <button
@@ -2735,6 +2765,7 @@ export const StudioScreen = ({
                 </button>
               ))}
             </div>
+            <h3 className="mixer-sublabel">マイクエフェクト</h3>
             <div className="mic-effects">
               <div className="protocol-row" role="group" aria-label="マイクエフェクトの切り替え">
                 <button
@@ -3560,98 +3591,104 @@ const StreamDiagnosticsPanel = ({
           </div>
         ) : null}
       </div>
-      <div className="diagnostic-incidents">
-        <div className={`diagnostic-incident-summary ${validationTone(diagnostics)}`}>
-          {diagnostics.validation.summary}
-        </div>
-        <div className={`diagnostic-incident ${validationTone(diagnostics)}`}>
-          <strong>商用検証</strong>
-          <span>{diagnostics.validation.recommendedNextStep}</span>
-          <em>
-            合格 {diagnostics.validation.passCount} / 警告 {diagnostics.validation.warningCount} / 不合格 {diagnostics.validation.failCount} /{" "}
-            保留 {diagnostics.validation.pendingCount}
-          </em>
-        </div>
-        <div className={`diagnostic-incident ${rehearsalTone(diagnostics)}`}>
-          <strong>配信リハーサル</strong>
-          <span>{diagnostics.rehearsal.summary}</span>
-          <em>
-            スコア {diagnostics.rehearsal.score}/100 評価 {diagnostics.rehearsal.grade}。{diagnostics.rehearsal.primaryAction}
-          </em>
-        </div>
-        <div className={`diagnostic-incident ${platformPublishingFreshnessTone(platformPublishingFreshness.status)}`}>
-          <strong>配信先ダッシュボードの鮮度</strong>
-          <span>{platformPublishingFreshness.summary}</span>
-          <em>{platformPublishingFreshness.recommendation}</em>
-        </div>
-        {diagnostics.validation.items.map((item) => (
-          <div key={item.id} className={`diagnostic-incident ${validationItemTone(item.status)}`}>
-            <strong>{item.title}</strong>
-            <span>{item.detail}</span>
-            <em>{item.action}</em>
+      <details className="diagnostic-details">
+        <summary>商用検証 <span>{diagnostics.validation.items.length} 項目</span></summary>
+        <div className="diagnostic-incidents">
+          <div className={`diagnostic-incident-summary ${validationTone(diagnostics)}`}>
+            {diagnostics.validation.summary}
           </div>
-        ))}
-      </div>
+          <div className={`diagnostic-incident ${validationTone(diagnostics)}`}>
+            <strong>商用検証</strong>
+            <span>{diagnostics.validation.recommendedNextStep}</span>
+            <em>
+              合格 {diagnostics.validation.passCount} / 警告 {diagnostics.validation.warningCount} / 不合格 {diagnostics.validation.failCount} /{" "}
+              保留 {diagnostics.validation.pendingCount}
+            </em>
+          </div>
+          <div className={`diagnostic-incident ${rehearsalTone(diagnostics)}`}>
+            <strong>配信リハーサル</strong>
+            <span>{diagnostics.rehearsal.summary}</span>
+            <em>
+              スコア {diagnostics.rehearsal.score}/100 評価 {diagnostics.rehearsal.grade}。{diagnostics.rehearsal.primaryAction}
+            </em>
+          </div>
+          <div className={`diagnostic-incident ${platformPublishingFreshnessTone(platformPublishingFreshness.status)}`}>
+            <strong>配信先ダッシュボードの鮮度</strong>
+            <span>{platformPublishingFreshness.summary}</span>
+            <em>{platformPublishingFreshness.recommendation}</em>
+          </div>
+          {diagnostics.validation.items.map((item) => (
+            <div key={item.id} className={`diagnostic-incident ${validationItemTone(item.status)}`}>
+              <strong>{item.title}</strong>
+              <span>{item.detail}</span>
+              <em>{item.action}</em>
+            </div>
+          ))}
+        </div>
+      </details>
       <StreamValidationRecorder
         diagnostics={diagnostics}
         secrets={secrets}
         onRecordStreamValidationRun={onRecordStreamValidationRun}
         onClearStreamValidationRuns={onClearStreamValidationRuns}
       />
-      {diagnostics.session.lastSummary ? (
-      <div className="diagnostic-incidents">
-        <div className={`diagnostic-incident ${sessionHistoryTone(diagnostics)}`}>
-          <strong>履歴の傾向</strong>
-          <span>{diagnostics.session.historySummary.summary}</span>
-          <em>{diagnostics.session.historySummary.recommendation}</em>
+      <details className="diagnostic-details">
+        <summary>配信ログと診断チェック <span>{diagnostics.session.events.length} イベント</span></summary>
+        {diagnostics.session.lastSummary ? (
+          <div className="diagnostic-incidents">
+            <div className={`diagnostic-incident ${sessionHistoryTone(diagnostics)}`}>
+              <strong>履歴の傾向</strong>
+              <span>{diagnostics.session.historySummary.summary}</span>
+              <em>{diagnostics.session.historySummary.recommendation}</em>
+            </div>
+            <div className={`diagnostic-incident-summary ${sessionSummaryTone(diagnostics.session.lastSummary)}`}>
+              {diagnostics.session.lastSummary.summary}
+            </div>
+            <div className={`diagnostic-incident ${sessionSummaryTone(diagnostics.session.lastSummary)}`}>
+              <strong>次回配信に向けて</strong>
+              <span>{diagnostics.session.lastSummary.recommendation}</span>
+              <em>
+                警告 {diagnostics.session.lastSummary.warningCount} / 失敗 {diagnostics.session.lastSummary.failureCount} /
+                復旧 {diagnostics.session.lastSummary.recoveryEventCount}
+              </em>
+              <em>
+                配信先API イベント {diagnostics.session.lastSummary.platformApiEventCount} 件 /{" "}
+                失敗 {diagnostics.session.lastSummary.platformApiFailureCount} 件
+              </em>
+              <em>{sessionNativeRuntimeLabel(diagnostics.session.lastSummary)}</em>
+            </div>
+          </div>
+        ) : null}
+        <div className="diagnostic-incidents">
+          <div className={`diagnostic-incident-summary ${qualityIncidentSummaryTone(diagnostics)}`}>
+            {localizeQualityIncidentSummary(diagnostics.qualityIncidents.summary)}
+          </div>
+          {diagnostics.qualityIncidents.incidents.map((incident) => (
+            <div key={incident.code} className={`diagnostic-incident ${incident.severity}`}>
+              <strong>{incident.label}</strong>
+              <span>{redactDisplayText(incident.message)}</span>
+              <em>{redactDisplayText(incident.recommendation)}</em>
+            </div>
+          ))}
         </div>
-        <div className={`diagnostic-incident-summary ${sessionSummaryTone(diagnostics.session.lastSummary)}`}>
-          {diagnostics.session.lastSummary.summary}
+        <div className="diagnostic-events">
+          {diagnostics.session.events.slice(-5).map((event) => (
+            <div key={event.id} className={`diagnostic-event ${event.severity}`}>
+              <strong>{event.title}</strong>
+              <span>{redactDisplayText(event.message)}</span>
+            </div>
+          ))}
+          {diagnostics.session.events.length === 0 ? <span className="diagnostic-empty">配信セッションのイベントはまだありません。</span> : null}
         </div>
-        <div className={`diagnostic-incident ${sessionSummaryTone(diagnostics.session.lastSummary)}`}>
-          <strong>次回配信に向けて</strong>
-          <span>{diagnostics.session.lastSummary.recommendation}</span>
-          <em>
-            警告 {diagnostics.session.lastSummary.warningCount} / 失敗 {diagnostics.session.lastSummary.failureCount} /
-            復旧 {diagnostics.session.lastSummary.recoveryEventCount}
-          </em>
-          <em>
-            配信先API イベント {diagnostics.session.lastSummary.platformApiEventCount} 件 /{" "}
-            失敗 {diagnostics.session.lastSummary.platformApiFailureCount} 件
-          </em>
-          <em>{sessionNativeRuntimeLabel(diagnostics.session.lastSummary)}</em>
+        <div className="diagnostic-checks">
+          {diagnostics.checks.map(localizeDiagnosticCheck).map((check) => (
+            <div key={check.code} className={`diagnostic-check ${check.status}`}>
+              <strong>{check.label}</strong>
+              <span>{check.message}</span>
+            </div>
+          ))}
         </div>
-      </div>
-    ) : null}
-    <div className="diagnostic-incidents">
-      <div className={`diagnostic-incident-summary ${qualityIncidentSummaryTone(diagnostics)}`}>
-        {localizeQualityIncidentSummary(diagnostics.qualityIncidents.summary)}
-      </div>
-      {diagnostics.qualityIncidents.incidents.map((incident) => (
-        <div key={incident.code} className={`diagnostic-incident ${incident.severity}`}>
-          <strong>{incident.label}</strong>
-          <span>{redactDisplayText(incident.message)}</span>
-          <em>{redactDisplayText(incident.recommendation)}</em>
-        </div>
-      ))}
-    </div>
-    <div className="diagnostic-events">
-      {diagnostics.session.events.slice(-5).map((event) => (
-        <div key={event.id} className={`diagnostic-event ${event.severity}`}>
-          <strong>{event.title}</strong>
-          <span>{redactDisplayText(event.message)}</span>
-        </div>
-      ))}
-      {diagnostics.session.events.length === 0 ? <span className="diagnostic-empty">配信セッションのイベントはまだありません。</span> : null}
-    </div>
-    <div className="diagnostic-checks">
-      {diagnostics.checks.map(localizeDiagnosticCheck).map((check) => (
-        <div key={check.code} className={`diagnostic-check ${check.status}`}>
-          <strong>{check.label}</strong>
-          <span>{check.message}</span>
-        </div>
-      ))}
-    </div>
+      </details>
     </section>
   );
 };
@@ -3719,177 +3756,186 @@ const StreamValidationRecorder = ({
   };
 
   return (
-    <div className="diagnostic-incidents">
-      <div className={`diagnostic-incident-summary ${validationEvidenceTone(diagnostics)}`}>
-        {diagnostics.validationEvidence.summary}
-      </div>
-      <div className={`diagnostic-incident-summary ${validationRunbookTone(diagnostics)}`}>
-        {diagnostics.validationRunbook.summary}
-      </div>
-      <div className={`diagnostic-incident ${validationRunbookTone(diagnostics)}`}>
-        <strong>非公開検証の手順</strong>
-        <span>{diagnostics.validationRunbook.nextAction}</span>
-        <em>
-          合格 {diagnostics.validationRunbook.passCount} / 警告 {diagnostics.validationRunbook.warningCount} /{" "}
-          不合格 {diagnostics.validationRunbook.failCount} / 保留 {diagnostics.validationRunbook.pendingCount}
-        </em>
-      </div>
-      {diagnostics.validationRunbook.items.map((item) => (
-        <div key={item.id} className={`diagnostic-incident ${validationItemTone(item.status)}`}>
-          <strong>{item.title}</strong>
-          <span>{item.detail}</span>
-          <em>{item.action}</em>
+    <>
+      <details className="diagnostic-details">
+        <summary>非公開検証の手順 <span>{diagnostics.validationRunbook.items.length} 項目</span></summary>
+        <div className={`diagnostic-incident-summary ${validationRunbookTone(diagnostics)}`}>
+          {diagnostics.validationRunbook.summary}
         </div>
-      ))}
-      <div className={`diagnostic-incident ${validationEvidenceTone(diagnostics)}`}>
-        <strong>実機検証の証跡</strong>
-        <span>{diagnostics.validationEvidence.recommendation}</span>
-        <em>
-          {diagnostics.validationEvidence.eligibleRunCount}/{diagnostics.validationEvidence.totalRuns} eligible /{" "}
-          {diagnostics.validationEvidence.staleRunCount} stale / iOS {diagnostics.validationEvidence.iosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.androidPass ? "pass" : "missing"} / build{" "}
-          {diagnostics.validationEvidence.consistentAppBuild ?? (diagnostics.validationEvidence.appBuildMismatch ? "mismatch" : "-")} / physical iOS{" "}
-          {diagnostics.validationEvidence.physicalDeviceIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.physicalDeviceAndroidPass ? "pass" : "missing"} / publisher Android{" "}
-          {diagnostics.validationEvidence.androidPublisherModeAndroidPass ? "pass" : "missing"} / native iOS{" "}
-          {diagnostics.validationEvidence.nativeRuntimeIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.nativeRuntimeAndroidPass ? "pass" : "missing"} / hold iOS{" "}
-          {diagnostics.validationEvidence.monitorHoldIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.monitorHoldAndroidPass ? "pass" : "missing"} / face{" "}
-          iOS {diagnostics.validationEvidence.faceTrackingIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.faceTrackingAndroidPass ? "pass" : "missing"} / audio iOS{" "}
-          {diagnostics.validationEvidence.audioIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.audioAndroidPass ? "pass" : "missing"} / dashboard iOS{" "}
-          {diagnostics.validationEvidence.platformPublishingIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.platformPublishingAndroidPass ? "pass" : "missing"} / ingest iOS{" "}
-          {diagnostics.validationEvidence.platformIngestIosPass ? "pass" : "missing"} / Android{" "}
-          {diagnostics.validationEvidence.platformIngestAndroidPass ? "pass" : "missing"}
-        </em>
-        <em>証跡フィンガープリント {diagnostics.validationEvidence.fingerprint}</em>
-      </div>
-      {latestDashboardFreshness ? (
-        <div className={`diagnostic-incident ${platformPublishingFreshnessTone(latestDashboardFreshness.status)}`}>
-          <strong>検証時ダッシュボードの鮮度</strong>
-          <span>{latestDashboardFreshness.summary}</span>
-          <em>{latestDashboardFreshness.recommendation}</em>
-        </div>
-      ) : null}
-      <div className={`diagnostic-incident ${validationItemTone(audioMonitorPreview?.monitorLatencyStatus ?? "warn")}`}>
-        <strong>モニター遅延のプレビュー</strong>
-        <span>{audioMonitorPreview?.summary ?? "手入力のモニター遅延が無効です。"}</span>
-        {audioMonitorPreview ? <em>{audioMonitorPreview.recommendation}</em> : null}
-      </div>
-      <div className={`diagnostic-incident ${validationItemTone(nativeRuntimePreview.status)}`}>
-        <strong>ネイティブ実行環境のプレビュー</strong>
-        <span>{nativeRuntimePreview.summary}</span>
-        <em>{nativeRuntimePreview.recommendation}</em>
-      </div>
-      {latestRun ? (
-        <div className={`diagnostic-incident ${validationRunTone(latestRun.result)}`}>
-          <strong>直近の検証実行</strong>
-          <span>{latestRun.summary}</span>
+        <div className={`diagnostic-incident ${validationRunbookTone(diagnostics)}`}>
+          <strong>非公開検証の手順</strong>
+          <span>{diagnostics.validationRunbook.nextAction}</span>
           <em>
-            {latestRun.devicePlatform} / {latestRun.osVersion} / build {latestRun.appBuild} / {latestRun.networkProfile}
-            {diagnostics.validationEvidence.latestRunAgeDays === null
-              ? ""
-              : ` / ${diagnostics.validationEvidence.latestRunAgeDays}d old`}
-            {" / "}
-            {latestRun.physicalDevice ? "physical device" : `device ${latestRun.physicalDeviceStatus}`}
+            合格 {diagnostics.validationRunbook.passCount} / 警告 {diagnostics.validationRunbook.warningCount} /{" "}
+            不合格 {diagnostics.validationRunbook.failCount} / 保留 {diagnostics.validationRunbook.pendingCount}
           </em>
-          <em>実行フィンガープリント {latestRun.fingerprint}</em>
-          {validationRunNativeRuntimeLabel(latestRun) ? <em>{validationRunNativeRuntimeLabel(latestRun)}</em> : null}
-          {validationRunMonitorHoldLabel(latestRun) ? <em>{validationRunMonitorHoldLabel(latestRun)}</em> : null}
-          {validationRunFaceTrackingLabel(latestRun) ? <em>{validationRunFaceTrackingLabel(latestRun)}</em> : null}
-          {latestRunAudioLabel ? <em>{latestRunAudioLabel}</em> : null}
-          {validationRunChatReadoutLabel(latestRun) ? <em>{validationRunChatReadoutLabel(latestRun)}</em> : null}
-          {validationRunQualityAutomationLabel(latestRun) ? <em>{validationRunQualityAutomationLabel(latestRun)}</em> : null}
-          {validationRunPlatformPublishingLabel(latestRun) ? <em>{validationRunPlatformPublishingLabel(latestRun)}</em> : null}
         </div>
-      ) : null}
-      <div className="validation-recorder">
-        <div className="protocol-row" role="group" aria-label="検証端末のOS">
-          {(["ios", "android"] as StreamValidationDevicePlatform[]).map((platform) => (
-            <button
-              key={platform}
-              className={`segmented-button ${devicePlatform === platform ? "active" : ""}`}
-              type="button"
-              onClick={() => setDevicePlatform(platform)}
-            >
-              {platform === "ios" ? "iOS" : "Android"}
-            </button>
-          ))}
+        {diagnostics.validationRunbook.items.map((item) => (
+          <div key={item.id} className={`diagnostic-incident ${validationItemTone(item.status)}`}>
+            <strong>{item.title}</strong>
+            <span>{item.detail}</span>
+            <em>{item.action}</em>
+          </div>
+        ))}
+      </details>
+      <details className="diagnostic-details">
+        <summary>実機検証の証跡 <span>{diagnostics.validationEvidence.totalRuns} 件</span></summary>
+        <div className={`diagnostic-incident-summary ${validationEvidenceTone(diagnostics)}`}>
+          {diagnostics.validationEvidence.summary}
         </div>
-        <label className="field">
-          <span>端末名</span>
-          <input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} />
-        </label>
-        <label className="field">
-          <span>OSバージョン</span>
-          <input value={osVersion} onChange={(event) => setOsVersion(event.target.value)} placeholder="iOS 18 / Android 15" />
-        </label>
-        <label className="field">
-          <span>ビルド</span>
-          <input value={appBuild} onChange={(event) => setAppBuild(event.target.value)} />
-        </label>
-        <label className="field">
-          <span>回線</span>
-          <input value={networkProfile} onChange={(event) => setNetworkProfile(event.target.value)} />
-        </label>
-        <div>
+        <div className={`diagnostic-incident ${validationEvidenceTone(diagnostics)}`}>
+          <strong>実機検証の証跡</strong>
+          <span>{diagnostics.validationEvidence.recommendation}</span>
+          <em>
+            {diagnostics.validationEvidence.eligibleRunCount}/{diagnostics.validationEvidence.totalRuns} eligible /{" "}
+            {diagnostics.validationEvidence.staleRunCount} stale / iOS {diagnostics.validationEvidence.iosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.androidPass ? "pass" : "missing"} / build{" "}
+            {diagnostics.validationEvidence.consistentAppBuild ?? (diagnostics.validationEvidence.appBuildMismatch ? "mismatch" : "-")} / physical iOS{" "}
+            {diagnostics.validationEvidence.physicalDeviceIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.physicalDeviceAndroidPass ? "pass" : "missing"} / publisher Android{" "}
+            {diagnostics.validationEvidence.androidPublisherModeAndroidPass ? "pass" : "missing"} / native iOS{" "}
+            {diagnostics.validationEvidence.nativeRuntimeIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.nativeRuntimeAndroidPass ? "pass" : "missing"} / hold iOS{" "}
+            {diagnostics.validationEvidence.monitorHoldIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.monitorHoldAndroidPass ? "pass" : "missing"} / face{" "}
+            iOS {diagnostics.validationEvidence.faceTrackingIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.faceTrackingAndroidPass ? "pass" : "missing"} / audio iOS{" "}
+            {diagnostics.validationEvidence.audioIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.audioAndroidPass ? "pass" : "missing"} / dashboard iOS{" "}
+            {diagnostics.validationEvidence.platformPublishingIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.platformPublishingAndroidPass ? "pass" : "missing"} / ingest iOS{" "}
+            {diagnostics.validationEvidence.platformIngestIosPass ? "pass" : "missing"} / Android{" "}
+            {diagnostics.validationEvidence.platformIngestAndroidPass ? "pass" : "missing"}
+          </em>
+          <em>証跡フィンガープリント {diagnostics.validationEvidence.fingerprint}</em>
+        </div>
+        {latestDashboardFreshness ? (
+          <div className={`diagnostic-incident ${platformPublishingFreshnessTone(latestDashboardFreshness.status)}`}>
+            <strong>検証時ダッシュボードの鮮度</strong>
+            <span>{latestDashboardFreshness.summary}</span>
+            <em>{latestDashboardFreshness.recommendation}</em>
+          </div>
+        ) : null}
+        {latestRun ? (
+          <div className={`diagnostic-incident ${validationRunTone(latestRun.result)}`}>
+            <strong>直近の検証実行</strong>
+            <span>{latestRun.summary}</span>
+            <em>
+              {latestRun.devicePlatform} / {latestRun.osVersion} / build {latestRun.appBuild} / {latestRun.networkProfile}
+              {diagnostics.validationEvidence.latestRunAgeDays === null
+                ? ""
+                : ` / ${diagnostics.validationEvidence.latestRunAgeDays}d old`}
+              {" / "}
+              {latestRun.physicalDevice ? "physical device" : `device ${latestRun.physicalDeviceStatus}`}
+            </em>
+            <em>実行フィンガープリント {latestRun.fingerprint}</em>
+            {validationRunNativeRuntimeLabel(latestRun) ? <em>{validationRunNativeRuntimeLabel(latestRun)}</em> : null}
+            {validationRunMonitorHoldLabel(latestRun) ? <em>{validationRunMonitorHoldLabel(latestRun)}</em> : null}
+            {validationRunFaceTrackingLabel(latestRun) ? <em>{validationRunFaceTrackingLabel(latestRun)}</em> : null}
+            {latestRunAudioLabel ? <em>{latestRunAudioLabel}</em> : null}
+            {validationRunChatReadoutLabel(latestRun) ? <em>{validationRunChatReadoutLabel(latestRun)}</em> : null}
+            {validationRunQualityAutomationLabel(latestRun) ? <em>{validationRunQualityAutomationLabel(latestRun)}</em> : null}
+            {validationRunPlatformPublishingLabel(latestRun) ? <em>{validationRunPlatformPublishingLabel(latestRun)}</em> : null}
+          </div>
+        ) : null}
+      </details>
+      <details className="diagnostic-details">
+        <summary>実機検証を記録</summary>
+        <div className={`diagnostic-incident ${validationItemTone(audioMonitorPreview?.monitorLatencyStatus ?? "warn")}`}>
+          <strong>モニター遅延のプレビュー</strong>
+          <span>{audioMonitorPreview?.summary ?? "手入力のモニター遅延が無効です。"}</span>
+          {audioMonitorPreview ? <em>{audioMonitorPreview.recommendation}</em> : null}
+        </div>
+        <div className={`diagnostic-incident ${validationItemTone(nativeRuntimePreview.status)}`}>
+          <strong>ネイティブ実行環境のプレビュー</strong>
+          <span>{nativeRuntimePreview.summary}</span>
+          <em>{nativeRuntimePreview.recommendation}</em>
+        </div>
+        <div className="validation-recorder">
+          <div className="protocol-row" role="group" aria-label="検証端末のOS">
+            {(["ios", "android"] as StreamValidationDevicePlatform[]).map((platform) => (
+              <button
+                key={platform}
+                className={`segmented-button ${devicePlatform === platform ? "active" : ""}`}
+                type="button"
+                onClick={() => setDevicePlatform(platform)}
+              >
+                {platform === "ios" ? "iOS" : "Android"}
+              </button>
+            ))}
+          </div>
           <label className="field">
-            <span>モニター遅延 ms</span>
-            <input
-              inputMode="numeric"
-              value={monitorLatencyMs}
-              onChange={(event) => setMonitorLatencyMs(event.target.value)}
-              placeholder="120"
-              aria-invalid={manualLatency.invalid}
-              aria-describedby={manualLatency.invalid ? monitorLatencyErrorId : undefined}
-            />
+            <span>端末名</span>
+            <input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} />
           </label>
-          {manualLatency.invalid ? <p className="field-note" id={monitorLatencyErrorId} role="alert">{invalidMonitorLatencyMessage}</p> : null}
-        </div>
-        <div>
           <label className="field">
-            <span>モニター経路のメモ</span>
-            <input
-              value={monitorTuningNote}
-              onChange={(event) => setMonitorTuningNote(event.target.value)}
-              placeholder="有線を基準 / Bluetoothは確認済み"
-            />
+            <span>OSバージョン</span>
+            <input value={osVersion} onChange={(event) => setOsVersion(event.target.value)} placeholder="iOS 18 / Android 15" />
           </label>
+          <label className="field">
+            <span>ビルド</span>
+            <input value={appBuild} onChange={(event) => setAppBuild(event.target.value)} />
+          </label>
+          <label className="field">
+            <span>回線</span>
+            <input value={networkProfile} onChange={(event) => setNetworkProfile(event.target.value)} />
+          </label>
+          <div>
+            <label className="field">
+              <span>モニター遅延 ms</span>
+              <input
+                inputMode="numeric"
+                value={monitorLatencyMs}
+                onChange={(event) => setMonitorLatencyMs(event.target.value)}
+                placeholder="120"
+                aria-invalid={manualLatency.invalid}
+                aria-describedby={manualLatency.invalid ? monitorLatencyErrorId : undefined}
+              />
+            </label>
+            {manualLatency.invalid ? <p className="field-note" id={monitorLatencyErrorId} role="alert">{invalidMonitorLatencyMessage}</p> : null}
+          </div>
+          <div>
+            <label className="field">
+              <span>モニター経路のメモ</span>
+              <input
+                value={monitorTuningNote}
+                onChange={(event) => setMonitorTuningNote(event.target.value)}
+                placeholder="有線を基準 / Bluetoothは確認済み"
+              />
+            </label>
+          </div>
+          <div className="protocol-row" role="group" aria-label="検証結果">
+            {(["pass", "warn", "fail"] as StreamValidationRunResult[]).map((item) => (
+              <button
+                key={item}
+                className={`segmented-button ${result === item ? "active" : ""}`}
+                type="button"
+                onClick={() => setResult(item)}
+              >
+                {item === "pass" ? "合格" : item === "warn" ? "警告" : "不合格"}
+              </button>
+            ))}
+          </div>
+          <button className="secondary-action compact-action diagnostic-export" type="button" disabled={manualLatency.invalid} onClick={record}>
+            <ShieldCheck size={15} />
+            証跡を記録
+          </button>
+          <button
+            className="secondary-action compact-action diagnostic-export"
+            type="button"
+            disabled={diagnostics.validationEvidence.totalRuns === 0}
+            onClick={() => {
+              if (window.confirm("この端末に保存されている実機検証の証跡を消去しますか?")) {
+                onClearStreamValidationRuns();
+              }
+            }}
+          >
+            <RotateCcw size={15} />
+            証跡を消去
+          </button>
         </div>
-        <div className="protocol-row" role="group" aria-label="検証結果">
-          {(["pass", "warn", "fail"] as StreamValidationRunResult[]).map((item) => (
-            <button
-              key={item}
-              className={`segmented-button ${result === item ? "active" : ""}`}
-              type="button"
-              onClick={() => setResult(item)}
-            >
-              {item === "pass" ? "合格" : item === "warn" ? "警告" : "不合格"}
-            </button>
-          ))}
-        </div>
-        <button className="secondary-action compact-action diagnostic-export" type="button" disabled={manualLatency.invalid} onClick={record}>
-          <ShieldCheck size={15} />
-          証跡を記録
-        </button>
-        <button
-          className="secondary-action compact-action diagnostic-export"
-          type="button"
-          disabled={diagnostics.validationEvidence.totalRuns === 0}
-          onClick={() => {
-            if (window.confirm("この端末に保存されている実機検証の証跡を消去しますか?")) {
-              onClearStreamValidationRuns();
-            }
-          }}
-        >
-          <RotateCcw size={15} />
-          証跡を消去
-        </button>
-      </div>
-    </div>
+      </details>
+    </>
   );
 };
 
@@ -5072,6 +5118,7 @@ const RigMapLine = ({
 const RigMapAnchor = ({ label, title, x, y }: { label: string; title?: string; x: number; y: number }) => (
   <span
     className="rig-map-anchor"
+    data-anchor={label}
     title={title}
     style={{ left: `${clampRigPercent(x)}%`, top: `${clampRigPercent(y)}%` }}
   >
