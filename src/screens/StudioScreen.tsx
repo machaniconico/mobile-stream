@@ -8,6 +8,7 @@ import { ChatOverlayEffectsPanel } from "./ChatOverlayEffectsPanel";
 import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBinding } from "../domain/chatOverlay";
 import { LocalTestRecordingPanel } from "./LocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
+import { LiveQuickControlBar } from "./LiveQuickControlBar";
 import { SoundboardPanel } from "./SoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
@@ -1706,6 +1707,13 @@ export const StudioScreen = ({
               <span>{redactDisplayText(snapshot.health.message)}</span>
             </div>
           </div>
+          <LiveQuickControlBar
+            scenes={scenes} activeSceneId={activeSceneId} sceneSwitchLocked={sceneSwitchLocked}
+            profile={profile} onProfileChange={onProfileChange} setupLocked={setupLocked}
+            soundboard={soundboard} streamStatus={snapshot.state.status}
+            onPrivacyShieldActivate={onPrivacyShieldActivate}
+            onSceneSwitch={onSceneSwitch} modalOpen={onboarding?.presentation.wizardOpen}
+          />
           {streamAnnouncementPromptVisible ? (
             <div className="stream-announcement-prompt" role="status">
               <div>
