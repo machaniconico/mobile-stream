@@ -12,6 +12,8 @@ import { LocalTestRecordingPanel } from "./LocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { LiveQuickControlBar } from "./LiveQuickControlBar";
 import { StreamMarkersPanel } from "./StreamMarkersPanel";
+import { AvatarExpressionShortcutsPanel } from "./AvatarExpressionShortcutsPanel";
+import type { AvatarExpressionControls } from "../native/useAvatarExpressionOverride";
 import { SoundboardPanel } from "./SoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import type { DeviceQualityDiagnosisState } from "../domain/deviceQualityDiagnosis";
@@ -215,6 +217,8 @@ interface StudioScreenProps extends LiveBitrateProps {
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
+  programScene?: SceneDocument;
+  expressionShortcuts: AvatarExpressionControls;
   scenes: SceneDocument[];
   activeSceneId: string;
   sceneTransitionSettings: SceneTransitionSettings;
@@ -792,6 +796,8 @@ export const StudioScreen = ({
   localTestRecording,
   soundboard,
   scene,
+  programScene = scene,
+  expressionShortcuts,
   scenes,
   activeSceneId,
   sceneTransitionSettings,
@@ -1656,7 +1662,7 @@ export const StudioScreen = ({
 
         <section className="program-column" aria-label="プログラムプレビュー">
           <ProgramPreview
-            scene={scene}
+            scene={programScene}
             rigControl={{ poseOverride: rigPresetPose(currentPreset), onStatus: onRigStatus }}
             layeredRigAssets={layeredRigAssets}
             quality={profile.quality}
@@ -1719,6 +1725,9 @@ export const StudioScreen = ({
           />
           <StreamMarkersPanel status={snapshot.state.status} startedAt={snapshot.state.startedAt}
             elapsedSeconds={snapshot.health.elapsedSeconds} modalOpen={onboarding?.presentation.wizardOpen} />
+          {expressionShortcuts && (
+            <AvatarExpressionShortcutsPanel controls={expressionShortcuts} modalOpen={onboarding?.presentation.wizardOpen} />
+          )}
           {streamAnnouncementPromptVisible ? (
             <div className="stream-announcement-prompt" role="status">
               <div>

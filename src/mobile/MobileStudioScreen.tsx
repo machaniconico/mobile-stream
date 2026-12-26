@@ -12,6 +12,8 @@ import { MobileLocalTestRecordingPanel } from "./MobileLocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { MobileLiveQuickControlBar } from "./MobileLiveQuickControlBar";
 import { MobileStreamMarkersPanel } from "./MobileStreamMarkersPanel";
+import { MobileAvatarExpressionShortcutsPanel } from "./MobileAvatarExpressionShortcutsPanel";
+import type { AvatarExpressionControls } from "../native/useAvatarExpressionOverride";
 import { MobileSoundboardPanel } from "./MobileSoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
@@ -284,6 +286,8 @@ interface MobileStudioScreenProps extends LiveBitrateProps {
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
   scene: SceneDocument;
+  programScene?: SceneDocument;
+  expressionShortcuts: AvatarExpressionControls;
   scenes: SceneDocument[];
   activeSceneId: string;
   sceneTransitionSettings: SceneTransitionSettings;
@@ -656,6 +660,8 @@ export const MobileStudioScreen = ({
   localTestRecording,
   soundboard,
   scene,
+  programScene = scene,
+  expressionShortcuts,
   scenes,
   activeSceneId,
   sceneTransitionSettings,
@@ -746,6 +752,8 @@ export const MobileStudioScreen = ({
   onClearStreamValidationRuns
 }: MobileStudioScreenProps) => {
   const selectedSource = scene.sources.find((source) => source.id === selectedSourceId) ?? scene.sources[0];
+  const programSource = programScene.sources.find((source) => source.id === selectedSource.id);
+  const rigPreviewSource = programSource?.kind === "pngtuber" ? programSource : undefined;
   const [assetPrepareStatus, setAssetPrepareStatus] = useState<{
     kind: "pending" | "success" | "error";
     message: string;
@@ -2260,7 +2268,7 @@ export const MobileStudioScreen = ({
 
         <Panel title="プログラム">
           <ProgramPreview
-            scene={scene}
+            scene={programScene}
             quality={profile.quality}
             selectedSourceId={selectedSource.id}
             chatMessages={chatOverlayMessages}
@@ -2444,6 +2452,7 @@ export const MobileStudioScreen = ({
         />
         <MobileStreamMarkersPanel status={snapshot.state.status} startedAt={snapshot.state.startedAt}
           elapsedSeconds={snapshot.health.elapsedSeconds} />
+        {expressionShortcuts && <MobileAvatarExpressionShortcutsPanel controls={expressionShortcuts} />}
         <Panel title="配置・調整">
           <Label text="名前" />
           <TextInput
@@ -2951,9 +2960,9 @@ export const MobileStudioScreen = ({
               />
               <MobileAvatarRigQualityPanel
                 rig={selectedSource.illustrationRig}
-                motion={selectedSource.motion}
-                blink={selectedSource.blink}
-                mouthOpen={selectedSource.mouthOpen}
+                motion={rigPreviewSource ? rigPreviewSource.motion : selectedSource.motion}
+                blink={rigPreviewSource?.blink ?? selectedSource.blink}
+                mouthOpen={rigPreviewSource?.mouthOpen ?? selectedSource.mouthOpen}
               />
               <View style={styles.grid2}>
                 <ActionButton
