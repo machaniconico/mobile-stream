@@ -11,6 +11,7 @@ import { rgbaFromHex, selectChatOverlayTargetSource, type ChatOverlayEffectsBind
 import { MobileLocalTestRecordingPanel } from "./MobileLocalTestRecordingPanel";
 import type { LocalTestRecordingPanelBinding } from "../native/useLocalTestRecordingController";
 import { MobileLiveQuickControlBar } from "./MobileLiveQuickControlBar";
+import { MobileStreamMarkersPanel } from "./MobileStreamMarkersPanel";
 import { MobileSoundboardPanel } from "./MobileSoundboardPanel";
 import type { SoundboardPanelBinding } from "../native/useSoundboardController";
 import { createDeviceQualityDiagnosisViewModel } from "../domain/deviceQualityDiagnosisView";
@@ -2441,6 +2442,8 @@ export const MobileStudioScreen = ({
           onPrivacyShieldActivate={onPrivacyShieldActivate}
           onSceneSwitch={(id) => { if (id !== scene.id) invalidateRig(); onSceneSwitch(id); }}
         />
+        <MobileStreamMarkersPanel status={snapshot.state.status} startedAt={snapshot.state.startedAt}
+          elapsedSeconds={snapshot.health.elapsedSeconds} />
         <Panel title="配置・調整">
           <Label text="名前" />
           <TextInput

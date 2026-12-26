@@ -4690,6 +4690,61 @@ body:has(.onboarding-wizard-backdrop) {
   .live-quick-control button, .quick-shortcut-help summary { min-width: 44px; min-height: 44px; }
 }
 
+.stream-markers {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.stream-markers-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.stream-markers :is(.field, button, input, textarea) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.stream-markers button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-ctl);
+  background: var(--panel-3);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.stream-markers button[aria-pressed="true"] { border-color: var(--teal); background: var(--teal-bg); color: var(--teal); }
+.stream-markers button:enabled:hover { border-color: var(--teal); }
+.stream-markers button:disabled { opacity: 0.65; cursor: default; }
+.stream-markers :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.stream-markers input { min-height: 44px; }
+.stream-markers kbd { margin-inline-start: 6px; color: var(--muted); font: 11px var(--font-num); }
+.stream-markers-details:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.stream-markers textarea { width: 100%; min-height: 72px; resize: vertical; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stream-markers p { margin: 0; }
+.stream-markers-warnings { margin: 0; padding-inline-start: 20px; color: var(--warn-ink); }
+.stream-markers [role="status"]:empty { position: absolute; }
+
 .chat-muted-users,
 .chat-pronunciation-details,
 .chat-pronunciation-details .field,
