@@ -1,3 +1,5 @@
+import { MobileCollapsibleSection, type DisclosureOptions } from "./MobileCollapsibleSection";
+import { redactSecretsFromText } from "../domain/persistencePrivacy";
 import { MobileChatPronunciationControls, MobileChatAuthorMuteButton } from "./MobileChatPronunciationControls";
 import { isAuthorMuted } from "../domain/chatPronunciation";
 import { MobileStudioBackupPanel } from "./MobileStudioBackupPanel";
@@ -99,6 +101,7 @@ import {
   applyQualityOrientation,
   broadcastMixerChannels,
   destinationPresets,
+  getMicEffectPreset,
   getQualityOrientation,
   getQualityResolutionOptions,
   markDestinationCustom,
@@ -657,6 +660,22 @@ const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
     ? `${diagnostics.qualityAdvisor.suggestedTarget.profileName} / ${diagnostics.qualityAdvisor.suggestedTarget.videoBitrateKbps} kbps / ${diagnostics.qualityAdvisor.suggestedTarget.fps}fps`
     : "現在の目標";
 
+const studioSummaryText = (value: string, secrets: string[]) =>
+  redactDisplayText(redactSecretsFromText(value, secrets)).replace(/(?:https?|rtmps?):\/\/\S+/gi, "[非表示]");
+
+function diagnosticDisclosure(diagnostics: StreamDiagnostics, evidence: EvidencePersistenceSnapshot, secrets: string[]) {
+  const unavailable = evidence.status === "unavailable";
+  const loading = evidence.status === "loading";
+  const storage = unavailable ? "証跡を保存できません" : loading ? "証跡を読み込み中"
+    : evidence.pendingCount ? `証跡の保存待ち ${evidence.pendingCount}件` : "証跡の保存可";
+  const tone = diagnostics.status === "fail" || unavailable ? "error"
+    : diagnostics.status === "warn" || loading || evidence.pendingCount > 0 ? "warning" : "neutral";
+  return {
+    testID: "studio-diagnostics", tone, retainBody: true,
+    summary: `${studioSummaryText(localizeDiagnosticSummary(diagnostics), secrets)} ・ ${storage}`
+  } satisfies DisclosureOptions;
+}
+
 export const MobileStudioScreen = ({
   studioBackup,
   streamTemplates,
@@ -834,12 +853,14 @@ export const MobileStudioScreen = ({
   const liveSetupTitleRef = useRef<ComponentRef<typeof Text>>(null);
   const mixerTitleRef = useRef<ComponentRef<typeof Text>>(null);
   const studioLayout = useRef<{
+    pendingRecordingJump: boolean;
     liveSetupY: number | null;
     recordingY: number | null;
     mixerY: number | null;
     contentHeight: number;
     viewportHeight: number;
   }>({
+    pendingRecordingJump: false,
     liveSetupY: null,
     recordingY: null,
     mixerY: null,
@@ -866,6 +887,16 @@ export const MobileStudioScreen = ({
       if (titleRef.current) {
         AccessibilityInfo.sendAccessibilityEvent(titleRef.current, "focus");
       }
+    });
+  };
+  const jumpToRecordingWhenReady = () => {
+    const layout = studioLayout.current;
+    const { mixerY, recordingY } = layout;
+    if (!layout.pendingRecordingJump || mixerY === null || recordingY === null) return;
+    layout.pendingRecordingJump = false;
+    const scroll = studioScrollRef.current;
+    requestAnimationFrame(() => {
+      if (scroll === studioScrollRef.current) scroll?.scrollTo({ y: mixerY + recordingY, animated: false });
     });
   };
   const jumpToIosLiveSetup = () => jumpToIosStudioSection(studioLayout.current.liveSetupY, liveSetupTitleRef);
@@ -1305,6 +1336,8 @@ export const MobileStudioScreen = ({
     platformChatOAuthCredentials,
     twitchDeviceOAuthFlow
   });
+  const sourceName = studioSummaryText(selectedSource.name.trim(), diagnosticSecrets) || "名前なし";
+  const diagnosticHeader = diagnosticDisclosure(diagnostics, evidencePersistence, diagnosticSecrets);
   const streamAnnouncementPreview = createStreamAnnouncementPreview({
     profile,
     twitchLogin: platformChatOAuthCredentials.twitch?.twitchLogin ?? platformChatAuth.twitchLogin,
@@ -2160,116 +2193,20 @@ export const MobileStudioScreen = ({
           {snapshot.health.reconnectAttempts > 0 ? <Metric label={`再試行 ${snapshot.health.reconnectAttempts}`} /> : null}
         </View>
 
+        {diagnosticHeader.tone !== "neutral" && (
+          <View style={[styles.diagnosticSummary, diagnosticHeader.tone === "error" ? styles.diagnosticFail : styles.diagnosticWarn]}>
+            <Text accessibilityLiveRegion="polite" style={[styles.diagnosticSummaryText,
+              diagnosticHeader.tone === "error" ? styles.diagnosticFailText : styles.diagnosticWarnText]}>
+              配信診断 ・ {diagnosticHeader.summary}
+            </Text>
+          </View>
+        )}
+
         {isIosStudio ? (
           <ActionButton label="音声ミキサー" accessibilityHint="音声ミキサーの操作へ移動します。" onPress={jumpToIosMixer} />
         ) : null}
 
         {!showAndroidSetup ? <>
-        <Panel title="シーン">
-          {scenes.map((candidate) => (
-            <Pressable
-              key={candidate.id}
-              disabled={sceneSwitchLocked && candidate.id !== activeSceneId}
-              hitSlop={8}
-              style={({ pressed }) => [
-                styles.sceneRow,
-                candidate.id === activeSceneId && styles.selectedRow,
-                sceneSwitchLocked && candidate.id !== activeSceneId && styles.disabledRow,
-                pressed && styles.pressed
-              ]}
-              onPress={() => { if (candidate.id !== scene.id) invalidateRig(); onSceneSwitch(candidate.id); }}
-            >
-              <Text style={styles.sceneName} numberOfLines={1}>
-                {candidate.name}
-              </Text>
-              <Text style={styles.sourceMeta}>ソース {candidate.sources.length}</Text>
-            </Pressable>
-          ))}
-
-          <View style={styles.grid3}>
-            <ActionButton label="複製" disabled={setupLocked} onPress={() => { invalidateRig(); onSceneDuplicate(); }} />
-            <ActionButton label="+ 開始待機" disabled={setupLocked} onPress={() => { invalidateRig(); onSceneCreate("starting-soon"); }} />
-            <ActionButton label="+ 休憩" disabled={setupLocked} onPress={() => { invalidateRig(); onSceneCreate("break"); }} />
-          </View>
-          <View style={styles.sceneTransitionControl}>
-            <View style={styles.sceneTransitionHeader}>
-              <Text style={styles.sourceMeta}>切り替え</Text>
-              <Text style={styles.sourceMeta}>
-                {sceneTransitionSettings.kind === "cut" ? "即時" : `${sceneTransitionSettings.durationMs}ms`}
-              </Text>
-            </View>
-            <View style={styles.grid2}>
-              {sceneTransitionKinds.map((item) => (
-                <ActionButton
-                  key={item.kind}
-                  label={item.label}
-                  variant={sceneTransitionSettings.kind === item.kind ? "active" : "default"}
-                  disabled={setupLocked}
-                  onPress={() => onSceneTransitionChange({ kind: item.kind })}
-                />
-              ))}
-            </View>
-            <NumberStepper
-              label="継続時間 ms"
-              value={sceneTransitionSettings.durationMs}
-              min={0}
-              max={2000}
-              step={50}
-              disabled={setupLocked || sceneTransitionSettings.kind === "cut"}
-              onChange={(durationMs) => onSceneTransitionChange({ durationMs })}
-            />
-          </View>
-        </Panel>
-
-        <Panel title="ソース">
-          {[...scene.sources].reverse().map((source) => (
-            <Pressable
-              key={source.id}
-              hitSlop={8}
-              style={({ pressed }) => [styles.sourceRow, source.id === selectedSource.id && styles.selectedRow, pressed && styles.pressed]}
-              onPress={() => onSelectSource(source.id)}
-            >
-              <Text style={styles.sourceKind}>{sourceLabels[source.kind]}</Text>
-              <Text style={styles.sourceName} numberOfLines={1}>
-                {source.name}
-              </Text>
-              <Text style={styles.sourceMeta}>{source.visible ? "表示中" : "非表示"} / {source.locked ? "ロック中" : "ロックなし"}</Text>
-            </Pressable>
-          ))}
-
-          <View style={styles.grid2}>
-            {textOverlayPresets.map((preset) => (
-              <ActionButton
-                key={preset.presetId}
-                label={`+ ${preset.label}`}
-                disabled={setupLocked}
-                onPress={() => addTextOverlayPreset(preset.presetId)}
-              />
-            ))}
-            {getAddableSourceKinds(sourceKinds, layeredRigEnabled).map((kind) => (
-              <ActionButton key={kind} label={`+ ${sourceLabels[kind]}`} disabled={setupLocked} onPress={() => addNewSource(kind)} />
-            ))}
-          </View>
-
-          <View style={styles.grid4}>
-            <IconButton disabled={setupLocked} label="前面へ" onPress={() => onSceneChange(reorderSource(scene, selectedSource.id, 1))} />
-            <IconButton disabled={setupLocked} label="背面へ" onPress={() => onSceneChange(reorderSource(scene, selectedSource.id, -1))} />
-            <IconButton
-              disabled={setupLocked}
-              label={selectedSource.visible ? "非表示" : "表示"}
-              onPress={() => onSceneChange(setVisibility(scene, selectedSource.id, !selectedSource.visible))}
-            />
-            <IconButton
-              disabled={setupLocked}
-              label={selectedSource.locked ? "ロック解除" : "ロック"}
-              onPress={() => {
-                if (!selectedSource.locked) invalidateRig();
-                onSceneChange(setLocked(scene, selectedSource.id, !selectedSource.locked));
-              }}
-            />
-          </View>
-        </Panel>
-
         <Panel title="プログラム">
           <ProgramPreview
             scene={programScene}
@@ -2457,7 +2394,115 @@ export const MobileStudioScreen = ({
         <MobileStreamMarkersPanel status={snapshot.state.status} startedAt={snapshot.state.startedAt}
           elapsedSeconds={snapshot.health.elapsedSeconds} />
         {expressionShortcuts && <MobileAvatarExpressionShortcutsPanel controls={expressionShortcuts} />}
-        <Panel title="配置・調整">
+        <Panel title="シーン">
+          {scenes.map((candidate) => (
+            <Pressable
+              key={candidate.id}
+              disabled={sceneSwitchLocked && candidate.id !== activeSceneId}
+              hitSlop={8}
+              style={({ pressed }) => [
+                styles.sceneRow,
+                candidate.id === activeSceneId && styles.selectedRow,
+                sceneSwitchLocked && candidate.id !== activeSceneId && styles.disabledRow,
+                pressed && styles.pressed
+              ]}
+              onPress={() => { if (candidate.id !== scene.id) invalidateRig(); onSceneSwitch(candidate.id); }}
+            >
+              <Text style={styles.sceneName} numberOfLines={1}>
+                {candidate.name}
+              </Text>
+              <Text style={styles.sourceMeta}>ソース {candidate.sources.length}</Text>
+            </Pressable>
+          ))}
+
+          <View style={styles.grid3}>
+            <ActionButton label="複製" disabled={setupLocked} onPress={() => { invalidateRig(); onSceneDuplicate(); }} />
+            <ActionButton label="+ 開始待機" disabled={setupLocked} onPress={() => { invalidateRig(); onSceneCreate("starting-soon"); }} />
+            <ActionButton label="+ 休憩" disabled={setupLocked} onPress={() => { invalidateRig(); onSceneCreate("break"); }} />
+          </View>
+          <View style={styles.sceneTransitionControl}>
+            <View style={styles.sceneTransitionHeader}>
+              <Text style={styles.sourceMeta}>切り替え</Text>
+              <Text style={styles.sourceMeta}>
+                {sceneTransitionSettings.kind === "cut" ? "即時" : `${sceneTransitionSettings.durationMs}ms`}
+              </Text>
+            </View>
+            <View style={styles.grid2}>
+              {sceneTransitionKinds.map((item) => (
+                <ActionButton
+                  key={item.kind}
+                  label={item.label}
+                  variant={sceneTransitionSettings.kind === item.kind ? "active" : "default"}
+                  disabled={setupLocked}
+                  onPress={() => onSceneTransitionChange({ kind: item.kind })}
+                />
+              ))}
+            </View>
+            <NumberStepper
+              label="継続時間 ms"
+              value={sceneTransitionSettings.durationMs}
+              min={0}
+              max={2000}
+              step={50}
+              disabled={setupLocked || sceneTransitionSettings.kind === "cut"}
+              onChange={(durationMs) => onSceneTransitionChange({ durationMs })}
+            />
+          </View>
+        </Panel>
+
+        <Panel title="ソース" disclosure={{
+          testID: "studio-sources", summary: `${scene.sources.length}件 ・ 選択中 ${sourceName}`
+        }}>
+          {[...scene.sources].reverse().map((source) => (
+            <Pressable
+              key={source.id}
+              hitSlop={8}
+              style={({ pressed }) => [styles.sourceRow, source.id === selectedSource.id && styles.selectedRow, pressed && styles.pressed]}
+              onPress={() => onSelectSource(source.id)}
+            >
+              <Text style={styles.sourceKind}>{sourceLabels[source.kind]}</Text>
+              <Text style={styles.sourceName} numberOfLines={1}>
+                {source.name}
+              </Text>
+              <Text style={styles.sourceMeta}>{source.visible ? "表示中" : "非表示"} / {source.locked ? "ロック中" : "ロックなし"}</Text>
+            </Pressable>
+          ))}
+
+          <View style={styles.grid2}>
+            {textOverlayPresets.map((preset) => (
+              <ActionButton
+                key={preset.presetId}
+                label={`+ ${preset.label}`}
+                disabled={setupLocked}
+                onPress={() => addTextOverlayPreset(preset.presetId)}
+              />
+            ))}
+            {getAddableSourceKinds(sourceKinds, layeredRigEnabled).map((kind) => (
+              <ActionButton key={kind} label={`+ ${sourceLabels[kind]}`} disabled={setupLocked} onPress={() => addNewSource(kind)} />
+            ))}
+          </View>
+
+          <View style={styles.grid4}>
+            <IconButton disabled={setupLocked} label="前面へ" onPress={() => onSceneChange(reorderSource(scene, selectedSource.id, 1))} />
+            <IconButton disabled={setupLocked} label="背面へ" onPress={() => onSceneChange(reorderSource(scene, selectedSource.id, -1))} />
+            <IconButton
+              disabled={setupLocked}
+              label={selectedSource.visible ? "非表示" : "表示"}
+              onPress={() => onSceneChange(setVisibility(scene, selectedSource.id, !selectedSource.visible))}
+            />
+            <IconButton
+              disabled={setupLocked}
+              label={selectedSource.locked ? "ロック解除" : "ロック"}
+              onPress={() => {
+                if (!selectedSource.locked) invalidateRig();
+                onSceneChange(setLocked(scene, selectedSource.id, !selectedSource.locked));
+              }}
+            />
+          </View>
+        </Panel>
+        <Panel title="配置・調整" disclosure={{
+          testID: "studio-placement", retainBody: true, summary: `${sourceName} ・ ${sourceLabels[selectedSource.kind]}`
+        }}>
           <Label text="名前" />
           <TextInput
             value={selectedSource.name}
@@ -3227,7 +3272,7 @@ export const MobileStudioScreen = ({
 
         <Panel
           title="音声ミキサー"
-          onLayout={isIosStudio || onboarding ? ({ nativeEvent }) => { studioLayout.current.mixerY = nativeEvent.layout.y; } : undefined}
+          onLayout={isIosStudio || onboarding ? ({ nativeEvent }) => { studioLayout.current.mixerY = nativeEvent.layout.y; jumpToRecordingWhenReady(); } : undefined}
           titleRef={isIosStudio ? mixerTitleRef : undefined}
         >
           <Stepper label="リップシンク" value={avatarRuntime.mouthOpen} onChange={onMicLevelChange} />
@@ -3253,6 +3298,71 @@ export const MobileStudioScreen = ({
             ))}
           </View>
 
+          <View style={styles.grid2}>
+            <ActionButton
+              label="モニター"
+              variant={profile.micEffects.monitorEnabled ? "active" : "default"}
+              disabled={setupLocked}
+              onPress={() => updateMicEffects({ monitorEnabled: !profile.micEffects.monitorEnabled })}
+            />
+            <ActionButton
+              label="ヘッドホン"
+              variant={profile.micEffects.monitorHeadphonesOnly ? "active" : "default"}
+              disabled={setupLocked}
+              onPress={() => updateMicEffects({ monitorHeadphonesOnly: !profile.micEffects.monitorHeadphonesOnly })}
+            />
+          </View>
+          <NumberStepper
+            label="モニター"
+            value={profile.micEffects.monitorVolume}
+            min={0}
+            max={1}
+            step={0.05}
+            disabled={setupLocked || !profile.micEffects.monitorEnabled}
+            onChange={(monitorVolume) => updateMicEffects({ monitorVolume })}
+          />
+          <View style={[styles.audioGuardChip, audioGuardChipStyle(monitorReadout.tone)]}>
+            <Text style={styles.audioGuardTitle}>マイクモニター</Text>
+            <Text style={styles.audioGuardText} accessibilityLiveRegion="polite">
+              {monitorReadout.label}{"\n"}{monitorReadout.detail}
+            </Text>
+          </View>
+          {localTestRecording?.runtime.capability.supported && (
+            <View onLayout={({ nativeEvent }) => { studioLayout.current.recordingY = nativeEvent.layout.y; jumpToRecordingWhenReady(); }}>
+              <MobileLocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+            </View>
+          )}
+          {soundboard?.runtime.capability.supported && (
+            <MobileSoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
+          )}
+          <Label text="配信音声ミックス" />
+          {broadcastMixerChannels.map((channel) => {
+            const settings = profile.broadcastMixer[channel.id];
+            return (
+              <View key={channel.id} style={styles.broadcastMixerRow}>
+                <ActionButton
+                  label={settings.muted ? "ミュート" : "出力中"}
+                  variant={settings.muted ? "active" : "default"}
+                  disabled={setupLocked}
+                  onPress={() => updateBroadcastMixerChannel(channel.id, { muted: !settings.muted })}
+                />
+                <View style={styles.broadcastMixerVolume}>
+                  <NumberStepper
+                    label={channel.label}
+                    value={settings.volume}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    disabled={setupLocked || settings.muted}
+                    onChange={(volume) => updateBroadcastMixerChannel(channel.id, { volume })}
+                  />
+                </View>
+              </View>
+            );
+          })}
+
+          <MobileCollapsibleSection title="マイク DSP" testID="studio-dsp"
+            summary={`エフェクト ${profile.micEffects.enabled ? "オン" : "オフ"} ・ ${getMicEffectPreset(profile.micEffects.presetId)?.name ?? "カスタム"} ・ ダッキング ${profile.micEffects.duckingEnabled ? "オン" : "オフ"}`}>
           <View style={styles.grid2}>
             <ActionButton
               label="オフ"
@@ -3501,70 +3611,10 @@ export const MobileStudioScreen = ({
               />
             </>
           ) : null}
-          <View style={styles.grid2}>
-            <ActionButton
-              label="モニター"
-              variant={profile.micEffects.monitorEnabled ? "active" : "default"}
-              disabled={setupLocked}
-              onPress={() => updateMicEffects({ monitorEnabled: !profile.micEffects.monitorEnabled })}
-            />
-            <ActionButton
-              label="ヘッドホン"
-              variant={profile.micEffects.monitorHeadphonesOnly ? "active" : "default"}
-              disabled={setupLocked}
-              onPress={() => updateMicEffects({ monitorHeadphonesOnly: !profile.micEffects.monitorHeadphonesOnly })}
-            />
-          </View>
-          <NumberStepper
-            label="モニター"
-            value={profile.micEffects.monitorVolume}
-            min={0}
-            max={1}
-            step={0.05}
-            disabled={setupLocked || !profile.micEffects.monitorEnabled}
-            onChange={(monitorVolume) => updateMicEffects({ monitorVolume })}
-          />
-          <View style={[styles.audioGuardChip, audioGuardChipStyle(monitorReadout.tone)]}>
-            <Text style={styles.audioGuardTitle}>マイクモニター</Text>
-            <Text style={styles.audioGuardText} accessibilityLiveRegion="polite">
-              {monitorReadout.label}{"\n"}{monitorReadout.detail}
-            </Text>
-          </View>
-          {localTestRecording?.runtime.capability.supported && (
-            <View onLayout={({ nativeEvent }) => { studioLayout.current.recordingY = nativeEvent.layout.y; }}>
-              <MobileLocalTestRecordingPanel localTestRecording={localTestRecording} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
-            </View>
-          )}
-          {soundboard?.runtime.capability.supported && (
-            <MobileSoundboardPanel soundboard={soundboard} setupLocked={setupLocked} streamStatus={snapshot.state.status} />
-          )}
-          <Label text="配信音声ミックス" />
-          {broadcastMixerChannels.map((channel) => {
-            const settings = profile.broadcastMixer[channel.id];
-            return (
-              <View key={channel.id} style={styles.broadcastMixerRow}>
-                <ActionButton
-                  label={settings.muted ? "ミュート" : "出力中"}
-                  variant={settings.muted ? "active" : "default"}
-                  disabled={setupLocked}
-                  onPress={() => updateBroadcastMixerChannel(channel.id, { muted: !settings.muted })}
-                />
-                <View style={styles.broadcastMixerVolume}>
-                  <NumberStepper
-                    label={channel.label}
-                    value={settings.volume}
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    disabled={setupLocked || settings.muted}
-                    onChange={(volume) => updateBroadcastMixerChannel(channel.id, { volume })}
-                  />
-                </View>
-              </View>
-            );
-          })}
-
-          <View style={styles.sectionDivider} />
+          </MobileCollapsibleSection>
+          <MobileCollapsibleSection title="顔追跡・リグ" testID="studio-tracking"
+            summary={`追跡 ${profile.faceTracking.enabled ? "オン" : "オフ"} ・ ${{ disabled: "停止中", tracking: "追跡中", lost: "顔を検出できません" }[faceTrackingRuntime.status]}`}
+            tone={faceTrackingRuntime.status === "lost" ? "warning" : "neutral"}>
           <View style={styles.grid2}>
             <ActionButton
               label="オフ"
@@ -3754,9 +3804,11 @@ export const MobileStudioScreen = ({
               {Math.round(diagnostics.faceTracking.faceControlScale * 100)}%
             </Text>
           </View>
+          </MobileCollapsibleSection>
         </Panel>
 
         <LiveCaptionPanel
+          secrets={diagnosticSecrets}
           liveCaption={liveCaption}
           cues={liveCaptionCues}
           onSettingsChange={onLiveCaptionSettingsChange}
@@ -3870,6 +3922,8 @@ export const MobileStudioScreen = ({
             </>
           ) : null}
 
+          <MobileCollapsibleSection title="配信情報・告知" testID="studio-publishing"
+            summary={`${profile.destination.platform} ・ 自動投稿 ${profile.streamAnnouncement.autoPostEnabled ? "オン" : "オフ"}`}>
           <Label text="配信タイトル" />
           <TextInput
             value={profile.platformPublishing.title}
@@ -3943,9 +3997,7 @@ export const MobileStudioScreen = ({
             />
             <Text style={styles.streamAnnouncementStatus}>{streamAnnouncementWebhookStorageNotice}</Text>
           </View>
-          {streamAnnouncementAutoPostStatus ? (
-            <Text style={styles.streamAnnouncementStatus}>{streamAnnouncementAutoPostStatus}</Text>
-          ) : null}
+
           <View style={styles.streamAnnouncementPreviewBox}>
             <Text style={styles.streamAnnouncementPreviewLabel}>告知プレビュー</Text>
             <Text style={styles.streamAnnouncementPreviewText}>{streamAnnouncementPreview.text}</Text>
@@ -4129,6 +4181,10 @@ export const MobileStudioScreen = ({
             disabled={setupLocked || (profile.destination.platform !== "youtube-live" && profile.destination.platform !== "twitch")}
             onPress={onPlatformPublishingApply}
           />
+          </MobileCollapsibleSection>
+          {streamAnnouncementAutoPostStatus ? (
+            <Text style={styles.streamAnnouncementStatus}>{streamAnnouncementAutoPostStatus}</Text>
+          ) : null}
           <Text style={styles.platformConnectionMessage}>
             {platformApiOperationLabel
               ? `${platformApiOperationLabel} を実行中。${localizeDisplayStatusMessage(platformPublishingStatus)}`
@@ -4246,6 +4302,8 @@ export const MobileStudioScreen = ({
             </Text>}
           </View>
 
+          <MobileCollapsibleSection title="画質の調整" testID="studio-quality" retainBody
+            summary={`${profile.quality.width}×${profile.quality.height} ・ ${profile.quality.fps} fps ・ エンコーダー ${encoderCompatibilityStatusLabel(encoderCompatibility.status)}`}>
           <View style={styles.qualityEditor} accessibilityLabel="カスタム画質設定">
             <View style={styles.qualityEditorHeader}>
               <Text style={styles.qualityEditorTitle}>カスタム画質</Text>
@@ -4535,12 +4593,14 @@ export const MobileStudioScreen = ({
             </View>
           ) : null}
 
+          </MobileCollapsibleSection>
           <ReadinessPanel readiness={readiness} />
         </Panel> : null}
 
         {showAndroidSetup ? chatReaderPanel : null}
 
         {!showAndroidSetup ? <StreamDiagnosticsPanel
+          disclosure={diagnosticHeader}
           scene={scene}
           profile={profile}
           readiness={readiness}
@@ -4576,10 +4636,15 @@ export const MobileStudioScreen = ({
           canOpenLocalTestRecording={Boolean(localTestRecording?.runtime.capability.supported)}
           onCompleteToLocalTestRecording={() => {
             onboarding.onComplete();
-            const { mixerY, recordingY } = studioLayout.current;
-            if (mixerY === null || recordingY === null) return;
-            if (showAndroidSetup) setAndroidSetupRequested(false);
-            requestAnimationFrame(() => studioScrollRef.current?.scrollTo({ y: mixerY + recordingY, animated: false }));
+            if (!localTestRecording?.runtime.capability.supported) return;
+            studioLayout.current.pendingRecordingJump = true;
+            if (showAndroidSetup) {
+              studioLayout.current.mixerY = null;
+              studioLayout.current.recordingY = null;
+              setAndroidSetupRequested(false);
+            } else {
+              jumpToRecordingWhenReady();
+            }
           }}
         />
       )}
@@ -4661,6 +4726,7 @@ const MobileRigLineValue = ({ label, value }: { label: string; value: number }) 
 );
 
 const StreamDiagnosticsPanel = ({
+  disclosure,
   scene,
   profile,
   readiness,
@@ -4679,6 +4745,7 @@ const StreamDiagnosticsPanel = ({
   onRecordStreamValidationRun,
   onClearStreamValidationRuns
 }: {
+  disclosure: DisclosureOptions;
   scene: SceneDocument;
   profile: StudioProfile;
   readiness: ReadinessReport;
@@ -4706,7 +4773,12 @@ const StreamDiagnosticsPanel = ({
   });
 
   return (
-  <Panel title="配信診断">
+  <Panel title="配信診断" disclosure={{
+    ...disclosure,
+    alwaysVisible: evidencePersistence.status === "unavailable"
+      ? <ActionButton label="保存を再試行" onPress={() => void onEvidencePersistenceRetry()} />
+      : null
+  }}>
     <View style={[styles.diagnosticSummary, diagnosticSummaryStyle(diagnostics.status)]}>
       <Text style={[styles.diagnosticSummaryText, diagnosticSummaryTextStyle(diagnostics.status)]}>{localizeDiagnosticSummary(diagnostics)}</Text>
     </View>
@@ -4723,9 +4795,6 @@ const StreamDiagnosticsPanel = ({
         {evidencePersistence.sessionSummaries.status} / {evidencePersistence.sessionSummaries.pendingCount} pending.
       </Text>
       <Text style={styles.diagnosticIncidentRecommendation}>{evidencePersistence.action}</Text>
-      {evidencePersistence.status === "unavailable" ? (
-        <ActionButton label="保存を再試行" onPress={() => void onEvidencePersistenceRetry()} />
-      ) : null}
     </View>
     <View style={styles.diagnosticActions}>
       <ActionButton
@@ -5253,12 +5322,14 @@ const DiagnosticMetric = ({ label, value }: { label: string; value: string }) =>
 );
 
 const LiveCaptionPanel = ({
+  secrets,
   liveCaption,
   cues,
   onSettingsChange,
   onClear,
   onTestCue
 }: {
+  secrets: string[];
   liveCaption: LiveCaptionState;
   cues: CaptionOverlayCue[];
   onSettingsChange(settings: Partial<LiveCaptionSettings>): void;
@@ -5268,7 +5339,16 @@ const LiveCaptionPanel = ({
   const latestCue = cues.at(-1);
   const language = useCaptionLanguageEditor(liveCaption.settings.language, (value) => onSettingsChange({ language: value }));
   return (
-    <Panel title="ライブ字幕">
+    <Panel title="ライブ字幕" disclosure={{
+      testID: "studio-captions",
+      summary: `${liveCaption.settings.enabled ? "オン" : "オフ"} ・ ${{
+        idle: "待機中", listening: "認識中", unsupported: "非対応", error: "エラー"
+      }[liveCaption.status]}`,
+      tone: liveCaption.errorMessage || liveCaption.status === "error" ? "error" : liveCaption.status === "unsupported" ? "warning" : "neutral",
+      alwaysVisible: liveCaption.errorMessage
+        ? <Text accessibilityRole="alert" style={styles.platformConnectionMessage}>{studioSummaryText(liveCaption.errorMessage, secrets)}</Text>
+        : null
+    }}>
       <View style={styles.grid2}>
         <ActionButton
           label={liveCaption.settings.enabled ? "字幕 オン" : "字幕 オフ"}
@@ -5323,7 +5403,7 @@ const LiveCaptionPanel = ({
         <ActionButton label="字幕をテスト" disabled={!liveCaption.settings.enabled} onPress={onTestCue} />
         <ActionButton label="消去" disabled={liveCaption.cues.length === 0 && !liveCaption.testCue} onPress={onClear} />
       </View>
-      {liveCaption.errorMessage ? <Text style={styles.platformConnectionMessage}>{liveCaption.errorMessage}</Text> : null}
+
       {latestCue ? (
         <View style={styles.chatHistoryRow}>
           <Text style={styles.chatAuthor}>{latestCue.speaker || "字幕"}</Text>
@@ -5435,11 +5515,33 @@ const ChatReaderPanel = ({
   };
 
   return (
-    <Panel title={view === "setup" ? "プラットフォームチャット" : "コメント読み上げ"}>
+    <Panel title={view === "setup" ? "プラットフォームチャット" : "コメント読み上げ"} disclosure={{
+      testID: view === "setup" ? "studio-platform" : "studio-reader",
+      retainBody: true,
+      summary: view === "setup" ? `${platformChat.platform} ・ ${redactDisplayText(platformChatConnection.label)}`
+        : `${chatReader.settings.enabled ? "オン" : "オフ"} ・ 待機 ${chatReader.queue.length}件`,
+      tone: view !== "setup" && chatReadoutStopStatus !== "idle" ? "warning" : "neutral",
+      alwaysVisible: view !== "setup" ? <>
+        {Platform.OS === "android" ? (
+          <Text accessibilityLiveRegion="polite" style={styles.chatReadoutAnnouncement}>{readoutStopAnnouncement}</Text>
+        ) : null}
+        {chatReadoutStopStatus !== "idle" ? (
+          <View style={styles.chatReadoutRecovery}>
+            <Text style={styles.chatReadoutRecoveryMessage}>
+              {readoutStopMessage}
+            </Text>
+            <ActionButton
+              label="停止を再試行"
+              variant="warn"
+              disabled={!canRetryReadoutStop}
+              accessibilityHint={chatReadoutStopStatus === "stalled" ? "元の停止処理を待機中" : undefined}
+              onPress={() => onSettingsChange({ enabled: false })}
+            />
+          </View>
+        ) : null}
+      </> : null
+    }}>
       {view !== "setup" ? <>
-      {Platform.OS === "android" ? (
-        <Text accessibilityLiveRegion="polite" style={styles.chatReadoutAnnouncement}>{readoutStopAnnouncement}</Text>
-      ) : null}
       <View style={styles.chatStatusRow}>
         <ActionButton
           label={chatReader.settings.enabled ? "読み上げ オン" : "読み上げ オフ"}
@@ -5469,20 +5571,7 @@ const ChatReaderPanel = ({
         />
       </View>
 
-      {chatReadoutStopStatus !== "idle" ? (
-        <View style={styles.chatReadoutRecovery}>
-          <Text style={styles.chatReadoutRecoveryMessage}>
-            {readoutStopMessage}
-          </Text>
-          <ActionButton
-            label="停止を再試行"
-            variant="warn"
-            disabled={!canRetryReadoutStop}
-            accessibilityHint={chatReadoutStopStatus === "stalled" ? "元の停止処理を待機中" : undefined}
-            onPress={() => onSettingsChange({ enabled: false })}
-          />
-        </View>
-      ) : null}
+
 
       <Label text="投稿者" />
       <TextInput
@@ -6095,15 +6184,22 @@ const SourceVisual = ({
   );
 };
 
-const Panel = ({ title, children, onLayout, titleRef }: {
+const Panel = ({ title, children, onLayout, titleRef, disclosure }: {
+  disclosure?: DisclosureOptions;
   title: string;
   children: ReactNode;
   onLayout?: (event: LayoutChangeEvent) => void;
   titleRef?: Ref<ComponentRef<typeof Text>>;
 }) => (
   <View style={styles.panel} onLayout={onLayout}>
-    <Text ref={titleRef} style={styles.panelTitle} accessibilityRole={titleRef ? "header" : undefined}>{title}</Text>
-    {children}
+    {disclosure ? (
+      <MobileCollapsibleSection title={title} {...disclosure}>{children}</MobileCollapsibleSection>
+    ) : (
+      <>
+        <Text ref={titleRef} style={styles.panelTitle} accessibilityRole={titleRef ? "header" : undefined}>{title}</Text>
+        {children}
+      </>
+    )}
   </View>
 );
 
@@ -7914,11 +8010,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     fontVariant: ["tabular-nums"]
-  },
-  sectionDivider: {
-    height: 1,
-    marginVertical: 4,
-    backgroundColor: "#343442"
   },
   trackingReadout: {
     flexDirection: "row",
