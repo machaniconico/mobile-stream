@@ -7,6 +7,7 @@ export function MobileStudioTemplatesPanel({ streamTemplates: binding }: { strea
   const [expanded, setExpanded] = useState(false);
   const [name, setName] = useState("");
   const [focused, setFocused] = useState<string | null>(null);
+  const summary = `カスタム ${binding.custom.length}件 ・ ${binding.locked ? "適用ロック中" : "適用可能"}`;
   const canSave = name.trim().length > 0;
 
   function save() {
@@ -21,13 +22,19 @@ export function MobileStudioTemplatesPanel({ streamTemplates: binding }: { strea
   ) {
     return (
       <Pressable accessibilityLabel={label} accessibilityRole="button" accessibilityState={{ disabled, expanded }}
+        accessibilityValue={id === "disclosure" && !expanded ? { text: summary } : undefined}
         disabled={disabled} onPress={() => { if (!disabled) action(); }}
         onFocus={() => setFocused(id)} onBlur={() => setFocused(null)}
         style={({ pressed }) => [
           styles.button, id === "disclosure" && styles.disclosure, disabled && styles.disabled,
           pressed && styles.pressed, focused === id && styles.focused
         ]}>
-        <Text style={id === "disclosure" ? styles.heading : styles.label}>{text}</Text>
+        {id === "disclosure" ? (
+          <View style={styles.copy}>
+            <Text style={styles.heading}>{text}</Text>
+            {!expanded && <Text style={binding.locked ? styles.lock : styles.note}>{summary}</Text>}
+          </View>
+        ) : <Text style={styles.label}>{text}</Text>}
         {id === "disclosure" && <Text style={styles.label} importantForAccessibility="no">{expanded ? "▴" : "▾"}</Text>}
       </Pressable>
     );
@@ -81,6 +88,7 @@ const styles = StyleSheet.create({
     alignItems: "center", justifyContent: "center", backgroundColor: "#242838"
   },
   disclosure: { flexDirection: "row", justifyContent: "space-between", backgroundColor: "#14161f", borderColor: "transparent", gap: 6 },
+  copy: { flex: 1, gap: 4 },
   heading: { ...body, fontSize: 17, fontWeight: "700", flexShrink: 1 },
   label: { ...body, fontWeight: "700", textAlign: "center" },
   note: { ...body, color: "#cbd5e1" },
