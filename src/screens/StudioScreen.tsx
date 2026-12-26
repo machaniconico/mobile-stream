@@ -2,7 +2,9 @@
 import { ChatPronunciationControls, ChatAuthorMuteButton } from "./ChatPronunciationControls";
 import { isAuthorMuted } from "../domain/chatPronunciation";
 import { StudioBackupPanel } from "./StudioBackupPanel";
+import { StudioTemplatesPanel } from "./StudioTemplatesPanel";
 import type { StudioBackupPanelBinding } from "../native/useStudioBackupController";
+import type { StreamTemplatesBinding } from "../native/useStreamTemplates";
 import type { OnboardingScreenBinding, OnboardingWizardModalProps } from "../domain/onboarding";
 import { OnboardingBanner, OnboardingSetupPanel } from "./OnboardingBanner";
 import { ChatOverlayVisual } from "./ChatOverlayVisual";
@@ -213,6 +215,7 @@ import type { WebAvatarAutoRigInput, WebAvatarAutoRigRequest } from "./webAvatar
 
 interface StudioScreenProps extends LiveBitrateProps {
   studioBackup?: StudioBackupPanelBinding;
+  streamTemplates?: StreamTemplatesBinding;
   onboarding?: OnboardingScreenBinding;
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
@@ -792,6 +795,7 @@ const validationItemTone = (
 
 export const StudioScreen = ({
   studioBackup,
+  streamTemplates,
   onboarding,
   localTestRecording,
   soundboard,
@@ -3377,6 +3381,7 @@ export const StudioScreen = ({
           </OnboardingSetupPanel>
 
           {studioBackup && <StudioBackupPanel studioBackup={studioBackup} />}
+          {streamTemplates && <StudioTemplatesPanel streamTemplates={streamTemplates} />}
           <StreamDiagnosticsPanel
             scene={scene}
             profile={profile}

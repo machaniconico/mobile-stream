@@ -1,7 +1,9 @@
 import { MobileChatPronunciationControls, MobileChatAuthorMuteButton } from "./MobileChatPronunciationControls";
 import { isAuthorMuted } from "../domain/chatPronunciation";
 import { MobileStudioBackupPanel } from "./MobileStudioBackupPanel";
+import { MobileStudioTemplatesPanel } from "./MobileStudioTemplatesPanel";
 import type { StudioBackupPanelBinding } from "../native/useStudioBackupController";
+import type { StreamTemplatesBinding } from "../native/useStreamTemplates";
 import { onboardingCopy, type OnboardingScreenBinding } from "../domain/onboarding";
 import { MobileOnboardingBanner } from "./MobileOnboardingBanner";
 import { MobileOnboardingWizardModal } from "./MobileOnboardingWizardModal";
@@ -282,6 +284,7 @@ import { VoicePitchEnginePanel } from "./VoicePitchEnginePanel";
 
 interface MobileStudioScreenProps extends LiveBitrateProps {
   studioBackup?: StudioBackupPanelBinding;
+  streamTemplates?: StreamTemplatesBinding;
   onboarding?: OnboardingScreenBinding;
   localTestRecording?: LocalTestRecordingPanelBinding;
   soundboard?: SoundboardPanelBinding;
@@ -656,6 +659,7 @@ const qualityAdvisorTargetLabel = (diagnostics: StreamDiagnostics): string =>
 
 export const MobileStudioScreen = ({
   studioBackup,
+  streamTemplates,
   onboarding,
   localTestRecording,
   soundboard,
@@ -4556,6 +4560,7 @@ export const MobileStudioScreen = ({
           onClearStreamValidationRuns={onClearStreamValidationRuns}
         /> : null}
         {studioBackup && <MobileStudioBackupPanel studioBackup={studioBackup} />}
+        {streamTemplates && <MobileStudioTemplatesPanel streamTemplates={streamTemplates} />}
       </ScrollView>
       {onboarding && (
         <MobileOnboardingWizardModal
