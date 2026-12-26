@@ -2193,8 +2193,8 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     if (privacyShieldInFlight.current) {
       return;
     }
-    const fromScene = programSceneRef.current;
     const soundboardStop = soundboard.panicStop("privacy-shield");
+    const fromScene = programSceneRef.current;
     suspendExpressionShortcuts();
     void localTestRecording.abort("privacy-shield");
     const pendingStart = activeStreamStartAbortController.current;

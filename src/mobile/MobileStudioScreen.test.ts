@@ -578,7 +578,7 @@ describe("MobileStudioScreen still-image mesh preview", () => {
       "<MobileStillImageRigMapCard rig={rig} motion={motion} blink={blink} mouthOpen={mouthOpen} />"
     );
     expect(source).toMatch(
-      /<MobileAvatarRigQualityPanel\s+rig=\{selectedSource\.illustrationRig\}\s+motion=\{selectedSource\.motion\}/
+      /<MobileAvatarRigQualityPanel\s+rig=\{selectedSource\.illustrationRig\}\s+motion=\{rigPreviewSource\s*\?\s*rigPreviewSource\.motion\s*:\s*selectedSource\.motion\}/
     );
   });
 
