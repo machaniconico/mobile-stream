@@ -1,3 +1,5 @@
+import { useAvatarExpressionOverride, useProgramSceneRef } from "../native/useAvatarExpressionOverride";
+import { projectAvatarExpressions } from "../domain/avatarExpressionShortcuts";
 import { useStudioBackupController } from "../native/useStudioBackupController";
 import { isRecordingBusy } from "../domain/localTestRecording";
 import { privacyShieldSceneId } from "../domain/scene";
@@ -147,7 +149,6 @@ import {
   syncLiveCaptionTextSourceForSettings,
   updateActiveScene,
   updateSceneTransition,
-  updateSource,
   type Live2DSource,
   type PNGTuberSource,
   type VRMSource,
@@ -294,11 +295,33 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   const liveCaptionEngine = useMemo(() => new NativeLiveCaptionEngine(), []);
   const faceTrackingInput = useMemo(() => new NativeFaceTrackingInput(), []);
   const [sceneCollection, setSceneCollection] = useState<SceneCollection>(() => createDefaultSceneCollection());
-  const scene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
+  const authoredScene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
   const {
     profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
     beginQualitySession, commitLiveQuality, commitDeferredQuality
   } = useQualityProfileOwner(createDefaultStudioProfile);
+  const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(authoredScene, Date.now()));
+  const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
+  const {
+    controls: expressionShortcuts,
+    expire: expireExpressionOverride,
+    suspend: suspendExpressionShortcuts
+  } = useAvatarExpressionOverride(authoredScene);
+  const clearExpressionOverride = expressionShortcuts.clear;
+  const trackingProfile = profile.faceTracking;
+  const activeExpressionShortcut = expressionShortcuts.active;
+  const scene = useMemo(() => {
+    const withAvatar = applyAvatarRuntime(authoredScene, avatarRuntime.mouthOpen, avatarRuntime.blink);
+    const withTracking = trackingProfile.enabled
+      ? applyFaceTrackingRuntime(withAvatar, faceTrackingRuntime, trackingProfile)
+      : clearFaceTrackingMotion(withAvatar);
+    return projectAvatarExpressions(withTracking, {
+      active: activeExpressionShortcut,
+      trackingEnabled: trackingProfile.enabled,
+      trackingExpression: faceTrackingRuntime.expression
+    });
+  }, [activeExpressionShortcut, authoredScene, avatarRuntime.blink, avatarRuntime.mouthOpen, faceTrackingRuntime, trackingProfile]);
+  const programSceneRef = useProgramSceneRef(scene);
   const [sceneLoaded, setSceneLoaded] = useState(false);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [e2ePublishRequest, setE2ePublishRequest] = useState<object | null>(null);
@@ -341,8 +364,6 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       e2eActive: e2ePublishRequest !== null
     }
   });
-  const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(scene, Date.now()));
-  const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
   const [encoderCompatibilityState, setEncoderCompatibilityState] = useState<EncoderCompatibilityState>(() =>
     createUncheckedEncoderCompatibility()
@@ -1162,6 +1183,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
           return;
         }
         const storedScene = selectActiveScene(storedCollection);
+        clearExpressionOverride();
         setSceneCollection(storedCollection);
         setAvatarRuntime(createAvatarRuntimeStateFromScene(storedScene, Date.now()));
         setSelectedSourceId((currentSourceId) =>
@@ -1178,16 +1200,16 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [clearExpressionOverride]);
 
   useEffect(() => {
     setSelectedSourceId((currentSourceId) =>
-      scene.sources.some((source) => source.id === currentSourceId)
+      authoredScene.sources.some((source) => source.id === currentSourceId)
         ? currentSourceId
-        : scene.sources[0]?.id ?? currentSourceId
+        : authoredScene.sources[0]?.id ?? currentSourceId
     );
-    setAvatarRuntime(createAvatarRuntimeStateFromScene(scene, Date.now()));
-  }, [scene.id]);
+    setAvatarRuntime(createAvatarRuntimeStateFromScene(authoredScene, Date.now()));
+  }, [authoredScene.id]);
 
   const updateActiveSceneDocument = useCallback(
     (nextSceneOrUpdater: SceneDocument | ((currentScene: SceneDocument) => SceneDocument)) => {
@@ -1217,9 +1239,10 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     if (sceneId === sceneCollection.activeSceneId) {
       return;
     }
-    const fromScene = selectActiveScene(sceneCollection);
+    const fromScene = programSceneRef.current;
     const nextCollection = setActiveScene(sceneCollection, sceneId);
     if (nextCollection.activeSceneId !== sceneCollection.activeSceneId) {
+      clearExpressionOverride();
       pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
         fromScene,
         sceneCollection.transition
@@ -1227,10 +1250,11 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       startSceneTransitionPreview(fromScene, sceneCollection.transition);
       setSceneCollection(nextCollection);
     }
-  }, [sceneCollection, startSceneTransitionPreview]);
+  }, [clearExpressionOverride, programSceneRef, sceneCollection, startSceneTransitionPreview]);
 
   const createScene = useCallback((templateId: SceneTemplateId) => {
-    const fromScene = selectActiveScene(sceneCollection);
+    const fromScene = programSceneRef.current;
+    clearExpressionOverride();
     const nextCollection = addSceneToCollection(sceneCollection, createSceneFromTemplate(templateId));
     pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
       fromScene,
@@ -1238,10 +1262,11 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
-  }, [sceneCollection, startSceneTransitionPreview]);
+  }, [clearExpressionOverride, programSceneRef, sceneCollection, startSceneTransitionPreview]);
 
   const duplicateScene = useCallback(() => {
-    const fromScene = selectActiveScene(sceneCollection);
+    const fromScene = programSceneRef.current;
+    clearExpressionOverride();
     const nextCollection = duplicateActiveScene(sceneCollection);
     pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
       fromScene,
@@ -1249,7 +1274,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
-  }, [sceneCollection, startSceneTransitionPreview]);
+  }, [clearExpressionOverride, programSceneRef, sceneCollection, startSceneTransitionPreview]);
 
   const updateSceneTransitionSettings = useCallback((settings: Partial<SceneTransitionSettings>) => {
     setSceneCollection((currentCollection) => updateSceneTransition(currentCollection, settings));
@@ -1474,56 +1499,31 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
           ? faceTrackingInput.readFrame(now) ?? createLostFaceTrackingFrame(now)
           : createSimulatedFaceTrackingFrame(now, trackingProfile);
 
-      setFaceTrackingRuntime((currentTracking) => {
-        const nextTracking = trackingProfile.enabled
-          ? updateFaceTrackingRuntime(
-              currentTracking,
-              frame,
-              trackingProfile,
-              now
-            )
-          : createFaceTrackingRuntimeState(now);
-
-        setAvatarRuntime((currentAvatar) => {
-          const blinkedAvatar = tickAutoBlink(currentAvatar, now);
-          const nextAvatar = trackingProfile.enabled
-            ? {
-                ...blinkedAvatar,
-                expression: nextTracking.expression,
-                mouthOpen: nextTracking.mouthOpen,
-                blink: nextTracking.blink
-              }
-            : blinkedAvatar;
-          updateActiveSceneDocument((currentScene) => {
-            const withAvatar = applyAvatarRuntime(currentScene, nextAvatar.expression, nextAvatar.mouthOpen, nextAvatar.blink);
-            return trackingProfile.enabled
-              ? applyFaceTrackingRuntime(withAvatar, nextTracking, trackingProfile)
-              : clearFaceTrackingMotion(withAvatar);
-          });
-
-          return nextAvatar;
-        });
-
-        return nextTracking;
-      });
+      expireExpressionOverride(now);
+      setFaceTrackingRuntime((currentTracking) => trackingProfile.enabled
+        ? updateFaceTrackingRuntime(
+            currentTracking,
+            frame,
+            trackingProfile,
+            now
+          )
+        : createFaceTrackingRuntimeState(now)
+      );
+      setAvatarRuntime((current) => tickAutoBlink(current, now));
     }, 140);
     return () => clearInterval(timer);
-  }, [faceTrackingInput, profile.faceTracking, updateActiveSceneDocument]);
+  }, [expireExpressionOverride, faceTrackingInput, profile.faceTracking]);
 
   const updateMicLevel = (level: number) => {
-    setAvatarRuntime((current) => {
-      const next = { ...current, mouthOpen: level };
-      updateActiveSceneDocument((currentScene) => applyAvatarRuntime(currentScene, next.expression, next.mouthOpen, next.blink));
-      return next;
-    });
+    setAvatarRuntime((current) => ({ ...current, mouthOpen: level }));
   };
 
   const updateExpression = (expression: AvatarExpression) => {
-    setAvatarRuntime((current) => {
-      const next = setExpression(current, expression);
-      updateActiveSceneDocument((currentScene) => applyAvatarRuntime(currentScene, next.expression, next.mouthOpen, next.blink));
-      return next;
-    });
+    setAvatarRuntime((current) => setExpression(current, expression));
+    updateActiveSceneDocument((current) => ({
+      ...current,
+      sources: current.sources.map((source) => isAvatarSource(source) ? { ...source, expression } : source)
+    }));
   };
 
   const calibrateFaceTracking = () => {
@@ -2193,13 +2193,14 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     if (privacyShieldInFlight.current) {
       return;
     }
+    const fromScene = programSceneRef.current;
     const soundboardStop = soundboard.panicStop("privacy-shield");
+    suspendExpressionShortcuts();
     void localTestRecording.abort("privacy-shield");
     const pendingStart = activeStreamStartAbortController.current;
     pendingStart?.abort();
     const pendingReconnect = activeReconnectAbortController.current;
     pendingReconnect?.abort();
-    const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = activatePrivacyShieldScene(sceneCollection);
     const nextScene = selectActiveScene(nextCollection);
     const nextProfile = applyEmergencyBroadcastMute(profile);
@@ -2288,11 +2289,13 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     soundboard.panicStop,
     soundboard.runtime.capability.supported,
     clearChatReadout,
+    suspendExpressionShortcuts,
     clearLiveCaptions,
     engine,
     persistProfile,
     profile,
     recordStreamSessionEvent,
+    programSceneRef,
     sceneCollection,
     sceneUpdateQueue
   ]);
@@ -2656,6 +2659,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
       !privacyShieldInFlight.current && !e2eProfileActive.current && pendingE2ePublishProfile.current === null &&
       !platformApiOperationGate.getCurrentLabel(),
     commit(next) {
+      expressionShortcuts.clear();
       setSceneTransitionPreview(null);
       pendingSceneTransitionRef.current = null;
       sceneUpdateQueue.clear();
@@ -2676,7 +2680,9 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}
-        scene={scene}
+        scene={authoredScene}
+        programScene={scene}
+        expressionShortcuts={expressionShortcuts}
         scenes={sceneCollection.scenes}
         activeSceneId={sceneCollection.activeSceneId}
         sceneTransitionSettings={sceneCollection.transition}
@@ -2715,7 +2721,12 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
         platformApiOperationLabel={platformApiOperationLabel}
         platformChatConnection={platformChatConnection.connection}
         audioRoute={audioRoute}
-        avatarRuntime={avatarRuntime}
+        avatarRuntime={trackingProfile.enabled ? {
+          ...avatarRuntime,
+          expression: faceTrackingRuntime.expression,
+          mouthOpen: faceTrackingRuntime.mouthOpen,
+          blink: faceTrackingRuntime.blink
+        } : avatarRuntime}
         faceTrackingRuntime={faceTrackingRuntime}
         onSceneChange={updateActiveSceneDocument}
         onSceneSwitch={switchScene}
@@ -2781,35 +2792,11 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   );
 };
 
-const applyAvatarRuntime = (
-  scene: SceneDocument,
-  expression: AvatarExpression,
-  mouthOpen: number,
-  blink: number
-): SceneDocument => {
-  let changed = false;
-  let next = scene;
-
-  for (const source of scene.sources) {
-    if (!isAvatarSource(source)) {
-      continue;
-    }
-
-    changed = true;
-    next = updateSource(next, source.id, (current) => {
-      if (!isAvatarSource(current)) {
-        return current;
-      }
-      return {
-        ...current,
-        expression,
-        mouthOpen,
-        blink
-      };
-    });
-  }
-
-  return applyAvatarRuntimeToLayeredRigs(changed ? next : scene, mouthOpen, blink);
+const applyAvatarRuntime = (scene: SceneDocument, mouthOpen: number, blink: number): SceneDocument => {
+  const next = scene.sources.some(isAvatarSource)
+    ? { ...scene, sources: scene.sources.map((source) => isAvatarSource(source) ? { ...source, mouthOpen, blink } : source) }
+    : scene;
+  return applyAvatarRuntimeToLayeredRigs(next, mouthOpen, blink);
 };
 
 const shouldPushSceneToEngine = (status: NativeEngineSnapshot["state"]["status"]) =>

@@ -4690,7 +4690,8 @@ body:has(.onboarding-wizard-backdrop) {
   .live-quick-control button, .quick-shortcut-help summary { min-width: 44px; min-height: 44px; }
 }
 
-.stream-markers {
+.stream-markers,
+.avatar-expression-shortcuts {
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -4706,7 +4707,8 @@ body:has(.onboarding-wizard-backdrop) {
   overflow-wrap: anywhere;
 }
 
-.stream-markers-row {
+.stream-markers-row,
+.avatar-expression-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -4718,7 +4720,8 @@ body:has(.onboarding-wizard-backdrop) {
   max-width: 100%;
 }
 
-.stream-markers button {
+.stream-markers button,
+.avatar-expression-shortcuts button {
   min-width: 44px;
   min-height: 44px;
   padding: 6px 8px;
@@ -4733,10 +4736,14 @@ body:has(.onboarding-wizard-backdrop) {
   cursor: pointer;
 }
 
-.stream-markers button[aria-pressed="true"] { border-color: var(--teal); background: var(--teal-bg); color: var(--teal); }
-.stream-markers button:enabled:hover { border-color: var(--teal); }
-.stream-markers button:disabled { opacity: 0.65; cursor: default; }
-.stream-markers :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+:is(.stream-markers, .avatar-expression-shortcuts) button[aria-pressed="true"] {
+  border-color: var(--teal);
+  background: var(--teal-bg);
+  color: var(--teal);
+}
+:is(.stream-markers, .avatar-expression-shortcuts) button:enabled:hover { border-color: var(--teal); }
+:is(.stream-markers, .avatar-expression-shortcuts) button:disabled { opacity: 0.65; cursor: default; }
+:is(.stream-markers, .avatar-expression-shortcuts) :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .stream-markers input { min-height: 44px; }
 .stream-markers kbd { margin-inline-start: 6px; color: var(--muted); font: 11px var(--font-num); }
 .stream-markers-details:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
@@ -4744,6 +4751,22 @@ body:has(.onboarding-wizard-backdrop) {
 .stream-markers p { margin: 0; }
 .stream-markers-warnings { margin: 0; padding-inline-start: 20px; color: var(--warn-ink); }
 .stream-markers [role="status"]:empty { position: absolute; }
+
+.avatar-expression-shortcuts button { max-width: 100%; }
+.avatar-expression-shortcuts button:enabled:active { background: var(--teal-bg); }
+.avatar-expression-shortcuts [role="status"] { min-width: 0; }
+.avatar-expression-details:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+
+.avatar-expression-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.avatar-expression-keys kbd { font: 11px var(--font-num); }
 
 .chat-muted-users,
 .chat-pronunciation-details,

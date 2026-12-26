@@ -1,3 +1,5 @@
+import { useAvatarExpressionOverride, useProgramSceneRef } from "../native/useAvatarExpressionOverride";
+import { projectAvatarExpressions } from "../domain/avatarExpressionShortcuts";
 import { useStudioBackupController } from "../native/useStudioBackupController";
 import { isRecordingBusy } from "../domain/localTestRecording";
 import { privacyShieldSceneId } from "../domain/scene";
@@ -126,7 +128,6 @@ import {
   syncLiveCaptionTextSourceForSettings,
   updateActiveScene,
   updateSceneTransition,
-  updateSource,
   type PNGTuberSource,
   type Live2DSource,
   type VRMSource,
@@ -262,16 +263,37 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
   const chatSpeechEngine = useMemo(() => new WebChatSpeechEngine(), []);
   const liveCaptionEngine = useMemo(() => new WebLiveCaptionEngine(), []);
   const [sceneCollection, setSceneCollection] = useState<SceneCollection>(() => loadSceneCollection() ?? createDefaultSceneCollection());
-  const scene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
+  const authoredScene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
+  const {
+    profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
+    beginQualitySession, commitLiveQuality, commitDeferredQuality
+  } = useQualityProfileOwner(() => loadProfile() ?? createDefaultStudioProfile());
+  const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(authoredScene, Date.now()));
+  const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
+  const {
+    controls: expressionShortcuts,
+    expire: expireExpressionOverride,
+    suspend: suspendExpressionShortcuts
+  } = useAvatarExpressionOverride(authoredScene);
+  const trackingProfile = profile.faceTracking;
+  const activeExpressionShortcut = expressionShortcuts.active;
+  const scene = useMemo(() => {
+    const withAvatar = applyAvatarRuntime(authoredScene, avatarRuntime.mouthOpen, avatarRuntime.blink);
+    const withTracking = trackingProfile.enabled
+      ? applyFaceTrackingRuntime(withAvatar, faceTrackingRuntime, trackingProfile)
+      : clearFaceTrackingMotion(withAvatar);
+    return projectAvatarExpressions(withTracking, {
+      active: activeExpressionShortcut,
+      trackingEnabled: trackingProfile.enabled,
+      trackingExpression: faceTrackingRuntime.expression
+    });
+  }, [activeExpressionShortcut, authoredScene, avatarRuntime.blink, avatarRuntime.mouthOpen, faceTrackingRuntime, trackingProfile]);
+  const programSceneRef = useProgramSceneRef(scene);
   const captureFrame = useRef<ProgramCaptureFrame>({ scene, runtime: {} });
   const engine = useMemo(() => new MockLiveCaster({
     soundboard: new WebSoundboardEngine(),
     localTestRecorder: createRecorder(() => captureFrame.current)
   }), [createRecorder]);
-  const {
-    profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
-    beginQualitySession, commitLiveQuality, commitDeferredQuality
-  } = useQualityProfileOwner(() => loadProfile() ?? createDefaultStudioProfile());
   const chatTestSequence = useRef(0);
   const [chatReader, setChatReader] = useState(() => createDefaultChatReaderState());
   const [liveCaption, setLiveCaption] = useState(() => createDefaultLiveCaptionState());
@@ -308,8 +330,6 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
       e2eActive: false
     }
   });
-  const [avatarRuntime, setAvatarRuntime] = useState(() => createAvatarRuntimeStateFromScene(scene, Date.now()));
-  const [faceTrackingRuntime, setFaceTrackingRuntime] = useState(() => createFaceTrackingRuntimeState(Date.now()));
   const [operationStatus, setOperationStatus] = useState<StreamOperationStatus | null>(null);
   const [platformApiOperationLabel, setPlatformApiOperationLabel] = useState<string | null>(null);
   const localTestRecording = useLocalTestRecordingController(
@@ -666,12 +686,12 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
 
   useEffect(() => {
     setSelectedSourceId((currentSourceId) =>
-      scene.sources.some((source) => source.id === currentSourceId)
+      authoredScene.sources.some((source) => source.id === currentSourceId)
         ? currentSourceId
-        : scene.sources[0]?.id ?? currentSourceId
+        : authoredScene.sources[0]?.id ?? currentSourceId
     );
-    setAvatarRuntime(createAvatarRuntimeStateFromScene(scene, Date.now()));
-  }, [scene.id]);
+    setAvatarRuntime(createAvatarRuntimeStateFromScene(authoredScene, Date.now()));
+  }, [authoredScene.id]);
 
   const updateActiveSceneDocument = useCallback(
     (nextSceneOrUpdater: SceneDocument | ((currentScene: SceneDocument) => SceneDocument)) => {
@@ -729,13 +749,16 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
     });
   }, []);
 
+  const clearExpressionOverride = expressionShortcuts.clear;
+
   const switchScene = useCallback((sceneId: string) => {
     if (sceneId === sceneCollection.activeSceneId) {
       return;
     }
-    const fromScene = selectActiveScene(sceneCollection);
+    const fromScene = programSceneRef.current;
     const nextCollection = setActiveScene(sceneCollection, sceneId);
     if (nextCollection.activeSceneId !== sceneCollection.activeSceneId) {
+      clearExpressionOverride();
       pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
         fromScene,
         sceneCollection.transition
@@ -743,10 +766,11 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
       startSceneTransitionPreview(fromScene, sceneCollection.transition);
       setSceneCollection(nextCollection);
     }
-  }, [sceneCollection, startSceneTransitionPreview]);
+  }, [clearExpressionOverride, programSceneRef, sceneCollection, startSceneTransitionPreview]);
 
   const createScene = useCallback((templateId: SceneTemplateId) => {
-    const fromScene = selectActiveScene(sceneCollection);
+    const fromScene = programSceneRef.current;
+    clearExpressionOverride();
     const nextCollection = addSceneToCollection(sceneCollection, createSceneFromTemplate(templateId));
     pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
       fromScene,
@@ -754,10 +778,11 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
     );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
-  }, [sceneCollection, startSceneTransitionPreview]);
+  }, [clearExpressionOverride, programSceneRef, sceneCollection, startSceneTransitionPreview]);
 
   const duplicateScene = useCallback(() => {
-    const fromScene = selectActiveScene(sceneCollection);
+    const fromScene = programSceneRef.current;
+    clearExpressionOverride();
     const nextCollection = duplicateActiveScene(sceneCollection);
     pendingSceneTransitionRef.current = createNativeSceneTransitionRequest(
       fromScene,
@@ -765,7 +790,7 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
     );
     startSceneTransitionPreview(fromScene, sceneCollection.transition);
     setSceneCollection(nextCollection);
-  }, [sceneCollection, startSceneTransitionPreview]);
+  }, [clearExpressionOverride, programSceneRef, sceneCollection, startSceneTransitionPreview]);
 
   const updateSceneTransitionSettings = useCallback((settings: Partial<SceneTransitionSettings>) => {
     setSceneCollection((currentCollection) => updateSceneTransition(currentCollection, settings));
@@ -811,59 +836,39 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
       const now = Date.now();
       const trackingProfile = profile.faceTracking;
 
-      setFaceTrackingRuntime((currentTracking) => {
-        const nextTracking = trackingProfile.enabled
-          ? updateFaceTrackingRuntime(
-              currentTracking,
-              createSimulatedFaceTrackingFrame(now, trackingProfile),
-              trackingProfile,
-              now
-            )
-          : createFaceTrackingRuntimeState(now);
-
-        setAvatarRuntime((currentAvatar) => {
-          const blinkedAvatar = tickAutoBlink(currentAvatar, now);
-          const nextAvatar = trackingProfile.enabled
-            ? {
-                ...blinkedAvatar,
-                expression: nextTracking.expression,
-                mouthOpen: nextTracking.mouthOpen,
-                blink: nextTracking.blink
-              }
-            : blinkedAvatar;
-          recordAudioLevelSample(nextAvatar.mouthOpen, trackingProfile.enabled ? "face-tracking" : "manual");
-
-          updateActiveSceneDocument((currentScene) => {
-            const withAvatar = applyAvatarRuntime(currentScene, nextAvatar.expression, nextAvatar.mouthOpen, nextAvatar.blink);
-            return trackingProfile.enabled
-              ? applyFaceTrackingRuntime(withAvatar, nextTracking, trackingProfile)
-              : clearFaceTrackingMotion(withAvatar);
-          });
-
-          return nextAvatar;
-        });
-
-        return nextTracking;
-      });
+      expireExpressionOverride(now);
+      setFaceTrackingRuntime((currentTracking) => trackingProfile.enabled
+        ? updateFaceTrackingRuntime(
+            currentTracking,
+            createSimulatedFaceTrackingFrame(now, trackingProfile),
+            trackingProfile,
+            now
+          )
+        : createFaceTrackingRuntimeState(now)
+      );
+      setAvatarRuntime((current) => tickAutoBlink(current, now));
     }, 120);
     return () => window.clearInterval(timer);
-  }, [profile.faceTracking, recordAudioLevelSample, updateActiveSceneDocument]);
+  }, [expireExpressionOverride, profile.faceTracking]);
+
+  useEffect(() => {
+    recordAudioLevelSample(
+      trackingProfile.enabled ? faceTrackingRuntime.mouthOpen : avatarRuntime.mouthOpen,
+      trackingProfile.enabled ? "face-tracking" : "manual"
+    );
+  }, [avatarRuntime.mouthOpen, faceTrackingRuntime, recordAudioLevelSample, trackingProfile.enabled]);
 
   const updateMicLevel = (level: number) => {
-    recordAudioLevelSample(level, "manual");
-    setAvatarRuntime((current) => {
-      const next = { ...current, mouthOpen: level };
-      updateActiveSceneDocument((currentScene) => applyAvatarRuntime(currentScene, next.expression, next.mouthOpen, next.blink));
-      return next;
-    });
+    if (trackingProfile.enabled) recordAudioLevelSample(level, "manual");
+    setAvatarRuntime((current) => ({ ...current, mouthOpen: level }));
   };
 
   const updateExpression = (expression: AvatarExpression) => {
-    setAvatarRuntime((current) => {
-      const next = setExpression(current, expression);
-      updateActiveSceneDocument((currentScene) => applyAvatarRuntime(currentScene, next.expression, next.mouthOpen, next.blink));
-      return next;
-    });
+    setAvatarRuntime((current) => setExpression(current, expression));
+    updateActiveSceneDocument((current) => ({
+      ...current,
+      sources: current.sources.map((source) => isAvatarSource(source) ? { ...source, expression } : source)
+    }));
   };
 
   const calibrateFaceTracking = () => {
@@ -1360,9 +1365,10 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
   };
 
   const activatePrivacyShield = useCallback(async () => {
+    const fromScene = programSceneRef.current;
     const soundboardStop = soundboard.panicStop("privacy-shield");
+    suspendExpressionShortcuts();
     void localTestRecording.abort("privacy-shield");
-    const fromScene = selectActiveScene(sceneCollection);
     const nextCollection = activatePrivacyShieldScene(sceneCollection);
     const nextScene = selectActiveScene(nextCollection);
     const nextProfile = applyEmergencyBroadcastMute(profile);
@@ -1429,10 +1435,12 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
     soundboard.panicStop,
     soundboard.runtime.capability.supported,
     clearChatReadout,
+    suspendExpressionShortcuts,
     clearLiveCaptions,
     engine,
     profile,
     recordStreamSessionEvent,
+    programSceneRef,
     sceneCollection,
     sceneUpdateQueue,
     snapshot.state.status
@@ -1732,6 +1740,7 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
     isMutationAllowed: () => engine.getSnapshot().state.status === "idle" && !operationInFlight.current &&
       !platformApiOperationGate.getCurrentLabel(),
     commit(next) {
+      expressionShortcuts.clear();
       setSceneTransitionPreview(null);
       pendingSceneTransitionRef.current = null;
       sceneUpdateQueue.clear();
@@ -1752,7 +1761,9 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
         onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}
-        scene={scene}
+        scene={authoredScene}
+        programScene={scene}
+        expressionShortcuts={expressionShortcuts}
         scenes={sceneCollection.scenes}
         activeSceneId={sceneCollection.activeSceneId}
         sceneTransitionSettings={sceneCollection.transition}
@@ -1788,7 +1799,12 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
         platformPublishingStatus={platformPublishingStatus}
         platformApiOperationLabel={platformApiOperationLabel}
         platformChatConnection={platformChatConnection.connection}
-        avatarRuntime={avatarRuntime}
+        avatarRuntime={trackingProfile.enabled ? {
+          ...avatarRuntime,
+          expression: faceTrackingRuntime.expression,
+          mouthOpen: faceTrackingRuntime.mouthOpen,
+          blink: faceTrackingRuntime.blink
+        } : avatarRuntime}
         faceTrackingRuntime={faceTrackingRuntime}
         onSceneChange={updateActiveSceneDocument}
         onAvatarAutoRig={requestAvatarAutoRig}
@@ -1852,34 +1868,11 @@ const StudioApp = ({ StudioScreen, WebSoundboardEngine, createRecorder }: {
   );
 };
 
-const applyAvatarRuntime = (
-  scene: SceneDocument,
-  expression: AvatarExpression,
-  mouthOpen: number,
-  blink: number
-): SceneDocument => {
-  let changed = false;
-  let next = scene;
-
-  for (const source of scene.sources) {
-    if (!isAvatarSource(source)) {
-      continue;
-    }
-    changed = true;
-    next = updateSource(next, source.id, (current) => {
-      if (!isAvatarSource(current)) {
-        return current;
-      }
-      return {
-        ...current,
-        expression,
-        mouthOpen,
-        blink
-      };
-    });
-  }
-
-  return changed ? next : scene;
+const applyAvatarRuntime = (scene: SceneDocument, mouthOpen: number, blink: number): SceneDocument => {
+  const next = scene.sources.some(isAvatarSource)
+    ? { ...scene, sources: scene.sources.map((source) => isAvatarSource(source) ? { ...source, mouthOpen, blink } : source) }
+    : scene;
+  return next;
 };
 
 const shouldPushSceneToEngine = (status: NativeEngineSnapshot["state"]["status"]) =>
