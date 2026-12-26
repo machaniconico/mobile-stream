@@ -1,6 +1,7 @@
 import { useAvatarExpressionOverride, useProgramSceneRef } from "../native/useAvatarExpressionOverride";
 import { projectAvatarExpressions } from "../domain/avatarExpressionShortcuts";
 import { useStudioBackupController } from "../native/useStudioBackupController";
+import { syncStreamTemplateBgm, useStreamTemplates } from "../native/useStreamTemplates";
 import { isRecordingBusy } from "../domain/localTestRecording";
 import { privacyShieldSceneId } from "../domain/scene";
 import { resolveInitialOnboardingVisibility } from "../domain/onboarding";
@@ -295,6 +296,8 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
   const liveCaptionEngine = useMemo(() => new NativeLiveCaptionEngine(), []);
   const faceTrackingInput = useMemo(() => new NativeFaceTrackingInput(), []);
   const [sceneCollection, setSceneCollection] = useState<SceneCollection>(() => createDefaultSceneCollection());
+  const pendingPrivacyShield = useRef(false);
+  useLayoutEffect(() => { pendingPrivacyShield.current = false; }, [sceneCollection]);
   const authoredScene = useMemo(() => selectActiveScene(sceneCollection), [sceneCollection]);
   const {
     profile, setProfile, operatorRevision, owner: qualitySessionOwner, receipt: qualityWriteReceipt,
@@ -2206,6 +2209,7 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     const nextProfile = applyEmergencyBroadcastMute(profile);
 
     const sceneChanged = nextCollection.activeSceneId !== sceneCollection.activeSceneId;
+    pendingPrivacyShield.current = true;
     setSceneTransitionPreview(null);
     pendingSceneTransitionRef.current = null;
     sceneUpdateQueue.clear();
@@ -2673,10 +2677,42 @@ export const MobileApp = ({ engine: suppliedEngine }: { engine?: LiveCasterNativ
     }
   });
 
+  const streamTemplates = useStreamTemplates({
+    profile, sceneCollection,
+    streamStatus: snapshot.state.status,
+    operationBusy: operationStatus?.kind === "pending",
+    platformApiBusy: Boolean(platformApiOperationLabel),
+    getStreamStatus: () => engine.getSnapshot().state.status,
+    hasPendingOperation: () => operationInFlight.current || pendingPrivacyShield.current || privacyShieldInFlight.current ||
+      Boolean(platformApiOperationGate.getCurrentLabel()),
+    getSecrets: (current) => createDiagnosticRedactionSecrets({
+      streamKey: current.destination.streamKey,
+      discordWebhookUrl: current.streamAnnouncement.discordWebhookUrl,
+      platformChatOAuthCredentials: platformChatOAuthCredentialsRef.current,
+      platformChatOAuthFlow,
+      twitchDeviceOAuthFlow
+    }),
+    commit(next, previous) {
+      if (next.profile !== previous.profile) setProfile(next.profile);
+      syncStreamTemplateBgm(soundboard, next.profile, previous.profile);
+      if (next.sceneCollection === previous.sceneCollection) return;
+      if (next.sceneCollection.activeSceneId !== previous.sceneCollection.activeSceneId) {
+        expressionShortcuts.clear();
+        setSceneTransitionPreview(null);
+        pendingSceneTransitionRef.current = null;
+        const active = selectActiveScene(next.sceneCollection);
+        setSelectedSourceId((id) => active.sources.some((source) => source.id === id) ? id : active.sources[0]?.id ?? "");
+        setAvatarRuntime(createAvatarRuntimeStateFromScene(active, Date.now()));
+      }
+      setSceneCollection(next.sceneCollection);
+    }
+  });
+
   return (
     <SafeAreaProvider>
       <MobileStudioScreen
         studioBackup={studioBackup}
+        streamTemplates={streamTemplates}
         onboarding={onboarding.binding}
         localTestRecording={localTestRecording}
         soundboard={soundboard}

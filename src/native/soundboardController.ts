@@ -90,20 +90,30 @@ export function createSoundboardController({ engine, getProfile, onProfileChange
       mic = p.broadcastMixer.mic;
     engine?.setMicSilent?.(!level(mic));
     pending = createSoundboardEngineConfig(p, ++revision, getState().panicEpoch);
+    // Restoring volume before a silent switch finishes must not expose the outgoing fade.
+    if (silentSwitch) pending.bgm.muted = true;
     return (syncing ??= drain());
   }
   const change = (soundboard: SoundboardProfile) => onProfileChange({ ...getProfile(), soundboard });
+  let silentSwitch = false;
   let pendingSwitchTrackId: string | null = null;
   let cancelSwitch: (() => void) | undefined;
   let sequence = 0,
     seSequence = 0;
-  function interrupt() {
+  function releaseSilentSwitch() {
+    if (!silentSwitch) return;
+    silentSwitch = false;
+    if (level(board().bgm)) void sync();
+  }
+  function interrupt(keepSilent = false) {
     sequence++;
     pendingSwitchTrackId = null;
     cancelSwitch?.();
+    if (!keepSilent) releaseSilentSwitch();
     cancelSwitch = undefined;
   }
   function panicStop(reason: PanicReason) {
+    silentSwitch = false;
     interrupt();
     seSequence++;
     pending = undefined;
@@ -135,20 +145,26 @@ export function createSoundboardController({ engine, getProfile, onProfileChange
   }
   async function selectBgmTrack(id: string) {
     if (!engine?.getState().capability.supported) return unsupported;
+    const next = selectSoundboardBgmTrack(board(), id);
+    change(next);
+    return syncBgmTrack(next.bgm.selectedTrackId);
+  }
+  async function syncBgmTrack(id: string) {
+    if (!engine?.getState().capability.supported) return unsupported;
     const initial = getState();
     const { transport, trackId } = initial.bgm;
     const switching = transport === "stopping" && pendingSwitchTrackId !== null;
-    interrupt();
+    interrupt(switching);
     const token = sequence;
-    const next = selectSoundboardBgmTrack(board(), id);
-    change(next);
-    if (!switching && (transport !== "playing" || trackId === next.bgm.selectedTrackId)) return success;
-    pendingSwitchTrackId = next.bgm.selectedTrackId;
+    if (!switching && (transport !== "playing" || trackId === id)) return success;
+    pendingSwitchTrackId = id;
+    silentSwitch ||= !level(board().bgm);
     if (!switching) {
       const result = await run((e) => e.stopBgm());
       if (token !== sequence) return cancelled;
       if (!result.ok) {
         pendingSwitchTrackId = null;
+        releaseSilentSwitch();
         return result;
       }
     }
@@ -166,10 +182,12 @@ export function createSoundboardController({ engine, getProfile, onProfileChange
       });
     }
     if (token !== sequence) return cancelled;
-    const target = pendingSwitchTrackId;
     pendingSwitchTrackId = null;
+    const silent = silentSwitch;
+    releaseSilentSwitch();
     if (initial.panicEpoch !== getState().panicEpoch) return cancelled;
-    return play("bgm", target);
+    if (silent || !level(board().bgm)) return success;
+    return play("bgm", id);
   }
   function importClip(kind: SoundboardBus) {
     return run(async (e) => {
@@ -222,6 +240,7 @@ export function createSoundboardController({ engine, getProfile, onProfileChange
     sync,
     panicStop,
     selectBgmTrack,
+    syncBgmTrack,
     importClip,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -285,6 +304,7 @@ export function createSoundboardController({ engine, getProfile, onProfileChange
     },
     setPadVolume: (id: string, v: number) => change(updateSoundboardPadVolume(board(), id, v)),
     dispose() {
+      silentSwitch = false;
       interrupt();
       pending = undefined;
       listeners.clear();
